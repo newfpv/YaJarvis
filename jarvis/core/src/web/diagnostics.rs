@@ -128,6 +128,7 @@ fn collect_secrets(s: &crate::settings::Settings) -> Vec<String> {
     }
     push_secret(&mut set, &s.password_hash);
     push_secret(&mut set, &s.session_key);
+    push_secret(&mut set, &s.ha_bridge_token);
 
     if let Some(token) = s.home_assistant.get("token").and_then(Value::as_str) {
         push_secret(&mut set, token);
@@ -668,6 +669,7 @@ mod tests {
             }],
         });
         s.password_hash = "$2b$12$verysecrethashvalue".into();
+        s.ha_bridge_token = "hab-secret-token-654321".into();
         s.home_assistant = json!({"url": "http://192.168.1.10:8123", "token": "ha-long-token-987654"});
         s.chatgpt = json!({"email": "user@example.com", "refresh": "rt_secret_refresh_123"});
         s.chatgpt_accounts.push(crate::chatgpt_accounts::Account {
@@ -693,7 +695,7 @@ mod tests {
             "auth Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig ",
             "Cookie: sid=topsecret; theme=dark\n",
             "openai sk-proj-secret123 grok xai-secret999 ",
-            "ha=ha-long-token-987654 email=user@example.com ",
+            "ha=ha-long-token-987654 hab=hab-secret-token-654321 email=user@example.com ",
             "inactive=backup@example.com tok=rt_inactive_secret_456 acc=at_inactive_789 idt=idt_inactive_000 ",
             "hash=$2b$12$verysecrethashvalue refresh_token=tok_xyz777"
         );
@@ -711,6 +713,7 @@ mod tests {
             "sk-proj-secret123",
             "xai-secret999",
             "ha-long-token-987654",
+            "hab-secret-token-654321",
             "user@example.com",
             "backup@example.com",
             "rt_inactive_secret_456",

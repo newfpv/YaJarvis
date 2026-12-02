@@ -59,6 +59,8 @@ pub struct Web {
     pub started: Instant,
     pub telemetry: Arc<crate::telemetry::Telemetry>,
     pub updater: crate::updates::Updater,
+    pub(crate) ha_announce_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) ha_announce_lock: Arc<tokio::sync::Mutex<()>>,
     wake_update:Arc<tokio::sync::Mutex<()>>,
     fails: Mutex<HashMap<IpAddr, auth::Fail>>,
     reset_at: Mutex<Option<Instant>>,
@@ -80,6 +82,8 @@ impl Web {
         let updater = crate::updates::Updater::new(data_dir.clone(), store.clone(), plugins.clone());
         Arc::new(Web {
             store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater,
+            ha_announce_slots: Arc::new(tokio::sync::Semaphore::new(4)),
+            ha_announce_lock: Arc::default(),
             wake_update: Arc::default(), started: Instant::now(), fails: Mutex::default(), reset_at: Mutex::default(),
         })
     }

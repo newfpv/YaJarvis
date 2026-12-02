@@ -114,6 +114,16 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
         );
     }
 
+    let slot = match app.ha_announce_slots.clone().try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            return reply(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"ok": false, "busy": true, "error": "Очередь объявлений заполнена"}),
+            );
+        }
+    };
+
     let final_text = if req.rewrite_as_jarvis {
         let prompt = format!(
             "Коротко, в 1-2 фразах, в своём стиле озвучь хозяину уведомление от умного дома: {text}"
@@ -129,24 +139,53 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
 
     let chime_kind = sound_from_name(&req.sound).or_else(|| req.chime.then_some(Sound::TurnOn));
     let led_color = valid_hex_color(&req.led_color);
-    let led_dur = Duration::from_secs_f64(req.led_seconds.unwrap_or(3.0).clamp(0.2, 30.0));
+    let led_dur = Duration::from_secs_f64(req.led_seconds.unwrap_or(3.0).clamp(0.2, 30.0))
+        .max(Duration::from_secs(25));
     let target_vol = req.volume.map(|v| v.clamp(1, 10));
+    let force = req.force;
+
+    struct RestoreLed<'a>(&'a super::Web);
+    impl Drop for RestoreLed<'_> {
+        fn drop(&mut self) {
+            self.0.engine.leds.configure(&self.0.store.led_for());
+        }
+    }
+    struct RestoreVol(Option<i64>);
+    impl Drop for RestoreVol {
+        fn drop(&mut self) {
+            if let Some(old) = self.0.take() {
+                let _ = crate::speakervol::set_alice_volume(old);
+            }
+        }
+    }
+    enum AnnounceOutcome {
+        Spoken,
+        Busy,
+    }
 
     let app_run = app.clone();
     let spoken = final_text.clone();
     let raw_for_journal = text.clone();
     let task = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let _announce_guard = app_run.ha_announce_lock.blocking_lock();
         let engine = &app_run.engine;
-        if let Some(color) = led_color
+        if engine.talking() && !force {
+            return Ok(AnnounceOutcome::Busy);
+        }
+        let _led_guard = if let Some(color) = led_color
             && engine.leds.available()
         {
             let bright = app_run.store.led_for().brightness;
             engine.leds.show(Mode::Speaking, &color, bright, led_dur);
-        }
-        let prev_vol = if let Some(v) = target_vol {
+            Some(RestoreLed(&app_run))
+        } else {
+            None
+        };
+        let _vol_guard = if let Some(v) = target_vol {
             let old = crate::speakervol::speaker_volume();
             let _ = crate::speakervol::set_alice_volume(v);
-            old
+            Some(RestoreVol(old))
         } else {
             None
         };
@@ -155,15 +194,18 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
         }
         let say_res = engine.say_aloud(&spoken, Duration::from_secs(25));
         engine.journal.note("Home Assistant", &raw_for_journal, &spoken);
-        if let Some(old) = prev_vol {
-            let _ = crate::speakervol::set_alice_volume(old);
-        }
-        say_res
+        say_res.map(|()| AnnounceOutcome::Spoken)
     });
 
     if req.wait {
         match task.await {
-            Ok(Ok(())) => reply(StatusCode::OK, json!({"ok": true, "spoken_text": final_text})),
+            Ok(Ok(AnnounceOutcome::Spoken)) => {
+                reply(StatusCode::OK, json!({"ok": true, "spoken_text": final_text}))
+            }
+            Ok(Ok(AnnounceOutcome::Busy)) => reply(
+                StatusCode::OK,
+                json!({"ok": false, "busy": true, "error": "Колонка сейчас разговаривает"}),
+            ),
             Ok(Err(e)) => bad(e),
             Err(e) => bad(e.to_string()),
         }
@@ -223,16 +265,14 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
             };
             let e = app.engine.clone();
             match tokio::task::spawn_blocking(move || {
-                crate::speakervol::set_mute(muted)?;
                 e.mic.set_muted(muted);
                 e.leds.set_muted(muted);
-                Ok::<(), String>(())
+                let _ = crate::speakervol::set_mute(muted);
             })
             .await
-            .unwrap_or_else(|e| Err(e.to_string()))
             {
                 Ok(()) => reply(StatusCode::OK, json!({"ok": true, "muted": muted})),
-                Err(e) => bad(e),
+                Err(e) => bad(e.to_string()),
             }
         }
         "talk" => {
@@ -516,6 +556,63 @@ mod tests {
         // Non-LAN IP is rejected by local_ip()
         assert!(!super::super::local_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
         assert!(super::super::local_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 2, 80))));
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn bridge_mute_works_without_alice_and_announce_limits_queue() {
+        let (app, dir) = test_app();
+        let router = super::super::router(app.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let mute_on = client
+            .post(format!("{base}/api/ha/action"))
+            .bearer_auth("bridge-secret-token-1234")
+            .json(&json!({"action": "mute", "muted": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mute_on.status(), reqwest::StatusCode::OK);
+        let mute_json: Value = mute_on.json().await.unwrap();
+        assert_eq!(mute_json["ok"], true);
+        assert_eq!(mute_json["muted"], true);
+        assert!(app.engine.mic.is_muted());
+
+        let mute_off = client
+            .post(format!("{base}/api/ha/action"))
+            .bearer_auth("bridge-secret-token-1234")
+            .json(&json!({"action": "mute", "muted": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(mute_off.status(), reqwest::StatusCode::OK);
+        assert!(!app.engine.mic.is_muted());
+
+        let _permits = app.ha_announce_slots.clone().try_acquire_many_owned(4).unwrap();
+        let full = client
+            .post(format!("{base}/api/ha/announce"))
+            .bearer_auth("bridge-secret-token-1234")
+            .json(&json!({"text": "Очередь переполнена", "respect_night": false}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(full.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        let full_json: Value = full.json().await.unwrap();
+        assert_eq!(full_json["ok"], false);
+        assert_eq!(full_json["busy"], true);
+        drop(_permits);
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(dir);

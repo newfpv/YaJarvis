@@ -158,7 +158,7 @@ impl Entity {
         match self.domain() {
             "vacuum" | "script" | "scene" | "light" | "fan" | "climate" | "cover"
             | "input_boolean" | "media_player" | "lock" | "weather" | "timer" | "person"
-            | "camera" => true,
+            | "camera" | "humidifier" | "water_heater" => true,
             "switch" => !is_noisy_sub_switch(self),
             "binary_sensor" => matches!(
                 self.attributes["device_class"].as_str(),
@@ -177,7 +177,7 @@ impl Entity {
                         | "connectivity"
                 )
             ) || self.entity_id.contains("motion")
-                || self.entity_id.contains("dver"),
+                || self.entity_id.contains("door"),
             "sensor" => {
                 if matches!(self.state.as_str(), "unknown" | "unavailable" | "") {
                     return false;
@@ -206,11 +206,9 @@ impl Entity {
                     .as_str()
                     .is_some_and(|u| !u.is_empty());
                 has_unit
-                    || self.entity_id.starts_with("sensor.openwrt_")
-                    || self.entity_id.starts_with("sensor.lan_")
-                    || (self.entity_id.starts_with("sensor.a1mini_")
-                        && (self.entity_id.ends_with("_print_status")
-                            || self.entity_id.ends_with("_current_stage")))
+                    || self.entity_id.ends_with("_print_status")
+                    || self.entity_id.ends_with("_current_stage")
+                    || self.entity_id.contains("_wan_status")
             }
             _ => false,
         }
@@ -277,6 +275,37 @@ impl Entity {
             }
             if let Some(fan) = self.attributes["fan_mode"].as_str().filter(|s| !s.is_empty()) {
                 result += &format!("; вентилятор: {fan}");
+            }
+        } else if self.domain() == "humidifier" {
+            if let Some(h) = self.attributes["current_humidity"].as_f64() {
+                result += &format!("; текущая влажность: {h}%");
+            }
+            if let Some(target) = self.attributes["humidity"].as_f64() {
+                result += &format!("; заданная влажность: {target}%");
+            }
+            if let Some(mode) = self.attributes["mode"].as_str().filter(|s| !s.is_empty()) {
+                result += &format!("; режим: {mode}");
+            }
+        } else if self.domain() == "water_heater" {
+            let unit = self.attributes["temperature_unit"]
+                .as_str()
+                .filter(|s| !s.is_empty());
+            for (key, label) in [
+                ("current_temperature", "текущая температура"),
+                ("temperature", "заданная температура"),
+            ] {
+                if let Some(value) = self.attributes[key].as_f64() {
+                    result += &format!("; {label}: {value}");
+                    if let Some(u) = unit {
+                        result += &format!(" {u}");
+                    }
+                }
+            }
+            if let Some(mode) = self.attributes["operation_mode"]
+                .as_str()
+                .filter(|s| !s.is_empty() && *s != self.state)
+            {
+                result += &format!("; режим: {mode}");
             }
         } else if self.domain() == "light" && self.state == "on" {
             if let Some(b) = self.attributes["brightness"].as_f64() {
@@ -393,6 +422,20 @@ impl HomeAssistant {
         *self.current.lock().unwrap() = None;
     }
 
+    fn client_for(&self, cfg: Config, ws: Arc<ws::WsHandle>) -> Client {
+        let http = if cfg.insecure_tls {
+            self.http_insecure.clone()
+        } else {
+            self.http.clone()
+        };
+        Client {
+            cfg,
+            http,
+            cache: Mutex::default(),
+            ws,
+        }
+    }
+
     pub async fn request(&self, p: Value) -> Result<Value, String> {
         tokio::time::timeout(Duration::from_secs(25), self.handle(p))
             .await
@@ -400,6 +443,11 @@ impl HomeAssistant {
     }
 
     async fn handle(&self, p: Value) -> Result<Value, String> {
+        let op = p["op"].as_str().unwrap_or("");
+        if op == "stop" {
+            self.stop();
+            return Ok(true.into());
+        }
         let mut cfg: Config = serde_json::from_value(
             p.get("config")
                 .filter(|v| !v.is_null())
@@ -407,7 +455,7 @@ impl HomeAssistant {
                 .unwrap_or(json!({})),
         )
         .map_err(|_| "Неверные настройки Home Assistant".to_string())?;
-        if p["op"] == "settings.validate" {
+        if op == "settings.validate" {
             cfg.url = validate_url(&cfg.url)?;
             cfg.token = cfg.token.trim().into();
             let old: Config = serde_json::from_value(p["previous"].clone()).unwrap_or_default();
@@ -433,8 +481,38 @@ impl HomeAssistant {
                     return Err(format!("Неверный entity_id в псевдониме «{}»", alias.name));
                 }
             }
+            let c = self.client_for(cfg, ws::spawn_idle());
+            let entities = c.catalog(true).await?;
+            for r in &c.cfg.rooms {
+                let known = |id: &str| entities.iter().any(|e| e.entity_id == id);
+                if r.name.trim().is_empty()
+                    || !valid_entity(&r.entity)
+                    || !known(&r.entity)
+                    || !["script", "notify", "text"]
+                        .contains(&r.entity.split('.').next().unwrap_or(""))
+                {
+                    return Err(
+                        "Выбери существующий сценарий или действие уборки для каждой комнаты"
+                            .into(),
+                    );
+                }
+                if !r.vacuum.is_empty()
+                    && (!r.vacuum.starts_with("vacuum.") || !known(&r.vacuum))
+                {
+                    return Err("Выбранный пылесос не найден".into());
+                }
+                if !r.entity.starts_with("script.") && r.room_ids.trim().is_empty() {
+                    return Err(
+                        "Для действия уборки нужны номера комнат на карте пылесоса".into(),
+                    );
+                }
+            }
+            return serde_json::to_value(&c.cfg).map_err(|e| e.to_string());
         }
-        let c = {
+        let c = if !cfg.ready() {
+            self.stop();
+            Arc::new(self.client_for(cfg, ws::spawn_idle()))
+        } else {
             let mut current = self.current.lock().unwrap();
             if current.as_ref().is_none_or(|c| c.cfg != cfg) {
                 let http = if cfg.insecure_tls {
@@ -442,47 +520,14 @@ impl HomeAssistant {
                 } else {
                     self.http.clone()
                 };
-                let ws = ws::spawn(cfg.clone(), http.clone());
-                *current = Some(Arc::new(Client {
-                    cfg,
-                    http,
-                    cache: Mutex::default(),
-                    ws,
-                }));
+                let ws = ws::spawn(cfg.clone(), http);
+                *current = Some(Arc::new(self.client_for(cfg, ws)));
             }
             current.as_ref().unwrap().clone()
         };
         let args = &p["args"];
         let text = args.as_str().unwrap_or("");
-        match p["op"].as_str().unwrap_or("") {
-            "settings.validate" => {
-                let entities = c.catalog(true).await?;
-                for r in &c.cfg.rooms {
-                    let known = |id: &str| entities.iter().any(|e| e.entity_id == id);
-                    if r.name.trim().is_empty()
-                        || !valid_entity(&r.entity)
-                        || !known(&r.entity)
-                        || !["script", "notify", "text"]
-                            .contains(&r.entity.split('.').next().unwrap_or(""))
-                    {
-                        return Err(
-                            "Выбери существующий сценарий или действие уборки для каждой комнаты"
-                                .into(),
-                        );
-                    }
-                    if !r.vacuum.is_empty()
-                        && (!r.vacuum.starts_with("vacuum.") || !known(&r.vacuum))
-                    {
-                        return Err("Выбранный пылесос не найден".into());
-                    }
-                    if !r.entity.starts_with("script.") && r.room_ids.trim().is_empty() {
-                        return Err(
-                            "Для действия уборки нужны номера комнат на карте пылесоса".into(),
-                        );
-                    }
-                }
-                serde_json::to_value(&c.cfg).map_err(|e| e.to_string())
-            }
+        match op {
             "catalog" => serde_json::to_value(c.catalog(args.as_bool().unwrap_or(false)).await?)
                 .map_err(|e| e.to_string()),
             "info" => Ok(c.info().await),
@@ -718,14 +763,18 @@ impl Client {
         self.ws.state.read().unwrap().resolve_area_id(query)
     }
 
-    fn is_excluded(&self, e: &Entity) -> bool {
-        let domain = e.domain();
+    pub(crate) fn is_entity_excluded(&self, entity_id: &str) -> bool {
+        let domain = entity_id.split('.').next().unwrap_or("");
         if self.cfg.exclude_domains.iter().any(|d| d == domain)
-            || self.cfg.exclude_entities.iter().any(|id| id == &e.entity_id)
+            || self.cfg.exclude_entities.iter().any(|id| id == entity_id)
         {
             return true;
         }
-        self.ws.state.read().unwrap().is_hidden_or_disabled(&e.entity_id)
+        self.ws.state.read().unwrap().is_hidden_or_disabled(entity_id)
+    }
+
+    pub(crate) fn is_excluded(&self, e: &Entity) -> bool {
+        self.is_entity_excluded(&e.entity_id)
     }
 
     async fn context(&self) -> String {

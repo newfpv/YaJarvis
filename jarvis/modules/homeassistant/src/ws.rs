@@ -3,7 +3,7 @@ use futures_util::{SinkExt, StreamExt};
 use std::{collections::BTreeMap, sync::RwLock};
 use tokio::sync::watch;
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config,
+    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
@@ -110,6 +110,24 @@ impl Drop for WsHandle {
     }
 }
 
+fn build_handle(
+    state: Arc<RwLock<LiveState>>,
+    shutdown: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+) -> Arc<WsHandle> {
+    Arc::new(WsHandle {
+        state,
+        shutdown,
+        task: Mutex::new(task),
+    })
+}
+
+pub(crate) fn spawn_idle() -> Arc<WsHandle> {
+    let state = Arc::new(RwLock::new(LiveState::default()));
+    let (shutdown, _rx) = watch::channel(false);
+    build_handle(state, shutdown, None)
+}
+
 pub(crate) fn spawn(cfg: Config, http: reqwest::Client) -> Arc<WsHandle> {
     let state = Arc::new(RwLock::new(LiveState::default()));
     let (shutdown, rx) = watch::channel(false);
@@ -119,11 +137,88 @@ pub(crate) fn spawn(cfg: Config, http: reqwest::Client) -> Arc<WsHandle> {
     } else {
         None
     };
-    Arc::new(WsHandle {
-        state,
-        shutdown,
-        task: Mutex::new(task),
-    })
+    build_handle(state, shutdown, task)
+}
+
+fn compact_entity(mut e: Entity) -> Entity {
+    if let Some(obj) = e.attributes.as_object_mut() {
+        obj.remove("entity_picture");
+        obj.remove("access_token");
+    }
+    e
+}
+
+#[derive(Debug)]
+struct InsecureVerifier(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+fn insecure_tls_connector() -> Connector {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .expect("rustls default versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(InsecureVerifier(provider)))
+        .with_no_client_auth();
+    Connector::Rustls(Arc::new(tls))
+}
+
+#[derive(Clone, Copy)]
+enum SyncOutcome {
+    AuthInvalid,
+    ConnectedThenClosed,
+    Failed,
+}
+
+#[derive(Clone, Copy)]
+enum RegistryKind {
+    Entity,
+    Area,
+    Device,
 }
 
 async fn read_msg(ws: &mut WsStream) -> Option<Value> {
@@ -193,7 +288,7 @@ async fn run_loop(
         if *shutdown.borrow() {
             break;
         }
-        let auth_failed = sync_once(&cfg, &http, &state, &mut shutdown).await;
+        let outcome = sync_once(&cfg, &http, &state, &mut shutdown).await;
         {
             let mut st = state.write().unwrap();
             st.connected = false;
@@ -201,12 +296,21 @@ async fn run_loop(
         if *shutdown.borrow() {
             break;
         }
-        let secs = if auth_failed {
-            60
-        } else {
-            delays[attempt.min(delays.len() - 1)]
+        let secs = match outcome {
+            SyncOutcome::AuthInvalid => {
+                attempt = attempt.saturating_add(1);
+                60
+            }
+            SyncOutcome::ConnectedThenClosed => {
+                attempt = 0;
+                delays[0]
+            }
+            SyncOutcome::Failed => {
+                let d = delays[attempt.min(delays.len() - 1)];
+                attempt = attempt.saturating_add(1);
+                d
+            }
         };
-        attempt = attempt.saturating_add(1);
         tokio::select! {
             _ = shutdown.changed() => break,
             _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
@@ -219,31 +323,32 @@ async fn sync_once(
     http: &reqwest::Client,
     state: &Arc<RwLock<LiveState>>,
     shutdown: &mut watch::Receiver<bool>,
-) -> bool {
+) -> SyncOutcome {
     let Ok(base) = validate_url(&cfg.url) else {
-        return false;
+        return SyncOutcome::Failed;
     };
     let Ok(mut ws_url) = reqwest::Url::parse(&format!("{base}/api/websocket")) else {
-        return false;
+        return SyncOutcome::Failed;
     };
     let scheme = if ws_url.scheme() == "https" { "wss" } else { "ws" };
     if ws_url.set_scheme(scheme).is_err() {
-        return false;
+        return SyncOutcome::Failed;
     }
     let ws_cfg = WebSocketConfig::default()
-        .max_message_size(Some(16 * 1024 * 1024))
-        .max_frame_size(Some(16 * 1024 * 1024));
+        .max_message_size(Some(8 * 1024 * 1024))
+        .max_frame_size(Some(8 * 1024 * 1024));
+    let connector = (cfg.insecure_tls && ws_url.scheme() == "wss").then(insecure_tls_connector);
     let conn = tokio::time::timeout(
         Duration::from_secs(6),
-        connect_async_with_config(ws_url.as_str(), Some(ws_cfg), false),
+        connect_async_tls_with_config(ws_url.as_str(), Some(ws_cfg), false, connector),
     )
     .await;
     let Ok(Ok((mut ws, _))) = conn else {
-        return false;
+        return SyncOutcome::Failed;
     };
     let hello = tokio::time::timeout(Duration::from_secs(5), read_msg(&mut ws)).await;
     if !matches!(hello, Ok(Some(ref v)) if v["type"] == "auth_required") {
-        return false;
+        return SyncOutcome::Failed;
     }
     if send_json(
         &mut ws,
@@ -252,13 +357,13 @@ async fn sync_once(
     .await
     .is_err()
     {
-        return false;
+        return SyncOutcome::Failed;
     }
     let auth_res = tokio::time::timeout(Duration::from_secs(5), read_msg(&mut ws)).await;
     match auth_res {
         Ok(Some(v)) if v["type"] == "auth_ok" => {}
-        Ok(Some(v)) if v["type"] == "auth_invalid" => return true,
-        _ => return false,
+        Ok(Some(v)) if v["type"] == "auth_invalid" => return SyncOutcome::AuthInvalid,
+        _ => return SyncOutcome::Failed,
     }
 
     // Important: config/entity_registry/list MUST be id=1 to preserve mock_ws compatibility in tests.
@@ -270,6 +375,7 @@ async fn sync_once(
         (5, "subscribe_events", json!({"event_type": "state_changed"})),
         (6, "subscribe_events", json!({"event_type": "area_registry_updated"})),
         (7, "subscribe_events", json!({"event_type": "entity_registry_updated"})),
+        (8, "subscribe_events", json!({"event_type": "device_registry_updated"})),
     ];
     for (id, kind, extra) in initial {
         let mut msg = json!({"id": id, "type": kind});
@@ -279,7 +385,7 @@ async fn sync_once(
             }
         }
         if send_json(&mut ws, msg).await.is_err() {
-            return false;
+            return SyncOutcome::Failed;
         }
     }
 
@@ -295,9 +401,12 @@ async fn sync_once(
         });
     }
 
-    let mut next_id = 8u64;
+    let mut next_id = 9u64;
     let mut got_states = false;
     let mut sub_ok = false;
+    let mut was_ready = false;
+    let mut pending_refresh: BTreeMap<u64, RegistryKind> = BTreeMap::new();
+    let mut awaiting_pong: Option<tokio::time::Instant> = None;
     let mut ping_interval = tokio::time::interval(Duration::from_secs(30));
     ping_interval.tick().await;
 
@@ -313,31 +422,45 @@ async fn sync_once(
                 if send_json(&mut ws, json!({"id": pid, "type": "ping"})).await.is_err() {
                     break;
                 }
+                if awaiting_pong.is_none() {
+                    awaiting_pong = Some(tokio::time::Instant::now() + Duration::from_secs(10));
+                }
+            }
+            _ = async {
+                match awaiting_pong {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                break;
             }
             msg = read_msg(&mut ws) => {
-                let Some(v) = msg else { break };
+                let Some(mut v) = msg else { break };
+                awaiting_pong = None;
                 let msg_type = v["type"].as_str().unwrap_or("");
                 if msg_type == "result" {
                     let id = v["id"].as_u64().unwrap_or(0);
                     if v["success"] != true {
+                        pending_refresh.remove(&id);
                         continue;
                     }
                     match id {
-                        1 => apply_entity_registry(&state, &v["result"]),
-                        2 => apply_area_registry(&state, &v["result"]),
-                        3 => apply_device_registry(&state, &v["result"]),
+                        1 => apply_entity_registry(&state, v["result"].take()),
+                        2 => apply_area_registry(&state, v["result"].take()),
+                        3 => apply_device_registry(&state, v["result"].take()),
                         4 => {
-                            if let Ok(list) = serde_json::from_value::<Vec<Entity>>(v["result"].clone()) {
+                            if let Ok(list) = serde_json::from_value::<Vec<Entity>>(v["result"].take()) {
                                 let mut st = state.write().unwrap();
                                 st.entities.clear();
                                 for e in list {
                                     if !e.entity_id.is_empty() {
-                                        st.entities.insert(e.entity_id.clone(), e);
+                                        st.entities.insert(e.entity_id.clone(), compact_entity(e));
                                     }
                                 }
                                 got_states = true;
                                 if sub_ok {
                                     st.connected = true;
+                                    was_ready = true;
                                 }
                             }
                         }
@@ -345,34 +468,34 @@ async fn sync_once(
                             sub_ok = true;
                             if got_states {
                                 state.write().unwrap().connected = true;
+                                was_ready = true;
                             }
                         }
-                        _ => {
-                            if v["result"].is_array() {
-                                // Dynamic registry refresh replies: distinguish by shape
-                                if let Some(first) = v["result"].as_array().and_then(|a| a.first()) {
-                                    if first.get("entity_id").is_some() {
-                                        apply_entity_registry(&state, &v["result"]);
-                                    } else if first.get("area_id").is_some() && first.get("name").is_some() {
-                                        apply_area_registry(&state, &v["result"]);
-                                    }
-                                }
-                            }
-                        }
+                        _ => match pending_refresh.remove(&id) {
+                            Some(RegistryKind::Entity) => apply_entity_registry(&state, v["result"].take()),
+                            Some(RegistryKind::Area) => apply_area_registry(&state, v["result"].take()),
+                            Some(RegistryKind::Device) => apply_device_registry(&state, v["result"].take()),
+                            None => {}
+                        },
                     }
                 } else if msg_type == "event" {
                     let ev_type = v["event"]["event_type"].as_str().unwrap_or("");
                     match ev_type {
                         "state_changed" => {
-                            let data = &v["event"]["data"];
-                            if let Some(eid) = data["entity_id"].as_str() {
+                            let eid = v["event"]["data"]["entity_id"]
+                                .as_str()
+                                .unwrap_or("")
+                                .to_string();
+                            if !eid.is_empty() {
+                                let new_state = v["event"]["data"]["new_state"].take();
+                                let is_null = new_state.is_null();
                                 let mut st = state.write().unwrap();
-                                if let Ok(new_e) = serde_json::from_value::<Entity>(data["new_state"].clone())
+                                if let Ok(new_e) = serde_json::from_value::<Entity>(new_state)
                                     && !new_e.entity_id.is_empty()
                                 {
-                                    st.entities.insert(eid.to_string(), new_e);
-                                } else if data["new_state"].is_null() {
-                                    st.entities.remove(eid);
+                                    st.entities.insert(eid, compact_entity(new_e));
+                                } else if is_null {
+                                    st.entities.remove(&eid);
                                 }
                                 st.last_event = Some(Instant::now());
                             }
@@ -380,12 +503,20 @@ async fn sync_once(
                         "area_registry_updated" => {
                             let rid = next_id;
                             next_id += 1;
+                            pending_refresh.insert(rid, RegistryKind::Area);
                             let _ = send_json(&mut ws, json!({"id": rid, "type": "config/area_registry/list"})).await;
                         }
                         "entity_registry_updated" => {
                             let rid = next_id;
                             next_id += 1;
+                            pending_refresh.insert(rid, RegistryKind::Entity);
                             let _ = send_json(&mut ws, json!({"id": rid, "type": "config/entity_registry/list"})).await;
+                        }
+                        "device_registry_updated" => {
+                            let rid = next_id;
+                            next_id += 1;
+                            pending_refresh.insert(rid, RegistryKind::Device);
+                            let _ = send_json(&mut ws, json!({"id": rid, "type": "config/device_registry/list"})).await;
                         }
                         _ => {}
                     }
@@ -393,11 +524,15 @@ async fn sync_once(
             }
         }
     }
-    false
+    if was_ready {
+        SyncOutcome::ConnectedThenClosed
+    } else {
+        SyncOutcome::Failed
+    }
 }
 
-fn apply_entity_registry(state: &Arc<RwLock<LiveState>>, val: &Value) {
-    let Ok(rows) = serde_json::from_value::<Vec<EntityMeta>>(val.clone()) else {
+fn apply_entity_registry(state: &Arc<RwLock<LiveState>>, val: Value) {
+    let Ok(rows) = serde_json::from_value::<Vec<EntityMeta>>(val) else {
         return;
     };
     let mut st = state.write().unwrap();
@@ -409,8 +544,8 @@ fn apply_entity_registry(state: &Arc<RwLock<LiveState>>, val: &Value) {
     }
 }
 
-fn apply_area_registry(state: &Arc<RwLock<LiveState>>, val: &Value) {
-    let Ok(rows) = serde_json::from_value::<Vec<AreaInfo>>(val.clone()) else {
+fn apply_area_registry(state: &Arc<RwLock<LiveState>>, val: Value) {
+    let Ok(rows) = serde_json::from_value::<Vec<AreaInfo>>(val) else {
         return;
     };
     let mut st = state.write().unwrap();
@@ -422,7 +557,7 @@ fn apply_area_registry(state: &Arc<RwLock<LiveState>>, val: &Value) {
     }
 }
 
-fn apply_device_registry(state: &Arc<RwLock<LiveState>>, val: &Value) {
+fn apply_device_registry(state: &Arc<RwLock<LiveState>>, val: Value) {
     let Some(rows) = val.as_array() else {
         return;
     };

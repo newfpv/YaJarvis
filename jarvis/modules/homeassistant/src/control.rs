@@ -15,12 +15,14 @@ fn encode_iso_for_query(ts: &str) -> String {
 }
 
 fn is_blocked_service(domain: &str, svc: &str) -> bool {
-    matches!(domain, "hassio" | "backup")
-        || matches!(
-            (domain, svc),
-            ("homeassistant", "stop" | "restart" | "check_config")
-                | ("recorder", "purge" | "purge_entities")
-        )
+    matches!(
+        domain,
+        "hassio" | "backup" | "shell_command" | "python_script" | "pyscript" | "rest_command"
+    ) || matches!(
+        (domain, svc),
+        ("homeassistant", "stop" | "restart" | "check_config")
+            | ("recorder", "purge" | "purge_entities")
+    )
 }
 
 fn filter_attributes(attrs: &Value) -> Value {
@@ -276,7 +278,17 @@ impl Client {
         self.cache.lock().unwrap().fetched = None;
 
         let _ = room;
-        if ["vacuum", "light", "switch", "cover", "lock", "fan"].contains(&domain.as_str())
+        if [
+            "vacuum",
+            "light",
+            "switch",
+            "cover",
+            "lock",
+            "fan",
+            "humidifier",
+            "water_heater",
+        ]
+        .contains(&domain.as_str())
             && !matches!(action, "locate" | "set_cover_position")
         {
             let prev_state = e.state.clone();
@@ -292,7 +304,10 @@ impl Client {
                             "return_to_base" => {
                                 ["returning", "docked"].contains(&current.state.as_str())
                             }
-                            "turn_on" => current.state == "on",
+                            "turn_on" => {
+                                current.state == "on"
+                                    || (domain == "water_heater" && current.state != "off")
+                            }
                             "turn_off" => current.state == "off",
                             "toggle" => current.state != prev_state,
                             "lock" => ["locked", "locking"].contains(&current.state.as_str()),
@@ -720,6 +735,9 @@ impl Client {
 
         let mut hits: Vec<String> = Vec::new();
         for e in &entities {
+            if self.is_excluded(e) {
+                continue;
+            }
             if !domain_filter.is_empty() && e.domain() != domain_filter {
                 continue;
             }
@@ -885,6 +903,46 @@ impl Client {
         }
     }
 
+    fn validate_service_entity_id(&self, raw: &Value) -> Result<(), String> {
+        let check_one = |id: &str| -> Result<(), String> {
+            let trimmed = id.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("all")
+                || !valid_entity(trimmed)
+            {
+                return Err("Неверный entity_id.".into());
+            }
+            if self.is_entity_excluded(trimmed) {
+                return Err(format!("Сущность {trimmed} исключена из доступа."));
+            }
+            Ok(())
+        };
+        match raw {
+            Value::String(s) => {
+                if s.trim().is_empty() {
+                    return Err("Неверный entity_id.".into());
+                }
+                for part in s.split(',') {
+                    check_one(part)?;
+                }
+                Ok(())
+            }
+            Value::Array(arr) => {
+                if arr.is_empty() {
+                    return Err("Неверный entity_id.".into());
+                }
+                for v in arr {
+                    let Some(s) = v.as_str() else {
+                        return Err("Неверный entity_id.".into());
+                    };
+                    check_one(s)?;
+                }
+                Ok(())
+            }
+            _ => Err("Неверный entity_id.".into()),
+        }
+    }
+
     async fn action_call_service(
         &self,
         a: &serde_json::Map<String, Value>,
@@ -904,24 +962,31 @@ impl Client {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        if let Some(eid) = a
-            .get("entity_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            if !valid_entity(eid) {
-                return Err("Неверный entity_id.".into());
+        if let Some(eid_val) = a.get("entity_id").filter(|v| !v.is_null()) {
+            match eid_val.as_str() {
+                Some(s) => {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        payload.insert("entity_id".into(), json!(trimmed));
+                    }
+                }
+                None => {
+                    payload.insert("entity_id".into(), eid_val.clone());
+                }
             }
-            payload.insert("entity_id".into(), json!(eid));
+        }
+        if let Some(eid_val) = payload.get("entity_id") {
+            self.validate_service_entity_id(eid_val)?;
         }
         if let Some(area) = a
             .get("area")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            && let Some(area_id) = self.resolve_area_id(area)
         {
+            let Some(area_id) = self.resolve_area_id(area) else {
+                return Err(format!("Не найдена комната «{area}»."));
+            };
             payload.insert("area_id".into(), json!(area_id));
         }
         let wants_resp = a
@@ -960,11 +1025,13 @@ impl Client {
                 return Err("Вложенный batch не поддерживается.".into());
             }
         }
-        let mut results = Vec::with_capacity(items.len());
-        for (idx, item) in items.iter().enumerate() {
-            let res = self.control(item.clone()).await;
-            results.push(format!("{}. {res}", idx + 1));
-        }
+        let futs = items.iter().map(|item| self.control(item.clone()));
+        let results: Vec<String> = futures_util::future::join_all(futs)
+            .await
+            .into_iter()
+            .enumerate()
+            .map(|(idx, res)| format!("{}. {res}", idx + 1))
+            .collect();
         Ok(clip_str(&results.join("\n"), 3000))
     }
 }

@@ -115,7 +115,10 @@ pub async fn delete(State(app): State<App>) -> Response {
         s.home_assistant = json!({});
         Ok(())
     }) {
-        Ok(()) => ok(),
+        Ok(()) => {
+            let _ = call(&app, "stop", json!({}), Value::Null).await;
+            ok()
+        }
         Err(e) => bad(e.to_string()),
     }
 }

@@ -269,7 +269,16 @@ impl Client {
                     room.as_deref(),
                     everywhere,
                     speaker_room,
-                    &["light", "switch", "fan", "climate", "input_boolean", "media_player"],
+                    &[
+                        "light",
+                        "switch",
+                        "fan",
+                        "climate",
+                        "input_boolean",
+                        "media_player",
+                        "humidifier",
+                        "water_heater",
+                    ],
                 );
                 if picked.is_empty() {
                     return json!({"handled": false, "answer": ""});
@@ -454,6 +463,8 @@ impl Client {
                         "sensor",
                         "binary_sensor",
                         "climate",
+                        "humidifier",
+                        "water_heater",
                         "light",
                         "switch",
                         "cover",

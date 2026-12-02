@@ -2,8 +2,18 @@
 //! Защищён Bearer-токеном (`ha_bridge_token`) или сессионной cookie панели; всегда подчиняется `lan_only`.
 
 use super::{App, bad, reply};
-use crate::{led::Mode, sounds::Sound, timers::Kind};
-use axum::{Json, extract::State, http::StatusCode, response::Response};
+use crate::{
+    led::Mode,
+    settings::{DEFAULT_HA_PHRASE_VOLUME, HaPhrase, Profile, Settings, rand_hex},
+    sounds::Sound,
+    timers::Kind,
+};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+    response::Response,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -63,8 +73,11 @@ pub async fn status(State(app): State<App>) -> Json<Value> {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct AnnounceReq {
+    pub phrase_id: String,
     pub text: String,
-    pub chime: bool,
+    pub profile: String,
+    pub cache: Option<bool>,
+    pub chime: Option<bool>,
     pub sound: String,
     pub volume: Option<i64>,
     pub led_color: String,
@@ -97,11 +110,53 @@ fn valid_hex_color(s: &str) -> Option<String> {
 }
 
 pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> Response {
-    let text = req.text.trim().to_string();
+    let s = app.store.get();
+    let phrase_id = req.phrase_id.trim().to_string();
+    let saved = if !phrase_id.is_empty() {
+        s.ha_phrases.iter().find(|p| p.id == phrase_id).cloned()
+    } else {
+        None
+    };
+
+    if !phrase_id.is_empty() && saved.is_none() && req.text.trim().is_empty() {
+        return reply(
+            StatusCode::NOT_FOUND,
+            json!({"error": format!("Заготовленная фраза «{phrase_id}» не найдена")}),
+        );
+    }
+
+    let text = if !req.text.trim().is_empty() {
+        req.text.trim().to_string()
+    } else if let Some(ref ph) = saved {
+        ph.text.trim().to_string()
+    } else {
+        String::new()
+    };
     if text.is_empty() || text.len() > 4000 {
         return bad("Текст объявления: от 1 до 4000 байт");
     }
-    if req.respect_night.unwrap_or(true) && app.store.is_night() {
+
+    let profile_query = if !req.profile.trim().is_empty() {
+        req.profile.trim().to_string()
+    } else if let Some(ref ph) = saved {
+        ph.profile_id.trim().to_string()
+    } else {
+        String::new()
+    };
+    let resolved_profile = if profile_query.is_empty() {
+        s.active_profile()
+    } else {
+        let Some(p) = s.find_profile(&profile_query) else {
+            return bad(format!("Ассистент «{profile_query}» не найден"));
+        };
+        p
+    };
+    let profile_ref = (!profile_query.is_empty()).then_some(resolved_profile.id.clone());
+
+    let respect_night = req
+        .respect_night
+        .unwrap_or_else(|| saved.as_ref().is_none_or(|p| p.respect_night));
+    if respect_night && app.store.is_night() {
         return reply(
             StatusCode::OK,
             json!({"ok": true, "skipped": "night_mode"}),
@@ -124,6 +179,7 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
         }
     };
 
+    let use_ha_cache = req.cache.unwrap_or(!phrase_id.is_empty());
     let final_text = if req.rewrite_as_jarvis {
         let prompt = format!(
             "Коротко, в 1-2 фразах, в своём стиле озвучь хозяину уведомление от умного дома: {text}"
@@ -137,11 +193,18 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
         text.clone()
     };
 
-    let chime_kind = sound_from_name(&req.sound).or_else(|| req.chime.then_some(Sound::TurnOn));
+    let chime = req
+        .chime
+        .unwrap_or_else(|| saved.as_ref().is_some_and(|p| p.chime));
+    let chime_kind = sound_from_name(&req.sound).or_else(|| chime.then_some(Sound::TurnOn));
     let led_color = valid_hex_color(&req.led_color);
     let led_dur = Duration::from_secs_f64(req.led_seconds.unwrap_or(3.0).clamp(0.2, 30.0))
         .max(Duration::from_secs(25));
-    let target_vol = req.volume.map(|v| v.clamp(1, 10));
+    let target_vol = req
+        .volume
+        .or_else(|| saved.as_ref().map(|p| p.volume))
+        .or_else(|| (!phrase_id.is_empty() || req.cache == Some(true)).then_some(DEFAULT_HA_PHRASE_VOLUME))
+        .map(|v| v.clamp(1, 10));
     let force = req.force;
 
     struct RestoreLed<'a>(&'a super::Web);
@@ -159,13 +222,14 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
         }
     }
     enum AnnounceOutcome {
-        Spoken,
+        Spoken { cached: bool },
         Busy,
     }
 
     let app_run = app.clone();
     let spoken = final_text.clone();
     let raw_for_journal = text.clone();
+    let profile_for_say = profile_ref.clone();
     let task = tokio::task::spawn_blocking(move || {
         let _slot = slot;
         let _announce_guard = app_run.ha_announce_lock.blocking_lock();
@@ -192,16 +256,28 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
         if let Some(kind) = chime_kind {
             engine.play_sound(kind);
         }
-        let say_res = engine.say_aloud(&spoken, Duration::from_secs(25));
+        let say_res = engine.say_aloud_with_profile(
+            &spoken,
+            Duration::from_secs(25),
+            profile_for_say.as_deref(),
+            use_ha_cache,
+        );
         engine.journal.note("Home Assistant", &raw_for_journal, &spoken);
-        say_res.map(|()| AnnounceOutcome::Spoken)
+        say_res.map(|cached| AnnounceOutcome::Spoken { cached })
     });
 
     if req.wait {
         match task.await {
-            Ok(Ok(AnnounceOutcome::Spoken)) => {
-                reply(StatusCode::OK, json!({"ok": true, "spoken_text": final_text}))
-            }
+            Ok(Ok(AnnounceOutcome::Spoken { cached })) => reply(
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "spoken_text": final_text,
+                    "profile": resolved_profile.name,
+                    "volume": target_vol,
+                    "cached": cached,
+                }),
+            ),
             Ok(Ok(AnnounceOutcome::Busy)) => reply(
                 StatusCode::OK,
                 json!({"ok": false, "busy": true, "error": "Колонка сейчас разговаривает"}),
@@ -213,7 +289,13 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
         drop(task);
         reply(
             StatusCode::OK,
-            json!({"ok": true, "queued": true, "spoken_text": final_text}),
+            json!({
+                "ok": true,
+                "queued": true,
+                "spoken_text": final_text,
+                "profile": resolved_profile.name,
+                "volume": target_vol,
+            }),
         )
     }
 }
@@ -433,6 +515,299 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
     }
 }
 
+fn valid_phrase_id(raw: &str) -> Option<String> {
+    let t = raw.trim().to_lowercase();
+    if t.is_empty() || t.len() > 64 {
+        return None;
+    }
+    if t.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-') {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+fn resolve_phrase_profile(s: &Settings, profile_id: &str) -> (Profile, String, bool) {
+    let q = profile_id.trim();
+    if q.is_empty() {
+        let active = s.active_profile();
+        let label = format!("Активный ({})", active.name);
+        return (active, label, true);
+    }
+    match s.find_profile(q) {
+        Some(p) => {
+            let name = p.name.clone();
+            (p, name, true)
+        }
+        None => {
+            let active = s.active_profile();
+            (active, format!("Не найден ({q})"), false)
+        }
+    }
+}
+
+fn phrase_view(app: &App, s: &Settings, phrase: &HaPhrase) -> Value {
+    let (profile, profile_name, profile_found) = resolve_phrase_profile(s, &phrase.profile_id);
+    let cache_info = if profile_found {
+        app.engine.ha_phrase_cache_info(&profile, &phrase.text)
+    } else {
+        None
+    };
+    json!({
+        "id": phrase.id,
+        "name": phrase.name,
+        "text": phrase.text,
+        "profile_id": phrase.profile_id,
+        "profile_name": profile_name,
+        "volume": phrase.volume.clamp(1, 10),
+        "chime": phrase.chime,
+        "respect_night": phrase.respect_night,
+        "ready": cache_info.is_some(),
+        "duration_ms": cache_info.map(|(ms, _)| ms).unwrap_or(0),
+        "size_bytes": cache_info.map(|(_, bytes)| bytes).unwrap_or(0),
+    })
+}
+
+fn profiles_view(s: &Settings) -> Vec<Value> {
+    s.profiles
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "mode": p.mode,
+                "engine": p.engine,
+                "tts_engine": p.effective_tts_engine(),
+                "active": p.id == s.active,
+            })
+        })
+        .collect()
+}
+
+pub async fn phrases_list(State(app): State<App>) -> Json<Value> {
+    let s = app.store.get();
+    let phrases: Vec<Value> = s
+        .ha_phrases
+        .iter()
+        .map(|p| phrase_view(&app, &s, p))
+        .collect();
+    Json(json!({
+        "ok": true,
+        "default_volume": DEFAULT_HA_PHRASE_VOLUME,
+        "phrases": phrases,
+        "profiles": profiles_view(&s),
+    }))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct UpsertPhraseReq {
+    pub id: String,
+    pub name: String,
+    pub text: String,
+    pub profile_id: String,
+    pub volume: Option<i64>,
+    pub chime: Option<bool>,
+    pub respect_night: Option<bool>,
+    pub generate: bool,
+}
+
+pub async fn phrases_upsert(State(app): State<App>, Json(req): Json<UpsertPhraseReq>) -> Response {
+    let text = req.text.trim().to_string();
+    let text_len = text.chars().count();
+    if text_len == 0 || text_len > 300 {
+        return bad("Текст фразы: от 1 до 300 символов");
+    }
+    let id = if req.id.trim().is_empty() {
+        format!("phrase_{}", rand_hex(4))
+    } else if let Some(valid) = valid_phrase_id(&req.id) {
+        valid
+    } else {
+        return bad("ID фразы: только латиница, цифры, '_' и '-' (1–64 символа)");
+    };
+
+    let s = app.store.get();
+    let prof_q = req.profile_id.trim();
+    let canonical_profile_id = if prof_q.is_empty() {
+        String::new()
+    } else if let Some(p) = s.find_profile(prof_q) {
+        p.id
+    } else {
+        return bad(format!("Ассистент «{prof_q}» не найден"));
+    };
+
+    let name = if req.name.trim().is_empty() {
+        text.chars().take(48).collect()
+    } else {
+        req.name.trim().to_string()
+    };
+    let phrase = HaPhrase {
+        id: id.clone(),
+        name,
+        text: text.clone(),
+        profile_id: canonical_profile_id,
+        volume: req.volume.unwrap_or(DEFAULT_HA_PHRASE_VOLUME).clamp(1, 10),
+        chime: req.chime.unwrap_or(false),
+        respect_night: req.respect_night.unwrap_or(true),
+    };
+
+    if let Err(e) = app.store.update(|st| -> Result<(), std::io::Error> {
+        if let Some(existing) = st.ha_phrases.iter_mut().find(|p| p.id == id) {
+            *existing = phrase.clone();
+        } else {
+            st.ha_phrases.push(phrase.clone());
+        }
+        Ok(())
+    }) {
+        return bad(e.to_string());
+    }
+
+    let mut cached = None;
+    if req.generate {
+        let s_now = app.store.get();
+        let (target_prof, _, _) = resolve_phrase_profile(&s_now, &phrase.profile_id);
+        let engine = app.engine.clone();
+        let text_for_gen = phrase.text.clone();
+        match tokio::task::spawn_blocking(move || {
+            engine.synthesize_ha_phrase(&target_prof, &text_for_gen, false, Duration::from_secs(20))
+        })
+        .await
+        {
+            Ok(Ok(was_cached)) => cached = Some(was_cached),
+            Ok(Err(e)) => return bad(e),
+            Err(e) => return bad(e.to_string()),
+        }
+    }
+
+    let s_after = app.store.get();
+    let saved = s_after
+        .ha_phrases
+        .iter()
+        .find(|p| p.id == id)
+        .unwrap_or(&phrase);
+    let mut out = json!({
+        "ok": true,
+        "phrase": phrase_view(&app, &s_after, saved),
+    });
+    if let Some(was_cached) = cached {
+        out["cached"] = json!(was_cached);
+    }
+    reply(StatusCode::OK, out)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct GeneratePhraseReq {
+    pub force: bool,
+}
+
+pub async fn phrases_generate(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    body: Option<Json<GeneratePhraseReq>>,
+) -> Response {
+    let force = body.map(|b| b.force).unwrap_or(false);
+    let s = app.store.get();
+    let Some(phrase) = s.ha_phrases.iter().find(|p| p.id == id).cloned() else {
+        return reply(
+            StatusCode::NOT_FOUND,
+            json!({"error": format!("Заготовленная фраза «{id}» не найдена")}),
+        );
+    };
+    let (target_prof, _, profile_found) = resolve_phrase_profile(&s, &phrase.profile_id);
+    if !profile_found {
+        return bad(format!("Ассистент «{}» не найден", phrase.profile_id));
+    }
+
+    let engine = app.engine.clone();
+    let text_for_gen = phrase.text.clone();
+    let was_cached = match tokio::task::spawn_blocking(move || {
+        engine.synthesize_ha_phrase(&target_prof, &text_for_gen, force, Duration::from_secs(20))
+    })
+    .await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => return bad(e),
+        Err(e) => return bad(e.to_string()),
+    };
+
+    let s_after = app.store.get();
+    let current = s_after
+        .ha_phrases
+        .iter()
+        .find(|p| p.id == id)
+        .unwrap_or(&phrase);
+    reply(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "cached": was_cached,
+            "phrase": phrase_view(&app, &s_after, current),
+        }),
+    )
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct PlayPhraseReq {
+    pub volume: Option<i64>,
+    pub force: Option<bool>,
+    pub respect_night: Option<bool>,
+    pub wait: Option<bool>,
+}
+
+pub async fn phrases_play(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    body: Option<Json<PlayPhraseReq>>,
+) -> Response {
+    let opts = body.map(|b| b.0).unwrap_or_default();
+    let req = AnnounceReq {
+        phrase_id: id,
+        volume: opts.volume,
+        force: opts.force.unwrap_or(false),
+        respect_night: opts.respect_night,
+        wait: opts.wait.unwrap_or(false),
+        cache: Some(true),
+        ..Default::default()
+    };
+    announce(State(app), Json(req)).await
+}
+
+pub async fn phrases_delete(State(app): State<App>, Path(id): Path<String>) -> Response {
+    let mut removed: Option<HaPhrase> = None;
+    let mut remaining: Vec<HaPhrase> = Vec::new();
+    if let Err(e) = app.store.update(|st| -> Result<(), std::io::Error> {
+        if let Some(pos) = st.ha_phrases.iter().position(|p| p.id == id) {
+            removed = Some(st.ha_phrases.remove(pos));
+            remaining = st.ha_phrases.clone();
+        }
+        Ok(())
+    }) {
+        return bad(e.to_string());
+    }
+    let Some(old) = removed else {
+        return reply(
+            StatusCode::NOT_FOUND,
+            json!({"error": format!("Заготовленная фраза «{id}» не найдена")}),
+        );
+    };
+
+    let s = app.store.get();
+    let (prof, _, found) = resolve_phrase_profile(&s, &old.profile_id);
+    if found && let Some(old_path) = app.engine.ha_phrase_cache_path(&prof, &old.text) {
+        let still_used = remaining.iter().any(|p| {
+            let (rp, _, rf) = resolve_phrase_profile(&s, &p.profile_id);
+            rf && app.engine.ha_phrase_cache_path(&rp, &p.text).as_ref() == Some(&old_path)
+        });
+        if !still_used {
+            app.engine.delete_ha_phrase_cache(&prof, &old.text);
+        }
+    }
+
+    reply(StatusCode::OK, json!({"ok": true, "id": id}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,6 +988,135 @@ mod tests {
         assert_eq!(full_json["ok"], false);
         assert_eq!(full_json["busy"], true);
         drop(_permits);
+
+        server_task.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn ha_phrases_crud_defaults_and_announce_resolution() {
+        let (app, dir) = test_app();
+        app.store
+            .update(|s| -> std::io::Result<()> {
+                s.profiles.push(Profile {
+                    id: "p_eleven".into(),
+                    name: "ElevenLabs".into(),
+                    mode: "classic".into(),
+                    engine: "classic".into(),
+                    tts_engine: "elevenlabs".into(),
+                    tts_voice: "EXAVITQu4vr4xnSDxMaL".into(),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .unwrap();
+
+        let router = super::super::router(app.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // Create phrase without explicit volume -> defaults to 6
+        let up = client
+            .post(format!("{base}/api/ha/phrases"))
+            .bearer_auth("bridge-secret-token-1234")
+            .json(&json!({
+                "id": "door_who_is_there",
+                "name": "Дверь: Кто тут?",
+                "text": "Кто тут?",
+                "profile_id": "ElevenLabs"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up.status(), reqwest::StatusCode::OK);
+        let up_json: Value = up.json().await.unwrap();
+        assert_eq!(up_json["ok"], true);
+        assert_eq!(up_json["phrase"]["volume"], DEFAULT_HA_PHRASE_VOLUME);
+        assert_eq!(up_json["phrase"]["profile_id"], "p_eleven");
+        assert_eq!(up_json["phrase"]["ready"], false);
+
+        // Pre-populate cached PCM for this profile + phrase and verify list shows ready=true
+        let prof_el = app.store.get().find_profile("p_eleven").unwrap();
+        let path = app.engine.ha_phrase_cache_path(&prof_el, "Кто тут?").unwrap();
+        app.engine.store_ha_phrase_cache(&prof_el, "Кто тут?", 24_000, 1.0, &vec![2000i16; 24_000]);
+        assert!(path.exists());
+
+        let list = client
+            .get(format!("{base}/api/ha/phrases"))
+            .bearer_auth("bridge-secret-token-1234")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(list.status(), reqwest::StatusCode::OK);
+        let list_json: Value = list.json().await.unwrap();
+        assert_eq!(list_json["default_volume"], 6);
+        assert_eq!(list_json["phrases"][0]["ready"], true);
+        assert_eq!(list_json["phrases"][0]["duration_ms"], 1000);
+        assert_eq!(list_json["phrases"][0]["profile_name"], "ElevenLabs");
+
+        // generate(force=false) hits existing cache immediately without calling external API
+        let gen_cached = client
+            .post(format!("{base}/api/ha/phrases/door_who_is_there/generate"))
+            .bearer_auth("bridge-secret-token-1234")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gen_cached.status(), reqwest::StatusCode::OK);
+        let gen_json: Value = gen_cached.json().await.unwrap();
+        assert_eq!(gen_json["cached"], true);
+
+        // announce with unknown phrase_id and no fallback text -> 404
+        let miss = client
+            .post(format!("{base}/api/ha/announce"))
+            .bearer_auth("bridge-secret-token-1234")
+            .json(&json!({"phrase_id": "no_such_phrase"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(miss.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // announce with unknown profile -> 400
+        let bad_prof = client
+            .post(format!("{base}/api/ha/announce"))
+            .bearer_auth("bridge-secret-token-1234")
+            .json(&json!({"text": "Привет", "profile": "NoSuchProfile"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_prof.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        // announce with fallback text + unknown phrase_id succeeds (night_mode active in test_app)
+        // and respects night_mode skip
+        let fb = client
+            .post(format!("{base}/api/ha/announce"))
+            .bearer_auth("bridge-secret-token-1234")
+            .json(&json!({"phrase_id": "future_phrase", "text": "Закрой дверь", "profile": "ElevenLabs"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fb.status(), reqwest::StatusCode::OK);
+        let fb_json: Value = fb.json().await.unwrap();
+        assert_eq!(fb_json["skipped"], "night_mode");
+
+        // DELETE removes phrase and unreferenced PCM file
+        let del = client
+            .delete(format!("{base}/api/ha/phrases/door_who_is_there"))
+            .bearer_auth("bridge-secret-token-1234")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del.status(), reqwest::StatusCode::OK);
+        assert!(!path.exists());
 
         server_task.abort();
         let _ = std::fs::remove_dir_all(dir);

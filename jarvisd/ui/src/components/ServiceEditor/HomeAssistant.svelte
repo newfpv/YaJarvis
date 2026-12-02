@@ -17,6 +17,11 @@
   let entities = $state.raw(lastEntities);
   let info = $state.raw(null);
   let revealedBridgeToken = $state("");
+  let phrases = $state([]);
+  let phraseProfiles = $state([]);
+  let defaultPhraseVol = $state(6);
+  let phrasesErr = $state("");
+  let phraseBusy = $state({});
 
   function copyRooms(list) {
     return (list || []).map((room) => ({
@@ -56,8 +61,146 @@
     }
   }
 
+  async function loadPhrases() {
+    phrasesErr = "";
+    try {
+      const data = await api("GET", "/api/ha/phrases");
+      defaultPhraseVol = data.default_volume || 6;
+      phraseProfiles = data.profiles || [];
+      phrases = (data.phrases || []).map((p) => ({
+        ...p,
+        volume: p.volume || defaultPhraseVol,
+        profile_id: p.profile_id || "",
+        chime: Boolean(p.chime),
+        respect_night: p.respect_night !== false,
+      }));
+    } catch (e) {
+      phrasesErr = e.message;
+    }
+  }
+
+  function addPhrase() {
+    const num = phrases.length + 1;
+    phrases.push({
+      id: `phrase_${num}`,
+      name: "",
+      text: "",
+      profile_id: "",
+      volume: defaultPhraseVol,
+      chime: false,
+      respect_night: true,
+      ready: false,
+      duration_ms: 0,
+      size_bytes: 0,
+      isNew: true,
+    });
+  }
+
+  async function savePhrase(index, generate = false) {
+    const ph = phrases[index];
+    if (!ph) return;
+    phraseBusy = { ...phraseBusy, [index]: generate ? "gen" : "save" };
+    phrasesErr = "";
+    try {
+      const res = await api("POST", "/api/ha/phrases", {
+        id: ph.id,
+        name: ph.name,
+        text: ph.text,
+        profile_id: ph.profile_id,
+        volume: Number(ph.volume) || defaultPhraseVol,
+        chime: Boolean(ph.chime),
+        respect_night: Boolean(ph.respect_night),
+        generate,
+      });
+      await loadPhrases();
+      toast(
+        generate
+          ? res.cached
+            ? "Фраза взята из кеша и сохранена"
+            : "Фраза сгенерирована и сохранена"
+          : "Фраза сохранена",
+      );
+    } catch (e) {
+      phrasesErr = e.message;
+      toast(e.message, true);
+    } finally {
+      const next = { ...phraseBusy };
+      delete next[index];
+      phraseBusy = next;
+    }
+  }
+
+  async function generatePhrase(index, force = false) {
+    const ph = phrases[index];
+    if (!ph) return;
+    if (ph.isNew) {
+      await savePhrase(index, true);
+      return;
+    }
+    phraseBusy = { ...phraseBusy, [index]: "gen" };
+    phrasesErr = "";
+    try {
+      const res = await api("POST", `/api/ha/phrases/${encodeURIComponent(ph.id)}/generate`, { force });
+      await loadPhrases();
+      toast(res.cached ? "Уже в кеше" : "Фраза записана в кеш");
+    } catch (e) {
+      phrasesErr = e.message;
+      toast(e.message, true);
+    } finally {
+      const next = { ...phraseBusy };
+      delete next[index];
+      phraseBusy = next;
+    }
+  }
+
+  async function playPhrase(index) {
+    const ph = phrases[index];
+    if (!ph || ph.isNew) return;
+    phraseBusy = { ...phraseBusy, [index]: "play" };
+    phrasesErr = "";
+    try {
+      const res = await api("POST", `/api/ha/phrases/${encodeURIComponent(ph.id)}/play`, {
+        respect_night: false,
+        wait: true,
+      });
+      toast(res.cached ? "Воспроизведено из кеша" : "Фраза произнесена и сохранена");
+      await loadPhrases();
+    } catch (e) {
+      phrasesErr = e.message;
+      toast(e.message, true);
+    } finally {
+      const next = { ...phraseBusy };
+      delete next[index];
+      phraseBusy = next;
+    }
+  }
+
+  async function removePhrase(index) {
+    const ph = phrases[index];
+    if (!ph) return;
+    if (ph.isNew) {
+      phrases.splice(index, 1);
+      return;
+    }
+    phraseBusy = { ...phraseBusy, [index]: "del" };
+    phrasesErr = "";
+    try {
+      await api("DELETE", `/api/ha/phrases/${encodeURIComponent(ph.id)}`);
+      await loadPhrases();
+      toast("Фраза удалена");
+    } catch (e) {
+      phrasesErr = e.message;
+      toast(e.message, true);
+    } finally {
+      const next = { ...phraseBusy };
+      delete next[index];
+      phraseBusy = next;
+    }
+  }
+
   onMount(() => {
     void loadInfo();
+    void loadPhrases();
   });
 
   async function loadEntities() {
@@ -259,3 +402,78 @@
     {/if}
   </div>
 </div>
+
+<h3>Заготовленные фразы</h3>
+<p class="note">Запишите фразу заранее выбранным ассистентом (например, ElevenLabs) — при срабатывании в Home Assistant она воспроизведётся мгновенно из кеша без ожидания и траты токенов. По умолчанию громкость {defaultPhraseVol} из 10.</p>
+{#if phrasesErr}<p class="ha-phrase-err" role="alert">{phrasesErr}</p>{/if}
+<div id="ha-phrases">
+  {#each phrases as phrase, index (phrase.id + "-" + index)}
+    <div class="card" data-ha-phrase>
+      <div class="row">
+        <div class="f ha-grow">
+          <label for={"ha-ph-text-" + index}>Текст фразы</label>
+          <input id={"ha-ph-text-" + index} bind:value={phrase.text} placeholder="Кто тут?">
+        </div>
+        <div class="f">
+          <label for={"ha-ph-id-" + index}>ID для Home Assistant</label>
+          <input id={"ha-ph-id-" + index} class="code" bind:value={phrase.id} readonly={!phrase.isNew} placeholder="door_who_is_there">
+        </div>
+      </div>
+      <div class="row">
+        <div class="f ha-grow">
+          <label for={"ha-ph-name-" + index}>Название (необязательно)</label>
+          <input id={"ha-ph-name-" + index} bind:value={phrase.name} placeholder="Дверь: Кто тут?">
+        </div>
+        <div class="f ha-grow">
+          <label for={"ha-ph-prof-" + index}>Ассистент (из «Мозга»)</label>
+          <select id={"ha-ph-prof-" + index} bind:value={phrase.profile_id}>
+            <option value="">Активный ассистент</option>
+            {#each phraseProfiles as prof (prof.id)}
+              <option value={prof.id}>{prof.name} ({prof.tts_engine || prof.engine || prof.mode})</option>
+            {/each}
+          </select>
+        </div>
+      </div>
+      <div class="f">
+        <label for={"ha-ph-vol-" + index}>Громкость фразы: <b>{phrase.volume} / 10</b></label>
+        <input id={"ha-ph-vol-" + index} type="range" min="1" max="10" step="1" bind:value={phrase.volume}>
+      </div>
+      <div class="row">
+        <label class="sw">
+          <input type="checkbox" bind:checked={phrase.chime}>
+          <span class="tr"></span>Звуковой сигнал
+        </label>
+        <label class="sw">
+          <input type="checkbox" bind:checked={phrase.respect_night}>
+          <span class="tr"></span>Тишина ночью
+        </label>
+      </div>
+      <p class="note">
+        {#if phrase.ready}
+          Записана · {(phrase.duration_ms / 1000).toFixed(1)} с (в кеше, {phrase.profile_name})
+        {:else}
+          Ещё не записана — нажмите «Записать» или озвучится и сохранится при первом вызове
+        {/if}
+      </p>
+      <div class="row">
+        <button type="button" class="btn primary" disabled={Boolean(phraseBusy[index])} onclick={() => savePhrase(index, false)}>Сохранить</button>
+        <button type="button" class="btn" disabled={Boolean(phraseBusy[index])} onclick={() => generatePhrase(index, phrase.ready)}>
+          {phrase.ready ? "Перезаписать" : "Записать"}
+        </button>
+        {#if !phrase.isNew}
+          <button type="button" class="btn" disabled={Boolean(phraseBusy[index])} onclick={() => playPhrase(index)}>Прослушать</button>
+        {/if}
+        <button type="button" class="btn ghost danger" disabled={Boolean(phraseBusy[index])} onclick={() => removePhrase(index)}>Удалить</button>
+      </div>
+      <p class="note">Вызов из HA: <code>{`{"phrase_id": "${phrase.id}"}`}</code></p>
+    </div>
+  {/each}
+</div>
+<div class="row">
+  <button type="button" class="btn" id="ha-add-phrase" onclick={addPhrase}>Добавить фразу</button>
+</div>
+
+<style>
+  .ha-grow { flex: 1; min-width: 180px; }
+  .ha-phrase-err { color: var(--bad, #ef4444); }
+</style>

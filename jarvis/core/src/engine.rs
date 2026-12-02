@@ -563,6 +563,9 @@ const SAY_CACHE_MAX_CHARS: usize = 80;
 const SAY_CACHE_MIN_MS: u128 = 150;
 const SAY_CACHE_MAX_MS: u128 = 4800;
 const SAY_CACHE_READ_MAX_MS: u128 = 5000;
+const HA_PHRASE_CACHE_BUDGET: u64 = 8 << 20;
+const HA_PHRASE_MAX_CHARS: usize = 300;
+const HA_PHRASE_MAX_MS: u128 = 10_000;
 
 fn say_cache_key_profile(profile: &Profile) -> Profile {
     let mut key = profile.clone();
@@ -2393,34 +2396,8 @@ impl Engine {
         }
     }
 
-    /// Произнести готовый текст голосом активного ассистента: отдельный короткий звонок, где модель
-    /// только читает текст. Блокирует до конца фразы (не дольше limit). Вызывать не из потоков tokio.
-    pub fn say_aloud(&self, text: &str, limit: Duration) -> Result<(), String> {
-        if self.saying.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err() {
-            return Err(INTERRUPTED.into());
-        }
-        struct Speaking<'a>(&'a AtomicBool);
-        impl Drop for Speaking<'_> { fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); } }
-        let _speaking = Speaking(&self.saying);
-        self.refresh_smart_gain();
-        let epoch = self.speech_epoch.load(Ordering::SeqCst);
-        let s = self.store.get();
-        let p = s.active_profile();
-        if p.is_classic() && p.effective_tts_engine() == "none" {
-            let ok = !text.starts_with("Не ") && !text.starts_with("Локальный режим") && !text.starts_with("Ошибка");
-            self.earcon(ok);
-            return Ok(());
-        }
-        if let Some(sample) = self.cached_say_reply(&p, text) {
-            return self.play_cached_say(&sample, epoch);
-        }
-        let missing = tts_missing(&self.host, &s, &p);
-        if !missing.is_empty() {
-            return Err(missing);
-        }
-        let t0 = Instant::now();
-        const READ_ALOUD: &str = "Ты озвучиваешь готовый текст. На пришедший текст сразу, коротко и дословно произнеси вслух ровно эту фразу, ничего не добавляя и не комментируя, и сразу замолчи.";
-        let sess: Arc<dyn Session> = if p.is_classic() {
+    fn open_say_session(&self, s: &Settings, p: &Profile, instructions: &str) -> Arc<dyn Session> {
+        if p.is_classic() {
             crate::classic_voice::Classic::open_with(
                 &self.rt,
                 self.host.clone(),
@@ -2428,7 +2405,7 @@ impl Engine {
                 Arc::new(Journal::default()),
                 s.clone(),
                 p.clone(),
-                READ_ALOUD.into(),
+                instructions.into(),
                 self.listener.phrase(),
                 Some(self.gemini_pool.clone()),
                 Some(self.proxy.clone()),
@@ -2442,7 +2419,7 @@ impl Engine {
                 Arc::new(Journal::default()),
                 s.clone(),
                 p.clone(),
-                READ_ALOUD.into(),
+                instructions.into(),
                 crate::cloud_voice::VoiceOptions {
                     gemini_pool: Some(self.gemini_pool.clone()),
                     store: Some(self.store.clone()),
@@ -2457,21 +2434,189 @@ impl Engine {
                     host: self.host.clone(),
                     voice: p.voice.clone(),
                     thread: serde_json::Value::Null,
-                    instructions: READ_ALOUD.into(),
+                    instructions: instructions.into(),
                     brain: None,
                     journal: Arc::new(Journal::default()),
                     memory: None,
                     proxy: Some(self.proxy.clone()),
                 },
             )
+        }
+    }
+
+    pub fn ha_phrase_cache_path(&self, profile: &Profile, phrase: &str) -> Option<PathBuf> {
+        let trimmed = phrase.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > HA_PHRASE_MAX_CHARS {
+            return None;
+        }
+        let key_profile = say_cache_key_profile(profile);
+        Some(
+            self.data
+                .join("ha-phrases")
+                .join(voice_preview::stable_sample_name(&key_profile, &format!("ha-phrase/v1/{trimmed}"))),
+        )
+    }
+
+    pub fn ha_phrase_cache_info(&self, profile: &Profile, phrase: &str) -> Option<(u64, u64)> {
+        let path = self.ha_phrase_cache_path(profile, phrase)?;
+        let sample = voice_preview::Sample::read(&path)
+            .filter(|s| valid_say_sample(s, HA_PHRASE_MAX_MS))?;
+        let duration_ms = (sample.pcm.len() as u128 * 1000 / sample.rate as u128) as u64;
+        let bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        Some((duration_ms, bytes))
+    }
+
+    pub fn delete_ha_phrase_cache(&self, profile: &Profile, phrase: &str) -> bool {
+        let Some(path) = self.ha_phrase_cache_path(profile, phrase) else {
+            return false;
         };
+        std::fs::remove_file(path).is_ok()
+    }
+
+    fn cached_ha_phrase(&self, profile: &Profile, phrase: &str) -> Option<voice_preview::Sample> {
+        let path = self.ha_phrase_cache_path(profile, phrase)?;
+        voice_preview::Sample::read(&path).filter(|s| valid_say_sample(s, HA_PHRASE_MAX_MS))
+    }
+
+    pub(crate) fn store_ha_phrase_cache(&self, profile: &Profile, phrase: &str, rate: usize, boost: f64, pcm: &[i16]) {
+        let Some(path) = self.ha_phrase_cache_path(profile, phrase) else {
+            return;
+        };
+        let mut trimmed = trim_recorded_say_pcm(pcm, rate);
+        if trimmed.is_empty() {
+            trimmed = pcm.to_vec();
+        }
+        let sample = voice_preview::Sample { rate, boost, pcm: trimmed };
+        if !valid_say_sample(&sample, HA_PHRASE_MAX_MS) {
+            return;
+        }
+        let Some(dir) = path.parent() else { return };
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+        if crate::settings::write_atomic(&path, &sample.encode(), 0o600).is_ok() {
+            voice_preview::prune(dir, &path, HA_PHRASE_CACHE_BUDGET);
+        }
+    }
+
+    /// Тихая генерация и сохранение заготовленной фразы HA в кеш без воспроизведения через динамик.
+    pub fn synthesize_ha_phrase(
+        &self,
+        profile: &Profile,
+        phrase: &str,
+        force: bool,
+        limit: Duration,
+    ) -> Result<bool, String> {
+        let trimmed = phrase.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > HA_PHRASE_MAX_CHARS {
+            return Err(format!("Фраза должна быть от 1 до {HA_PHRASE_MAX_CHARS} символов"));
+        }
+        if !force && self.cached_ha_phrase(profile, trimmed).is_some() {
+            return Ok(true);
+        }
+        let s = self.store.get();
+        if profile.is_classic() && profile.effective_tts_engine() == "none" {
+            return Err("У выбранного ассистента отключена озвучка".into());
+        }
+        let missing = tts_missing(&self.host, &s, profile);
+        if !missing.is_empty() {
+            return Err(missing);
+        }
+        const READ_ALOUD: &str = "Ты озвучиваешь готовый текст. На пришедший текст сразу, коротко и дословно произнеси вслух ровно эту фразу, ничего не добавляя и не комментируя, и сразу замолчи.";
+        let sess = self.open_say_session(&s, profile, READ_ALOUD);
+        let ready = sess.ready(Duration::from_secs(12));
+        if let Err(err) = ready {
+            sess.close();
+            return Err(err);
+        }
+        let Some(out) = sess.take_audio() else {
+            sess.close();
+            return Err("Голосовой движок не открыл аудио".into());
+        };
+        let res = voice_preview::capture_phrase(&*sess, &out, trimmed, limit, &|| false, false);
+        sess.close();
+        let captured = res?;
+        let mut trimmed_pcm = trim_recorded_say_pcm(&captured.pcm, captured.rate);
+        if trimmed_pcm.is_empty() {
+            trimmed_pcm = captured.pcm;
+        }
+        let sample = voice_preview::Sample {
+            rate: captured.rate,
+            boost: captured.boost,
+            pcm: trimmed_pcm,
+        };
+        if !valid_say_sample(&sample, HA_PHRASE_MAX_MS) {
+            return Err("Записанная фраза вышла пустой или длиннее 10 секунд".into());
+        }
+        let path = self.ha_phrase_cache_path(profile, trimmed)
+            .ok_or_else(|| "Недопустимая длина фразы для кеша".to_string())?;
+        let dir = path.parent().ok_or_else(|| "Неверный путь кеша".to_string())?;
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        crate::settings::write_atomic(&path, &sample.encode(), 0o600).map_err(|e| e.to_string())?;
+        voice_preview::prune(dir, &path, HA_PHRASE_CACHE_BUDGET);
+        Ok(false)
+    }
+
+    /// Произнести готовый текст голосом выбранного или активного ассистента.
+    /// Возвращает `true`, если фраза воспроизведена из локального кеша без запроса к провайдеру.
+    pub fn say_aloud_with_profile(
+        &self,
+        text: &str,
+        limit: Duration,
+        profile_ref: Option<&str>,
+        use_ha_phrase_cache: bool,
+    ) -> Result<bool, String> {
+        if self.saying.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_err() {
+            return Err(INTERRUPTED.into());
+        }
+        struct Speaking<'a>(&'a AtomicBool);
+        impl Drop for Speaking<'_> { fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); } }
+        let _speaking = Speaking(&self.saying);
+        self.refresh_smart_gain();
+        let epoch = self.speech_epoch.load(Ordering::SeqCst);
+        let s = self.store.get();
+        let p = match profile_ref.map(str::trim).filter(|r| !r.is_empty()) {
+            Some(q) => s.find_profile(q).ok_or_else(|| format!("Ассистент «{q}» не найден"))?,
+            None => s.active_profile(),
+        };
+        if p.is_classic() && p.effective_tts_engine() == "none" {
+            let ok = !text.starts_with("Не ") && !text.starts_with("Локальный режим") && !text.starts_with("Ошибка");
+            self.earcon(ok);
+            return Ok(false);
+        }
+        if use_ha_phrase_cache {
+            if let Some(sample) = self.cached_ha_phrase(&p, text) {
+                self.play_cached_say(&sample, epoch)?;
+                return Ok(true);
+            }
+        } else if let Some(sample) = self.cached_say_reply(&p, text) {
+            self.play_cached_say(&sample, epoch)?;
+            return Ok(true);
+        }
+        let missing = tts_missing(&self.host, &s, &p);
+        if !missing.is_empty() {
+            return Err(missing);
+        }
+        let t0 = Instant::now();
+        const READ_ALOUD: &str = "Ты озвучиваешь готовый текст. На пришедший текст сразу, коротко и дословно произнеси вслух ровно эту фразу, ничего не добавляя и не комментируя, и сразу замолчи.";
+        let sess = self.open_say_session(&s, &p, READ_ALOUD);
         let res = self.play_said_capture(&*sess, text, limit, t0, epoch, Duration::from_secs(6));
         sess.close();
         let recorded = res?;
         if !recorded.is_empty() {
-            self.store_say_cache(&p, text, sess.rate(), sess.out_boost(), &recorded);
+            if use_ha_phrase_cache {
+                self.store_ha_phrase_cache(&p, text, sess.rate(), sess.out_boost(), &recorded);
+            } else {
+                self.store_say_cache(&p, text, sess.rate(), sess.out_boost(), &recorded);
+            }
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// Произнести готовый текст голосом активного ассистента: отдельный короткий звонок, где модель
+    /// только читает текст. Блокирует до конца фразы (не дольше limit). Вызывать не из потоков tokio.
+    pub fn say_aloud(&self, text: &str, limit: Duration) -> Result<(), String> {
+        self.say_aloud_with_profile(text, limit, None, false).map(|_| ())
     }
 
     fn clear_say_leds(&self, active: bool) {
@@ -3727,6 +3872,43 @@ mod tests {
         let long_phrase = "а".repeat(super::SAY_CACHE_MAX_CHARS + 1);
         engine.store_say_cache(&p1, &long_phrase, 24_000, 1.0, &vec![4000i16; 12_000]);
         assert!(engine.cached_say_reply(&p1, &long_phrase).is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn ha_phrase_cache_roundtrip_and_delete() {
+        let dir = std::env::temp_dir().join(format!("jarvis-haphrase-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+
+        let p1 = crate::settings::Profile {
+            id: "eleven".into(),
+            name: "ElevenLabs".into(),
+            mode: "classic".into(),
+            tts_engine: "elevenlabs".into(),
+            tts_voice: "EXAVITQu4vr4xnSDxMaL".into(),
+            ..Default::default()
+        };
+        let p2 = crate::settings::Profile {
+            id: "gem".into(),
+            name: "Gemini".into(),
+            mode: "live".into(),
+            engine: "gemini".into(),
+            voice: "Kore".into(),
+            ..Default::default()
+        };
+        let phrase = "Кто тут?";
+        assert!(engine.ha_phrase_cache_info(&p1, phrase).is_none());
+
+        let pcm = vec![3000i16; 24_000];
+        engine.store_ha_phrase_cache(&p1, phrase, 24_000, 1.2, &pcm);
+        let (dur_ms, bytes) = engine.ha_phrase_cache_info(&p1, phrase).unwrap();
+        assert_eq!(dur_ms, 1000);
+        assert!(bytes > 48_000);
+        assert!(engine.ha_phrase_cache_info(&p2, phrase).is_none());
+        assert!(engine.delete_ha_phrase_cache(&p1, phrase));
+        assert!(engine.ha_phrase_cache_info(&p1, phrase).is_none());
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -52,6 +52,22 @@ pub enum HomeIntent {
         target: String,
         room: Option<String>,
     },
+    ClimateMode {
+        mode: &'static str,
+        target: String,
+        room: Option<String>,
+    },
+    FanSpeed {
+        pct: Option<u8>,
+        delta: Option<i8>,
+        target: String,
+        room: Option<String>,
+    },
+    Lock {
+        lock: bool,
+        target: String,
+        room: Option<String>,
+    },
     Scene {
         name: String,
     },
@@ -357,6 +373,67 @@ fn clean_device_prefix(s: &str) -> &str {
         .unwrap_or(s.trim())
 }
 
+fn parse_status_query(bare: &str) -> Option<(String, Option<String>)> {
+    const PREFIXES: &[(&str, &str)] = &[
+        ("что с ", ""),
+        ("статус ", ""),
+        ("проверь ", ""),
+        ("включен ли ", ""),
+        ("включена ли ", ""),
+        ("включены ли ", ""),
+        ("выключен ли ", ""),
+        ("выключена ли ", ""),
+        ("открыт ли ", ""),
+        ("открыта ли ", ""),
+        ("закрыт ли ", ""),
+        ("закрыта ли ", ""),
+        ("какая температура", "температура"),
+        ("сколько градусов", "температура"),
+        ("какая влажность", "влажность"),
+        ("какая погода", "погода"),
+        ("сколько ватт", "мощность"),
+        ("какая мощность", "мощность"),
+    ];
+    for (pref, norm_target) in PREFIXES {
+        let rest = if pref.ends_with(' ') {
+            bare.strip_prefix(pref)
+        } else if bare == *pref {
+            Some("")
+        } else {
+            bare.strip_prefix(&format!("{pref} "))
+        };
+        if let Some(rest) = rest {
+            let combined = if norm_target.is_empty() {
+                rest.to_string()
+            } else if rest.is_empty() {
+                (*norm_target).to_string()
+            } else {
+                format!("{norm_target} {rest}")
+            };
+            let (target, room, _) = split_scope(clean_device_prefix(&combined));
+            let target = if target.is_empty() { "датчик".into() } else { target };
+            return Some((target, room));
+        }
+    }
+    None
+}
+
+fn climate_mode_from_word(w: &str) -> Option<&'static str> {
+    if w.starts_with("охлажд") || w.starts_with("охлад") || w.starts_with("холод") {
+        Some("cool")
+    } else if w.starts_with("обогрев") || w.starts_with("нагрев") || w.starts_with("отоп") {
+        Some("heat")
+    } else if w.starts_with("осуш") {
+        Some("dry")
+    } else if w.starts_with("вентиляц") || w.starts_with("проветр") {
+        Some("fan_only")
+    } else if w.starts_with("автореж") || w == "авто" || w.starts_with("автомат") {
+        Some("auto")
+    } else {
+        None
+    }
+}
+
 pub fn parse_intent(text: &str) -> Option<HomeIntent> {
     if text.chars().any(char::is_control) {
         return None;
@@ -423,26 +500,33 @@ pub fn parse_intent(text: &str) -> Option<HomeIntent> {
     }
 
     // 3. Status queries
-    if let Some(rest) = bare
-        .strip_prefix("что с ")
-        .or_else(|| bare.strip_prefix("статус "))
-        .or_else(|| bare.strip_prefix("проверь "))
-        .or_else(|| bare.strip_prefix("включен ли "))
-        .or_else(|| bare.strip_prefix("включена ли "))
-        .or_else(|| bare.strip_prefix("выключен ли "))
-        .or_else(|| bare.strip_prefix("какая температура "))
-    {
-        let rest = if bare.starts_with("какая температура ") {
-            format!("температура {rest}")
-        } else {
-            rest.to_string()
-        };
-        let (target, room, _) = split_scope(clean_device_prefix(&rest));
-        let target = if target.is_empty() { "датчик".into() } else { target };
+    if let Some((target, room)) = parse_status_query(&bare) {
         return Some(HomeIntent::Status { target, room });
     }
 
     let words: Vec<&str> = bare.split_whitespace().collect();
+
+    // 3b. Lock / Child-lock intent
+    if let Some(first) = words.first().copied() {
+        let mentions_lock = bare.contains("замок") || bare.contains("блокировк");
+        let lock_dir = if matches!(first, "заблокируй" | "заблокировать")
+            || (mentions_lock && matches!(first, "закрой" | "закрыть" | "включи" | "поставь"))
+        {
+            Some(true)
+        } else if matches!(first, "разблокируй" | "разблокировать")
+            || (mentions_lock && matches!(first, "открой" | "открыть" | "выключи" | "сними"))
+        {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(lock) = lock_dir {
+            let rest = words[1..].join(" ");
+            let (target, room, _) = split_scope(clean_device_prefix(&rest));
+            let target = if target.is_empty() { "замок".into() } else { target };
+            return Some(HomeIntent::Lock { lock, target, room });
+        }
+    }
 
     // 4. Climate temperature
     if ["градус", "температур", "кондиционер", "кондей", "кондер", "обогревател", "термостат", "климат"]
@@ -467,6 +551,95 @@ pub fn parse_intent(text: &str) -> Option<HomeIntent> {
                     return Some(HomeIntent::ClimateTemp { temp_c: t, target, room });
                 }
             }
+        }
+    }
+
+    // 4b. Climate mode
+    if ["включи", "поставь", "установи", "переключи", "переведи", "сделай"]
+        .iter()
+        .any(|v| words.first() == Some(v))
+        && !is_generic_light(&bare)
+    {
+        let has_climate_noun = ["кондиционер", "кондей", "кондер", "климат"]
+            .iter()
+            .any(|k| bare.contains(k));
+        if let Some((m_idx, mode)) = words
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find_map(|(i, w)| climate_mode_from_word(w).map(|m| (i, m)))
+        {
+            if mode != "auto" || has_climate_noun {
+                let rem: Vec<&str> = words
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .filter(|(i, w)| {
+                        *i != m_idx
+                            && !matches!(**w, "режим" | "режима")
+                            && !(**w == "на" && *i + 1 == m_idx)
+                    })
+                    .map(|(_, w)| *w)
+                    .collect();
+                let (mut target, room, _) = split_scope(clean_device_prefix(&rem.join(" ")));
+                target = target
+                    .trim_start_matches("на ")
+                    .trim_start_matches("в ")
+                    .trim_start_matches("во ")
+                    .trim()
+                    .to_string();
+                if target.is_empty() {
+                    target = "кондиционер".into();
+                }
+                return Some(HomeIntent::ClimateMode { mode, target, room });
+            }
+        }
+    }
+
+    // 4c. Fan speed
+    if ["вентилятор", "обдув"].iter().any(|k| bare.contains(k)) {
+        let mut pct = None;
+        for i in 0..words.len() {
+            if let Some(n) = parse_ru_number(&words[i..]).filter(|n| (0..=100).contains(n)) {
+                pct = Some(n as u8);
+                break;
+            }
+        }
+        let delta = if pct.is_some() {
+            None
+        } else if ["быстрее", "сильнее", "мощнее"].iter().any(|w| bare.contains(w))
+            || words.first().is_some_and(|w| matches!(*w, "прибавь" | "увеличь"))
+        {
+            Some(25)
+        } else if ["тише", "слабее", "медленнее"].iter().any(|w| bare.contains(w))
+            || words.first().is_some_and(|w| matches!(*w, "убавь" | "уменьши"))
+        {
+            Some(-25)
+        } else {
+            None
+        };
+        if pct.is_some() || delta.is_some() {
+            let cleaned: Vec<&str> = words
+                .iter()
+                .copied()
+                .filter(|w| {
+                    !matches!(
+                        *w,
+                        "сделай" | "поставь" | "установи" | "включи" | "прибавь" | "увеличь" | "убавь" | "уменьши"
+                            | "скорость" | "вентилятор" | "вентилятора" | "вентиляторе" | "вентилятору" | "обдув" | "обдува"
+                            | "быстрее" | "сильнее" | "мощнее" | "тише" | "слабее" | "медленнее"
+                            | "процент" | "процента" | "процентов" | "до"
+                    ) && parse_ru_number(&[*w]).is_none()
+                })
+                .collect();
+            let raw = cleaned.join(" ");
+            let raw = raw.trim().strip_suffix(" на").unwrap_or(raw.trim());
+            let raw = if matches!(raw, "на" | "в" | "во" | "до") { "" } else { raw };
+            let (mut target, room, _) = split_scope(clean_device_prefix(raw));
+            if target.is_empty() || matches!(target.as_str(), "на" | "в" | "во" | "до") {
+                target = "вентилятор".into();
+            }
+            return Some(HomeIntent::FanSpeed { pct, delta, target, room });
         }
     }
 
@@ -669,6 +842,82 @@ mod tests {
             Some(HomeIntent::Vacuum {
                 action: VacuumAction::CleanRoom,
                 room: Some("кухне".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_climate_mode_fan_lock_and_extended_status() {
+        assert_eq!(
+            parse_intent("переключи кондиционер на охлаждение"),
+            Some(HomeIntent::ClimateMode {
+                mode: "cool",
+                target: "кондиционер".into(),
+                room: None,
+            })
+        );
+        assert_eq!(
+            parse_intent("включи обогрев на кондиционере в зале"),
+            Some(HomeIntent::ClimateMode {
+                mode: "heat",
+                target: "кондиционере".into(),
+                room: Some("зале".into()),
+            })
+        );
+        assert_eq!(
+            parse_intent("поставь скорость вентилятора на 60%"),
+            Some(HomeIntent::FanSpeed {
+                pct: Some(60),
+                delta: None,
+                target: "вентилятор".into(),
+                room: None,
+            })
+        );
+        assert_eq!(
+            parse_intent("сделай вентилятор быстрее"),
+            Some(HomeIntent::FanSpeed {
+                pct: None,
+                delta: Some(25),
+                target: "вентилятор".into(),
+                room: None,
+            })
+        );
+        assert_eq!(
+            parse_intent("включи вентилятор"),
+            Some(HomeIntent::Power {
+                on: true,
+                target: "вентилятор".into(),
+                room: None,
+                everywhere: false,
+            })
+        );
+        assert_eq!(
+            parse_intent("заблокируй замок в коридоре"),
+            Some(HomeIntent::Lock {
+                lock: true,
+                target: "замок".into(),
+                room: Some("коридоре".into()),
+            })
+        );
+        assert_eq!(
+            parse_intent("какая влажность в зале"),
+            Some(HomeIntent::Status {
+                target: "влажность".into(),
+                room: Some("зале".into()),
+            })
+        );
+        assert_eq!(
+            parse_intent("открыта ли дверь"),
+            Some(HomeIntent::Status {
+                target: "дверь".into(),
+                room: None,
+            })
+        );
+        assert_eq!(
+            parse_intent("какая температура"),
+            Some(HomeIntent::Status {
+                target: "температура".into(),
+                room: None,
             })
         );
     }

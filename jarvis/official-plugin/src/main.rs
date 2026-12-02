@@ -144,6 +144,8 @@ impl Provider {
             Self::Vpn(plugin) => plugin.stop().await,
             #[cfg(feature = "youtube")]
             Self::Youtube(plugin) => plugin.stop().await,
+            #[cfg(feature = "homeassistant")]
+            Self::HomeAssistant(plugin) => plugin.stop(),
             #[cfg(feature = "smartlife")]
             Self::SmartLife(plugin) => plugin.stop(),
             #[cfg(feature = "xiaomi")]

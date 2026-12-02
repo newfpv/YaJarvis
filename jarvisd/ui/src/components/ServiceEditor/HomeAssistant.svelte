@@ -3,7 +3,7 @@
 </script>
 
 <script>
-  import { untrack } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { act, api, toast } from "#helpers/core.js";
   import { S } from "#state/panelState.js";
 
@@ -11,11 +11,22 @@
   let current = $derived(snapshot.home_assistant || {});
   let address = $state(untrack(() => current.url || ""));
   let token = $state("");
+  let insecureTls = $state(untrack(() => Boolean(current.insecure_tls)));
   let rooms = $state(untrack(() => copyRooms(current.rooms)));
+  let aliases = $state(untrack(() => copyAliases(current.aliases)));
   let entities = $state.raw(lastEntities);
+  let info = $state.raw(null);
+  let revealedBridgeToken = $state("");
 
   function copyRooms(list) {
-    return (list || []).map((room) => ({ ...room }));
+    return (list || []).map((room) => ({
+      ...room,
+      service_data_text: room.service_data ? JSON.stringify(room.service_data) : "",
+    }));
+  }
+
+  function copyAliases(list) {
+    return (list || []).map((item) => ({ name: item.name || "", entity_id: item.entity_id || "", area: item.area || "" }));
   }
 
   function options(value, pattern) {
@@ -27,13 +38,32 @@
     return [...entries.values()];
   }
 
-  function addRoom() { rooms.push({ name: "", vacuum: "", entity: "", room_ids: "" }); }
-
+  function addRoom() { rooms.push({ name: "", vacuum: "", entity: "", room_ids: "", service_data_text: "" }); }
   function removeRoom(index) { rooms.splice(index, 1); }
+
+  function addAlias() { aliases.push({ name: "", entity_id: "", area: "" }); }
+  function removeAlias(index) { aliases.splice(index, 1); }
+
+  async function loadInfo() {
+    if (!current.configured) {
+      info = null;
+      return;
+    }
+    try {
+      info = await api("GET", "/api/home-assistant/info");
+    } catch {
+      info = null;
+    }
+  }
+
+  onMount(() => {
+    void loadInfo();
+  });
 
   async function loadEntities() {
     const data = await api("GET", "/api/home-assistant");
     entities = lastEntities = data.entities || [];
+    await loadInfo();
   }
 
   function load(event) {
@@ -58,15 +88,67 @@
 
   function save(event) {
     return act(event.currentTarget, async () => {
-      const bindings = rooms.map((room) => ({
-        ...room, name: (room.name || "").trim(), vacuum: room.vacuum || "",
-        entity: room.entity || "", room_ids: (room.room_ids || "").trim(),
-      }));
-      await api("PUT", "/api/home-assistant", { url: address, token, rooms: bindings });
+      const bindings = [];
+      for (const room of rooms) {
+        let parsedData = null;
+        const rawData = (room.service_data_text || "").trim();
+        if (rawData) {
+          try {
+            parsedData = JSON.parse(rawData);
+          } catch {
+            throw new Error(`Неверный JSON параметров для комнаты «${room.name || "?"}»`);
+          }
+        }
+        bindings.push({
+          name: (room.name || "").trim(),
+          aliases: room.aliases || [],
+          vacuum: room.vacuum || "",
+          entity: room.entity || "",
+          room_ids: (room.room_ids || "").trim(),
+          info_entity: room.info_entity || "",
+          info_room: room.info_room || "",
+          result_entity: room.result_entity || "",
+          ...(parsedData ? { service_data: parsedData } : {}),
+        });
+      }
+      const cleanAliases = aliases
+        .map((a) => ({ name: (a.name || "").trim(), entity_id: (a.entity_id || "").trim(), area: (a.area || "").trim() }))
+        .filter((a) => a.name || a.entity_id);
+      await api("PUT", "/api/home-assistant", {
+        url: address,
+        token,
+        insecure_tls: Boolean(insecureTls),
+        rooms: bindings,
+        aliases: cleanAliases,
+      });
       token = "";
       await refresh();
       rooms = copyRooms(S.home_assistant?.rooms);
+      aliases = copyAliases(S.home_assistant?.aliases);
+      await loadInfo();
     }, "Home Assistant подключён");
+  }
+
+  function rotateBridgeToken(event) {
+    return act(event.currentTarget, async () => {
+      const data = await api("POST", "/api/home-assistant/bridge-token", {});
+      revealedBridgeToken = data.token || "";
+      await refresh();
+    }, "Токен моста создан");
+  }
+
+  function deleteBridgeToken(event) {
+    return act(event.currentTarget, async () => {
+      await api("DELETE", "/api/home-assistant/bridge-token");
+      revealedBridgeToken = "";
+      await refresh();
+    }, "Токен моста удалён");
+  }
+
+  function copyBridgeToken(event) {
+    if (!revealedBridgeToken) return;
+    navigator.clipboard?.writeText(revealedBridgeToken);
+    toast("Токен скопирован");
   }
 
   export function disconnect(event) {
@@ -74,15 +156,31 @@
       await api("DELETE", "/api/home-assistant");
       entities = lastEntities = [];
       rooms = [];
+      aliases = [];
+      info = null;
       await refresh();
     }, "Home Assistant отключён");
   }
 </script>
 
-<p class="note">Подключите свой сервер Home Assistant. Аккаунт Xiaomi, регион и устройства выбираются в самом Home Assistant.</p>
+<p class="note">Подключите свой сервер Home Assistant. Джарвис получает реальное состояние устройств через WebSocket, области дома, скрипты, климат, историю датчиков и шаблоны.</p>
+
+{#if current.configured && info}
+  <div class={["vpn", info.ws_connected ? "ok" : "bad"]}>
+    <b>{info.ws_connected ? "WebSocket онлайн (0 мс)" : "REST-режим"}</b>
+    <small>Устройств: {info.entities || 0} · Комнат: {info.areas || 0} · Скриптов: {info.scripts || 0}</small>
+  </div>
+{/if}
+
 <div class="f"><label for="ha-url">Адрес сервера</label><input id="ha-url" type="url" bind:value={address} placeholder="http://192.168.1.10:8123"></div>
 <div class="f"><label for="ha-token">Долгосрочный токен из профиля Home Assistant</label>
   <input id="ha-token" type="password" autocomplete="off" bind:value={token} placeholder={current.configured ? "Оставьте пустым, чтобы сохранить текущий" : "Вставьте токен"}>
+</div>
+<div class="f">
+  <label class="sw">
+    <input id="ha-insecure-tls" type="checkbox" bind:checked={insecureTls}>
+    <span class="tr"></span>Принимать самоподписанный HTTPS-сертификат
+  </label>
 </div>
 <div class="row">
   <button type="button" class="btn primary" id="ha-save" onclick={save}>Проверить и сохранить</button>
@@ -91,7 +189,7 @@
     <a href={current.url + "/config/integrations/dashboard"} target="_blank" rel="noopener">Открыть Home Assistant</a>
   {/if}
 </div>
-<p class="note">Для Xiaomi добавьте интеграцию Xiaomi Home и войдите в свой аккаунт. Название комнаты в приложении и номер зоны на карте пылесоса могут различаться.</p>
+
 <h3>Уборка по комнатам</h3><p class="note">Выберите готовый сценарий уборки либо действие Xiaomi с номерами зон. Без соответствия Джарвис попросит настроить комнату.</p>
 <div id="ha-rooms">
   {#each rooms as room, index (room)}
@@ -110,6 +208,7 @@
         {/each}
       </select></div>
       <div class="f"><label for={"ha-ids-" + index}>Номера зон на карте — только для действия Xiaomi</label><input id={"ha-ids-" + index} class="ha-ids" bind:value={room.room_ids} placeholder="Например, 3 или 3,9"></div>
+      <div class="f"><label for={"ha-data-" + index}>JSON-параметры скрипта (необязательно)</label><input id={"ha-data-" + index} class="code" bind:value={room.service_data_text} placeholder={'{"room_id": 6}'}></div>
       <button type="button" class="btn ghost" data-ha-remove onclick={() => removeRoom(index)}>Убрать комнату</button>
     </div>
   {/each}
@@ -117,4 +216,46 @@
 <div class="row">
   <button type="button" class="btn" id="ha-discover-rooms" onclick={discover}>Найти комнаты пылесоса</button>
   <button type="button" class="btn" id="ha-add-room" onclick={addRoom}>Добавить комнату</button>
+</div>
+
+<h3>Голосовые псевдонимы</h3><p class="note">Быстрые имена для устройств или скриптов без задержки на нейросеть (например: «гостевой вайфай» → switch.guest_wifi).</p>
+<div id="ha-aliases">
+  {#each aliases as alias, index (alias)}
+    <div class="card" data-ha-alias>
+      <div class="f"><label for={"ha-alias-name-" + index}>Как сказать голосом</label><input id={"ha-alias-name-" + index} bind:value={alias.name} placeholder="гостевой вайфай"></div>
+      <div class="f"><label for={"ha-alias-entity-" + index}>Сущность Home Assistant</label><input id={"ha-alias-entity-" + index} class="code" bind:value={alias.entity_id} list="ha-entity-datalist" placeholder="switch.guest_wifi"></div>
+      <div class="f"><label for={"ha-alias-area-" + index}>Комната (необязательно)</label><input id={"ha-alias-area-" + index} bind:value={alias.area} placeholder="Зал"></div>
+      <button type="button" class="btn ghost" onclick={() => removeAlias(index)}>Убрать</button>
+    </div>
+  {/each}
+</div>
+<datalist id="ha-entity-datalist">
+  {#each entities as entity (entity.entity_id)}
+    <option value={entity.entity_id}>{entity.attributes?.friendly_name || entity.entity_id}</option>
+  {/each}
+</datalist>
+<div class="row">
+  <button type="button" class="btn" id="ha-add-alias" onclick={addAlias}>Добавить псевдоним</button>
+</div>
+
+<h3>Обратная связь (Home Assistant → Джарвис)</h3>
+<p class="note">Позволяет Home Assistant озвучивать уведомления через колонку, задавать вопросы ИИ, читать статус, менять громкость, подсветку и музыку по API (<code>/api/ha/announce</code>, <code>/api/ha/status</code>, <code>/api/ha/action</code>).</p>
+<div class="card">
+  <p class="note">Bearer-токен моста: <b>{current.bridge_token_set ? current.bridge_token_tail : "не создан"}</b></p>
+  {#if revealedBridgeToken}
+    <div class="f">
+      <label for="ha-bridge-token">Новый токен (сохраните в secrets.yaml — показывается один раз)</label>
+      <input id="ha-bridge-token" class="code" readonly value={revealedBridgeToken}>
+    </div>
+    <p class="note">Пример вызова в <code>rest_command</code>: <code>http://{typeof window !== "undefined" ? window.location.host : "192.168.x.x:8080"}/api/ha/announce</code></p>
+    <div class="row">
+      <button type="button" class="btn" onclick={copyBridgeToken}>Скопировать токен</button>
+    </div>
+  {/if}
+  <div class="row">
+    <button type="button" class="btn" id="ha-bridge-rotate" onclick={rotateBridgeToken}>{current.bridge_token_set ? "Перевыпустить токен" : "Создать токен"}</button>
+    {#if current.bridge_token_set}
+      <button type="button" class="btn ghost danger" id="ha-bridge-clear" onclick={deleteBridgeToken}>Удалить токен</button>
+    {/if}
+  </div>
 </div>

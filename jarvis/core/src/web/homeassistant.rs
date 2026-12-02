@@ -34,8 +34,49 @@ pub async fn rooms(State(app): State<App>) -> Response {
         Err(e) => bad(e),
     }
 }
-fn view(config: &Value) -> Value {
-    json!({"url":config["url"],"configured":crate::settings::has_all(config,&["url","token"]),"rooms":config["rooms"]})
+fn view(config: &Value, bridge_token: &str) -> Value {
+    json!({
+        "url": config["url"],
+        "configured": crate::settings::has_all(config, &["url", "token"]),
+        "insecure_tls": config["insecure_tls"].as_bool().unwrap_or(false),
+        "rooms": config["rooms"],
+        "aliases": config["aliases"],
+        "bridge_token_set": !bridge_token.is_empty(),
+        "bridge_token_tail": super::state::mask(bridge_token),
+    })
+}
+
+pub async fn info(State(app): State<App>) -> Response {
+    let config = app.store.with(|s| s.home_assistant.clone());
+    if !crate::settings::has_all(&config, &["url", "token"]) {
+        return reply(StatusCode::OK, json!({"ws_connected": false, "entities": 0, "areas": 0, "scripts": 0}));
+    }
+    match call(&app, "info", config, Value::Null).await {
+        Ok(v) => reply(StatusCode::OK, v),
+        Err(e) => bad(e),
+    }
+}
+
+pub async fn rotate_bridge_token(State(app): State<App>) -> Response {
+    let token = crate::settings::rand_hex(32);
+    let tail = super::state::mask(&token);
+    match app.store.update(|s| -> Result<(), std::io::Error> {
+        s.ha_bridge_token = token.clone();
+        Ok(())
+    }) {
+        Ok(()) => reply(StatusCode::OK, json!({"ok": true, "token": token, "tail": tail})),
+        Err(e) => bad(e.to_string()),
+    }
+}
+
+pub async fn clear_bridge_token(State(app): State<App>) -> Response {
+    match app.store.update(|s| -> Result<(), std::io::Error> {
+        s.ha_bridge_token.clear();
+        Ok(())
+    }) {
+        Ok(()) => ok(),
+        Err(e) => bad(e.to_string()),
+    }
 }
 pub async fn put(State(app): State<App>, Json(config): Json<Value>) -> Response {
     let before = app.store.with(|s| s.home_assistant.clone());
@@ -50,7 +91,8 @@ pub async fn put(State(app): State<App>, Json(config): Json<Value>) -> Response 
         Ok(v) => v,
         Err(e) => return bad(e),
     };
-    let response = view(&validated);
+    let bridge_token = app.store.with(|s| s.ha_bridge_token.clone());
+    let response = view(&validated, &bridge_token);
     match app.store.update(|s| -> Result<(), std::io::Error> {
         if s.home_assistant != before {
             return Err(std::io::Error::other(

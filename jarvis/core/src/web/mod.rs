@@ -15,6 +15,7 @@ mod diagnostics;
 mod device;
 mod wake_profiles;
 mod training;
+mod ha_bridge;
 mod homeassistant;
 mod home_vendor;
 mod keys;
@@ -158,6 +159,8 @@ pub fn router(app: App) -> Router {
         .route("/api/profiles/order", post(config::order))
         .route("/api/prompt", put(config::prompt).delete(config::delete_prompt))
         .route("/api/home-assistant", get(homeassistant::get).put(homeassistant::put).delete(homeassistant::delete))
+        .route("/api/home-assistant/info", get(homeassistant::info))
+        .route("/api/home-assistant/bridge-token", post(homeassistant::rotate_bridge_token).delete(homeassistant::clear_bridge_token))
         .route("/api/home-assistant/rooms/discover", post(homeassistant::rooms))
         .route("/api/xiaomi/login", post(home_vendor::xiaomi_login))
         .route("/api/xiaomi/qr", get(home_vendor::xiaomi_qr))
@@ -223,6 +226,12 @@ pub fn router(app: App) -> Router {
         .route("/api/hw/loopback", post(standalone::hw_loopback))
         .route("/api/standalone/no-alice", post(standalone::no_alice))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::require));
+    let ha_bridge = Router::new()
+        .route("/api/ha/status", get(ha_bridge::status))
+        .route("/api/ha/announce", post(ha_bridge::announce))
+        .route("/api/ha/ask", post(ha_bridge::ask))
+        .route("/api/ha/action", post(ha_bridge::action))
+        .route_layer(middleware::from_fn_with_state(app.clone(), auth::require_ha_bridge));
     Router::new()
         .route("/healthz", get(|State(app): State<App>| async move {
             Json(json!({
@@ -236,6 +245,7 @@ pub fn router(app: App) -> Router {
         .route("/api/login", post(auth::login))
         .route("/api/logout", post(auth::logout))
         .route("/api/setup", post(auth::setup))
+        .merge(ha_bridge)
         .merge(api)
         .route("/api/{*rest}", any(not_ported))
         .fallback(get(ui::serve))
@@ -266,7 +276,8 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr
     if app.store.with(|s| s.lan_only) && !local_ip(peer.ip()) {
         return (StatusCode::FORBIDDEN, "Доступ только из домашней сети").into_response();
     }
-    if req.method() != Method::GET && req.headers().get("x-jarvis").is_none_or(|v| v != "1") {
+    let has_bearer = req.uri().path().starts_with("/api/ha/") && auth::valid_bearer(&app, req.headers());
+    if req.method() != Method::GET && !has_bearer && req.headers().get("x-jarvis").is_none_or(|v| v != "1") {
         return (StatusCode::FORBIDDEN, "нужен заголовок X-Jarvis").into_response();
     }
     let mut resp = next.run(req).await;

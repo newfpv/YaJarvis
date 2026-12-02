@@ -46,7 +46,7 @@ export function connDefs() {
   });
   return [
     { id: "homeassistant", group: "home", plugin: servicePlugin("homeassistant"), mono: "HA", name: "Home Assistant",
-      about: "Устройства дома, Xiaomi Home и уборка выбранных комнат",
+      about: "Полное управление умным домом, WebSocket-состояния, скрипты, климат и обратная связь HA → Джарвис",
       on: Boolean(S.home_assistant?.configured), state: S.home_assistant?.configured ? "подключено" : "не подключено" },
     { id: "chatgpt", plugin: "", group: "voice", mono: "GP", name: "Подписка ChatGPT",
       about: "Голос Джарвиса за счёт подписки Plus или Pro — без оплаты API за минуты",

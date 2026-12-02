@@ -239,7 +239,10 @@ pub fn plan(
                 plan_items.push((picked[0].did.clone(), vec![("get", String::new(), Value::Null)]));
             }
         }
-        HomeIntent::Scene { .. } => return None,
+        HomeIntent::Scene { .. }
+        | HomeIntent::ClimateMode { .. }
+        | HomeIntent::FanSpeed { .. }
+        | HomeIntent::Lock { .. } => return None,
     }
     (!plan_items.is_empty()).then_some(plan_items)
 }

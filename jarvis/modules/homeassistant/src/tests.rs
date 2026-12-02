@@ -149,6 +149,38 @@ async fn service(
     }
     Json(json!([])).into_response()
 }
+async fn template_handler(h: HeaderMap, Json(v): Json<Value>) -> Response {
+    if !auth(&h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let tpl = v["template"].as_str().unwrap_or("");
+    format!("TPL:{tpl}").into_response()
+}
+async fn history_handler(Path(_ts): Path<String>, h: HeaderMap) -> Response {
+    if !auth(&h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(json!([[
+        {"entity_id": "sensor.power", "state": "120.5", "last_changed": "2026-12-01T10:00:00Z"},
+        {"entity_id": "sensor.power", "state": "240.5", "last_changed": "2026-12-01T11:00:00Z"},
+        {"entity_id": "sensor.power", "state": "180.5", "last_changed": "2026-12-01T12:00:00Z"}
+    ]]))
+    .into_response()
+}
+async fn services_handler(h: HeaderMap) -> Response {
+    if !auth(&h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(json!([{
+        "domain": "script",
+        "services": {
+            "clean_one": {
+                "fields": {"room_id": {"description": "Room ID"}}
+            }
+        }
+    }]))
+    .into_response()
+}
 async fn server(entities: Vec<Entity>) -> Server {
     let state = Fake {
         entities: Arc::new(Mutex::new(entities)),
@@ -160,7 +192,10 @@ async fn server(entities: Vec<Entity>) -> Server {
     let app = Router::new()
         .route("/api/states", get(states))
         .route("/api/states/{id}", get(self::state))
+        .route("/api/services", get(services_handler))
         .route("/api/services/{domain}/{action}", post(service))
+        .route("/api/template", post(template_handler))
+        .route("/api/history/period/{ts}", get(history_handler))
         .route("/api/websocket", get(mock_ws))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -183,6 +218,7 @@ fn binding() -> Room {
         info_entity: "sensor.room_information".into(),
         info_room: "Kitchen".into(),
         result_entity: "sensor.result".into(),
+        service_data: Value::Null,
     }
 }
 
@@ -603,4 +639,200 @@ fn unavailable_measurements_do_not_invent_readings() {
     e.state = "unknown".into();
     e.attributes = json!({"device_class":"temperature","unit_of_measurement":"°C"});
     assert_eq!(e.state_description(),"состояние пока неизвестно");
+}
+
+#[tokio::test]
+async fn supports_search_get_state_history_template_call_service_climate_lock_and_batch() {
+    let mut ac = entity("climate.ac", "off");
+    ac.attributes = json!({"friendly_name": "Кондиционер", "current_temperature": 24.0, "temperature": 22.0});
+    let mut fan = entity("fan.breezer", "off");
+    fan.attributes = json!({"friendly_name": "Бризер", "percentage": 50});
+    let mut lock = entity("lock.child", "unlocked");
+    lock.attributes = json!({"friendly_name": "Блокировка розетки"});
+    let mut sel = entity("select.mode", "auto");
+    sel.attributes = json!({"friendly_name": "Режим", "options": ["auto", "quiet"]});
+    let mut num = entity("number.volume", "50");
+    num.attributes = json!({"friendly_name": "Громкость"});
+    let mut power = entity("sensor.power", "180.5");
+    power.attributes = json!({"friendly_name": "Мощность", "device_class": "power", "unit_of_measurement": "W", "entity_picture": "should_be_stripped"});
+    let mut clean_script = entity("script.clean_one", "off");
+    clean_script.attributes = json!({"friendly_name": "Уборка комнаты"});
+
+    let server = server(vec![ac, fan, lock, sel, num, power, clean_script]).await;
+    let ha = HomeAssistant::new().unwrap();
+
+    // search
+    let sres = ha.request(params(&server, "control", json!(r#"{"action":"search","query":"мощность","domain":"sensor"}"#), vec![])).await.unwrap();
+    assert!(sres.as_str().unwrap().contains("sensor.power"), "{sres}");
+    assert!(sres.as_str().unwrap().contains("180.5 W"), "{sres}");
+
+    // get_state strips noisy attributes
+    let gres = ha.request(params(&server, "control", json!(r#"{"action":"get_state","entity_id":"sensor.power"}"#), vec![])).await.unwrap();
+    assert!(gres.as_str().unwrap().contains("180.5 W"));
+    assert!(!gres.as_str().unwrap().contains("should_be_stripped"));
+
+    // history
+    let hres = ha.request(params(&server, "control", json!(r#"{"action":"history","entity_id":"sensor.power","hours":12}"#), vec![])).await.unwrap();
+    assert!(hres.as_str().unwrap().contains("мин 120.50") && hres.as_str().unwrap().contains("макс 240.50"), "{hres}");
+
+    // render_template
+    let tres = ha.request(params(&server, "control", json!(r#"{"action":"render_template","template":"{{ states('sensor.power') }}"}"#), vec![])).await.unwrap();
+    assert!(tres.as_str().unwrap().starts_with("TPL:"));
+
+    // call_service blocks unsafe core services and runs safe ones
+    let blocked = ha.request(params(&server, "control", json!(r#"{"action":"call_service","service":"homeassistant.restart"}"#), vec![])).await.unwrap();
+    assert!(blocked.as_str().unwrap().contains("запрещён"), "{blocked}");
+
+    let cres = ha.request(params(&server, "control", json!(r#"{"action":"call_service","service":"script.clean_one","data":{"room_id":5}}"#), vec![])).await.unwrap();
+    assert!(cres.as_str().unwrap().contains("выполнен"));
+    assert_eq!(server.state.posts.lock().unwrap().last().unwrap().1["room_id"], 5);
+
+    // set_climate + lock + select_option + set_value + batch
+    let bres = ha.request(params(&server, "control", json!(r#"{"action":"batch","actions":[
+        {"action":"set_climate","entity_id":"climate.ac","hvac_mode":"cool","temperature":21},
+        {"action":"lock","entity_id":"lock.child"},
+        {"action":"select_option","entity_id":"select.mode","option":"quiet"},
+        {"action":"set_value","entity_id":"number.volume","value":80}
+    ]}"#), vec![])).await.unwrap();
+    let btxt = bres.as_str().unwrap();
+    assert!(btxt.contains("1.") && btxt.contains("4."), "{btxt}");
+
+    // fast-path ClimateMode, FanSpeed, Lock
+    let f1 = ha.request(params(&server, "fast", json!("включи охлаждение на кондиционере"), vec![])).await.unwrap();
+    assert_eq!(f1["handled"], true);
+    let f2 = ha.request(params(&server, "fast", json!("поставь вентилятор бризер на 80%"), vec![])).await.unwrap();
+    assert_eq!(f2["handled"], true);
+    let f3 = ha.request(params(&server, "fast", json!("заблокируй замок"), vec![])).await.unwrap();
+    assert_eq!(f3["handled"], true);
+
+    // Multi-room script binding + script variables
+    let r1 = Room {
+        name: "Кухня".into(),
+        aliases: vec![],
+        vacuum: "vacuum.robot".into(),
+        entity: "script.clean_one".into(),
+        room_ids: "6".into(),
+        info_entity: String::new(),
+        info_room: String::new(),
+        result_entity: String::new(),
+        service_data: json!({"room_id": 6}),
+    };
+    let r2 = Room {
+        name: "Коридор".into(),
+        aliases: vec![],
+        vacuum: "vacuum.robot".into(),
+        entity: "script.clean_one".into(),
+        room_ids: "7".into(),
+        info_entity: String::new(),
+        info_room: String::new(),
+        result_entity: String::new(),
+        service_data: json!({"room_id": 7}),
+    };
+    let mvac = ha.request(params(&server, "command", json!("убери на кухне и в коридоре"), vec![r1, r2])).await.unwrap();
+    assert!(mvac.as_str().unwrap().contains("Кухня, Коридор"), "{mvac}");
+
+    // Context includes script fields after catalog/context call
+    let ctx = ha.request(params(&server, "context", Value::Null, vec![])).await.unwrap();
+    assert!(ctx.as_str().unwrap().contains("script.clean_one «Уборка комнаты» (поля: room_id)"), "{ctx}");
+}
+
+#[tokio::test]
+async fn live_ws_sync_populates_areas_and_fast_aliases() {
+    let (tx, _rx) = tokio::sync::broadcast::channel::<String>(16);
+    let tx_ws = tx.clone();
+    let app = Router::new()
+        .route("/api/states", get(|| async {
+            Json(json!([{"entity_id": "light.desk", "state": "on", "attributes": {"friendly_name": "Подсветка"}}]))
+        }))
+        .route("/api/states/light.desk", get(|| async {
+            Json(json!({"entity_id": "light.desk", "state": "on", "attributes": {"friendly_name": "Подсветка"}}))
+        }))
+        .route("/api/websocket", get(move |upgrade: WebSocketUpgrade| {
+            let mut rx = tx_ws.subscribe();
+            async move {
+                upgrade.on_upgrade(move |mut ws: WebSocket| async move {
+                    ws.send(Message::Text(json!({"type": "auth_required"}).to_string().into())).await.unwrap();
+                    let _ = ws.recv().await;
+                    ws.send(Message::Text(json!({"type": "auth_ok"}).to_string().into())).await.unwrap();
+                    loop {
+                        tokio::select! {
+                            msg = ws.recv() => {
+                                let Some(Ok(Message::Text(txt))) = msg else { break };
+                                let v: Value = serde_json::from_str(&txt).unwrap();
+                                let id = v["id"].clone();
+                                let reply = match v["type"].as_str().unwrap_or("") {
+                                    "config/entity_registry/list" => json!([
+                                        {"entity_id": "light.desk", "area_id": "zal"}
+                                    ]),
+                                    "config/area_registry/list" => json!([
+                                        {"area_id": "zal", "name": "Зал", "aliases": ["гостиная"]}
+                                    ]),
+                                    "config/device_registry/list" => json!([]),
+                                    "get_states" => json!([
+                                        {"entity_id": "light.desk", "state": "off", "attributes": {"friendly_name": "Подсветка"}}
+                                    ]),
+                                    _ => Value::Null,
+                                };
+                                ws.send(Message::Text(json!({"id": id, "type": "result", "success": true, "result": reply}).to_string().into())).await.unwrap();
+                            }
+                            ev = rx.recv() => {
+                                if let Ok(msg) = ev {
+                                    let _ = ws.send(Message::Text(msg.into())).await;
+                                }
+                            }
+                        }
+                    }
+                })
+            }
+        }))
+        .route("/api/services/light/turn_on", post(|| async { Json(json!([])) }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+    let ha = HomeAssistant::new().unwrap();
+    let cfg = json!({
+        "url": url,
+        "token": "ws-test",
+        "aliases": [{"name": "стол", "entity_id": "light.desk", "area": "Зал"}]
+    });
+    // Trigger initial client creation & WS startup
+    let _ = ha.request(json!({"op": "info", "config": cfg})).await.unwrap();
+    for _ in 0..30 {
+        let info = ha.request(json!({"op": "info", "config": cfg})).await.unwrap();
+        if info["ws_connected"] == true {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let info = ha.request(json!({"op": "info", "config": cfg})).await.unwrap();
+    assert_eq!(info["ws_connected"], true, "{info}");
+    assert_eq!(info["areas"], 1);
+
+    // Push live WS state_changed event without touching REST /api/states!
+    let _ = tx.send(json!({
+        "type": "event",
+        "event": {
+            "event_type": "state_changed",
+            "data": {
+                "entity_id": "light.desk",
+                "new_state": {"entity_id": "light.desk", "state": "on", "attributes": {"friendly_name": "Подсветка"}}
+            }
+        }
+    }).to_string());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let cat = ha.request(json!({"op": "catalog", "config": cfg, "args": false})).await.unwrap();
+    assert_eq!(cat[0]["state"], "on", "expected live WS state update: {cat}");
+
+    // Fast-path by alias + area
+    let f = ha.request(json!({"op": "fast", "config": cfg, "args": "включи стол в зале", "room": ""})).await.unwrap();
+    assert_eq!(f["handled"], true, "{f}");
+
+    // Context groups under [Зал]
+    let ctx = ha.request(json!({"op": "context", "config": cfg})).await.unwrap();
+    assert!(ctx.as_str().unwrap().contains("[Зал]"), "{ctx}");
+
+    ha.stop();
+    task.abort();
 }

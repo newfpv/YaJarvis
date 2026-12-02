@@ -107,8 +107,14 @@ impl Client {
         Ok(discover(&entities, &devices))
     }
     pub(crate) async fn stop_base(&self, vacuum: &str, entities: &[Entity]) {
-        let Ok(devices) = self.device_entities().await else {
-            return;
+        let cached = self.ws.state.read().unwrap().device_map();
+        let devices = if !cached.is_empty() {
+            cached
+        } else {
+            let Ok(d) = self.device_entities().await else {
+                return;
+            };
+            d
         };
         let Some(device) = devices.get(vacuum).filter(|d| !d.is_empty()) else {
             return;
@@ -200,6 +206,7 @@ pub(crate) fn discover(entities: &[Entity], devices: &BTreeMap<String, String>) 
                 info_entity: info.entity_id.clone(),
                 info_room: r.name,
                 result_entity: result.clone(),
+                service_data: Value::Null,
             });
         }
     }

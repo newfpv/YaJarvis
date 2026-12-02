@@ -346,6 +346,8 @@ pub struct VpnSubscription {
 #[serde(default)]
 pub struct Settings {
     pub home_assistant: Value,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ha_bridge_token: String,
     pub password_hash: String,
     pub session_key: String,
 
@@ -449,6 +451,7 @@ impl Default for Settings {
         extra.insert("bg_to".into(), Value::from("gdrive"));
         Settings {
             home_assistant: Value::Object(Map::new()),
+            ha_bridge_token: String::new(),
             password_hash: String::new(),
             session_key: rand_hex(32),
             openai_key: String::new(),

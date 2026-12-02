@@ -80,6 +80,36 @@ pub async fn require(State(app): State<App>, req: Request, next: Next) -> Respon
     next.run(req).await
 }
 
+pub fn valid_bearer(app: &App, headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(tok) = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")) else {
+        return false;
+    };
+    let tok = tok.trim();
+    if tok.is_empty() {
+        return false;
+    }
+    let want = app.store.with(|s| s.ha_bridge_token.clone());
+    !want.is_empty()
+        && want.len() == tok.len()
+        && want.bytes().zip(tok.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+}
+
+pub async fn require_ha_bridge(State(app): State<App>, req: Request, next: Next) -> Response {
+    if valid_bearer(&app, req.headers()) {
+        return next.run(req).await;
+    }
+    if !app.store.with(|s| s.password_hash.is_empty()) && logged_in(&app, req.headers()) {
+        return next.run(req).await;
+    }
+    reply(
+        StatusCode::UNAUTHORIZED,
+        json!({"error": "Нужен Bearer-токен моста Home Assistant или вход в панель"}),
+    )
+}
+
 #[derive(Deserialize)]
 pub struct PasswordReq {
     #[serde(alias = "Password", alias = "password")]

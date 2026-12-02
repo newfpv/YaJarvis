@@ -106,19 +106,17 @@ impl Client {
         } else {
             ""
         };
-        let mut room = "";
+        let mut rooms_matched: Vec<&str> = Vec::new();
         if action == "start" {
             for r in &self.cfg.rooms {
                 if binding_mention(&n, r)
                     && (entity.is_empty() || r.vacuum.is_empty() || r.vacuum == entity)
+                    && !rooms_matched.contains(&r.name.as_str())
                 {
-                    if !room.is_empty() && room != r.name {
-                        return "Пока назови одну комнату для уборки.".into();
-                    }
-                    room = &r.name;
+                    rooms_matched.push(&r.name);
                 }
             }
-            if !room.is_empty() {
+            if !rooms_matched.is_empty() {
                 action = "clean_room";
             } else if n.starts_with("убери ")
                 || n.starts_with("пропылесось ")
@@ -137,7 +135,11 @@ impl Client {
             }
             .into();
         }
-        self.control(json!({"entity_id":entity,"action":action,"room":room}))
-            .await
+        let payload = if rooms_matched.len() > 1 {
+            json!({"entity_id": entity, "action": action, "rooms": rooms_matched})
+        } else {
+            json!({"entity_id": entity, "action": action, "room": rooms_matched.first().copied().unwrap_or("")})
+        };
+        self.control(payload).await
     }
 }

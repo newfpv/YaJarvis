@@ -42,7 +42,7 @@
   "type": "function"
  },
  "home_assistant": {
-  "description": "Устройства сервера Home Assistant (только они; Xiaomi Home и Smart Life — своими инструментами): состояние, включение, выключение, пылесос и уборка выбранной комнаты. Комнату передавай по имени; без настроенного соответствия уборку не запускай.",
+  "description": "Полное управление умным домом Home Assistant: свет (яркость, цвет, эффекты), климат и кондиционер (режимы, температура, вентилятор, обдув), шторы, замки, кнопки, селекты, числа, пылесос (включая уборку одной или нескольких комнат), любой скрипт и сервис, поиск устройств, полные атрибуты, история/статистика и Jinja2-шаблоны. При вопросе о датчиках/принтере/сети, которых нет в списке контекста, сначала вызови search или render_template.",
   "name": "home_assistant",
   "parameters": {
    "properties": {
@@ -51,21 +51,153 @@
       "status",
       "turn_on",
       "turn_off",
+      "toggle",
+      "set_temperature",
+      "set_climate",
+      "open_cover",
+      "close_cover",
+      "stop_cover",
+      "set_cover_position",
+      "lock",
+      "unlock",
+      "press",
+      "select_option",
+      "set_value",
       "start",
       "pause",
       "stop",
       "return_to_base",
-      "clean_room"
+      "locate",
+      "clean_room",
+      "media_control",
+      "call_service",
+      "search",
+      "get_state",
+      "history",
+      "render_template",
+      "batch"
      ],
      "type": "string"
     },
-    "entity_id": {
-     "description": "реальный entity_id из списка устройств; для clean_room можно не указывать, если соответствие единственное",
+    "actions": {
+     "description": "массив действий для batch (до 10 штук)",
+     "items": {
+      "type": "object"
+     },
+     "type": "array"
+    },
+    "area": {
+     "description": "название комнаты (area) в Home Assistant",
      "type": "string"
     },
-    "room": {
-     "description": "название комнаты для уборки",
+    "brightness_pct": {
+     "description": "яркость света 0–100",
+     "type": "integer"
+    },
+    "color": {
+     "description": "цвет света #RRGGBB",
      "type": "string"
+    },
+    "color_temp_kelvin": {
+     "description": "температура белого света в кельвинах",
+     "type": "integer"
+    },
+    "command": {
+     "description": "команда для media_control: play, pause, stop, next, previous, volume_set, mute, unmute",
+     "type": "string"
+    },
+    "data": {
+     "description": "дополнительные поля для call_service или переменные variables для скрипта",
+     "type": "object"
+    },
+    "domain": {
+     "description": "фильтр домена для search (sensor, switch, script…) или домен для действия по комнате area",
+     "type": "string"
+    },
+    "duration": {
+     "description": "длительность таймера в формате ЧЧ:ММ:СС",
+     "type": "string"
+    },
+    "entity_id": {
+     "description": "реальный entity_id из списка или результата search",
+     "type": "string"
+    },
+    "fan_mode": {
+     "description": "режим вентилятора кондиционера для set_climate",
+     "type": "string"
+    },
+    "hours": {
+     "description": "глубина истории в часах для history (1–168, по умолчанию 24)",
+     "type": "number"
+    },
+    "hvac_mode": {
+     "description": "режим климата для set_climate: off, cool, heat, dry, fan_only, auto",
+     "type": "string"
+    },
+    "option": {
+     "description": "значение опции для select_option",
+     "type": "string"
+    },
+    "percentage": {
+     "description": "скорость вентилятора 0–100%",
+     "type": "integer"
+    },
+    "position": {
+     "description": "позиция штор 0–100%",
+     "type": "integer"
+    },
+    "preset_mode": {
+     "description": "пресет климата или вентилятора",
+     "type": "string"
+    },
+    "query": {
+     "description": "поисковый запрос для action=\"search\"",
+     "type": "string"
+    },
+    "return_response": {
+     "description": "true — вернуть ответ сервиса для call_service",
+     "type": "boolean"
+    },
+    "rgb_color": {
+     "description": "RGB [r, g, b] для света",
+     "items": {
+      "type": "integer"
+     },
+     "type": "array"
+    },
+    "room": {
+     "description": "название комнаты для clean_room",
+     "type": "string"
+    },
+    "rooms": {
+     "description": "список названий комнат для уборки нескольких комнат в clean_room",
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "service": {
+     "description": "имя сервиса в формате domain.service для call_service",
+     "type": "string"
+    },
+    "swing_mode": {
+     "description": "режим качания жалюзи кондиционера для set_climate",
+     "type": "string"
+    },
+    "temperature": {
+     "description": "целевая температура для кондиционера/обогревателя",
+     "type": "number"
+    },
+    "template": {
+     "description": "Jinja2-шаблон Home Assistant для render_template",
+     "type": "string"
+    },
+    "value": {
+     "description": "новое числовое или текстовое значение для set_value"
+    },
+    "volume_level": {
+     "description": "громкость 0.0–1.0 для media_control (command=\"volume_set\")",
+     "type": "number"
     }
    },
    "required": [

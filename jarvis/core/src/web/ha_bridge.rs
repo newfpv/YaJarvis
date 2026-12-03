@@ -8,6 +8,24 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+/// Границы ползунка «Громкость голоса» в панели.
+const VOICE_MIN: i64 = 10;
+const VOICE_MAX: i64 = 100;
+
+/// Где хранится громкость голоса, которую сейчас слышно: у активного ассистента своя
+/// (если задана) или общая. Возвращает индекс профиля (None — общая) и значение без ночного режима.
+fn voice_volume_target(s: &crate::settings::Settings) -> (Option<usize>, i64) {
+    let idx = s
+        .profiles
+        .iter()
+        .position(|p| p.id == s.active)
+        .or(if s.profiles.is_empty() { None } else { Some(0) });
+    match idx {
+        Some(i) if s.profiles[i].volume > 0 => (Some(i), s.profiles[i].volume),
+        _ => (None, s.volume),
+    }
+}
+
 pub async fn status(State(app): State<App>) -> Json<Value> {
     let (vol, music, sys) = tokio::join!(
         async { tokio::task::spawn_blocking(super::vol).await.unwrap_or(-1) },
@@ -39,6 +57,7 @@ pub async fn status(State(app): State<App>) -> Json<Value> {
         "muted": e.mic.is_muted(),
         "volume": vol,
         "voice_volume": s.voice_volume_in(&tz),
+        "voice_volume_set": voice_volume_target(&s).1,
         "night_mode": s.is_night_in(&tz),
         "wake_enabled": s.wake_enabled,
         "active_profile": active_prof.id,
@@ -242,22 +261,55 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
     let act = v["action"].as_str().unwrap_or("").trim();
     match act {
         "volume" => {
-            let Some(lvl) = v["level"].as_i64() else {
-                return bad("Укажите level от 0 до 10");
-            };
-            let lvl = lvl.clamp(0, 10);
+            let level = v["level"].as_i64();
+            let delta = v["delta"].as_i64();
+            if level.is_none() && delta.is_none() {
+                return bad("Укажите level от 0 до 10 или delta (например, 1 или -1)");
+            }
             let leds = app.engine.leds.clone();
             match tokio::task::spawn_blocking(move || {
+                let lvl = match level {
+                    Some(l) => l,
+                    None => {
+                        let cur = crate::speakervol::speaker_volume()
+                            .ok_or_else(|| "Не удалось узнать текущую громкость колонки".to_string())?;
+                        cur + delta.unwrap_or(0)
+                    }
+                }
+                .clamp(0, 10);
                 crate::speakervol::set_alice_volume(lvl)?;
                 leds.flash_volume(lvl);
-                Ok::<(), String>(())
+                Ok::<i64, String>(lvl)
             })
             .await
             .unwrap_or_else(|e| Err(e.to_string()))
             {
-                Ok(()) => reply(StatusCode::OK, json!({"ok": true, "volume": lvl})),
+                Ok(lvl) => reply(StatusCode::OK, json!({"ok": true, "volume": lvl})),
                 Err(e) => bad(e),
             }
+        }
+        "voice_volume" => {
+            let level = v["level"].as_i64();
+            let delta = v["delta"].as_i64();
+            if level.is_none() && delta.is_none() {
+                return bad("Укажите level от 10 до 100 или delta (например, 10 или -10)");
+            }
+            let mut set = 0;
+            if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+                let (idx, cur) = voice_volume_target(s);
+                set = level.unwrap_or(cur + delta.unwrap_or(0)).clamp(VOICE_MIN, VOICE_MAX);
+                match idx {
+                    Some(i) => s.profiles[i].volume = set,
+                    None => s.volume = set,
+                }
+                Ok(())
+            }) {
+                return bad(e.to_string());
+            }
+            reply(
+                StatusCode::OK,
+                json!({"ok": true, "voice_volume_set": set, "voice_volume": app.store.voice_volume()}),
+            )
         }
         "mute" => {
             let Some(muted) = v["muted"].as_bool() else {
@@ -599,6 +651,46 @@ mod tests {
             .unwrap();
         assert_eq!(mute_off.status(), reqwest::StatusCode::OK);
         assert!(!app.engine.mic.is_muted());
+
+        // Громкость голоса: абсолютное значение, шаг и границы панели (10–100)
+        let set_voice = |body: Value| {
+            let client = client.clone();
+            let base = base.clone();
+            async move {
+                let r = client
+                    .post(format!("{base}/api/ha/action"))
+                    .bearer_auth("bridge-secret-token-1234")
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap();
+                (r.status(), r.json::<Value>().await.unwrap())
+            }
+        };
+        let (code, body) = set_voice(json!({"action": "voice_volume", "level": 70})).await;
+        assert_eq!(code, reqwest::StatusCode::OK);
+        assert_eq!(body["voice_volume_set"], 70);
+        let (_, body) = set_voice(json!({"action": "voice_volume", "delta": -20})).await;
+        assert_eq!(body["voice_volume_set"], 50);
+        let (_, body) = set_voice(json!({"action": "voice_volume", "level": 500})).await;
+        assert_eq!(body["voice_volume_set"], 100);
+        let (_, body) = set_voice(json!({"action": "voice_volume", "delta": -1000})).await;
+        assert_eq!(body["voice_volume_set"], 10);
+        let (code, _) = set_voice(json!({"action": "voice_volume"})).await;
+        assert_eq!(code, reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(app.store.with(|s| voice_volume_target(s).1), 10);
+        let st: Value = client
+            .get(format!("{base}/api/ha/status"))
+            .bearer_auth("bridge-secret-token-1234")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st["voice_volume_set"], 10);
+        let (code, _) = set_voice(json!({"action": "volume"})).await;
+        assert_eq!(code, reqwest::StatusCode::BAD_REQUEST);
 
         let _permits = app.ha_announce_slots.clone().try_acquire_many_owned(4).unwrap();
         let full = client

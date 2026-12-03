@@ -239,7 +239,7 @@
 </div>
 
 <h3>Обратная связь (Home Assistant → Джарвис)</h3>
-<p class="note">Позволяет Home Assistant озвучивать уведомления через колонку, задавать вопросы ИИ, читать статус, менять громкость, подсветку и музыку по API (<code>/api/ha/announce</code>, <code>/api/ha/status</code>, <code>/api/ha/action</code>).</p>
+<p class="note">Позволяет Home Assistant озвучивать уведомления через колонку, задавать вопросы ИИ, читать статус, менять громкость колонки и голоса, подсветку и музыку по API (<code>/api/ha/announce</code>, <code>/api/ha/status</code>, <code>/api/ha/action</code>). <a href="https://github.com/newfpv/YaJarvis/blob/main/docs/HOME-ASSISTANT.md" target="_blank" rel="noopener">Готовый YAML для Home Assistant</a>.</p>
 <div class="card">
   <p class="note">Bearer-токен моста: <b>{current.bridge_token_set ? current.bridge_token_tail : "не создан"}</b></p>
   {#if revealedBridgeToken}

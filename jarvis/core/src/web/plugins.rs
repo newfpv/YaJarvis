@@ -213,6 +213,16 @@ pub async fn enable(State(app): State<App>, Path(id): Path<String>, body: Bytes)
     }
 }
 
+pub async fn card_action(
+    State(app): State<App>, Path((id, action)): Path<(String, String)>,
+    Json(input): Json<crate::plugins::card::Submission>,
+) -> Response {
+    match app.plugins.card_action(&id, &action, input).await {
+        Ok(result) => reply(StatusCode::OK, result),
+        Err(error) => bad(error),
+    }
+}
+
 pub async fn settings(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
     let Ok(req) = serde_json::from_slice::<Map<String, Value>>(&body) else { return bad("настройки не JSON") };
     match app.plugins.set_settings(&id, &req) {

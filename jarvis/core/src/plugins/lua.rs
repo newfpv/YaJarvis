@@ -214,6 +214,9 @@ impl Vm {
                 }
             }
         }
+        if !m.actions.is_empty() && exports.get::<Option<Function>>("panel_action")?.is_none() {
+            return Err(mlua::Error::external("Для actions нужна функция panel_action"));
+        }
         let commands = exports.get::<Option<Function>>("command")?.is_some();
         if commands && !m.permissions.iter().any(|p| p == "commands") {
             return Err(mlua::Error::external("нужно право commands"));
@@ -298,6 +301,10 @@ impl Vm {
     }
     fn call(&self, name: &str, args: Value) -> mlua::Result<Value> {
         let f = match name {
+            "panel.action" => {
+                self.budget_for(20);
+                self.exports.get::<Function>("panel_action")?
+            }
             "stt.transcribe" => {
                 self.budget_for(30);
                 self.exports.get::<Function>("transcribe")?
@@ -476,6 +483,9 @@ impl Script {
         } else {
             self.tools.clone()
         }
+    }
+    pub(super) async fn panel_action(&self, args: Value) -> Result<Value, String> {
+        self.request("panel.action", args).await
     }
     async fn request(&self, name: &str, args: Value) -> Result<Value, String> {
         self.request_timeout(name, args, Duration::from_secs(21)).await
@@ -689,6 +699,39 @@ mod tests {
         let host = Host::new(dir.clone(), hooks);
         host.load().await;
         (host, dir)
+    }
+    #[tokio::test]
+    async fn panel_pairing_uses_only_declared_actions_and_ephemeral_input() {
+        let dir = std::env::temp_dir().join(format!("jarvis-panel-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins/remote");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("plugin.json"), json!({"id":"remote","name":"Remote",
+            "kind":"lua","category":"home","main":"main.lua","actions":[{"id":"pair","label":"Подключить"}]
+        }).to_string()).unwrap();
+        std::fs::write(plugin.join("main.lua"), r#"return { panel_action = function(req)
+            if req.step == "" then return {prompt={step="device", type="select", label="Приставка",
+                options={{value="tv",label="Гостиная"}}}} end
+            if req.step == "device" and req.value == "tv" then
+                return {prompt={step="pin",type="password",label="PIN"}} end
+            if req.step == "pin" and req.value == "0123" then return {message="Готово"} end
+            error("unexpected step")
+        end }"#).unwrap();
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        let submit = |step, value| serde_json::from_value(json!({"step":step,"value":value})).unwrap();
+        let start = host.card_action("remote", "pair", submit("", "")).await.unwrap();
+        assert_eq!(start["prompt"]["options"][0]["value"], "tv");
+        let pin = host.card_action("remote", "pair", submit("device", "tv")).await.unwrap();
+        assert_eq!(pin["prompt"]["type"], "password");
+        let done = host.card_action("remote", "pair", submit("pin", "0123")).await.unwrap();
+        assert_eq!(done["message"], "Готово");
+        assert!(host.card_action("remote", "other", submit("", "")).await.is_err());
+        assert!(host.tools().is_empty());
+        assert!(!host.list()[0].to_string().contains("0123"));
+        host.set_enabled("remote", false).await.unwrap();
+        assert!(host.card_action("remote", "pair", submit("", "")).await.is_err());
+        host.stop_all().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[tokio::test]
     async fn lifecycle_tools_commands_and_settings() {

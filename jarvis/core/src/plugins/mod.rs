@@ -2,6 +2,7 @@
 //! Модули Rust включаются при сборке, Lua исполняется в песочнице внутри ядра.
 
 pub mod catalog;
+pub mod card;
 pub mod coresvc;
 pub mod install;
 mod builtin;
@@ -127,6 +128,8 @@ pub struct Manifest {
     pub provides: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<Setting>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<card::CardAction>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub min_core: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -162,6 +165,7 @@ impl Manifest {
         if !valid_id(&self.id) {
             return Err("id плагина: латиница в нижнем регистре, цифры и дефис, 2–32 символа".into());
         }
+        card::validate(&self.actions)?;
         if self.name.trim().is_empty() {
             return Err("у плагина нет name".into());
         }

@@ -1,4 +1,5 @@
 <script>
+  import CardActions from "./CardActions.svelte";
   import { untrack } from "svelte";
   import {
     installConnectionPlugin, openRelatedService, removeConnectionPlugin, saveConnectionPlugin,
@@ -144,8 +145,13 @@
     </div>
   {:else if training !== undefined}
     {#if training}<div><a class="btn primary" href="/training">Открыть обучение</a></div>{/if}
-  {:else if !fields.length}
+  {:else if !fields.length && !installed.actions?.length}
     <p class="note">У этого плагина нет настроек: он просто работает. Выключить или удалить его можно ниже.</p>
+  {/if}
+  {#if installed.running && installed.actions?.length}
+    {#key installed.id + ":" + installed.version}
+      <CardActions id={installed.id} actions={installed.actions} />
+    {/key}
   {/if}
   <div class="cx-plug">
     <div class="cx-plug-h">

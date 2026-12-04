@@ -195,6 +195,7 @@ pub fn router(app: App) -> Router {
         .route("/api/plugins/upload", post(plugins::upload).layer(DefaultBodyLimit::max(crate::plugins::install::ZIP_MAX + 1)))
         .route("/api/plugins/warned", post(plugins::warned))
         .route("/api/plugins/{id}/enable", post(plugins::enable))
+        .route("/api/plugins/{id}/actions/{action}", post(plugins::card_action).layer(DefaultBodyLimit::max(8192)))
         .route("/api/plugins/{id}/settings", post(plugins::settings))
         .route("/api/plugins/{id}", delete(plugins::remove))
         .route("/api/onboarded", post(plugins::onboarded))

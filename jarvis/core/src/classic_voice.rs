@@ -112,6 +112,12 @@ impl Classic {
             self.dialog.finish_turn("");
             return Ok(());
         }
+        if let Some((owner,answer))=context.host.voice_prefix_command(command).await {
+            self.dialog.annotate(&owner,&answer);
+            self.speak(context,&answer,generation).await?;
+            self.dialog.finish_turn("");
+            return Ok(());
+        }
         if let Some(question)=crate::fastcmd::clarification(command) {
             self.dialog.annotate("уточнение",question);self.speak(context,question,generation).await?;self.dialog.finish_turn("");return Ok(());
         }
@@ -343,13 +349,14 @@ impl Session for Classic {
     fn interrupted(&self)->bool{self.interrupted.swap(false,Ordering::SeqCst)}
     fn last_failure(&self)->Option<crate::voice_error::VoiceFailure>{self.last_failure.lock().unwrap().clone()}
 }
-struct Capture {
+pub(crate) struct Capture {
     preroll: Vec<i16>,
     speech: Vec<i16>,
     silence: usize,
     speaking: bool,
     voiced_frames: usize,
     silence_limit: usize,
+    use_peak: bool,
     boost_db: i64,
     activity: crate::engine::InputActivity,
 }
@@ -370,17 +377,24 @@ impl Capture {
             speaking: false,
             voiced_frames: 0,
             silence_limit,
+            use_peak: true,
             boost_db,
             activity: crate::engine::InputActivity::with_background(initial_background),
         }
     }
 
-    fn feed_chunks(&mut self, pcm: &[i16]) -> (bool, Vec<Vec<i16>>) {
+    pub(crate) fn local(silence_s: f64, background: f32, boost_db: i64) -> Self {
+        Self { use_peak: false, ..Self::new(silence_s, background, boost_db) }
+    }
+
+    pub(crate) fn in_speech(&self) -> bool { self.speaking }
+
+    pub(crate) fn feed_chunks(&mut self, pcm: &[i16]) -> (bool, Vec<Vec<i16>>) {
         let mut started = false;
         let mut finished = Vec::new();
         for chunk in pcm.chunks(320) {
             let voiced = (chunk.len() >= 64 && self.activity.observe(chunk, true, self.boost_db))
-                || crate::engine::loud(chunk);
+                || (self.use_peak && crate::engine::loud(chunk));
             if !self.speaking && !voiced {
                 self.preroll.extend_from_slice(chunk);
                 if self.preroll.len() > 4800 {
@@ -435,7 +449,7 @@ fn resample_pcm(samples:&[i16],from_rate:usize,to_rate:usize)->Vec<i16>{
         (a+(b-a)*frac).round().clamp(-32768.0,32767.0) as i16
     }).collect()
 }
-fn wav(pcm:&[i16])->Vec<u8>{
+pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
     let size=(pcm.len()*2) as u32;let mut out=Vec::with_capacity(size as usize+44);out.extend(b"RIFF");out.extend((size+36).to_le_bytes());out.extend(b"WAVEfmt ");out.extend(16u32.to_le_bytes());out.extend(1u16.to_le_bytes());out.extend(1u16.to_le_bytes());out.extend(16000u32.to_le_bytes());out.extend(32000u32.to_le_bytes());out.extend(2u16.to_le_bytes());out.extend(16u16.to_le_bytes());out.extend(b"data");out.extend(size.to_le_bytes());out.extend(pcm.iter().flat_map(|p|p.to_le_bytes()));out
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn speech_capture_is_bounded_and_wav_has_real_lengths(){let mut capture=Capture::default();for _ in 0..30{assert!(capture.feed(&[0;1600]).is_none());}assert_eq!(capture.preroll.len(),4800);assert!(capture.feed(&[2000;3200]).is_none());let data=capture.feed(&[0;11200]).unwrap();assert!(!capture.speaking);let encoded=wav(&data);assert_eq!(&encoded[..4],b"RIFF");assert_eq!(encoded.len(),44+data.len()*2);}
@@ -479,6 +493,17 @@ fn wav(pcm:&[i16])->Vec<u8>{
         (0..samples)
             .map(|i| ((i as f64 * 2.0 * std::f64::consts::PI * 300.0 / 16000.0).sin() * amp as f64).round() as i16)
             .collect()
+    }
+
+    #[test]
+    fn local_capture_ignores_isolated_peaks_and_finishes_a_spoken_command() {
+        let mut capture = Capture::local(0.5, 35., 0);
+        let mut noise = [15; 320];
+        noise[20] = 900;
+        for _ in 0..100 { assert!(!capture.feed_chunks(&noise).0); }
+        assert!(capture.feed_chunks(&sine_wave(6400, 800)).0);
+        let turns = (0..35).flat_map(|_| capture.feed_chunks(&noise).1).collect::<Vec<_>>();
+        assert_eq!(turns.len(), 1);
     }
 
     #[test]

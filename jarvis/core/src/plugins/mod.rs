@@ -2,6 +2,7 @@
 //! Модули Rust включаются при сборке, Lua исполняется в песочнице внутри ядра.
 
 pub mod catalog;
+pub mod wake_access;
 pub mod coresvc;
 pub mod install;
 mod builtin;
@@ -106,6 +107,11 @@ pub struct Page {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Manifest {
+    /// A word already recognized by the station command spotter.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub wake_phrase: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub command_prefixes: Vec<String>,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -172,6 +178,19 @@ impl Manifest {
                 "В plugin.json укажите kind: lua или kind: rust"
             }.into());
         }
+        if !self.wake_phrase.is_empty() {
+            if self.wake_phrase.chars().count() > 48 || !self.wake_phrase.chars().any(char::is_alphabetic)
+                || self.wake_phrase != crate::fastcmd::norm_text(&self.wake_phrase)
+                || matches!(self.wake_phrase.as_str(), "джарвис" | "алиса")
+            {
+                return Err("wake_phrase должна содержать слово и совпадать с нормализованной фразой (до 48 знаков)".into());
+            }
+        }
+        if self.command_prefixes.len() > 32 || self.command_prefixes.iter().any(|prefix|
+            prefix.is_empty() || prefix.chars().count() > 64 || !prefix.chars().any(char::is_alphabetic)
+            || *prefix != crate::fastcmd::norm_text(prefix)) {
+            return Err("command_prefixes допускает до 32 нормализованных фраз длиной до 64 знаков".into());
+        }
         if !valid_category(&self.category) {
             let ids: Vec<_> = CATEGORIES.iter().map(|c| c.0).collect();
             return Err(format!("category плагина — одна из: {}", ids.join(", ")));
@@ -234,6 +253,10 @@ pub fn newer(a: &str, b: &str) -> bool {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wake_access: Option<wake_access::Grant>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub approved_prefixes: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub removed: bool,
     pub enabled: bool,
@@ -246,7 +269,7 @@ pub struct PluginState {
 
 impl Default for PluginState {
     fn default() -> Self {
-        PluginState { removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), settings: Map::new() }
+        PluginState { approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), settings: Map::new() }
     }
 }
 
@@ -431,6 +454,8 @@ impl Runtime {
             #[cfg(feature = "native-plugins")]
             Self::Native(n)=>n.request(method,params,timeout).await,
             #[cfg(feature="lua")]
+            Self::Lua(s) if method == "voice.command" => s.voice_command(params, timeout).await,
+            #[cfg(feature="lua")]
             Self::Lua(s) if s.supports_service() => s.service(method, params, timeout).await,
             #[cfg(feature="lua")]
             Self::Lua(s) if method == "music" && s.supports_music() => s.music(params, timeout).await,
@@ -550,6 +575,7 @@ pub struct Host {
     install_lock: tokio::sync::Mutex<()>,
     pub catalog: catalog::Cache,
     wake_training_cached: AtomicBool,
+    pub(crate) wake_access_active: AtomicBool,
     self_weak: std::sync::OnceLock<std::sync::Weak<Host>>,
     builtins: Mutex<BTreeMap<String, Arc<builtin::Builtin>>>,
 }
@@ -593,6 +619,7 @@ impl Host {
             install_lock: tokio::sync::Mutex::new(()),
             catalog: catalog::Cache::default(),
             wake_training_cached: AtomicBool::new(false),
+            wake_access_active: AtomicBool::new(false),
             self_weak: std::sync::OnceLock::new(),
             builtins: Mutex::default(),
         });
@@ -617,6 +644,7 @@ impl Host {
                 p.manifest.provides("training") && p.rt.as_ref().is_some_and(Runtime::is_service)
             });
         self.wake_training_cached.store(on, Ordering::Release);
+        self.sync_wake_access(g);
     }
 
     pub(crate) fn refresh_wake_training(&self) {
@@ -1223,6 +1251,11 @@ impl Host {
         }
         let mut g = self.inner.lock().unwrap();
         g.plugins.remove(id);
+        for state in g.state.values_mut() {
+            if state.wake_access.as_ref().is_some_and(|grant| grant.stt == id) {
+                state.wake_access = None;
+            }
+        }
         match g.state.get(id).cloned() {
             Some(st) if st.official => {
                 g.state.insert(id.into(), PluginState { removed: true, enabled: false, source: st.source, official: true, ..Default::default() });

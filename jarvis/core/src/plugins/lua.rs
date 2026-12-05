@@ -215,7 +215,11 @@ impl Vm {
             }
         }
         let commands = exports.get::<Option<Function>>("command")?.is_some();
-        if commands && !m.permissions.iter().any(|p| p == "commands") {
+        let voice_command = exports.get::<Option<Function>>("voice_command")?.is_some();
+        if voice_command != (!m.wake_phrase.is_empty() || !m.command_prefixes.is_empty()) {
+            return Err(mlua::Error::external("Для голосового маршрута нужна функция voice_command"));
+        }
+        if (commands || voice_command) && !m.permissions.iter().any(|p| p == "commands") {
             return Err(mlua::Error::external("нужно право commands"));
         }
         let events = exports.get::<Option<Function>>("on_event")?.is_some();
@@ -298,6 +302,10 @@ impl Vm {
     }
     fn call(&self, name: &str, args: Value) -> mlua::Result<Value> {
         let f = match name {
+            "voice.command" => {
+                self.budget();
+                self.exports.get::<Function>("voice_command")?
+            }
             "stt.transcribe" => {
                 self.budget_for(30);
                 self.exports.get::<Function>("transcribe")?
@@ -538,6 +546,10 @@ impl Script {
             return Err("Текстовый плагин отключён".into());
         }
         self.request("llm.chat", args).await
+    }
+
+    pub(super) async fn voice_command(&self, args: Value, timeout: Duration) -> Result<Value, String> {
+        self.request_timeout("voice.command", args, timeout).await
     }
 
     pub async fn transcribe(&self, args: Value) -> Result<Value, String> {

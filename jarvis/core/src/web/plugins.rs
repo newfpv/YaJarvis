@@ -200,6 +200,27 @@ fn schedule_reboot(app: App, plugins: Vec<String>, operation: MutexGuard<'static
     });
 }
 
+pub async fn voice_prefixes(State(app): State<App>, Path(id): Path<String>,
+    Json(prefixes): Json<Vec<String>>) -> Response {
+    let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
+    match app.plugins.set_voice_prefixes(&id, prefixes) {
+        Ok(()) => ok(),
+        Err(reason) => bad(reason),
+    }
+}
+
+pub async fn wake_access(State(app): State<App>, Path(id): Path<String>,
+    Json(req): Json<crate::plugins::wake_access::Request>) -> Response {
+    let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
+    if req.grant.as_ref().is_some_and(|g| !app.engine.plugin_word_available(&g.phrase)) {
+        return bad("Фраза недоступна на этой колонке или занята системной командой");
+    }
+    match app.plugins.set_wake_access(&id, req.grant) {
+        Ok(()) => ok(),
+        Err(reason) => bad(reason),
+    }
+}
+
 pub async fn enable(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
     let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);

@@ -29,6 +29,7 @@ const IDLE_STOP: Duration = Duration::from_secs(120);
 
 pub struct CmdSpotter {
     path: PathBuf,
+    words: Option<std::collections::BTreeSet<String>>,
     on_hit: OnHit,
     st: Arc<Mutex<St>>,
     active: Arc<AtomicBool>,
@@ -48,7 +49,11 @@ impl CmdSpotter {
     /// None — программы spotcmd рядом нет (не та колонка или старая установка).
     pub fn new(data: &Path, on_hit: OnHit) -> Option<CmdSpotter> {
         let path = data.join("spotcmd");
-        path.exists().then(|| CmdSpotter { path, on_hit, st: Arc::default(), active: Arc::new(AtomicBool::new(false)) })
+        path.exists().then(|| CmdSpotter { path, words: station_words(), on_hit, st: Arc::default(), active: Arc::new(AtomicBool::new(false)) })
+    }
+
+    pub fn recognizes(&self, phrase: &str) -> Option<bool> {
+        self.words.as_ref().map(|words| words.contains(phrase))
     }
 
     /// Кадр микрофона, пока Джарвис занят. Запускает распознаватель, если он ещё не работает.
@@ -146,4 +151,34 @@ impl CmdSpotter {
             }
         });
     }
+}
+
+
+// Use the same updated model or firmware fallback as station/spotcmd.c.
+fn command_model(v: &serde_json::Value) -> Option<&Path> {
+    match v {
+        serde_json::Value::Object(o) => {
+            if o.get("type").and_then(|v| v.as_str()) == Some("command") {
+                return o.get("path")?.as_str().map(Path::new);
+            }
+            o.values().find_map(command_model)
+        }
+        serde_json::Value::Array(items) => items.iter().find_map(command_model),
+        _ => None,
+    }
+}
+
+fn station_words() -> Option<std::collections::BTreeSet<String>> {
+    let config = std::fs::read("/data/quasar/data/spotter.json").ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let dir = config.as_ref().and_then(command_model)
+        .filter(|p| p.join("flags.txt").is_file())
+        .unwrap_or(Path::new("/system/vendor/quasar/spotter_models/command"));
+    let text = std::fs::read_to_string(dir.join("words.txt")).ok()?;
+    let words: std::collections::BTreeSet<_> = text.lines().filter_map(|line| {
+        let (word, index) = line.trim().rsplit_once(char::is_whitespace)?;
+        index.parse::<u32>().ok()?;
+        (word != "SIL").then(|| crate::fastcmd::norm_text(word))
+    }).collect();
+    (!words.is_empty()).then_some(words)
 }

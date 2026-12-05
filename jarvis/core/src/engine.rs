@@ -1,6 +1,9 @@
 //! Главный цикл: микрофон → слово «Джарвис» → разговор с моделью → динамик. Алиса имеет приоритет:
 //! позвали её — Джарвис сразу замолкает и закрывает разговор.
 
+#[path = "plugin_wake.rs"]
+mod plugin_wake;
+
 use crate::{
     alice,
     audio::{Mic, Player},
@@ -1159,6 +1162,7 @@ impl Engine {
                             || live.is_some()
                             || e.music_playing()
                             || e.music.paused_recently()
+                            || (e.store.wake_enabled() && e.host.wake_access_active.load(Ordering::Acquire))
                             || offline_home
                             || e.timers.is_ringing()
                             || e.saying.load(Ordering::Relaxed)
@@ -1310,6 +1314,12 @@ impl Engine {
         self.music.playing()
     }
 
+    pub(crate) fn plugin_word_available(&self, word: &str) -> bool {
+        self.cmds.get().is_some_and(|spot| spot.recognizes(word) != Some(false))
+            && classify_spot_command_with(word, false, false, false, false, true) == SpotAction::Ignore
+            && fastcmd::norm_text(&self.listener.phrase()) != word
+    }
+
     /// Встроенный распознаватель услышал команду, пока Джарвис занят или звенит таймер/играет музыка.
     fn on_command(self: &Arc<Self>, phrase: &str) {
         let talking = self.talking();
@@ -1327,6 +1337,18 @@ impl Engine {
             allow_home,
         ) {
             SpotAction::Ignore => {
+                if !talking && !self.timers.is_ringing() && !self.saying.load(Ordering::Acquire)
+                    && self.store.wake_enabled() && !self.recording_word.load(Ordering::Acquire)
+                    && self.host.wake_access_active.load(Ordering::Acquire)
+                {
+                    let word = fastcmd::norm_text(phrase);
+                    if word != fastcmd::norm_text(&self.listener.phrase())
+                        && let Some(target) = self.host.wake_target(&word)
+                    {
+                        self.begin_wake("вызов плагина", 1.0, None, Some(target));
+                        return;
+                    }
+                }
                 if talking {
                     log::info!("Джарвис: распознаватель услышал «{phrase}» — не моя команда");
                 }
@@ -1460,6 +1482,11 @@ impl Engine {
     }
 
     fn trigger_with_wake(self: &Arc<Self>, source: &str, prob: f32, wake_id: Option<String>) {
+        self.begin_wake(source, prob, wake_id, None);
+    }
+
+    fn begin_wake(self: &Arc<Self>, source: &str, prob: f32, wake_id: Option<String>,
+        target: Option<crate::plugins::wake_access::Target>) {
         if source == "слово" && self.recording_word.load(Ordering::Acquire) { return; }
         if self.dismiss_timer(source) { return; }
         let (clip, wake_at) = {
@@ -1542,7 +1569,12 @@ impl Engine {
                 }
                 let mut guard = ConverseGuard { engine: &e, completed: false };
                 let preroll = if by_word { clip.clone() } else { vec![] };
-                let failure = e.converse(source_label, by_word, sure, preroll, clip, raw_clip, wake_at, prob, wake_id);
+                let failure = if let Some(target) = target {
+                    e.plugin_wake_turn(target, &clip, epoch);
+                    None
+                } else {
+                    e.converse(source_label, by_word, sure, preroll, clip, raw_clip, wake_at, prob, wake_id)
+                };
                 guard.completed = true;
                 *e.phrase_spot.lock().unwrap() = None;
                 let queued = {
@@ -2565,6 +2597,11 @@ impl Engine {
             };
             quiet();
             note("профиль", &answer);
+            return HandleResult::DoneSay(answer);
+        }
+        if let Some((id, answer)) = self.rt.block_on(self.host.voice_prefix_command(&cmd)) {
+            quiet();
+            note(&id, &answer);
             return HandleResult::DoneSay(answer);
         }
         if fastcmd::youtube_request(&cmd)

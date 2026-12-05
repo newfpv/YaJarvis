@@ -499,3 +499,5 @@ jobs:
    - `build.sh` / CI подставляет `"arch": "armv7"` в `jarvis-plugin-armv7.zip` и `"arch": "arm64"` в `jarvis-plugin-arm64.zip`.
 4. **Инструкция для пользователя в конце ответа**:
    - напомни создать **новый публичный репозиторий (не форк!)** с именем `yajarvis-<id>`, добавить в **About -> Topics** темы `yajarvis-plugin` и `yajarvis-<category>`, и опубликовать обычный **GitHub Release** (не Draft / не Pre-release) с `jarvis-plugin.zip` или `jarvis-plugin-arm64.zip` / `jarvis-plugin-armv7.zip`.
+
+Для голосового доступа объявите `command_prefixes` для запросов после штатного вызова, `wake_phrase` для отдельного слова из словаря станции или оба поля. Реализуйте `voice.command` (Rust) или `voice_command` (Lua с правом `commands`). Обработчик получает одну расшифрованную команду после разрешения владельца. Используйте `local_stt` только для распознавателя, который обрабатывает звук на устройстве или внутри домашней сети. [Формат запросов и правила выдачи доступа](PLUGINS.md#голосовой-доступ-плагинов).

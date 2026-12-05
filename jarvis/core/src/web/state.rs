@@ -247,6 +247,8 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "standalone": {"vqe_socket": crate::vqe_ctl::is_standalone_vqe(), "bio_available": app.bio.available(), "timers_ringing": app.timers.is_ringing()},
         "wake_replies": app.engine.wake_reply_status(),
         "initial_audio": app.engine.initial_audio_diag(),
+        "plugin_wakes": app.plugins.wake_choices(|phrase| app.engine.plugin_word_available(phrase)),
+        "spotcmd_available": app.data_dir.join("spotcmd").is_file(),
         "plugins": app.plugins.summary(),
         "providers": app.plugins.service_providers(),
         "text_plugins": app.plugins.text_plugins(),

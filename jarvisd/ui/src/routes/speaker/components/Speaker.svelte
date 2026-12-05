@@ -208,6 +208,21 @@
     void save(key, () => ({ [key]: value }), value ? onMessage : offMessage);
   }
 
+  function setPrefixes(owner, enabled) {
+    return enqueue("prefix-" + owner.id, async () => {
+      await api("POST", "/api/plugins/" + encodeURIComponent(owner.id) + "/voice-prefixes", enabled ? owner.prefixes : []);
+      await refresh();
+    });
+  }
+
+  function setWakeAccess(owner, recognizer) {
+    return enqueue("wake-" + owner.id, async () => {
+      const grant = recognizer ? { phrase: owner.phrase, stt: recognizer } : null;
+      await api("POST", "/api/plugins/" + encodeURIComponent(owner.id) + "/wake-access", { grant });
+      await refresh();
+    });
+  }
+
   function saveNoAlice(value) {
     if (value && !confirm("Отключить передачу команд Алисе? Таймеры, громкость и умный дом будут работать напрямую на колонке через Джарвис.")) {
       return;
@@ -296,6 +311,51 @@
   <h1>Колонка</h1>
   <p class="sub">Изменения сохраняются сразу</p>
 </header>
+
+{#snippet wakeAccess()}
+  {#each state.plugin_wakes.commands as owner (owner.id)}
+    <div class="f">
+      {@render toggle(owner.name + " · после «" + word + "»", "prefix-" + owner.id,
+        owner.approved.length > 0, (enabled) => setPrefixes(owner, enabled))}
+      <small>Начало команды: {owner.prefixes.join(", ")}</small>
+      {#if owner.approved.length && owner.approved.join() !== owner.prefixes.join()}
+        <small>Список изменился. Для нового списка выключите доступ и включите снова.</small>
+      {/if}
+    </div>
+  {/each}
+  {#each state.plugin_wakes.owners as owner (owner.id)}
+    <div class="f">
+      <label for={"wake-" + owner.id}>{owner.name} · «{owner.phrase || owner.grant?.phrase}»</label>
+      <select id={"wake-" + owner.id} value={owner.grant?.stt || ""}
+        disabled={pending.has("wake-" + owner.id)}
+        onchange={(event) => {
+          const field = event.currentTarget;
+          const selected = field.value;
+          field.value = owner.grant?.stt || "";
+          void setWakeAccess(owner, selected);
+        }}>
+        <option value="">Доступ выключен</option>
+        {#if owner.grant && !state.plugin_wakes.recognizers.some((r) => r.id === owner.grant.stt)}
+          <option value={owner.grant.stt} disabled>{owner.grant.stt} · недоступен</option>
+        {/if}
+        {#each state.plugin_wakes.recognizers as recognizer}
+          <option value={recognizer.id} disabled={!owner.running || !owner.available}>
+            Разрешить через {recognizer.name}
+          </option>
+        {/each}
+      </select>
+      {#if !state.spotcmd_available}<small>На колонке недоступен распознаватель коротких команд.</small>
+      {:else if !owner.available}<small>Фраза недоступна на этой колонке или занята системной командой.</small>
+      {:else if !owner.running}<small>Для вызова включите плагин.</small>
+      {:else if !state.plugin_wakes.recognizers.length}<small>Включите плагин локального распознавания речи.</small>
+      {:else if owner.grant && !owner.ready}<small>Назначение недоступно. Проверьте фразу и распознаватель.</small>{/if}
+    </div>
+  {/each}
+{/snippet}
+{#if state.plugin_wakes?.owners?.length || state.plugin_wakes?.commands?.length}
+  {@render settingSection("Голосовой доступ плагинов",
+    "Для команд после имени плагин получает подходящий текст. Для отдельного слова выберите, кому передавать звук на распознавание.", wakeAccess)}
+{/if}
 
 {#snippet homeFields()}
   <div class={styles.services}>

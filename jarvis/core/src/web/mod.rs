@@ -196,6 +196,8 @@ pub fn router(app: App) -> Router {
         .route("/api/plugins/update-all", post(plugins::update_all))
         .route("/api/plugins/upload", post(plugins::upload).layer(DefaultBodyLimit::max(crate::plugins::install::ZIP_MAX + 1)))
         .route("/api/plugins/warned", post(plugins::warned))
+        .route("/api/plugins/{id}/voice-prefixes", post(plugins::voice_prefixes))
+        .route("/api/plugins/{id}/wake-access", post(plugins::wake_access))
         .route("/api/plugins/{id}/enable", post(plugins::enable))
         .route("/api/plugins/{id}/settings", post(plugins::settings))
         .route("/api/plugins/{id}", delete(plugins::remove))

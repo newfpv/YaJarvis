@@ -150,6 +150,25 @@ impl Mic {
 /// ×6,5 с ограничителем даёт речь около −8 дБ — чуть громче Алисы.
 const PLAY_GAIN: f64 = 6.5;
 
+/// Станция Макс (Android, YaOS_X): ALSA занят audioserver, aplay нет. Звук выводим
+/// через OpenSL ES-плеер root-кита из /odm (PCM s16le со stdin: `audiosink <rate> [ch]`).
+/// Плеер всегда двухканальный (аргумент каналов игнорируется) — моно дублируем в L/R.
+fn android_sink(rate: usize) -> Option<Command> {
+    let sink = ["/odm/bin/audiosink", "/data/opt/jarvisd/audiosink"].into_iter().find(|p| Path::new(p).exists())?;
+    let mut cmd = Command::new(sink);
+    cmd.env("LD_LIBRARY_PATH", "/system/lib64").arg(rate.to_string());
+    Some(cmd)
+}
+
+/// Стерео-дублирование моно-PCM при выводе через Android-плеер (audiosink всегда 2ch).
+fn stereo_dup(src: &[i16], b: &mut Vec<u8>) {
+    b.reserve(src.len() * 4);
+    for &s in src {
+        let (lo, hi) = (s.to_le_bytes()[0], s.to_le_bytes()[1]);
+        b.extend_from_slice(&[lo, hi, lo, hi]);
+    }
+}
+
 struct Playing {
     child: Child,
     queue: Option<SyncSender<Vec<u8>>>,
@@ -158,6 +177,7 @@ struct Playing {
     up: Option<Upsampler>,
     boost: f64,
     direct: bool,
+    stereo: bool,
     shaped: Vec<i16>,
     up_buf: Vec<i16>,
 }
@@ -175,8 +195,7 @@ pub struct Player {
 
 impl Player {
     pub fn new(data: &Path, volume: Box<dyn Fn() -> i64 + Send + Sync>, trim: Box<dyn Fn() -> f64 + Send + Sync>) -> Arc<Player> {
-        let helper = data.join("mini1-pcm");
-        let mini1_pcm = helper.is_file().then_some(helper);
+        let mini1_pcm = if crate::mic_android::is_max() { None } else { data.join("mini1-pcm").is_file().then(|| data.join("mini1-pcm")) };
         Arc::new(Player { cur: Mutex::default(), generation: AtomicU64::new(0), mini1_pcm, volume, trim })
     }
 
@@ -193,11 +212,15 @@ impl Player {
             let mut cmd = Command::new(helper);
             cmd.env("LD_LIBRARY_PATH", "/system/vendor/quasar/libs").arg(out.to_string());
             cmd
+        } else if let Some(cmd) = android_sink(out) {
+            // Станция Макс (Android): вывод через OpenSL ES-плеер из root-кита /odm
+            cmd
         } else {
             let mut cmd = Command::new(if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" });
             cmd.args(["-q", "-D", "default", "-t", "raw", "-f", "S16_LE", "-r", &out.to_string(), "-c", "1"]);
             cmd
         };
+        let stereo = android_sink(out).is_some();
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -226,7 +249,7 @@ impl Player {
             thread::spawn(move || { let _ = wait_child(&mut child, Duration::from_secs(2), || false); });
             return Err(std::io::ErrorKind::Interrupted.into());
         }
-        *current = Some(Playing { child, queue: Some(tx), pump, lim: Limiter::new(rate), up, boost: 1.0, direct: false, shaped: Vec::new(), up_buf: Vec::new() });
+        *current = Some(Playing { child, queue: Some(tx), pump, lim: Limiter::new(rate), up, boost: 1.0, direct: false, stereo, shaped: Vec::new(), up_buf: Vec::new() });
         Ok(())
     }
 
@@ -275,8 +298,12 @@ impl Player {
             &p.shaped
         };
         let mut b = Vec::with_capacity(src.len() * 2);
-        for &s in src {
-            b.extend_from_slice(&s.to_le_bytes());
+        if p.stereo {
+            stereo_dup(src, &mut b);
+        } else {
+            for &s in src {
+                b.extend_from_slice(&s.to_le_bytes());
+            }
         }
         let q = p.queue.as_ref().ok_or("плеер закрыт")?;
         q.try_send(b).map_err(|_| "плеер не успевает")

@@ -397,6 +397,15 @@ pub fn mini1_helper(data: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+/// Станция Макс (Android): ALSA занята audioserver, aplay нет — вывод через OpenSL ES-плеер
+/// root-кита (PCM s16le стерео со stdin: `audiosink <rate>`).
+fn android_sink() -> Option<PathBuf> {
+    ["/odm/bin/audiosink", "/data/opt/jarvisd/audiosink"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|path| path.is_file())
+}
+
 /// Стерео S16_LE → моно (среднее каналов) для однодинамиковой Мини 1.
 fn downmix(data: &[u8], out: &mut Vec<u8>) {
     out.clear();
@@ -408,6 +417,11 @@ fn downmix(data: &[u8], out: &mut Vec<u8>) {
 }
 
 fn output_command(helper: Option<&Path>) -> tokio::process::Command {
+    if let Some(sink) = android_sink() {
+        let mut command = tokio::process::Command::new(sink);
+        command.env("LD_LIBRARY_PATH", "/system/lib64").arg("48000");
+        return command;
+    }
     match helper {
         Some(helper) => {
             let mut command = tokio::process::Command::new(helper);
@@ -438,7 +452,7 @@ pub async fn play(
         .next(volume())
         .await?
         .ok_or_else(|| invalid("YouTube не вернул кадры Opus"))?;
-    let mono = helper.is_some();
+    let mono = helper.is_some() && android_sink().is_none();
     let mut mixed = Vec::new();
     let child = output_command(helper)
         .stdin(Stdio::piped())

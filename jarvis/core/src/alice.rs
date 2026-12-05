@@ -554,10 +554,15 @@ fn skip_mic_restart(model_id: &str) -> bool {
 }
 
 /// На Midi/Mini Алиса стартует раньше нас со штатным профилем — микрофона нет, пока её не перезапустить.
+/// На Максе quasar — это приложение io.sdk (Android), а не maind: там захват отдельный и
+/// автоперезапуск Алисы не нужен (и вреден).
 pub fn watch_mic(mic: std::sync::Arc<crate::audio::Mic>) {
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(25));
         if mic.online() {
+            return;
+        }
+        if crate::hardware::station_model().id == "max" {
             return;
         }
         let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();

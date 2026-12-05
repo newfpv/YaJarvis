@@ -1,10 +1,13 @@
-#!/bin/sh
-# Джарвис на колонке: запуск, остановка, удаление. Всё лежит в /data/opt/jarvisd,
-# системные файлы не меняются (профиль запуска Алисы подкладывается bind-mount'ом).
-#   jarvisd.sh boot       — из /etc/init.d/S98jarvisd при загрузке (до старта Алисы)
-#   jarvisd.sh start|stop — запустить/остановить сам jarvisd
+#!/system/bin/sh
+# Джарвис на колонке: запуск, остановка, удаление.
+#   Buildroot-колонки (Мини/Миди/Станция 2): /data/opt/jarvisd, хук launch.json, /etc/init.d/S98jarvisd.
+#   Станция Макс (Android/YaOS_X): микрофон — helper.dex через app_process, вывод — audiosink,
+#   автозапуск — init-сервисом /odm/etc/init/jarvisd.rc (файлы root-кита не трогаем).
+#   jarvisd.sh boot            — из /etc/init.d/S98jarvisd при загрузке (до старта Алисы, Buildroot)
+#   jarvisd.sh service-start   — из init-сервиса Android (после sys.boot_completed)
+#   jarvisd.sh start|stop      — запустить/остановить сам jarvisd
 #   jarvisd.sh status
-#   jarvisd.sh uninstall  — убрать всё и перезагрузить колонку
+#   jarvisd.sh uninstall       — убрать всё и перезагрузить колонку
 D=/data/opt/jarvisd
 RUN=/tmp/jarvisd
 LAUNCH=/system/vendor/quasar/launch.json
@@ -17,6 +20,8 @@ CTL_SOCK=$RUN/vqe.ctl
 EMPTY_LAUNCH=$RUN/empty-launch.json
 LOG=$RUN/jarvisd.log
 INIT=/etc/init.d/S98jarvisd
+ANDROID=0
+[ -e /system/bin/app_process ] && [ ! -e /etc/init.d ] && ANDROID=1
 
 mounted() { grep -q " $1 " /proc/mounts; }
 running() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
@@ -41,6 +46,10 @@ mic_on() {
         no_alice_on
         return 0
     fi
+    # Станция Макс: микрофон держит jarvisd (хелпер AudioRecord), launch.json нет
+    if [ "$ANDROID" = 1 ]; then
+        return 0
+    fi
     # профиль запуска Алисы с нашим vqe_tap.so; если не получилось — Джарвис работает без микрофона
     [ -f "$D/no-mic" ] && return 0
     mounted "$LAUNCH" && return 0
@@ -61,7 +70,11 @@ start() {
     running "$LOOP" && return 0
     [ -x "$D/jarvis-supervisor" ] || return 1
     # отдельный сеанс: не умирает вместе с adb/ssh, из которых запущен
-    start-stop-daemon -S -b -m -p "$LOOP" -x /bin/sh -- "$D/jarvisd.sh" loop
+    if [ "$ANDROID" = 1 ]; then
+        setsid /bin/sh -c "\"$D/jarvisd.sh\" loop >>\"$RUN/supervisor.log\" 2>&1" &
+    else
+        start-stop-daemon -S -b -m -p "$LOOP" -x /bin/sh -- "$D/jarvisd.sh" loop
+    fi
 }
 
 stop() {
@@ -72,6 +85,14 @@ stop() {
 }
 
 mic_state() {
+    if [ "$ANDROID" = 1 ]; then
+        if [ -s "$RUN/mic.sock.seen" ] || [ -e "$RUN/mic.helper" ]; then
+            echo "подключён (AudioRecord-хелпер)"
+        else
+            echo "ждёт первый кадр (хелпер AudioRecord)"
+        fi
+        return
+    fi
     if [ -f "$NO_ALICE" ]; then
         if running "$VQE_PID"; then
             if [ -s "$RUN/mic.sock.seen" ]; then
@@ -112,6 +133,12 @@ boot)
     mic_on
     start
     ;;
+service-start)
+    # init-сервис Android (Макс): стартуем после sys.boot_completed
+    [ -f "$D/disabled" ] && exit 0
+    mkdir -p "$RUN"
+    start
+    ;;
 start) start ;;
 loop) loop ;;
 stop) stop ;;
@@ -145,6 +172,17 @@ status)
 uninstall)
     stop
     touch "$D/disabled"
+    if [ "$ANDROID" = 1 ]; then
+        # Макс: rc-файл в /odm и данные в /data
+        if mount -o rw,remount /odm 2>/dev/null; then
+            rm -f /odm/etc/init/jarvisd.rc
+            mount -o ro,remount /odm 2>/dev/null || true
+        fi
+        rm -rf "$D" "$RUN"
+        sync
+        reboot
+        exit 0
+    fi
     while mounted "$LAUNCH"; do umount "$LAUNCH" || break; done
     mount -o remount,rw / 2>/dev/null
     rm -f "$INIT" /etc/init.d/S96jarvisd
@@ -153,5 +191,5 @@ uninstall)
     sync
     reboot
     ;;
-*) echo "usage: $0 boot|start|stop|restart|no-alice|status|uninstall"; exit 2 ;;
+*) echo "usage: $0 boot|service-start|start|stop|restart|no-alice|status|uninstall"; exit 2 ;;
 esac

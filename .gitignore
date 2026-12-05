@@ -36,3 +36,4 @@ testdata/private/
 
 # Rust
 jarvis/target/
+.tmp-*

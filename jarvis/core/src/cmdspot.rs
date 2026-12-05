@@ -48,7 +48,10 @@ impl CmdSpotter {
     /// None — программы spotcmd рядом нет (не та колонка или старая установка).
     pub fn new(data: &Path, on_hit: OnHit) -> Option<CmdSpotter> {
         let path = data.join("spotcmd");
-        path.exists().then(|| CmdSpotter { path, on_hit, st: Arc::default(), active: Arc::new(AtomicBool::new(false)) })
+        if crate::mic_android::is_max() || !path.exists() {
+            return None;
+        }
+        Some(CmdSpotter { path, on_hit, st: Arc::default(), active: Arc::new(AtomicBool::new(false)) })
     }
 
     /// Кадр микрофона, пока Джарвис занят. Запускает распознаватель, если он ещё не работает.

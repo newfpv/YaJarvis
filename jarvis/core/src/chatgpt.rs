@@ -391,7 +391,7 @@ pub fn module_voice_event(p: Value) {
         "limit" => {
             let secs = value.as_i64().unwrap_or(60).clamp(1, 86400);
             LIMITED_UNTIL.store(unix() + secs, Ordering::Relaxed);
-            let msg = format!("ChatGPT ограничил голосовые звонки аккаунта (429). Повторите через {} мин.", (secs + 59) / 60);
+            let msg = format!("ChatGPT ограничил голосовые звонки аккаунта (429) [retry={secs}s]");
             *s.last_failure.lock().unwrap() = Some(crate::voice_error::classify(
                 "chatgpt",
                 crate::voice_error::Stage::Stream,

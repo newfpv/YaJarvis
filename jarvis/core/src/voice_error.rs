@@ -34,6 +34,7 @@ pub enum FailureKind {
     QuotaMinute,
     QuotaDaily,
     QuotaUnknown,
+    ChatGptVoiceLimit,
     BillingRequired,
     ModelUnavailable,
     VpnBlocked,
@@ -51,6 +52,7 @@ impl FailureKind {
             FailureKind::QuotaMinute => "quota_minute",
             FailureKind::QuotaDaily => "quota_daily",
             FailureKind::QuotaUnknown => "quota_exceeded",
+            FailureKind::ChatGptVoiceLimit => "chatgpt_voice_limit",
             FailureKind::BillingRequired => "billing_required",
             FailureKind::ModelUnavailable => "model_unavailable",
             FailureKind::VpnBlocked => "vpn_blocked",
@@ -155,6 +157,12 @@ impl VoiceFailure {
                 format!("У {svc_gen} {keys_part}. Попробуйте позже {alt_hint}.")
             }
             FailureKind::QuotaUnknown => {
+                if self.provider == "chatgpt" {
+                    return match self.retry_after_s {
+                        Some(secs) => format!("Достигнут лимит использования {svc_gen}. Попробуйте через {}.", chatgpt_wait(secs)),
+                        None => format!("Достигнут лимит использования {svc_gen}. Попробуйте позже или выберите другой аккаунт."),
+                    };
+                }
                 let keys_part = if self.key_count > 1 {
                     format!("{} упёрлись в лимит квоты{model_ctx}", all_keys_nominative(self.key_count))
                 } else {
@@ -165,6 +173,12 @@ impl VoiceFailure {
                     format!("У {svc_gen} {keys_part}. Перепроверим через {wait}, {alt_hint}.")
                 } else {
                     format!("У {svc_gen} {keys_part}. Попробуйте позже {alt_hint}.")
+                }
+            }
+            FailureKind::ChatGptVoiceLimit => {
+                match self.retry_after_s {
+                    Some(secs) => format!("Достигнут лимит голосовых звонков {svc_gen}. Попробуйте через {}.", chatgpt_wait(secs)),
+                    None => format!("Достигнут лимит голосовых звонков {svc_gen}. Попробуйте позже."),
                 }
             }
             FailureKind::BillingRequired => {
@@ -274,6 +288,29 @@ fn provider_spoken_genitive(provider: &str) -> &'static str {
         "elevenlabs" | "eleven_realtime" => "Элевен Лабс",
         "classic" => "Джарвиса",
         _ => "сервиса",
+    }
+}
+
+fn chatgpt_wait(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs} сек.")
+    } else if secs < 3600 {
+        format!("{} мин.", secs.div_ceil(60))
+    } else if secs < 86400 {
+        format!("{} ч.", secs.div_ceil(3600))
+    } else {
+        format!("{} дн.", secs.div_ceil(86400))
+    }
+}
+
+fn chatgpt_limit_kind(lower: &str) -> FailureKind {
+    if lower.contains("ограничил голосовые звонки")
+        || lower.contains("voice_usage_limit_reached")
+        || lower.contains("лимит голосовых звонков")
+    {
+        FailureKind::ChatGptVoiceLimit
+    } else {
+        FailureKind::QuotaUnknown
     }
 }
 
@@ -460,7 +497,7 @@ pub fn classify(
     vpn_blocked: bool,
 ) -> VoiceFailure {
     let detail = sanitize_detail(raw);
-    let lower = detail.to_ascii_lowercase();
+    let lower = detail.to_lowercase();
     let retry_after_s = extract_retry_seconds(&detail);
     let prov = provider.to_string();
 
@@ -484,8 +521,11 @@ pub fn classify(
     }
 
     if stage == Stage::Config {
-        if lower.contains("ограничил голосовые звонки") || lower.contains("лимит") {
-            return mk(stage, FailureKind::QuotaMinute, retry_after_s, "Подождите окончания ограничения или переключите ассистента на другой движок.", true);
+        if lower.contains("ограничил голосовые звонки") || lower.contains("лимит")
+            || (provider == "chatgpt" && (lower.contains("ограничение chatgpt") || lower.contains("voice_usage_limit_reached") || lower.contains("usage_limit_reached") || contains_http(&lower, "429")))
+        {
+            let kind = if provider == "chatgpt" { chatgpt_limit_kind(&lower) } else { FailureKind::QuotaMinute };
+            return mk(stage, kind, retry_after_s, "Подождите окончания ограничения или переключите ассистента на другой движок.", true);
         }
         return mk(stage, FailureKind::MissingConfig, None, "Откройте «Подключения» и настройте выбранный сервис.", false);
     }
@@ -531,9 +571,14 @@ pub fn classify(
         || lower.contains("ограничил голосовые звонки")
         || lower.contains("исчерпан")
         || lower.contains("лимит")
+        || (provider == "chatgpt" && (lower.contains("ограничение chatgpt") || lower.contains("voice_usage_limit_reached") || lower.contains("usage_limit_reached")))
         || (ws_code == Some(1011) && (lower.contains("exceeded") || lower.contains("limit") || lower.contains("quota") || lower.is_empty()));
 
     if is_quota {
+        // A retry delay is not a quota window. ChatGPT Voice is not Codex usage.
+        if provider == "chatgpt" {
+            return mk(stage, chatgpt_limit_kind(&lower), retry_after_s, "Дождитесь окончания ограничения или выберите другой аккаунт ChatGPT.", true);
+        }
         let is_daily = lower.contains("perday")
             || lower.contains("per_day")
             || lower.contains("per day")
@@ -612,6 +657,29 @@ pub fn classify(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chatgpt_voice_and_unknown_limits_are_not_gemini_windows() {
+        let tz = TimeZone::get("Europe/Moscow").unwrap();
+        for stage in [Stage::Config, Stage::Connect, Stage::Stream] {
+            let voice = classify("chatgpt", stage, "ChatGPT ограничил голосовые звонки аккаунта (429). Повторите через 2 мин.", None, false);
+            assert_eq!(voice.kind, FailureKind::ChatGptVoiceLimit);
+            assert_eq!(voice.retry_after_s, Some(120));
+            assert!(voice.alice_phrase(&tz).contains("лимит голосовых звонков"));
+            assert!(!voice.alice_phrase(&tz).contains("минутный лимит"));
+            let retry = classify("chatgpt", stage, "HTTP 429 [retry=35s]", None, false);
+            assert_eq!(retry.kind, FailureKind::QuotaUnknown);
+            assert!(retry.alice_phrase(&tz).contains("35 сек."));
+        }
+        for raw in ["HTTP 429 [retry=35s]", "HTTP 429 daily quota", "HTTP 429 rate_limit_exceeded", "Ограничение ChatGPT: выберите другой аккаунт", "usage_limit_reached"] {
+            let f = classify("chatgpt", Stage::Connect, raw, None, false);
+            assert_eq!(f.kind, FailureKind::QuotaUnknown, "{raw}");
+            let phrase = f.alice_phrase(&tz);
+            assert!(!phrase.contains("минутный лимит") && !phrase.contains("дневной лимит"), "{phrase}");
+        }
+        let voice = classify("chatgpt", Stage::Stream, "voice_usage_limit_reached", None, false);
+        assert_eq!(voice.kind, FailureKind::ChatGptVoiceLimit);
+    }
 
     #[test]
     fn classifies_quota_auth_vpn_and_network_accurately() {

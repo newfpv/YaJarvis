@@ -457,6 +457,7 @@ impl GeminiPool {
             }
             // Сетевые/VPN/потоковые сбои не должны портить квоту ключа!
             FailureKind::MissingConfig
+            | FailureKind::ChatGptVoiceLimit
             | FailureKind::VpnBlocked
             | FailureKind::NetworkError
             | FailureKind::StreamDropped

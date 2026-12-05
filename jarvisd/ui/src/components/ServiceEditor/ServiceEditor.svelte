@@ -35,13 +35,20 @@
     <HomeAssistant state={snapshot} {refresh} bind:this={homeAssistant} />
   {:else if id === "vpn"}
     {#if vpn.set && vpn.host}
-      <div class={["vpn", vpn.error ? "bad" : "ok"]}><b>{vpn.name || vpn.host}</b><small>{vpn.host}:{vpn.port} · {vpn.network} + {vpn.security}</small></div>
+      <div class={["vpn", vpn.error || ["setup_failed", "setup_timeout"].includes(vpn.tcp_tunnel_health?.status) ? "bad" : vpn.tcp_tunnel_health?.status === "traffic_ok" ? "ok" : ""]}><b>{vpn.name || vpn.host}</b><small>{vpn.host}:{vpn.port} · {vpn.network} + {vpn.security}</small></div>
     {:else if vpn.set}
       <p class="err">{vpn.error || "VPN запускается…"}</p>
     {:else}
       <p class="note">Пока не задан — колонка ходит в интернет напрямую. Добавьте подписку по URL или вставьте ссылку vless://… из вашего VPN (3x-ui, Marzban, Hiddify и т. п.).</p>
     {/if}
     {#if vpn.error}<p class="err">{vpn.error}</p>{/if}
+    {#if vpn.set && vpn.tcp_tunnel_health}
+      {@const health = vpn.tcp_tunnel_health}
+      <p class={["note", health.status === "setup_failed" || health.status === "setup_timeout" ? "err" : ""]}>
+        Последнее TCP-соединение: {health.status === "traffic_ok" ? "получен ответ через туннель" : health.status === "setup_ok" ? "туннель установлен, ответ ещё не получен" : health.status === "setup_failed" ? "ошибка установки туннеля" : health.status === "setup_timeout" ? "таймаут установки туннеля" : "ещё не проверено"}
+        {#if typeof health.age_ms === "number"} · {Math.floor(health.age_ms / 1000)} с назад{/if}
+      </p>
+    {/if}
     <VpnSubscriptions state={snapshot} {refresh} />
     <div class="f">
       <label for="vless">Отдельная ссылка VLESS вручную</label>

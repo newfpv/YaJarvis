@@ -25,6 +25,20 @@ pub(crate) fn root_store() -> Arc<RootCertStore> {
 }
 
 pub(crate) fn tls_config(config: &Config) -> Result<Arc<ClientConfig>, String> {
+    tls_config_with_roots(config, root_store())
+}
+
+#[cfg(test)]
+pub(crate) fn tls_config_with_extra_root(
+    config: &Config,
+    certificate: CertificateDer<'static>,
+) -> Result<Arc<ClientConfig>, String> {
+    let mut roots = (*root_store()).clone();
+    roots.add(certificate).map_err(|_| "Не добавить локальный TLS корень VPN".to_string())?;
+    tls_config_with_roots(config, Arc::new(roots))
+}
+
+fn tls_config_with_roots(config: &Config, roots: Arc<RootCertStore>) -> Result<Arc<ClientConfig>, String> {
     let provider = Arc::new(reality_tls::crypto::ring::default_provider());
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
@@ -36,11 +50,13 @@ pub(crate) fn tls_config(config: &Config) -> Result<Arc<ClientConfig>, String> {
             .with_no_client_auth()
     } else {
         builder
-            .with_root_certificates(root_store())
+            .with_root_certificates(roots)
             .with_no_client_auth()
     };
     if config.websocket {
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    } else if config.xhttp.is_some() {
+        tls.alpn_protocols = vec![b"h2".to_vec()];
     }
     Ok(Arc::new(tls))
 }
@@ -129,10 +145,16 @@ pub(crate) async fn dial_command(
             .handshake()
             .await
             .map_err(|e| sanitize_err("tls", &e, &[host]))?;
+        if config.xhttp.is_some() && stream.alpn_protocol() != Some(b"h2") {
+            return Err(io::Error::other("[xhttp] server did not negotiate HTTP/2"));
+        }
         Box::new(stream)
     } else {
         Box::new(socket)
     };
+    if config.xhttp.is_some() {
+        return crate::xhttp::connect(config, target, io).await;
+    }
     if config.websocket {
         io = Box::new(
             crate::websocket::connect(io, config)

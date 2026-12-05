@@ -4,6 +4,7 @@ const UUID: &str = "00112233-4455-6677-8899-aabbccddeeff";
 mod peer;
 mod vision;
 mod udp;
+mod xhttp;
 
 #[test]
 fn parses_vless_and_rejects_unsupported_or_ambiguous_settings() {
@@ -59,6 +60,114 @@ fn parses_vless_and_rejects_unsupported_or_ambiguous_settings() {
         ))
         .unwrap();
         assert_eq!(reality.info()["fingerprint"], "chrome133");
+    }
+}
+
+#[test]
+fn raw_tcp_tls_accepts_redundant_subscription_transport_metadata() {
+    use base64::Engine;
+
+    // These fixtures hit the former error for serviceName/mode even though the
+    // connection itself is ordinary raw TCP with TLS.
+    for transport in ["", "&type=tcp", "&type=raw"] {
+        let base =
+            format!("vless://{UUID}@example.org:443?security=tls&sni=example.org{transport}");
+        let expected = Config::parse(&base).unwrap();
+        for metadata in [
+            "&mode=auto",
+            "&serviceName=cdn.example.org",
+            "&mode=gun&serviceName=cdn.example.org",
+        ] {
+            let actual = Config::parse(&format!("{base}{metadata}")).unwrap();
+            assert_eq!(actual.info(), expected.info(), "{transport}{metadata}");
+            assert_eq!(actual.uuid, expected.uuid, "{transport}{metadata}");
+            assert_eq!(
+                actual.server_name, expected.server_name,
+                "{transport}{metadata}"
+            );
+            assert!(actual.tls && !actual.websocket && !actual.insecure);
+        }
+    }
+
+    for transport in ["grpc", "xhttp", "http", "ws"] {
+        let link = format!(
+            "vless://{UUID}@example.org:443?type={transport}&security=tls&mode=auto&serviceName=cdn.example.org"
+        );
+        assert!(Config::parse(&link).is_err(), "{transport}");
+    }
+    for suffix in [
+        "?security=none&mode=auto",
+        "?security=tls&encryption=aes-128-gcm&mode=auto",
+        "?security=tls&headerType=http&mode=auto",
+        "?security=tls&mode=auto&mode=gun",
+        "?security=tls&serviceName=one&serviceName=two",
+    ] {
+        assert!(
+            Config::parse(&format!("vless://{UUID}@example.org:443{suffix}")).is_err(),
+            "{suffix}"
+        );
+    }
+
+    let reality_key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([1u8; 32]);
+    let reality = format!(
+        "vless://{UUID}@example.org:443?security=reality&pbk={reality_key}&sid=0102&sni=example.org&mode=auto"
+    );
+    assert!(Config::parse(&reality).is_err());
+}
+
+#[test]
+fn xhttp_parses_supported_tls_h2_modes() {
+    let base = format!(
+        "vless://{UUID}@127.0.0.1:443?type=xhttp&security=tls&sni=vpn.example.org&host=front.example.org&path=%2Fedge%3Ftoken%3Dhidden&alpn=h2"
+    );
+    for mode in ["", "&mode=auto", "&mode=packet-up", "&mode=stream-one"] {
+        let config = Config::parse(&format!("{base}{mode}")).unwrap();
+        let xhttp = config.xhttp.as_ref().unwrap();
+        assert!(config.tls && !config.websocket && !config.vision);
+        assert_eq!(xhttp.authority, "front.example.org");
+        assert_eq!(xhttp.path, "/edge/");
+        assert_eq!(xhttp.query, "token=hidden");
+        assert_eq!(config.info()["network"], "xhttp");
+        let stream_one = mode == "&mode=stream-one";
+        assert_eq!(xhttp.stream_one, stream_one);
+        assert_eq!(config.info()["mode"], if stream_one { "stream-one" } else { "packet-up" });
+        if stream_one {
+            let validated = Vpn::validate(json!({"link":format!("{base}{mode}")})).unwrap();
+            assert_eq!(validated["mode"], "stream-one");
+        }
+        assert!(!config.info().to_string().contains("hidden"));
+        assert!(!config.info().to_string().contains(UUID));
+    }
+    let default = Config::parse(&format!(
+        "vless://{UUID}@127.0.0.1:443?type=xhttp&security=tls&sni=vpn.example.org"
+    )).unwrap();
+    let default_xhttp = default.xhttp.as_ref().unwrap();
+    assert_eq!(default_xhttp.path, "/");
+    assert_eq!(default_xhttp.authority, "vpn.example.org");
+    assert!(Config::parse(&format!("{base}&extra=%7B%7D")).is_err());
+
+    let standard_extra = "%7B%22futureExtraFieldForTest%22%3A%7B%22opaque%22%3Atrue%7D%2C%22NoSSEHeader%22%3Atrue%2C%22Xmux%22%3A%7B%22futureXmuxOptionForTest%22%3A%22opaque%22%2C%22MaxConcurrency%22%3A%7B%22from%22%3A2%2C%22to%22%3A4%7D%7D%2C%22downloadSettings%22%3Anull%7D";
+    let stream_one_with_extra =
+        Config::parse(&format!("{base}&mode=stream-one&extra={standard_extra}")).unwrap();
+    assert!(stream_one_with_extra.xhttp.as_ref().unwrap().stream_one);
+
+    for suffix in [
+        "&mode=stream-up",
+        "&mode=unknown",
+        "&alpn=http%2F1.1",
+        "&flow=xtls-rprx-vision",
+        "&serviceName=grpc",
+        "&ed=1",
+    ] {
+        assert!(Config::parse(&format!("{base}{suffix}")).is_err(), "{suffix}");
+    }
+    for link in [
+        format!("vless://{UUID}@127.0.0.1:443?type=xhttp&sni=vpn.example.org"),
+        format!("vless://{UUID}@127.0.0.1:443?type=xhttp&security=reality&sni=vpn.example.org"),
+        format!("vless://{UUID}@127.0.0.1:443?type=xhttp&security=tls&sni=vpn.example.org&host=bad%2Fhost"),
+        format!("vless://{UUID}@127.0.0.1:443?type=xhttp&security=tls&sni=vpn.example.org&path=%2Fbad%20path"),
+    ] {
+        assert!(Config::parse(&link).is_err(), "{link}");
     }
 }
 
@@ -129,11 +238,15 @@ async fn tcp_remote_dns_reuse_replacement_and_shutdown() {
         let link = format!("vless://{UUID}@127.0.0.1:{port}");
         let state = vpn.request(json!({"link":link})).await.unwrap();
         assert_eq!(state, vpn.request(json!({"link":link})).await.unwrap());
+        assert_eq!(state["info"]["tcp_tunnel_health"]["status"], "untested");
         let mut socket = socks(&state, "no-local-dns.invalid.xx", 443).await;
         socket.write_all(b"ping").await.unwrap();
         let mut bytes = [0; 4];
         socket.read_exact(&mut bytes).await.unwrap();
         assert_eq!(&bytes, b"pong");
+        let updated = vpn.request(json!({"link":link})).await.unwrap();
+        assert_eq!(updated["info"]["tcp_tunnel_health"]["status"], "traffic_ok");
+        assert_eq!(updated["socks"], state["socks"]);
         assert!(
             vpn.request(json!({"link":"vless://invalid"}))
                 .await

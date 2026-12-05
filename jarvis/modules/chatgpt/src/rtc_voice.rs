@@ -2,7 +2,7 @@ use super::{Callback,ChatGpt,opus,rtc_runtime::RoutedRuntime,live_stats::Meter};
 use std::{sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering}},collections::BTreeMap,time::{Duration,Instant}};
 use serde_json::{Value,json};
 use base64::{Engine,engine::general_purpose::STANDARD as B64};
-use webrtc::{peer_connection::{PeerConnection,PeerConnectionBuilder,PeerConnectionEventHandler,RTCIceGatheringState,RTCPeerConnectionState},data_channel::{DataChannel,DataChannelEvent},media_stream::{track_local::{TrackLocal,static_sample::TrackLocalStaticSample},track_remote::{TrackRemote,TrackRemoteEvent}}};
+use webrtc::{peer_connection::{PeerConnection,PeerConnectionBuilder,PeerConnectionEventHandler,RTCIceGatheringState,RTCIceConnectionState,RTCPeerConnectionState},data_channel::{DataChannel,DataChannelEvent},media_stream::{track_local::{TrackLocal,static_sample::TrackLocalStaticSample},track_remote::{TrackRemote,TrackRemoteEvent}}};
 use rtc::{peer_connection::{configuration::{RTCConfigurationBuilder,media_engine::MediaEngine,interceptor_registry::register_default_interceptors,setting_engine::SettingEngineBuilder},sdp::RTCSessionDescription},rtp_transceiver::rtp_sender::{RTCRtpCodec,RTCRtpCodecParameters,RTCRtpEncodingParameters,RTCRtpCodingParameters,RtpCodecKind},media_stream::MediaStreamTrack};
 pub const LIVE_11: &str = "gpt-live-1.1-codex";
 const LIVE_1: &str = "gpt-live-1-codex";
@@ -75,7 +75,9 @@ impl StandbyPeer{
         let (conn_tx,conn_rx)=tokio::sync::watch::channel(0u8);
         let gathered=Arc::new(tokio::sync::Notify::new());
         let handler=Arc::new(Handler{gathered:gathered.clone(),services:services.clone(),id:Mutex::new(None),meter:Mutex::new(None),stop:stop_rx.clone(),conn_tx,track:AtomicBool::new(false),broken:AtomicBool::new(false)});
-        let pc:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_configuration(RTCConfigurationBuilder::new().build()).with_setting_engine(setting).with_media_engine(media).with_interceptor_registry(registry).with_runtime(runtime.clone()).with_handler(handler.clone()).with_udp_addrs(if tcp_only{vec![]}else{vec!["0.0.0.0:0".to_string()]}).with_tcp_addrs(vec!["0.0.0.0:0".to_string()]).build().await.map_err(|e|e.to_string())?);
+        // The proxied TCP stream's local endpoint is loopback. Advertise the same
+        // IP for ICE active candidates; NoAccept still prevents incoming direct traffic.
+        let pc:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_configuration(RTCConfigurationBuilder::new().build()).with_setting_engine(setting).with_media_engine(media).with_interceptor_registry(registry).with_runtime(runtime.clone()).with_handler(handler.clone()).with_udp_addrs(if tcp_only{vec![]}else{vec!["0.0.0.0:0".to_string()]}).with_tcp_addrs(vec![if runtime.proxied() { "127.0.0.1:0".to_string() } else { "0.0.0.0:0".to_string() }]).build().await.map_err(|e|e.to_string())?);
         let mut guard=Guard(Some(pc.clone()));
         let ssrc = AUDIO_SSRC;
         let track=Arc::new(TrackLocalStaticSample::new(Instant::now(),MediaStreamTrack::new("jarvis".into(),"audio".into(),"jarvis".into(),RtpCodecKind::Audio,vec![RTCRtpEncodingParameters{rtp_coding_parameters:RTCRtpCodingParameters{ssrc:Some(ssrc),..Default::default()},codec,..Default::default()}])).map_err(|e|e.to_string())?);
@@ -188,7 +190,11 @@ impl Handler {
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for Handler {
     async fn on_ice_gathering_state_change(&self,state:RTCIceGatheringState){if state==RTCIceGatheringState::Complete{self.gathered.notify_one();}}
+    async fn on_ice_connection_state_change(&self,state:RTCIceConnectionState){
+        if self.current_id().is_some() { eprintln!("chatgpt_voice_connect stage=ice state={state:?}"); }
+    }
     async fn on_connection_state_change(&self,state:RTCPeerConnectionState){
+        if self.current_id().is_some() { eprintln!("chatgpt_voice_connect stage=peer state={state:?}"); }
         match state {
             RTCPeerConnectionState::Connected => {
                 let _ = self.conn_tx.send_if_modified(|s| if *s == 0 { *s = 1; true } else { false });
@@ -343,6 +349,62 @@ struct ConnectedRtc {
     receiver: tokio::sync::watch::Receiver<bool>,
 }
 
+// Count only transport types, not candidate addresses, SDP or user data.
+fn candidate_counts(answer: &str) -> (usize, usize) {
+    let mut counts = (0, 0);
+    for line in answer.lines().filter(|line| line.starts_with("a=candidate:")) {
+        match line.split_ascii_whitespace().nth(2) {
+            Some(p) if p.eq_ignore_ascii_case("tcp") => counts.0 += 1,
+            Some(p) if p.eq_ignore_ascii_case("udp") => counts.1 += 1,
+            _ => {}
+        }
+    }
+    counts
+}
+
+#[cfg(test)]
+#[test]
+fn candidate_counts_ignores_addresses_and_non_candidates() {
+    assert_eq!(candidate_counts("a=candidate:1 1 TCP 123 192.0.2.1 443 typ host\r\na=candidate:2 1 udp 123 192.0.2.2 9999 typ host\r\na=other: tcp "), (1, 1));
+    assert_eq!(candidate_counts("a=candidate:1 1 UDP 123 192.0.2.1 443 typ host"), (0, 1));
+}
+
+// webrtc 0.21.1 parses inline SDP candidates, but only add_ice_candidate
+// queues an outbound TCP connect for passive candidates. Re-submit each
+// usable endpoint once (audio/data m-lines may carry duplicate candidates).
+fn passive_tcp_candidates(answer: &str) -> Vec<rtc::peer_connection::transport::RTCIceCandidateInit> {
+    use rtc::ice::{candidate::unmarshal_candidate, tcp_type::TcpType};
+    let mut seen = std::collections::HashSet::new();
+    let mut result = Vec::new();
+    for line in answer.lines().filter_map(|line| line.strip_prefix("a=candidate:")) {
+        let Ok(candidate) = unmarshal_candidate(line) else { continue };
+        if candidate.network_type() != rtc::ice::network_type::NetworkType::Tcp4
+            || candidate.tcp_type() != TcpType::Passive { continue; }
+        let Ok(ip) = candidate.address().parse::<std::net::Ipv4Addr>() else { continue };
+        if candidate.port() == 0 || !seen.insert((ip, candidate.port())) { continue; }
+        result.push(rtc::peer_connection::transport::RTCIceCandidateInit {
+            candidate: format!("candidate:{line}"),
+            ..Default::default()
+        });
+    }
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn passive_tcp_candidates_ignore_active_udp_and_duplicate_endpoints() {
+    let answer = concat!(
+        "a=candidate:1 1 TCP 123 192.0.2.1 443 typ host tcptype passive\r\n",
+        "a=candidate:2 1 tcp 122 192.0.2.1 443 typ host tcptype passive\r\n",
+        "a=candidate:3 1 tcp 123 192.0.2.1 9 typ host tcptype active\r\n",
+        "a=candidate:4 1 udp 123 192.0.2.2 9999 typ host\r\n",
+        "a=candidate:5 1 tcp 123 192.0.2.3 8443 typ host tcptype passive\r\n"
+    );
+    let candidates=passive_tcp_candidates(answer);
+    assert_eq!(candidates.len(),2);
+    assert!(candidates.iter().all(|c| c.candidate.contains("tcptype passive")));
+}
+
 async fn connect_rtc_call(
     provider: &ChatGpt,
     id: &str,
@@ -411,14 +473,21 @@ async fn connect_rtc_call(
             .send()
     };
     let mut requested_model = LIVE_11;
-    let mut response = send(requested_model).await.map_err(|_| "Не создать звонок ChatGPT")?;
+    let mut response = send(requested_model).await.map_err(|e| {
+        let detail = super::net_error("Не создать звонок ChatGPT", &e);
+        eprintln!("chatgpt_voice_connect stage=signaling outcome=network_error proxy={} tcp_only={tcp_only}", runtime.proxied());
+        detail
+    })?;
     if matches!(response.status().as_u16(), 400 | 404 | 422) {
         let status = response.status();
         if !rejected_model(response).await {
             return Err(format!("ChatGPT отклонил голос {voice} или параметры звонка ({status})"));
         }
         requested_model = LIVE_1;
-        response = send(requested_model).await.map_err(|_| "Не создать резервный звонок ChatGPT")?;
+        response = send(requested_model).await.map_err(|e| {
+            eprintln!("chatgpt_voice_connect stage=signaling_fallback outcome=network_error proxy={} tcp_only={tcp_only}", runtime.proxied());
+            super::net_error("Не создать резервный звонок ChatGPT", &e)
+        })?;
     }
     let status = response.status();
     if !status.is_success() {
@@ -436,12 +505,11 @@ async fn connect_rtc_call(
         return Err("Слишком большой SDP".into());
     }
     let t_http = t0.elapsed();
-    if tcp_only
-        && !answer
-            .lines()
-            .any(|line| line.starts_with("a=candidate:") && line.to_ascii_lowercase().contains(" tcp "))
-    {
-        return Err("VPN не поддерживает UDP, а ChatGPT не предложил TCP ICE".into());
+    let (tcp_candidates, udp_candidates) = candidate_counts(&answer);
+    eprintln!("chatgpt_voice_connect stage=signaling outcome=ok proxy={} tcp_only={tcp_only} tcp_candidates={tcp_candidates} udp_candidates={udp_candidates}", runtime.proxied());
+    let passive_candidates = if tcp_only { passive_tcp_candidates(&answer) } else { Vec::new() };
+    if tcp_only && passive_candidates.is_empty() {
+        return Err("VPN не поддерживает UDP, а ChatGPT не предложил подходящий пассивный TCP ICE".into());
     }
     let bitrate = audio_bitrate(&answer);
     if claim_call_id.is_some() {
@@ -453,7 +521,10 @@ async fn connect_rtc_call(
     pc.set_remote_description(RTCSessionDescription::answer(answer).map_err(|e| e.to_string())?)
         .await
         .map_err(|e| e.to_string())?;
-    tokio::time::timeout(Duration::from_secs(12), async {
+    for candidate in passive_candidates {
+        pc.add_ice_candidate(candidate).await.map_err(|_| "[rtc_ice_dtls] Не удалось активировать TCP ICE".to_string())?;
+    }
+    let connected = tokio::time::timeout(Duration::from_secs(12), async {
         let state = *conn_rx
             .wait_for(|&s| s != 0)
             .await
@@ -463,9 +534,16 @@ async fn connect_rtc_call(
         } else {
             Err("Канал ChatGPT закрылся".to_string())
         }
-    })
-    .await
-    .map_err(|_| format!("Звонок ChatGPT с голосом {voice} не соединился за 12 секунд"))??;
+    }).await;
+    let (attempts, successes, failures, timeouts) = runtime.tcp_diagnostics();
+    let outcome = match &connected { Ok(Ok(())) => "ok", Ok(Err(_)) => "closed", Err(_) => "timeout" };
+    eprintln!("chatgpt_voice_connect stage=ice_dtls outcome={outcome} proxy={} tcp_only={tcp_only} socks_attempts={attempts} socks_successes={successes} socks_failures={failures} socks_timeouts={timeouts}", runtime.proxied());
+    if !matches!(&connected, Ok(Ok(()))) {
+        if runtime.proxied() && tcp_only && attempts > 0 && successes == 0 && failures + timeouts == attempts {
+            return Err("ошибка VPN-прокси: не удалось открыть TCP ICE через SOCKS".into());
+        }
+        return Err("[rtc_ice_dtls] Голосовой канал ChatGPT не установился".into());
+    }
     let t_dtls = t0.elapsed();
     let tag = if claim_call_id.is_some() { "ChatGPT" } else { "ChatGPT (STT)" };
     eprintln!(

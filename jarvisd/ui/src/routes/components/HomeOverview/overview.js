@@ -31,6 +31,8 @@ export function readOverview(state) {
   const { speaker, settings, sys = {}, vless, version } = state;
   const title = `${speaker.model || "Яндекс Станция"} · Джарвис ${version}`;
   const uptime = sys.uptime_s ? ` · колонка работает ${formatUptime(sys.uptime_s)}` : "";
+  const tcpHealth = vless.tcp_tunnel_health?.status;
+  const vpnFailed = Boolean(vless.error) || ["setup_failed", "setup_timeout"].includes(tcpHealth);
   return {
     summary: title + uptime,
     micOnline: speaker.mic,
@@ -47,9 +49,9 @@ export function readOverview(state) {
         tip: "Распознаётся прямо на колонке маленькой нейросетью — без интернета и сразу.",
       },
       {
-        id: "t-net", label: "Интернет", text: vless.error ? "ошибка VPN" : vless.set ? "через VPN" : "напрямую",
-        level: vless.error ? "bad" : vless.set ? "ok" : "warn",
-        tip: "Как колонка ходит в OpenAI: через ваш VPN (VLESS) или напрямую.",
+        id: "t-net", label: "Интернет", text: vpnFailed ? "ошибка VPN" : !vless.set ? "напрямую" : tcpHealth === "traffic_ok" ? "есть ответ через VPN" : "VPN настроен, не проверен",
+        level: vpnFailed ? "bad" : vless.set && tcpHealth === "traffic_ok" ? "ok" : "warn",
+        tip: "Последнее TCP-подключение через VPN; доступность каждого сервиса проверяется отдельно.",
       },
       {
         id: "t-disk", label: "Свободно на диске", text: sys.disk_total_mb ? `${sys.disk_free_mb} из ${sys.disk_total_mb} МБ` : "—",

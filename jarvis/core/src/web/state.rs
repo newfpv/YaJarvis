@@ -184,7 +184,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         vless["error"] = verr.into();
     }
     if let Some(Value::Object(i)) = info {
-        for k in ["name", "host", "port", "network", "security", "sni"] {
+        for k in ["name", "host", "port", "network", "security", "sni", "tcp_tunnel_health"] {
             if let Some(v) = i.get(k) {
                 vless[k] = v.clone();
             }

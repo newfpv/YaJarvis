@@ -9,6 +9,43 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+// Report only fixed categories: rustls errors may contain peer names or certificate data.
+fn tls_failure_reason(error: &tls::Error) -> &'static str {
+    use tls::{CertificateError as C, Error as E};
+    match error {
+        E::InvalidCertificate(C::NotValidYet | C::NotValidYetContext { .. }) => "certificate_not_yet_valid",
+        E::InvalidCertificate(C::Expired | C::ExpiredContext { .. }) => "certificate_expired",
+        E::InvalidCertificate(C::UnknownIssuer) => "certificate_unknown_issuer",
+        E::InvalidCertificate(C::NotValidForName | C::NotValidForNameContext { .. }) => "certificate_name_mismatch",
+        E::InvalidCertificate(C::ApplicationVerificationFailure) => "certificate_application_verification_failed",
+        E::InvalidCertificate(_) => "certificate_invalid",
+        E::NoApplicationProtocol | E::AlertReceived(tls::AlertDescription::NoApplicationProtocol) => "alpn_no_common_protocol",
+        E::FailedToGetCurrentTime => "clock_unavailable",
+        E::NoCertificatesPresented => "certificate_missing",
+        E::AlertReceived(_) => "peer_tls_alert",
+        E::PeerIncompatible(_) => "peer_incompatible",
+        E::PeerMisbehaved(_) => "peer_protocol_error",
+        E::DecryptError => "decrypt_error",
+        _ => "tls_protocol_error",
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    #[test]
+    fn tls_diagnoses_without_exposing_raw_error_data() {
+        use tls::{CertificateError as C, Error as E};
+        assert_eq!(tls_failure_reason(&E::InvalidCertificate(C::NotValidYet)), "certificate_not_yet_valid");
+        assert_eq!(tls_failure_reason(&E::InvalidCertificate(C::Expired)), "certificate_expired");
+        assert_eq!(tls_failure_reason(&E::InvalidCertificate(C::UnknownIssuer)), "certificate_unknown_issuer");
+        assert_eq!(tls_failure_reason(&E::InvalidCertificate(C::NotValidForName)), "certificate_name_mismatch");
+        assert_eq!(tls_failure_reason(&E::AlertReceived(tls::AlertDescription::NoApplicationProtocol)), "alpn_no_common_protocol");
+        assert_eq!(tls_failure_reason(&E::FailedToGetCurrentTime), "clock_unavailable");
+        assert_eq!(tls_failure_reason(&E::General("secret.example/token".into())), "tls_protocol_error");
+    }
+}
+
 pub(crate) struct TlsIo {
     io: BoxIo,
     session: tls::Connection,
@@ -54,6 +91,9 @@ impl TlsIo {
         })
         .await
     }
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.session.alpn_protocol()
+    }
     fn read_record(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
         if self.failed {
             return Poll::Ready(Err(io::Error::other("failed VPN TLS connection")));
@@ -96,14 +136,14 @@ impl TlsIo {
                 return Poll::Ready(Err(io::Error::other("VPN TLS did not consume record")));
             }
         }
-        if self.session.process_new_packets().is_err() {
+        if let Err(error) = self.session.process_new_packets() {
             // Never send alerts or expose application data after failed REALITY authentication.
             self.failed = true;
             self.output.clear();
             self.written = 0;
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "VPN TLS authentication failed",
+                format!("VPN TLS authentication failed ({})", tls_failure_reason(&error)),
             )));
         }
         self.record.truncate(5);

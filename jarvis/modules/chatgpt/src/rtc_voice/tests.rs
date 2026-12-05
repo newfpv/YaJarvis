@@ -50,8 +50,28 @@ async fn vpn_call_carries_signaling_ice_dtls_opus_and_delegations(){
     assert!(packets.load(Ordering::SeqCst)>5,"ICE, DTLS and RTP must traverse VLESS UDP");
     vpn.stop().await;proxy.abort();let _=proxy.await;
 }
+// The independent Xray fixture only allows loopback TCP destinations. Its
+// self-signed certificate is accepted ONLY by this loopback test; the VPN
+// module's separate interop test checks the actual pinned certificate.
+#[tokio::test]
+async fn xhttp_stream_one_call_carries_signaling_ice_dtls_opus_and_delegations(){
+    let Ok(path)=std::env::var("JARVIS_XHTTP_FIXTURE_READY") else {
+        eprintln!("JARVIS_XHTTP_FIXTURE_READY unset; skipping independent XHTTP voice fixture");
+        return;
+    };
+    let fixture:Value=serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let port=fixture["vless_port"].as_u64().unwrap() as u16;
+    let uuid=fixture["uuid"].as_str().unwrap();
+    let vpn=jarvis_vpn::Vpn::new();
+    let network=vpn.request(json!({"link":format!("vless://{uuid}@127.0.0.1:{port}?type=xhttp&security=tls&sni=localhost&path=%2Fxhttp-fixture&mode=stream-one&allowInsecure=1")})).await.unwrap();
+    assert_eq!(network["udp"],false);
+    call(network,false).await;
+    vpn.stop().await;
+}
+
 async fn call(network:Value, fallback: bool){
     tokio::time::timeout(Duration::from_secs(25),async{
+        let tcp_only = network["socks"].is_string() && network["udp"] == false;
         let (events,event_rx)=tokio::sync::mpsc::channel(128);let mut event_rx=event_rx;
         let reports=Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));let stats=reports.clone();
         let services:Callback=Arc::new(move|method,params|{let stats=stats.clone();let events=events.clone();let network=network.clone();Box::pin(async move{match method.as_str(){
@@ -64,7 +84,7 @@ async fn call(network:Value, fallback: bool){
         let (channels,mut channel_rx)=tokio::sync::mpsc::channel(1);let (audio,mut audio_rx)=tokio::sync::mpsc::channel(32);
         let gathered=Arc::new(tokio::sync::Notify::new());let handler=Arc::new(PeerHandler{gathered:gathered.clone(),channel:channels,audio});
         let mut media=MediaEngine::default();media.register_codec(RTCRtpCodecParameters{rtp_codec:RTCRtpCodec{mime_type:"audio/opus".into(),clock_rate:48000,channels:2,sdp_fmtp_line:"minptime=10;useinbandfec=1".into(),rtcp_feedback:vec![]},payload_type:111,..Default::default()},RtpCodecKind::Audio).unwrap();
-        let remote:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_media_engine(media).with_handler(handler).with_runtime(Arc::new(webrtc::runtime::TokioRuntime)).with_udp_addrs(vec!["0.0.0.0:0".into()]).with_tcp_addrs(Vec::<String>::new()).build().await.unwrap());
+        let remote:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_media_engine(media).with_handler(handler).with_runtime(Arc::new(webrtc::runtime::TokioRuntime)).with_udp_addrs(if tcp_only { Vec::<String>::new() } else { vec!["0.0.0.0:0".into()] }).with_tcp_addrs(if tcp_only { vec!["127.0.0.1:0".into()] } else { Vec::<String>::new() }).build().await.unwrap());
         let remote_ssrc=0x54455354;
         let remote_codec=RTCRtpCodec{mime_type:"audio/opus".into(),clock_rate:48000,channels:2,sdp_fmtp_line:"minptime=10;useinbandfec=1".into(),rtcp_feedback:vec![]};
         let remote_track=Arc::new(TrackLocalStaticSample::new(Instant::now(),MediaStreamTrack::new("peer".into(),"audio".into(),"peer".into(),RtpCodecKind::Audio,vec![RTCRtpEncodingParameters{rtp_coding_parameters:RTCRtpCodingParameters{ssrc:Some(remote_ssrc),..Default::default()},codec:remote_codec,..Default::default()}])).unwrap());

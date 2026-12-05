@@ -13,6 +13,7 @@ mod transport;
 mod udp;
 mod vision;
 mod websocket;
+mod xhttp;
 
 use config::Config;
 use serde_json::{Value, json};
@@ -21,10 +22,12 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
+    pin::Pin,
+    task::{Context, Poll},
 };
 use tokio::{
-    io::copy_bidirectional,
+    io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional},
     net::{TcpListener, TcpStream},
     task::{JoinHandle, JoinSet},
 };
@@ -37,8 +40,63 @@ pub struct Vpn {
 struct Live {
     raw: String,
     state: Value,
+    health: Arc<Mutex<DialHealth>>,
     task: JoinHandle<()>,
     cancel: tokio::sync::watch::Sender<bool>,
+}
+// The listener can be ready before any remote connection succeeds. Track the
+// last real TCP tunnel setup without probing unrelated services or exposing
+// destination addresses, credentials or subscription links.
+#[derive(Default)]
+struct DialHealth {
+    last: Option<(Instant, &'static str)>,
+}
+impl DialHealth {
+    fn record(&mut self, outcome: &'static str) {
+        self.last = Some((Instant::now(), outcome));
+    }
+    fn view(&self) -> Value {
+        match self.last {
+            Some((at, outcome)) => json!({"status": outcome, "age_ms": at.elapsed().as_millis() as u64}),
+            None => json!({"status": "untested"}),
+        }
+    }
+}
+// Record the first returned byte only as a boolean health event. Never store
+// or inspect traffic contents, and never equate a listener with a verified tunnel.
+struct ObservedTunnel {
+    inner: protocol::BoxIo,
+    health: Arc<Mutex<DialHealth>>,
+    received: bool,
+}
+impl AsyncRead for ObservedTunnel {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut *self.inner).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before && !self.received {
+            self.health.lock().unwrap().record("traffic_ok");
+            self.received = true;
+        }
+        result
+    }
+}
+impl AsyncWrite for ObservedTunnel {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut *self.inner).poll_write(cx, data)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.inner).poll_shutdown(cx)
+    }
+}
+impl Live {
+    fn snapshot(&self) -> Value {
+        let mut state = self.state.clone();
+        state["info"]["tcp_tunnel_health"] = self.health.lock().unwrap().view();
+        state
+    }
 }
 impl Drop for Live {
     fn drop(&mut self) {
@@ -164,7 +222,7 @@ impl Vpn {
             let mut active = self.active.lock().unwrap();
             if let Some(live) = active.as_ref() {
                 if live.raw == raw && !live.task.is_finished() {
-                    return Ok(live.state.clone());
+                    return Ok(live.snapshot());
                 }
             }
             // Even a rejected replacement must retire the old tunnel and all its existing streams.
@@ -191,12 +249,13 @@ impl Vpn {
         };
         let user = secret()?;
         let pass = secret()?;
-        let state = json!({"socks":addr.to_string(),"user":user,"pass":pass,"udp":true,"info":config.info()});
+        let state = json!({"socks":addr.to_string(),"user":user,"pass":pass,"udp":config.xhttp.is_none(),"info":config.info()});
         let mut active = self.active.lock().unwrap();
         if self.stopped.load(Ordering::SeqCst) {
             return Err("модуль VPN остановлен".into());
         }
         let (cancel, receive) = tokio::sync::watch::channel(false);
+        let health = Arc::new(Mutex::new(DialHealth::default()));
         let task = tokio::spawn(serve(
             listener,
             config,
@@ -204,14 +263,12 @@ impl Vpn {
             user.into_bytes(),
             pass.into_bytes(),
             receive,
+            health.clone(),
         ));
-        *active = Some(Live {
-            raw: raw.to_string(),
-            state: state.clone(),
-            task,
-            cancel,
-        });
-        Ok(state)
+        let live = Live { raw: raw.to_string(), state, health, task, cancel };
+        let snapshot = live.snapshot();
+        *active = Some(live);
+        Ok(snapshot)
     }
 
     pub async fn stop(&self) {
@@ -230,6 +287,7 @@ async fn serve(
     user: Vec<u8>,
     pass: Vec<u8>,
     mut cancel: tokio::sync::watch::Receiver<bool>,
+    health: Arc<Mutex<DialHealth>>,
 ) {
     let credentials = Arc::new((user, pass));
     let udp_limit = Arc::new(tokio::sync::Semaphore::new(32));
@@ -242,7 +300,7 @@ async fn serve(
             accepted = listener.accept() => {
                 let Ok((socket, _)) = accepted else { break };
                 if connections.len() >= 64 { drop(socket); continue; }
-                connections.spawn(connection(socket, config.clone(), tls.clone(), credentials.clone(), udp_limit.clone()));
+                connections.spawn(connection(socket, config.clone(), tls.clone(), credentials.clone(), udp_limit.clone(), health.clone()));
             }
         }
     }
@@ -268,11 +326,16 @@ async fn connection(
     tls: Arc<reality_tls::ClientConfig>,
     credentials: Arc<(Vec<u8>, Vec<u8>)>,
     udp_limit: Arc<tokio::sync::Semaphore>,
+    health: Arc<Mutex<DialHealth>>,
 ) {
     let Ok(Ok(request)) = tokio::time::timeout(Duration::from_secs(15),
         protocol::socks_handshake(&mut socket, &credentials.0, &credentials.1)).await else { return; };
     let target = match request {
         protocol::Request::Associate(target) => {
+            if config.xhttp.is_some() {
+                let _ = protocol::socks_reply(&mut socket, 7).await;
+                return;
+            }
             let _ = udp::associate(socket, target, config, tls, udp_limit).await;
             return;
         }
@@ -280,8 +343,9 @@ async fn connection(
     };
     let setup = async {
         let upstream = match transport::dial(&config, tls, &target).await {
-            Ok(io) => io,
+            Ok(io) => { health.lock().unwrap().record("setup_ok"); io }
             Err(e) => {
+                health.lock().unwrap().record("setup_failed");
                 log_dial_error(&format!("сбой подключения: {e}"));
                 let _ = protocol::socks_reply(&mut socket, 5).await;
                 return Err(e);
@@ -290,13 +354,16 @@ async fn connection(
         protocol::socks_reply(&mut socket, 0).await?;
         Ok::<_, std::io::Error>(upstream)
     };
-    let mut upstream = match tokio::time::timeout(Duration::from_secs(15), setup).await {
+    let upstream = match tokio::time::timeout(Duration::from_secs(15), setup).await {
         Ok(Ok(io)) => io,
         Ok(Err(_)) => return,
         Err(_) => {
+            health.lock().unwrap().record("setup_timeout");
             log_dial_error("таймаут подключения (15 с, setup)");
+            let _ = protocol::socks_reply(&mut socket, 1).await;
             return;
         }
     };
+    let mut upstream = ObservedTunnel { inner: upstream, health, received: false };
     let _ = copy_bidirectional(&mut socket, &mut upstream).await;
 }

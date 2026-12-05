@@ -321,7 +321,7 @@ async fn run(f: Flags, store: settings::Store) {
     let host = plugins::Host::new(f.data.clone(), hooks);
     let _ = host_cell.set(Arc::downgrade(&host));
     {
-        let (host, proxy) = (host.clone(), proxy.clone());
+        let (host, proxy, store) = (host.clone(), proxy.clone(), store.clone());
         let installing = std::env::var_os("JARVIS_INSTALL_MODULE").is_some();
         if installing {
             host.load().await;
@@ -332,6 +332,7 @@ async fn run(f: Flags, store: settings::Store) {
             }
             tokio::spawn(proxy.run(host.clone()));
             host.clone().restore_pending_plugins().await;
+            vpn_sub::revalidate_cached_tcp_tls(&host, &store).await;
         });
     }
     {

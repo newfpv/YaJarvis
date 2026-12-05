@@ -37,6 +37,7 @@ pub enum FailureKind {
     BillingRequired,
     ModelUnavailable,
     VpnBlocked,
+    RtcConnect,
     NetworkError,
     StreamDropped,
     AudioError,
@@ -54,6 +55,7 @@ impl FailureKind {
             FailureKind::BillingRequired => "billing_required",
             FailureKind::ModelUnavailable => "model_unavailable",
             FailureKind::VpnBlocked => "vpn_blocked",
+            FailureKind::RtcConnect => "rtc_connect",
             FailureKind::NetworkError => "network_error",
             FailureKind::StreamDropped => "stream_dropped",
             FailureKind::AudioError => "audio_error",
@@ -182,6 +184,9 @@ impl VoiceFailure {
             }
             FailureKind::VpnBlocked => {
                 format!("Проблема подключения к {svc} через ВПН. Проверьте ВПН в настройках.")
+            }
+            FailureKind::RtcConnect => {
+                format!("Сервис {svc} ответил, но голосовое соединение не установилось. Попробуйте ещё раз.")
             }
             FailureKind::NetworkError => {
                 format!("Не удаётся связаться с {svc}. Возможно, проблема с интернетом или ВПН.")
@@ -495,6 +500,10 @@ pub fn classify(
         return mk(Stage::Vpn, FailureKind::VpnBlocked, None, "Проверьте ссылку VLESS и статус плагина VPN в «Подключениях».", true);
     }
 
+    if provider == "chatgpt" && stage == Stage::Connect && lower.starts_with("[rtc_ice_dtls]") {
+        return mk(stage, FailureKind::RtcConnect, None, "Сигнализация завершена, проверьте ICE/DTLS и TCP/UDP маршрут голосового канала.", true);
+    }
+
     // 402 / нулевой баланс / нулевая квота (limit: 0)
     if contains_http(&lower, "402")
         || lower.contains("limit: 0")
@@ -671,6 +680,12 @@ mod tests {
 
         let stream = classify("chatgpt", Stage::Stream, "Канал ChatGPT закрылся", None, false);
         assert_eq!(stream.kind, FailureKind::StreamDropped);
+
+        let rtc = classify("chatgpt", Stage::Connect, "[rtc_ice_dtls] Голосовой канал ChatGPT не установился", None, false);
+        assert_eq!(rtc.kind, FailureKind::RtcConnect);
+        assert!(rtc.alice_phrase(&tz).contains("голосовое соединение не установилось"));
+        let socks = classify("chatgpt", Stage::Connect, "ошибка VPN-прокси: не удалось открыть TCP ICE через SOCKS", None, false);
+        assert_eq!(socks.kind, FailureKind::VpnBlocked);
 
         let audio = classify("gemini", Stage::Audio, "aplay failed", None, false);
         assert_eq!(audio.kind, FailureKind::AudioError);

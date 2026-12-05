@@ -54,6 +54,9 @@ impl TlsIo {
         })
         .await
     }
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.session.alpn_protocol()
+    }
     fn read_record(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
         if self.failed {
             return Poll::Ready(Err(io::Error::other("failed VPN TLS connection")));

@@ -1488,9 +1488,12 @@ name = "jarvis-vpn"
 version = "0.10.31"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "futures-util",
  "getrandom 0.3.4",
+ "h2",
  "hex",
+ "http",
  "ml-kem",
  "percent-encoding",
  "rand_core 0.6.4",

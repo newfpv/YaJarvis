@@ -13,6 +13,7 @@ mod transport;
 mod udp;
 mod vision;
 mod websocket;
+mod xhttp;
 
 use config::Config;
 use serde_json::{Value, json};
@@ -191,7 +192,7 @@ impl Vpn {
         };
         let user = secret()?;
         let pass = secret()?;
-        let state = json!({"socks":addr.to_string(),"user":user,"pass":pass,"udp":true,"info":config.info()});
+        let state = json!({"socks":addr.to_string(),"user":user,"pass":pass,"udp":config.xhttp.is_none(),"info":config.info()});
         let mut active = self.active.lock().unwrap();
         if self.stopped.load(Ordering::SeqCst) {
             return Err("модуль VPN остановлен".into());
@@ -273,6 +274,10 @@ async fn connection(
         protocol::socks_handshake(&mut socket, &credentials.0, &credentials.1)).await else { return; };
     let target = match request {
         protocol::Request::Associate(target) => {
+            if config.xhttp.is_some() {
+                let _ = protocol::socks_reply(&mut socket, 7).await;
+                return;
+            }
             let _ = udp::associate(socket, target, config, tls, udp_limit).await;
             return;
         }

@@ -44,15 +44,24 @@ pub fn station_model() -> &'static Model {
     static M: OnceLock<Model> = OnceLock::new();
     M.get_or_init(|| {
         let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
+        // Android-колонки (Макс): quasar.cfg нет, модель — в системном свойстве
+        let prop = std::process::Command::new("/system/bin/getprop")
+            .arg("ro.yndx.quasar.platform")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
         // тип устройства Алисы (quasar.cfg: "deviceType") — запасной признак
         let cfg = read("/system/vendor/quasar/quasar.cfg");
         let product = cfg
             .find("\"deviceType\"")
             .and_then(|i| {
                 let rest = &cfg[i + 12..];
-                let rest = &rest[rest.find(':')? + 1..];
-                let rest = &rest[rest.find('"')? + 1..];
-                Some(rest[..rest.find('"')?].to_string())
+                let colon = rest.find(':')?;
+                let rest = &rest[colon + 1..];
+                let first = rest.find('"')?;
+                Some(rest[first + 1..rest[first + 1..].find('"')? + first + 1].to_string())
             })
             .unwrap_or_default();
         detect(
@@ -61,7 +70,25 @@ pub fn station_model() -> &'static Model {
             &product,
             &read("/proc/device-tree/model"),
         )
+        .or_android(&prop)
     })
+}
+
+impl Model {
+    /// На Android-колонках devicetree без Yandex-маркеров (amlogic, g12a), поэтому
+    /// модель доопределяем системным свойством ro.yndx.quasar.platform (Макс).
+    fn or_android(self, prop: &str) -> Model {
+        if prop.is_empty() {
+            return self;
+        }
+        let lower = prop.to_lowercase();
+        for (id, name, markers) in RULES {
+            if markers.iter().any(|m| lower.contains(m)) {
+                return Model { id, name };
+            }
+        }
+        self
+    }
 }
 
 #[cfg(test)]

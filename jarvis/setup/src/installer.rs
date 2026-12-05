@@ -397,7 +397,9 @@ for model in wake.bin oww.bin wake_oww.bin; do if [ -e "$d/$model" ]; then echo 
 if command -v aplay >/dev/null; then echo aplay; else echo missing; fi
 if [ -r /lib/ld-linux-armhf.so.3 ] && [ -r /system/vendor/quasar/libs/libasound.so.2 ]; then
     tr -d '\000' 2>/dev/null </proc/device-tree/amlogic-dt-id || true
-fi"#).await?;
+fi
+getprop ro.yndx.quasar.platform 2>/dev/null || true
+command -v app_process >/dev/null && echo app_process || true"#).await?;
         let fields: Vec<_> = info.lines().collect();
         let field = |i: usize| fields.get(i).map_or("", |s| s.trim());
         let root = field(0) == "0";
@@ -407,6 +409,8 @@ fi"#).await?;
             _ => "",
         };
         let userland = parse_elf_userland(field(5));
+        // Станция Макс: YaOS_X (Android), quasar — приложение io.sdk, а не maind
+        let android = field(14) == "yandexstation_2" && field(15) == "app_process";
         let installed = self
             .shell(
                 target,
@@ -424,6 +428,7 @@ fi"#).await?;
             userland: userland.into(),
             installed,
             root,
+            android,
             mini1_pcm: userland == "armhf" && field(13) == "axg_s420_v03",
             free_mb: free_kb / 1024,
             staging_mb: (free_kb + rollback_kb) / 1024,
@@ -444,10 +449,15 @@ fi"#).await?;
             sp.problems
                 .push("На выбранной колонке нужны разрешённый ADB и root".into());
         }
-        sp.problems
-            .extend(detect_compat_problems(field(1), arch, userland, field(6), &profile));
-        if field(12) != "aplay" && !sp.mini1_pcm {
-            sp.problems.push("На колонке не найден проигрыватель aplay".into());
+        if sp.android {
+            // Макс: Android-режим, системные проверки Buildroot не применимы
+            sp.userland = "arm64".into();
+        } else {
+            sp.problems
+                .extend(detect_compat_problems(field(1), arch, userland, field(6), &profile));
+            if field(12) != "aplay" && !sp.mini1_pcm {
+                sp.problems.push("На колонке не найден проигрыватель aplay".into());
+            }
         }
         if sp.problems.is_empty()
             && let Some(dir) = payload_dir().0
@@ -965,10 +975,11 @@ fn package_entries<R: Read + Seek>(
     mut visit: impl FnMut(&'static str, zip::read::ZipFile<'_, R>) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut zip = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
-    for name in REQUIRED.iter().copied().chain(["spotcmd", "mini1-pcm"]) {
+    let optional = ["spotcmd", "mini1-pcm", "helper.dex", "audiosink"];
+    for name in REQUIRED.iter().copied().chain(optional) {
         let entry = match zip.by_name(name) {
             Ok(e) => e,
-            Err(zip::result::ZipError::FileNotFound) if matches!(name, "spotcmd" | "mini1-pcm") => continue,
+            Err(zip::result::ZipError::FileNotFound) if optional.contains(&name) => continue,
             Err(_) => return Err(format!("В пакете отсутствует {name}")),
         };
         if !entry.is_file() || entry.is_symlink() || entry.size() > jarvis_station::MAX_BINARY {
@@ -1185,8 +1196,12 @@ async fn stage_install(
     backup: Option<&StagedBackup>,
 ) -> Result<String, String> {
     let target = input.adb_address;
+    let android_skip = ["vqe_tap-arm64.so", "vqe_tap-armhf.so", "S98jarvisd"];
     for (name, digest) in sums {
         if name == "mini1-pcm" && !sp.mini1_pcm {
+            continue;
+        }
+        if sp.android && android_skip.contains(&name.as_str()) {
             continue;
         }
         app.log(&format!("Копирую {name}"));
@@ -1261,14 +1276,14 @@ async fn stage_install(
     )
     .await?;
     app.log("Добавляю автозапуск…");
-    let output = app
-        .shell(
-            target,
-            &install_script(stage, &sp.userland, &sums["jarvisd"], &image.version, backup.is_some())?,
-        )
-        .await?;
+    let install = if sp.android {
+        install_script_android(stage, &sums["jarvisd"], &image.version, backup.is_some())?
+    } else {
+        install_script(stage, &sp.userland, &sums["jarvisd"], &image.version, backup.is_some())?
+    };
+    let output = app.shell(target, &install).await?;
     let manual_autostart = output.lines().any(|line| line.trim() == AUTOSTART_MANUAL);
-    let tap_changed = output.lines().any(|line| line.trim() == TAP_CHANGED);
+    let tap_changed = !sp.android && output.lines().any(|line| line.trim() == TAP_CHANGED);
     if manual_autostart {
         app.log("Скрипт для ручной настройки автозапуска сохранён в /data/opt/jarvisd/S98jarvisd");
     }
@@ -1516,6 +1531,83 @@ fi
 if [ "$manual" = 1 ]; then
     printf '%s\n' '{AUTOSTART_MANUAL}'
 fi"#
+    ))
+}
+
+/// Установка на Станцию Макс (Android 9 / YaOS_X): без launch.json и /etc/init.d.
+/// Автозапуск — init-сервисом в /odm/etc/init (как root-киты Макса), запуск jarvisd —
+/// своим скриптом в /data/opt/jarvisd, файлы root-кита не трогаем.
+fn install_script_android(stage: &str, digest: &str, version: &str, has_backup: bool) -> Result<String, String> {
+    if digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        || version.is_empty()
+    {
+        return Err("Повреждён пакет установки".into());
+    }
+    let pending = json!({"version":version,"sha256":digest});
+    let restore_block = if has_backup {
+        r#"if [ -d "$s/backup" ]; then
+    cp -rf "$s/backup/." "$d/"
+    chmod 600 "$d/settings.json" "$d/plugins.json" "$d/restore-plugins.json" 2>/dev/null || true
+    chmod 600 "$d"/plugins-data/*.json "$d"/plugins/*/data.json 2>/dev/null || true
+fi"#
+    } else {
+        ""
+    };
+    Ok(format!(
+        r#"set -eu
+d=/data/opt/jarvisd; s={stage}
+mkdir -p "$d"
+test ! -e "$d/update-rust.json"
+rm -f "$d/jarvisd.prev-rust"
+cp "$s/jarvisd" "$d/jarvisd.next-rust"
+chmod 755 "$d/jarvisd.next-rust"
+cp "$s/jarvis-supervisor" "$d/jarvis-supervisor.new"
+chmod 755 "$d/jarvis-supervisor.new"
+for name in wake.bin oww.bin wake_oww.bin helper.dex; do test -e "$d/$name" || cp "$s/$name" "$d/$name" 2>/dev/null || true; done
+if [ -f "$s/spotcmd" ]; then cp "$s/spotcmd" "$d/spotcmd"; chmod 755 "$d/spotcmd"; fi
+{restore_block}
+if [ -x "$d/jarvisd.sh" ]; then "$d/jarvisd.sh" stop 2>/dev/null || true; sleep 1; fi
+for manifest in "$s"/module-*.json; do
+    if [ -f "$manifest" ]; then
+        id=${{manifest##*/module-}}
+        id=${{id%.json}}
+        [ ! -e "$d/plugins/$id/plugin.json" ] || continue
+        mkdir -p "$d/plugins/$id"
+        cp "$manifest" "$d/plugins/$id/plugin.json"
+    fi
+done
+cp "$s/jarvisd.sh" "$d/jarvisd.sh"
+chmod 755 "$d/jarvisd.sh"
+mv -f "$d/jarvisd.next-rust" "$d/jarvisd"
+mv "$d/jarvis-supervisor.new" "$d/jarvis-supervisor"
+cp "$s/seed.json" "$d/seed.json"
+chmod 600 "$d/seed.json"
+rm -f "$s/seed.json" "$d/disabled" "$d/update-rust.error"
+printf '%s' '{pending}' > "$d/update-rust.tmp"
+mv "$d/update-rust.tmp" "$d/update-rust.json"
+sync
+# автозапуск: rc-файл в /odm/etc/init (init читает .rc только при загрузке)
+rc=/odm/etc/init/jarvisd.rc
+rc_new=/data/local/tmp/jarvisd.rc.new
+mkdir -p /data/local/tmp
+if mount -o rw,remount /odm 2>/dev/null; then
+    printf '%s\n' 'service jarvisd /system/bin/sh /data/opt/jarvisd/jarvisd.sh service-start' > "$rc_new"
+    printf '%s\n' '    seclabel u:r:shell:s0' >> "$rc_new"
+    printf '%s\n' '    disabled' >> "$rc_new"
+    printf '%s\n' 'on property:sys.boot_completed=1' >> "$rc_new"
+    printf '%s\n' '    start jarvisd' >> "$rc_new"
+    chown 0:0 "$rc_new"
+    chmod 644 "$rc_new"
+    chcon u:object_r:vendor_configs_file:s0 "$rc_new" 2>/dev/null || true
+    cp "$rc_new" "$rc"
+    mount -o ro,remount /odm 2>/dev/null || true
+fi
+"$d/jarvisd.sh" service-start
+printf '%s\n' '{AUTOSTART_MANUAL}'"#
     ))
 }
 

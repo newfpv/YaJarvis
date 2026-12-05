@@ -7,6 +7,7 @@ mod alice_music;
 mod phrasespot;
 mod launchpatch;
 mod audio;
+mod mic_android;
 mod bio;
 mod bluetooth;
 mod chatgpt;
@@ -364,6 +365,17 @@ async fn run(f: Flags, store: settings::Store) {
     }
     #[cfg(unix)]
     alice::watch_mic(mic.clone());
+    // Станция Макс (Android): микрофон и звук — через хелперы, сокет не слушаем
+    #[cfg(unix)]
+    let max_mic = mic_android::is_max().then(|| {
+        let no_mic = f.data.join("no-mic").exists();
+        if !no_mic {
+            if let Err(e) = mic_android::MaxMic::take_from_alice() {
+                log::warn!("микрофон: не удалось отобрать у io.sdk: {e}");
+            }
+        }
+        mic_android::MaxMic::spawn(mic.clone(), &f.data)
+    });
     let (listener, det) = wake::Listener::new(&f.data, &store, host.wake_training());
     let player = {
         let st = store.clone();

@@ -34,6 +34,19 @@ chmod +x "$tools/cc" "$tools/ar"
 "$ZIG" cc -target arm-linux-gnueabihf.2.30 -mcpu=cortex_a7 -O2 -s -o "$tools/spotcmd" station/spotcmd.c -ldl
 "$ZIG" cc -target arm-linux-gnueabihf.2.17 -Os -s -o "$tools/mini1-pcm" station/mini1-pcm.c -ldl
 
+# Станция Макс: Java-хелпер микрофона (AudioRecord 16 каналов) в helper.dex.
+helper_dex="$tools/helper.dex"
+if [ -n "${ANDROID_SDK:-}" ] && [ -d "$ANDROID_SDK" ]; then
+    rm -rf "$tools/helper-classes" && mkdir -p "$tools/helper-classes"
+    javac --release 8 -nowarn -cp "$ANDROID_SDK/platforms/android.jar" -d "$tools/helper-classes" station/max-helper/MaxMic.java
+    java -cp "$ANDROID_SDK/lib/d8.jar" com.android.tools.r8.D8 --release --min-api 28 \
+        --lib "$ANDROID_SDK/platforms/android.jar" --output "$tools" "$tools"/helper-classes/*.class
+    mv "$tools/classes.dex" "$helper_dex"
+    echo "helper.dex built: $(wc -c < "$helper_dex") bytes"
+elif [ -f station/max-helper/helper.dex ]; then
+    cp station/max-helper/helper.dex "$helper_dex"
+fi
+
 manifest="$out/rust-builds.json"
 printf '{"version":"%s","builds":[' "$VERSION" > "$manifest"
 comma=
@@ -69,9 +82,12 @@ for arch in ${STATION_ARCHES:-arm64 armv7}; do
     cp "$release/jarvis" "$stage/jarvisd"
     cp "$release/jarvis-supervisor" "$stage/"
     cp "$tools"/vqe_tap-*.so "$tools/spotcmd" "$tools/mini1-pcm" models/wake.bin models/oww.bin models/wake_oww.bin "$stage/"
+    [ -f "$helper_dex" ] && cp "$helper_dex" "$stage/"
     for file in jarvisd.sh S98jarvisd; do tr -d '\r' < "station/$file" > "$stage/$file"; done
     rm -f "$out/station-$arch.zip"
-    (cd "$stage" && zip -q "$out/station-$arch.zip" jarvisd jarvis-supervisor vqe_tap-*.so spotcmd mini1-pcm wake.bin oww.bin wake_oww.bin jarvisd.sh S98jarvisd)
+    zip_contents="jarvisd jarvis-supervisor vqe_tap-*.so spotcmd mini1-pcm wake.bin oww.bin wake_oww.bin jarvisd.sh S98jarvisd"
+    [ -f "$helper_dex" ] && zip_contents="$zip_contents helper.dex"
+    (cd "$stage" && zip -q "$out/station-$arch.zip" $zip_contents)
     cp "$stage/jarvisd" "$out/jarvisd-$arch"
     core_assets="$core_assets jarvisd-$arch"
     bytes=$(wc -c < "$stage/jarvisd" | tr -d '[:space:]')

@@ -1,5 +1,5 @@
 use crate::{
-    config::Config,
+    config::{Config, Upstream},
     protocol::{BoxIo, Target, VlessIo},
 };
 use reality_tls::{
@@ -53,12 +53,30 @@ fn tls_config_with_roots(config: &Config, roots: Arc<RootCertStore>) -> Result<A
             .with_root_certificates(roots)
             .with_no_client_auth()
     };
-    if config.websocket {
+    if config.websocket || (matches!(config.upstream, Upstream::Http { .. }) && config.tls) {
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
     } else if config.xhttp.is_some() {
         tls.alpn_protocols = vec![b"h2".to_vec()];
     }
     Ok(Arc::new(tls))
+}
+
+async fn connect_tls(
+    socket: TcpStream,
+    tls: Arc<ClientConfig>,
+    server_name: &str,
+    redact: &[&str],
+) -> io::Result<crate::tls_io::TlsIo> {
+    let name = ServerName::try_from(server_name.to_string())
+        .map_err(|_| io::Error::other("[tls] invalid VPN SNI"))?;
+    let conn = ClientConnection::new(tls, name)
+        .map_err(|e| sanitize_err("tls", &io::Error::other(e), redact))?;
+    let mut stream = crate::tls_io::TlsIo::new(Box::new(socket), conn);
+    stream
+        .handshake()
+        .await
+        .map_err(|e| sanitize_err("tls", &e, redact))?;
+    Ok(stream)
 }
 
 pub(crate) fn sanitize_err(stage: &'static str, err: &io::Error, redact: &[&str]) -> io::Error {
@@ -86,23 +104,56 @@ pub(crate) async fn dial_command(
     target: &Target,
     udp: bool,
 ) -> io::Result<BoxIo> {
+    if udp && !config.supports_udp() {
+        return Err(io::Error::other(
+            "[vpn] UDP is not supported for this upstream",
+        ));
+    }
     let host = config.host.as_str();
-    // Resolve only the VPN server locally. The target's domain is encoded into VLESS unchanged.
+    let redact = config.redacted_secrets();
+    // Resolve only the proxy/VPN server locally. Target domains travel inside the tunnel protocol.
     let socket = TcpStream::connect((host, config.port))
         .await
-        .map_err(|e| sanitize_err("tcp", &e, &[host]))?;
+        .map_err(|e| sanitize_err("tcp", &e, &redact))?;
     socket
         .set_nodelay(true)
-        .map_err(|e| sanitize_err("tcp", &e, &[host]))?;
+        .map_err(|e| sanitize_err("tcp", &e, &redact))?;
+    match &config.upstream {
+        Upstream::Socks5 { auth } => {
+            return crate::proxy::connect_socks5(
+                Box::new(socket),
+                target,
+                auth.as_ref(),
+                &redact,
+            )
+            .await;
+        }
+        Upstream::Http { auth } => {
+            let io: BoxIo = if config.tls {
+                Box::new(connect_tls(socket, tls, &config.server_name, &redact).await?)
+            } else {
+                Box::new(socket)
+            };
+            return crate::proxy::connect_http(
+                io,
+                target,
+                auth.as_ref(),
+                config.tls,
+                &redact,
+            )
+            .await;
+        }
+        Upstream::Vless => {}
+    }
     if config.reality.is_some() || config.vision {
         let stage = if config.reality.is_some() { "reality_tls" } else { "tls" };
         let session = crate::reality::client(config)
-            .map_err(|e| sanitize_err(stage, &io::Error::other(e), &[host]))?;
+            .map_err(|e| sanitize_err(stage, &io::Error::other(e), &redact))?;
         let mut stream = crate::tls_io::TlsIo::new(Box::new(socket), session);
         stream
             .handshake()
             .await
-            .map_err(|e| sanitize_err(stage, &e, &[host]))?;
+            .map_err(|e| sanitize_err(stage, &e, &redact))?;
         let mut header = if udp && config.vision {
             // XUDP uses VLESS command Mux. Its first frame supplies the destination.
             let mut mux = vec![0];
@@ -112,7 +163,7 @@ pub(crate) async fn dial_command(
         } else {
             target
                 .vless_header_for(&config.uuid, udp)
-                .map_err(|e| sanitize_err("vless", &e, &[host]))?
+                .map_err(|e| sanitize_err("vless", &e, &redact))?
         };
         if config.vision {
             // Addons protobuf: field 1 (flow), using the canonical wire flow for both TCP aliases.
@@ -124,11 +175,11 @@ pub(crate) async fn dial_command(
         stream
             .write_all(&header)
             .await
-            .map_err(|e| sanitize_err("vless", &e, &[host]))?;
+            .map_err(|e| sanitize_err("vless", &e, &redact))?;
         stream
             .flush()
             .await
-            .map_err(|e| sanitize_err("vless", &e, &[host]))?;
+            .map_err(|e| sanitize_err("vless", &e, &redact))?;
         return if config.vision {
             Ok(Box::new(crate::vision::VisionIo::new(stream, config.uuid)))
         } else {
@@ -136,15 +187,7 @@ pub(crate) async fn dial_command(
         };
     }
     let mut io: BoxIo = if config.tls {
-        let name = ServerName::try_from(config.server_name.clone())
-            .map_err(|_| io::Error::other("[tls] invalid VPN SNI"))?;
-        let conn = ClientConnection::new(tls, name)
-            .map_err(|e| sanitize_err("tls", &io::Error::other(e), &[host]))?;
-        let mut stream = crate::tls_io::TlsIo::new(Box::new(socket), conn);
-        stream
-            .handshake()
-            .await
-            .map_err(|e| sanitize_err("tls", &e, &[host]))?;
+        let stream = connect_tls(socket, tls, &config.server_name, &redact).await?;
         if config.xhttp.is_some() && stream.alpn_protocol() != Some(b"h2") {
             return Err(io::Error::other("[xhttp] server did not negotiate HTTP/2"));
         }
@@ -159,7 +202,7 @@ pub(crate) async fn dial_command(
         io = Box::new(
             crate::websocket::connect(io, config)
                 .await
-                .map_err(|e| sanitize_err("ws", &e, &[host]))?,
+                .map_err(|e| sanitize_err("ws", &e, &redact))?,
         );
     }
     let header = if udp {
@@ -167,13 +210,13 @@ pub(crate) async fn dial_command(
     } else {
         target.vless_header(&config.uuid)
     }
-    .map_err(|e| sanitize_err("vless", &e, &[host]))?;
+    .map_err(|e| sanitize_err("vless", &e, &redact))?;
     io.write_all(&header)
         .await
-        .map_err(|e| sanitize_err("vless", &e, &[host]))?;
+        .map_err(|e| sanitize_err("vless", &e, &redact))?;
     io.flush()
         .await
-        .map_err(|e| sanitize_err("vless", &e, &[host]))?;
+        .map_err(|e| sanitize_err("vless", &e, &redact))?;
     // Do not await the VLESS response here: some servers send it only after the first payload.
     Ok(Box::new(VlessIo::new(io)))
 }

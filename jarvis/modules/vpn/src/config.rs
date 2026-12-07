@@ -3,8 +3,20 @@ use percent_encoding::percent_decode_str;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, net::IpAddr, str::FromStr};
 
-// Do not derive Debug: the UUID and URL query may contain credentials.
+// Do not derive Debug: the UUID, proxy auth and URL query may contain credentials.
+pub(crate) struct ProxyAuth {
+    pub user: String,
+    pub pass: String,
+}
+
+pub(crate) enum Upstream {
+    Vless,
+    Socks5 { auth: Option<ProxyAuth> },
+    Http { auth: Option<ProxyAuth> },
+}
+
 pub(crate) struct Config {
+    pub upstream: Upstream,
     pub host: String,
     pub port: u16,
     pub uuid: [u8; 16],
@@ -685,26 +697,199 @@ pub(crate) struct Reality {
     pub short_id: [u8; 8],
 }
 
+fn parse_host(url: &url::Url, invalid: &str) -> Result<String, String> {
+    let host = match url.host().ok_or_else(|| invalid.to_string())? {
+        url::Host::Ipv6(ip) => ip.to_string(),
+        h => h.to_string(),
+    };
+    if host.is_empty()
+        || host.len() > 253
+        || host.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(invalid.to_string());
+    }
+    Ok(host)
+}
+
+fn parse_query_map(url: &url::Url, dup_err: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut query = BTreeMap::new();
+    for (key, value) in url.query_pairs() {
+        if query.insert(key.into_owned(), value.into_owned()).is_some() {
+            return Err(dup_err.to_string());
+        }
+    }
+    Ok(query)
+}
+
+fn parse_insecure_flag(allow_insecure: &str, insecure: &str) -> Result<bool, String> {
+    match (allow_insecure, insecure) {
+        ("1" | "true", "" | "1" | "true") | ("", "1" | "true") => Ok(true),
+        ("" | "0" | "false", "" | "0" | "false") => Ok(false),
+        _ => Err("Неверный параметр allowInsecure".into()),
+    }
+}
+
+fn parse_fragment_name(url: &url::Url) -> String {
+    percent_decode_str(url.fragment().unwrap_or(""))
+        .decode_utf8_lossy()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect()
+}
+
 impl Config {
+    pub fn supports_udp(&self) -> bool {
+        matches!(self.upstream, Upstream::Vless) && self.xhttp.is_none()
+    }
+
+    pub fn probe_mode(&self) -> &'static str {
+        match &self.upstream {
+            Upstream::Vless => "vless",
+            Upstream::Socks5 { .. } => "socks5",
+            Upstream::Http { .. } if self.tls => "https",
+            Upstream::Http { .. } => "http",
+        }
+    }
+
+    pub fn redacted_secrets(&self) -> Vec<&str> {
+        let mut out = Vec::with_capacity(3);
+        if !self.host.is_empty() {
+            out.push(self.host.as_str());
+        }
+        if let Upstream::Socks5 { auth: Some(auth) } | Upstream::Http { auth: Some(auth) } =
+            &self.upstream
+        {
+            if !auth.user.is_empty() {
+                out.push(auth.user.as_str());
+            }
+            if !auth.pass.is_empty() {
+                out.push(auth.pass.as_str());
+            }
+        }
+        out.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        out
+    }
+
     pub fn parse(raw: &str) -> Result<Self, String> {
-        let invalid = || "Неверная ссылка VLESS".to_string();
+        let invalid = || {
+            "Неверная ссылка VPN или прокси (поддерживаются vless://, socks5://, http://, https://)"
+                .to_string()
+        };
         if raw.len() > 16 * 1024 {
             return Err(invalid());
         }
         let url = url::Url::parse(raw).map_err(|_| invalid())?;
+        match url.scheme() {
+            "vless" => Self::parse_vless(url),
+            "socks5" | "socks5h" | "http" | "https" => Self::parse_proxy(url),
+            _ => Err(invalid()),
+        }
+    }
+
+    fn parse_proxy(url: url::Url) -> Result<Self, String> {
+        let invalid = || "Неверная ссылка прокси".to_string();
+        if !matches!(url.path(), "" | "/") {
+            return Err("В ссылке прокси не должно быть пути".into());
+        }
+        let scheme = url.scheme().to_string();
+        let is_socks5 = matches!(scheme.as_str(), "socks5" | "socks5h");
+        let tls = scheme == "https";
+        let host = parse_host(&url, "Неверная ссылка прокси")?;
+        let port = url
+            .port_or_known_default()
+            .filter(|p| *p > 0)
+            .ok_or("В ссылке прокси нужен порт 1–65535")?;
+
+        let auth = if !url.username().is_empty() || url.password().is_some() {
+            let user = percent_decode_str(url.username())
+                .decode_utf8()
+                .map_err(|_| invalid())?
+                .into_owned();
+            let pass = percent_decode_str(url.password().unwrap_or(""))
+                .decode_utf8()
+                .map_err(|_| invalid())?
+                .into_owned();
+            if user.chars().any(char::is_control) || pass.chars().any(char::is_control) {
+                return Err(invalid());
+            }
+            if is_socks5 {
+                if user.len() > 255 || pass.len() > 255 {
+                    return Err("Логин и пароль SOCKS5: максимум 255 байт".into());
+                }
+            } else {
+                if user.contains(':') {
+                    return Err("Логин HTTP-прокси не может содержать «:»".into());
+                }
+                if user.len() > 1024 || pass.len() > 1024 {
+                    return Err("Логин и пароль HTTP-прокси слишком длинные".into());
+                }
+            }
+            Some(ProxyAuth { user, pass })
+        } else {
+            None
+        };
+
+        let query = parse_query_map(&url, "Повторяющийся параметр прокси")?;
+        let get = |k: &str| query.get(k).map(String::as_str).unwrap_or("");
+        let (insecure, server_name) = if tls {
+            for key in query.keys() {
+                if !matches!(
+                    key.as_str(),
+                    "allowInsecure" | "insecure" | "sni" | "peer"
+                ) {
+                    return Err("Неподдерживаемые параметры ссылки HTTPS-прокси".into());
+                }
+            }
+            let insecure = parse_insecure_flag(get("allowInsecure"), get("insecure"))?;
+            let server_name = [get("sni"), get("peer"), host.as_str()]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap()
+                .to_string();
+            reality_tls::pki_types::ServerName::try_from(server_name.clone())
+                .map_err(|_| "Неверный SNI HTTPS-прокси")?;
+            (insecure, server_name)
+        } else {
+            if !query.is_empty() {
+                return Err("Неподдерживаемые параметры ссылки прокси".into());
+            }
+            (false, String::new())
+        };
+
+        let name = parse_fragment_name(&url);
+        let upstream = if is_socks5 {
+            Upstream::Socks5 { auth }
+        } else {
+            Upstream::Http { auth }
+        };
+
+        Ok(Self {
+            upstream,
+            host,
+            port,
+            uuid: [0; 16],
+            tls,
+            insecure,
+            server_name,
+            websocket: false,
+            xhttp: None,
+            ws_host: String::new(),
+            ws_path: String::new(),
+            name,
+            reality: None,
+            vision: false,
+            flow: String::new(),
+            fingerprint: Fingerprint::Rustls,
+        })
+    }
+
+    fn parse_vless(url: url::Url) -> Result<Self, String> {
+        let invalid = || "Неверная ссылка VLESS".to_string();
         if url.scheme() != "vless" || url.password().is_some() || !matches!(url.path(), "" | "/") {
             return Err(invalid());
         }
-        let host = match url.host().ok_or_else(invalid)? {
-            url::Host::Ipv6(ip) => ip.to_string(),
-            h => h.to_string(),
-        };
-        if host.is_empty()
-            || host.len() > 253
-            || host.chars().any(|c| c.is_control() || c.is_whitespace())
-        {
-            return Err(invalid());
-        }
+        let host = parse_host(&url, "Неверная ссылка VLESS")?;
         let port = url
             .port()
             .filter(|p| *p > 0)
@@ -721,12 +906,7 @@ impl Config {
         let mut uuid = [0; 16];
         hex::decode_to_slice(&uuid_text, &mut uuid)
             .map_err(|_| "В ссылке VLESS нужен UUID".to_string())?;
-        let mut query = BTreeMap::new();
-        for (key, value) in url.query_pairs() {
-            if query.insert(key.into_owned(), value.into_owned()).is_some() {
-                return Err("Повторяющийся параметр VLESS".into());
-            }
-        }
+        let query = parse_query_map(&url, "Повторяющийся параметр VLESS")?;
         let get = |k: &str| query.get(k).map(String::as_str).unwrap_or("");
         if !matches!(get("encryption"), "" | "none") {
             return Err("Rust VPN пока поддерживает только encryption=none".into());
@@ -877,11 +1057,7 @@ impl Config {
             .to_string();
         reality_tls::pki_types::ServerName::try_from(server_name.clone())
             .map_err(|_| "Неверный SNI VLESS")?;
-        let insecure = match (get("allowInsecure"), get("insecure")) {
-            ("1" | "true", "" | "1" | "true") | ("", "1" | "true") => true,
-            ("" | "0" | "false", "" | "0" | "false") => false,
-            _ => return Err("Неверный параметр allowInsecure".into()),
-        };
+        let insecure = parse_insecure_flag(get("allowInsecure"), get("insecure"))?;
         let authority = if host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
             format!("[{host}]:{port}")
         } else {
@@ -984,13 +1160,9 @@ impl Config {
         } else {
             None
         };
-        let name = percent_decode_str(url.fragment().unwrap_or(""))
-            .decode_utf8_lossy()
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(200)
-            .collect();
+        let name = parse_fragment_name(&url);
         Ok(Self {
+            upstream: Upstream::Vless,
             host,
             port,
             uuid,
@@ -1010,18 +1182,47 @@ impl Config {
     }
 
     pub fn info(&self) -> Value {
-        let mut info = json!({"host":self.host,"port":self.port,"name":self.name,
-            "network":if self.xhttp.is_some() {"xhttp"} else if self.websocket {"ws"} else {"tcp"},"security":if self.reality.is_some() {"reality"} else if self.tls {"tls"} else {"none"},"flow":self.flow,"fingerprint":if self.tls {self.fingerprint.name()} else {""}});
-        if self.xhttp.is_some() {
-            info["mode"] = json!(
-                if self.xhttp.as_ref().is_some_and(|xhttp| xhttp.stream_one) {
-                    "stream-one"
-                } else {
-                    "packet-up"
+        match &self.upstream {
+            Upstream::Vless => {
+                let mut info = json!({
+                    "host": self.host,
+                    "port": self.port,
+                    "name": self.name,
+                    "network": if self.xhttp.is_some() { "xhttp" } else if self.websocket { "ws" } else { "tcp" },
+                    "security": if self.reality.is_some() { "reality" } else if self.tls { "tls" } else { "none" },
+                    "flow": self.flow,
+                    "fingerprint": if self.tls { self.fingerprint.name() } else { "" },
+                });
+                if self.xhttp.is_some() {
+                    info["mode"] = json!(
+                        if self.xhttp.as_ref().is_some_and(|xhttp| xhttp.stream_one) {
+                            "stream-one"
+                        } else {
+                            "packet-up"
+                        }
+                    );
                 }
-            );
+                info
+            }
+            Upstream::Socks5 { auth } => json!({
+                "host": self.host,
+                "port": self.port,
+                "name": self.name,
+                "network": "socks5",
+                "security": if auth.is_some() { "auth" } else { "none" },
+                "flow": "",
+                "fingerprint": "",
+            }),
+            Upstream::Http { auth } => json!({
+                "host": self.host,
+                "port": self.port,
+                "name": self.name,
+                "network": if self.tls { "https" } else { "http" },
+                "security": if self.tls { "tls" } else if auth.is_some() { "auth" } else { "none" },
+                "flow": "",
+                "fingerprint": if self.tls { self.fingerprint.name() } else { "" },
+            }),
         }
-        info
     }
 }
 

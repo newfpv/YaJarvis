@@ -2,6 +2,7 @@ use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const UUID: &str = "00112233-4455-6677-8899-aabbccddeeff";
 mod peer;
+mod proxy;
 mod vision;
 mod udp;
 mod xhttp;
@@ -37,7 +38,8 @@ fn parses_vless_and_rejects_unsupported_or_ambiguous_settings() {
         );
     }
     for raw in [
-        "https://example.org:443",
+        "ftp://example.org:21",
+        "trojan://secret@example.org:443",
         "vless://bad@example.org:443",
         "vless://00112233445566778899aabbccddeeff@example.org:0",
         "vless://00112233445566778899aabbccddeeff@example.org",
@@ -502,7 +504,7 @@ fn stage_errors_include_stage_and_redact_server_host() {
 async fn probe_measures_reachability_without_touching_tunnel() {
     tokio::time::timeout(Duration::from_secs(6), async {
         assert!(Vpn::probe(json!({"link": ""})).await.is_err());
-        assert!(Vpn::probe(json!({"link": "https://not-vless"})).await.is_err());
+        assert!(Vpn::probe(json!({"link": "trojan://secret@not-vless:443"})).await.is_err());
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();

@@ -39,7 +39,7 @@
     {:else if vpn.set}
       <p class="err">{vpn.error || "VPN запускается…"}</p>
     {:else}
-      <p class="note">Пока не задан — колонка ходит в интернет напрямую. Добавьте подписку по URL или вставьте ссылку vless://… из вашего VPN (3x-ui, Marzban, Hiddify и т. п.).</p>
+      <p class="note">Пока не задан — колонка ходит в интернет напрямую. Добавьте подписку по URL или вставьте ссылку VLESS (<code>vless://…</code>) либо прокси (<code>socks5://…</code>, <code>http://…</code>, <code>https://…</code>).</p>
     {/if}
     {#if vpn.error}<p class="err">{vpn.error}</p>{/if}
     {#if vpn.set && vpn.tcp_tunnel_health}
@@ -51,8 +51,8 @@
     {/if}
     <VpnSubscriptions state={snapshot} {refresh} />
     <div class="f">
-      <label for="vless">Отдельная ссылка VLESS вручную</label>
-      <textarea id="vless" class="code" placeholder="vless://…" spellcheck="false" aria-label="Ссылка VLESS"></textarea>
+      <label for="vless">Ссылка VPN или прокси вручную</label>
+      <textarea id="vless" class="code" placeholder="vless://… · socks5://… · http://… · https://…" spellcheck="false" aria-label="Ссылка VPN или прокси"></textarea>
     </div>
     <div class="row">
       <button type="button" class="btn primary" id="vless-save" onclick={action}>{vpn.set ? "Заменить ссылку" : "Сохранить ссылку"}</button>

@@ -51,24 +51,72 @@ pub fn use_vpn(s: &Settings, svc: &str) -> bool {
     NET_SERVICES.iter().find(|n| n.0 == svc).is_none_or(|n| n.2)
 }
 
-/// Разбор ссылки vless://uuid@host:port?type=…&security=…&sni=…#имя — только для показа.
+/// Разбор ссылки vless:// / socks5:// / http:// / https:// — только для показа, без учётных данных.
 pub(crate) fn vless_view(link: &str) -> Value {
-    let mut v = json!({"set": !link.is_empty(), "error": Value::Null});
-    let Some(rest) = link.strip_prefix("vless://") else { return v };
+    let trimmed = link.trim();
+    let mut v = json!({"set": !trimmed.is_empty(), "error": Value::Null});
+    let Some((scheme, rest)) = trimmed.split_once("://") else { return v };
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "vless" | "socks5" | "socks5h" | "http" | "https") {
+        return v;
+    }
     let (rest, name) = rest.split_once('#').unwrap_or((rest, ""));
     let (addr, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let hostport = addr.rsplit_once('@').map(|x| x.1).unwrap_or(addr);
-    let (host, port) = hostport.rsplit_once(':').unwrap_or((hostport, ""));
+    let authority = addr.split('/').next().unwrap_or(addr);
+    let (userinfo, hostport) = authority.rsplit_once('@').map_or(("", authority), |x| x);
+    let has_userinfo = !userinfo.is_empty();
+    let (host, port_str) = if let Some(after_open) = hostport.strip_prefix('[') {
+        if let Some((ip, rest_port)) = after_open.split_once(']') {
+            (ip, rest_port.strip_prefix(':').unwrap_or(""))
+        } else {
+            (hostport, "")
+        }
+    } else if let Some((h, p)) = hostport.rsplit_once(':') {
+        (h, p)
+    } else {
+        (hostport, "")
+    };
     let q = |k: &str| {
         query.split('&').filter_map(|kv| kv.split_once('=')).find(|(a, _)| *a == k).map(|(_, b)| pct(b)).unwrap_or_default()
+    };
+    let parse_port = |default_port: Option<u16>| {
+        if port_str.is_empty() && let Some(p) = default_port {
+            return Value::from(p);
+        }
+        port_str.parse::<u16>().map(Value::from).unwrap_or_else(|_| Value::from(port_str))
+    };
+    let (port_val, network, security, sni) = match scheme.as_str() {
+        "vless" => (parse_port(None), q("type"), q("security"), q("sni")),
+        "socks5" | "socks5h" => (
+            parse_port(None),
+            "socks5".into(),
+            if has_userinfo { "auth" } else { "none" }.into(),
+            String::new(),
+        ),
+        "http" => (
+            parse_port(Some(80)),
+            "http".into(),
+            if has_userinfo { "auth" } else { "none" }.into(),
+            String::new(),
+        ),
+        "https" => (
+            parse_port(Some(443)),
+            "https".into(),
+            "tls".into(),
+            {
+                let s = q("sni");
+                if s.is_empty() { q("peer") } else { s }
+            },
+        ),
+        _ => unreachable!(),
     };
     let o = v.as_object_mut().unwrap();
     o.insert("name".into(), pct(name).into());
     o.insert("host".into(), host.trim_matches(['[', ']']).into());
-    o.insert("port".into(), port.parse::<u16>().map(Value::from).unwrap_or(Value::from(port)));
-    o.insert("network".into(), q("type").into());
-    o.insert("security".into(), q("security").into());
-    o.insert("sni".into(), q("sni").into());
+    o.insert("port".into(), port_val);
+    o.insert("network".into(), network.into());
+    o.insert("security".into(), security.into());
+    o.insert("sni".into(), sni.into());
     v
 }
 
@@ -283,5 +331,27 @@ mod tests {
         assert_eq!(v["port"], 443);
         assert_eq!(v["security"], "reality");
         assert_eq!(v["name"], "Дом");
+
+        let s = vless_view("socks5h://user:secret@[::1]:1080#LAN");
+        assert_eq!(s["host"], "::1");
+        assert_eq!(s["port"], 1080);
+        assert_eq!(s["network"], "socks5");
+        assert_eq!(s["security"], "auth");
+        assert_eq!(s["name"], "LAN");
+        assert!(!s.to_string().contains("secret"));
+
+        let h = vless_view("http://proxy.local");
+        assert_eq!(h["host"], "proxy.local");
+        assert_eq!(h["port"], 80);
+        assert_eq!(h["network"], "http");
+        assert_eq!(h["security"], "none");
+
+        let hs = vless_view("https://u:p@tls-proxy.example?sni=edge.example");
+        assert_eq!(hs["host"], "tls-proxy.example");
+        assert_eq!(hs["port"], 443);
+        assert_eq!(hs["network"], "https");
+        assert_eq!(hs["security"], "tls");
+        assert_eq!(hs["sni"], "edge.example");
+        assert!(!hs.to_string().contains(":p@"));
     }
 }

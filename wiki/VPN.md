@@ -1,18 +1,19 @@
-# VPN (VLESS и доступ из России и Беларуси)
+# VPN и прокси (VLESS, SOCKS5, HTTP, HTTPS)
 
-**Зачем нужен VPN:** Google Gemini, OpenAI / ChatGPT и часто Grok / YouTube ограничивают доступ с российских и белорусских IP-адресов.
+**Зачем нужен VPN или прокси:** Google Gemini, OpenAI / ChatGPT и часто Grok / YouTube ограничивают доступ с российских и белорусских IP-адресов.
 
-## Где взять VLESS-ссылку
+## Где взять ссылку VPN или прокси
 
-YaJarvis не предоставляет встроенные VPN-серверы. Вы используете собственный VLESS-сервер (например, свой VPS с `3x-ui` / `Marzban` / `Amnezia`) или свой рабочий `vless://...` конфиг от вашего VPN-провайдера.
+YaJarvis не предоставляет встроенные серверы. Вы можете использовать собственный VLESS-сервер (например, свой VPS с `3x-ui` / `Marzban` / `Amnezia` и ссылку `vless://...`) либо локальный или удалённый прокси-сервер (`socks5://...`, `http://...`, `https://...`).
 
 ## Как включить в YaJarvis
 
 1. Установите официальный плагин **VPN** (`vpn`) в разделе **Подключения → Плагины** (или при первом мастере настройки).
-2. В разделе **Сеть → VPN** вставьте ссылку `vless://...`.
-   - Поддерживаются транспорты **TCP**, **WebSocket**, **TLS**, **REALITY** (с `fp=chrome`) и **XTLS Vision** (`xtls-rprx-vision`).
-   - Для **XHTTP** поддерживаются `packet-up` / `auto` и `stream-one` с обычным TLS и HTTP/2. UDP, REALITY и `stream-up` для XHTTP пока не поддерживаются.
-3. Отметьте галочку **«Через VPN»** **только на тех подключениях**, которым нужен VPN (`Gemini`, `ChatGPT`, `OpenAI`, `Grok`, `YouTube`, `Плагины`).
+2. В разделе **Сеть → VPN** вставьте ссылку:
+   - **VLESS (`vless://...`):** поддерживаются транспорты **TCP**, **WebSocket**, **TLS**, **REALITY** (с `fp=chrome`) и **XTLS Vision** (`xtls-rprx-vision`), а также **XHTTP** (`packet-up` / `auto` и `stream-one` с обычным TLS и HTTP/2; UDP, REALITY и `stream-up` для XHTTP пока не поддерживаются).
+   - **SOCKS5 (`socks5://[user:pass@]host:port` или `socks5h://...`):** разрешение DNS выполняется на стороне прокси, только TCP.
+   - **HTTP / HTTPS (`http://[user:pass@]host[:port]` или `https://[user:pass@]host[:port]`):** туннелирование через `CONNECT`, опционально логин/пароль Basic Auth и для `https://` — `sni=...`/`peer=...` и `allowInsecure=1`, только TCP.
+3. Отметьте галочку **«Через VPN»** **только на тех подключениях**, которым нужен VPN или прокси (`Gemini`, `ChatGPT`, `OpenAI`, `Grok`, `YouTube`, `Плагины`).
 
 ## Как это работает (важно)
 

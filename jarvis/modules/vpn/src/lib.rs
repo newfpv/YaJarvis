@@ -1,10 +1,11 @@
-//! Optional in-process VLESS client. No subprocesses, system proxy, TUN or changes to host routing.
-//! TCP/WebSocket, TLS, and authenticated REALITY with optional XTLS Vision on TCP.
+//! Optional in-process VPN/proxy client. No subprocesses, system proxy, TUN or changes to host routing.
+//! VLESS (TCP/WebSocket/XHTTP, TLS, REALITY with optional XTLS Vision) and SOCKS5/HTTP/HTTPS CONNECT proxies.
 mod config;
 mod chrome;
 mod client_hello;
 mod firefox;
 mod protocol;
+mod proxy;
 mod reality;
 #[cfg(test)]
 mod tests;
@@ -153,6 +154,7 @@ impl Vpn {
             .unwrap_or(5000)
             .clamp(1000, 15000);
         let config = Arc::new(Config::parse(raw)?);
+        let mode = config.probe_mode();
         let tls = transport::tls_config(&config)?;
         let target = protocol::Target {
             address: protocol::Address::Domain(b"www.gstatic.com".to_vec()),
@@ -198,13 +200,13 @@ impl Vpn {
         let ms = started.elapsed().as_millis() as u64;
         match outcome {
             Ok(Ok(code)) if (200..400).contains(&code) => {
-                Ok(json!({"ok": true, "ms": ms, "code": code, "mode": "vless"}))
+                Ok(json!({"ok": true, "ms": ms, "code": code, "mode": mode}))
             }
             Ok(Ok(code)) => {
-                Ok(json!({"ok": false, "ms": ms, "code": code, "mode": "vless", "error": format!("ответ HTTP {code}")}))
+                Ok(json!({"ok": false, "ms": ms, "code": code, "mode": mode, "error": format!("ответ HTTP {code}")}))
             }
-            Ok(Err(error)) => Ok(json!({"ok": false, "ms": ms, "mode": "vless", "error": error})),
-            Err(_) => Ok(json!({"ok": false, "ms": ms, "mode": "vless", "error": "таймаут проверки"})),
+            Ok(Err(error)) => Ok(json!({"ok": false, "ms": ms, "mode": mode, "error": error})),
+            Err(_) => Ok(json!({"ok": false, "ms": ms, "mode": mode, "error": "таймаут проверки"})),
         }
     }
 
@@ -249,7 +251,7 @@ impl Vpn {
         };
         let user = secret()?;
         let pass = secret()?;
-        let state = json!({"socks":addr.to_string(),"user":user,"pass":pass,"udp":config.xhttp.is_none(),"info":config.info()});
+        let state = json!({"socks":addr.to_string(),"user":user,"pass":pass,"udp":config.supports_udp(),"info":config.info()});
         let mut active = self.active.lock().unwrap();
         if self.stopped.load(Ordering::SeqCst) {
             return Err("модуль VPN остановлен".into());
@@ -332,7 +334,7 @@ async fn connection(
         protocol::socks_handshake(&mut socket, &credentials.0, &credentials.1)).await else { return; };
     let target = match request {
         protocol::Request::Associate(target) => {
-            if config.xhttp.is_some() {
+            if !config.supports_udp() {
                 let _ = protocol::socks_reply(&mut socket, 7).await;
                 return;
             }

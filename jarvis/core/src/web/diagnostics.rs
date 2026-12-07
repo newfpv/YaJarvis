@@ -120,6 +120,16 @@ fn collect_secrets(s: &crate::settings::Settings) -> Vec<String> {
     }
     push_secret(&mut set, &s.yandex_token);
     push_secret(&mut set, &s.vless);
+    if let Some((_, rest)) = s.vless.trim().split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if let Some((userinfo, _)) = authority.rsplit_once('@')
+            && let Some((_, pass)) = userinfo.split_once(':')
+        {
+            push_secret(&mut set, pass);
+            let decoded = super::state::pct(pass);
+            push_secret(&mut set, &decoded);
+        }
+    }
     for sub in &s.vpn_subscriptions {
         push_secret(&mut set, &sub.url);
         for node in &sub.nodes {
@@ -189,6 +199,7 @@ pub(crate) fn redact_secrets(text: &str, extra_secrets: &[String]) -> String {
     #[derive(Clone, Copy)]
     enum Kind {
         WholeToken,
+        UrlWithAuth,
         KeepPrefix,
         Jwt,
         AuthHeader,
@@ -197,6 +208,10 @@ pub(crate) fn redact_secrets(text: &str, extra_secrets: &[String]) -> String {
 
     const PATTERNS: &[(&str, Kind)] = &[
         ("vless://", Kind::WholeToken),
+        ("socks5://", Kind::WholeToken),
+        ("socks5h://", Kind::WholeToken),
+        ("http://", Kind::UrlWithAuth),
+        ("https://", Kind::UrlWithAuth),
         ("vmess://", Kind::WholeToken),
         ("trojan://", Kind::WholeToken),
         ("ss://", Kind::WholeToken),
@@ -238,6 +253,19 @@ pub(crate) fn redact_secrets(text: &str, extra_secrets: &[String]) -> String {
         let after_pat = start + plen;
         let (repl_start, repl_end) = match kind {
             Kind::WholeToken => (start, token_end(&out, after_pat)),
+            Kind::UrlWithAuth => {
+                let end = token_end(&out, after_pat);
+                let authority = out[after_pat..end]
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or("");
+                if authority.contains('@') {
+                    (start, end)
+                } else {
+                    cursor = after_pat;
+                    continue;
+                }
+            }
             Kind::KeepPrefix => {
                 let end = token_end(&out, after_pat);
                 if end == after_pat {
@@ -1198,6 +1226,21 @@ mod tests {
         assert!(red.contains("Authorization: [REDACTED]"));
         assert!(red.contains("Cookie: [REDACTED]"));
         assert!(red.contains("refresh_token=[REDACTED]"));
+
+        let proxy_log = concat!(
+            "a=socks5://u1:s1@192.168.1.2:1080 ",
+            "b=socks5h://proxy.lan:1080 ",
+            "c=http://u2:s2@proxy.lan:8080 ",
+            "d=https://u3:s3@tls.proxy.lan:443 ",
+            "ok_http=http://192.168.1.10:8080 ",
+            "ok_https=https://api.openai.com/v1/models"
+        );
+        let proxy_red = redact_secrets(proxy_log, &[]);
+        for forbidden in ["s1", "192.168.1.2", "s2", "s3", "tls.proxy.lan"] {
+            assert!(!proxy_red.contains(forbidden), "leaked `{forbidden}` in `{proxy_red}`");
+        }
+        assert!(proxy_red.contains("ok_http=http://192.168.1.10:8080"));
+        assert!(proxy_red.contains("ok_https=https://api.openai.com/v1/models"));
     }
 
     #[test]

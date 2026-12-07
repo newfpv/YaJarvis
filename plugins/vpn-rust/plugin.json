@@ -1,8 +1,8 @@
 {
   "id": "vpn",
   "name": "VPN",
-  "version": "0.3.7",
-  "description": "Подключение по ссылке VLESS для выбранных сервисов.",
+  "version": "0.3.8",
+  "description": "Подключение по ссылке VLESS или через прокси SOCKS5 / HTTP / HTTPS для выбранных сервисов.",
   "kind": "rust",
   "main": "plugin",
   "api": 1,

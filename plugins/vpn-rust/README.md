@@ -1,4 +1,4 @@
-# VPN на Rust: VLESS, REALITY и Vision
+# VPN на Rust: VLESS, REALITY, Vision и SOCKS5 / HTTP / HTTPS прокси
 
 Отдельная необязательная библиотека `jarvis-vpn`, Cargo feature `vpn`.
 Работает внутри Rust-ядра через общий хост модулей. Не запускает Go/Xray,
@@ -10,6 +10,8 @@ Xray-модуля ещё не достигнута: ограничения пе�
 Поддерживается:
 
 - VLESS TCP (`type=tcp` или `raw`) и WebSocket (`type=ws`);
+- прокси `socks5://` / `socks5h://` (без авторизации или `user:pass@`, домен назначения всегда передаётся прокси без локального DNS) и HTTP/HTTPS-прокси `http://` / `https://` через метод `CONNECT` (опционально `user:pass@` Basic Auth; для `https://` — `sni`/`peer` и `allowInsecure=1`);
+- для прокси `socks5://`, `http://` и `https://` работает только TCP (`udp: false` — как в XHTTP, голосовой звонок ChatGPT автоматически использует TCP-транспорт);
 - `security=none`, `tls` и `reality`, `encryption=none`;
 - REALITY: X25519, short ID, аутентификация сертификата HMAC-SHA512 и подписи Ed25519;
 - REALITY `fp=chrome`/`chrome133` и алиасы (`edge`, `safari`, `ios`, `android`, `random`, `randomized`, `qq`, `360`): Chrome 133 ClientHello, GREASE, перестановка расширений, X25519+ML-KEM-768 и Brotli для сертификатов; профиль закреплён, не обновляется сам;
@@ -54,10 +56,10 @@ cargo test -p jarvis-vpn
 Архив содержит только `plugin.json`; без feature ядро не сможет его запустить.
 Сборка без feature `vpn` не включает `jarvis-vpn`.
 
-Метод `vpn` принимает `{ "link": "vless://…" }` и возвращает
+Метод `vpn` принимает `{ "link": "vless://…" }` (или `socks5://…` / `socks5h://…` / `http://…` / `https://…`) и возвращает
 `{ "socks", "user", "pass", "udp", "info" }`; пустая ссылка возвращает `{}`.
-`udp` явно сообщает клиенту о возможности UDP; у Vision он `false`.
-`info` не содержит UUID, исходную ссылку или пароль.
+`udp` явно сообщает клиенту о возможности UDP; у Vision, XHTTP и прокси `socks5://`/`http://`/`https://` он `false`.
+`info` не содержит UUID, логин, пароль или исходную ссылку.
 Метод `vpn.validate` проверяет ссылку без открытия сокетов и изменения туннеля.
 
 Rust API `PUT /api/vless` использует проверку выбранного провайдера до сохранения.

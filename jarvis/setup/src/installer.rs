@@ -375,9 +375,29 @@ fn adb_connection_error(text: &str) -> Option<&'static str> {
         || text.contains("can't connect") || text.contains("device") && text.contains("not found")
     {
         Some("ADB не подключился. Проверьте адрес колонки и доступ к её порту ADB.")
+    } else if text.contains("service name too long") {
+        Some("Используется слишком старая версия ADB. Обновите Android Platform Tools или уберите старый adb из PATH.")
+    } else if text.contains("error: closed") || text.contains("protocol fault") {
+        Some("Соединение ADB с колонкой оборвалось. Закройте другие ADB-клиенты (например, AliceBridge) и повторите.")
     } else {
         None
     }
+}
+
+fn adb_error_detail(stderr: &str, stdout: &str) -> Option<String> {
+    let line = stderr
+        .lines()
+        .chain(stdout.lines())
+        .map(str::trim)
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with("* daemon")
+                && !line.starts_with("adb server version")
+        })?;
+    Some(match line.char_indices().nth(180) {
+        Some((idx, _)) => format!("{}…", &line[..idx]),
+        None => line.to_owned(),
+    })
 }
 
 impl Setup {
@@ -392,9 +412,9 @@ impl Setup {
         .map_err(|_| "ADB не ответил вовремя")?
         .map_err(|error| format!("Не удалось запустить ADB: {error}"))?;
         let stdout = String::from_utf8_lossy(&result.stdout);
+        let stderr = String::from_utf8_lossy(&result.stderr);
         let connect = args.first() == Some(&"connect");
         if !result.status.success() || connect {
-            let stderr = String::from_utf8_lossy(&result.stderr);
             if let Some(detail) = adb_connection_error(&stderr)
                 .or_else(|| if connect { adb_connection_error(&stdout) } else { None })
             {
@@ -403,7 +423,10 @@ impl Setup {
         }
         if !result.status.success() {
             let step = if connect { "подключение" } else { "команда на колонке" };
-            return Err(format!("ADB не выполнил шаг «{step}» ({})", result.status));
+            return match adb_error_detail(&stderr, &stdout) {
+                Some(detail) => Err(format!("ADB не выполнил шаг «{step}» ({}): {detail}", result.status)),
+                None => Err(format!("ADB не выполнил шаг «{step}» ({})", result.status)),
+            };
         }
         Ok(stdout.trim().to_owned())
     }
@@ -897,8 +920,36 @@ mod address_tests {
         assert!(super::adb_connection_error("cannot connect: 10060").unwrap().contains("не ответил"));
         assert!(super::adb_connection_error("error: device unauthorized.").unwrap().contains("не разрешила"));
         assert!(super::adb_connection_error("error: device offline").unwrap().contains("не готова"));
+        assert!(super::adb_connection_error("error: service name too long").unwrap().contains("старая версия ADB"));
+        assert!(super::adb_connection_error("adb.exe: error: closed").unwrap().contains("оборвалось"));
+        assert!(super::adb_connection_error("error: protocol fault (couldn't read status)").unwrap().contains("AliceBridge"));
         assert!(super::adb_connection_error("already connected to 192.168.1.2:5555").is_none());
         assert!(super::adb_connection_error("exit code: 1").is_none());
+    }
+
+    #[test]
+    fn adb_error_detail_skips_daemon_noise_and_clips_long_lines() {
+        assert_eq!(
+            super::adb_error_detail(
+                "* daemon not running; starting now at tcp:5037\n* daemon started successfully\nadb server version (41) doesn't match\nadb.exe: failed to check server version\nsecond line\n",
+                "ignored stdout"
+            ).as_deref(),
+            Some("adb.exe: failed to check server version")
+        );
+        assert_eq!(
+            super::adb_error_detail("* daemon started successfully\n", "  fallback detail  ").as_deref(),
+            Some("fallback detail")
+        );
+        assert_eq!(super::adb_error_detail("", "   \n* daemon not running\n"), None);
+
+        let long_line = "а".repeat(185);
+        let clipped = super::adb_error_detail(&long_line, "").unwrap();
+        assert_eq!(clipped.chars().count(), 181);
+        assert!(clipped.ends_with('…'));
+        assert_eq!(
+            super::adb_error_detail(&"b".repeat(180), "").as_deref(),
+            Some("b".repeat(180).as_str())
+        );
     }
 
     #[test]

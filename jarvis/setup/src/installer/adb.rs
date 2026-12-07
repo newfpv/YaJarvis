@@ -1,5 +1,6 @@
 use super::{Scratch, token};
 use std::{
+    collections::HashSet,
     env, fs,
     io::{self, Cursor, Read},
     path::{Path, PathBuf},
@@ -7,6 +8,7 @@ use std::{
 };
 
 const ADB: &str = if cfg!(windows) { "adb.exe" } else { "adb" };
+const MIN_ADB_VERSION: (u32, u32, u32) = (1, 0, 40);
 const MAX_ARCHIVE: usize = 48 << 20;
 #[cfg(windows)]
 const BINARIES: &[&str] = &["adb.exe", "AdbWinApi.dll", "AdbWinUsbApi.dll"];
@@ -17,13 +19,19 @@ pub async fn prepare() -> Result<PathBuf, String> {
     if let Some(path) = env::var_os("JARVIS_ADB").filter(|value| !value.is_empty()) {
         return resolve_override(path.into());
     }
-    if let Some(path) = installed() {
-        return Ok(path);
+    for path in installed_candidates() {
+        if is_supported_adb(&path).await {
+            return Ok(path);
+        }
     }
     let cache =
         cache_dir().ok_or("Не удалось найти папку пользователя для Android Platform Tools")?;
     if complete(&cache) {
-        return Ok(cache.join(ADB));
+        let cached = cache.join(ADB);
+        if is_supported_adb(&cached).await {
+            return Ok(cached);
+        }
+        let _ = fs::remove_dir_all(&cache);
     }
     download(&cache).await
 }
@@ -37,7 +45,60 @@ fn resolve_override(path: PathBuf) -> Result<PathBuf, String> {
     })
 }
 
-fn installed() -> Option<PathBuf> {
+fn parse_adb_version(output: &str) -> Option<(u32, u32, u32)> {
+    for line in output.lines() {
+        let Some(rest) = line.trim().strip_prefix("Android Debug Bridge version ") else {
+            continue;
+        };
+        let token = rest.split_whitespace().next()?;
+        let mut parts = token.split('.');
+        let major: u32 = parts.next()?.parse().ok()?;
+        let minor: u32 = parts.next()?.parse().ok()?;
+        let patch_part = parts.next()?;
+        let patch: u32 = patch_part
+            .split(|c: char| !c.is_ascii_digit())
+            .next()?
+            .parse()
+            .ok()?;
+        return Some((major, minor, patch));
+    }
+    None
+}
+
+fn version_supported(output: &str) -> bool {
+    parse_adb_version(output).is_some_and(|version| version >= MIN_ADB_VERSION)
+}
+
+async fn is_supported_adb(path: &Path) -> bool {
+    let Ok(Ok(output)) = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new(path)
+            .arg("version")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    version_supported(&stdout) || version_supported(&stderr)
+}
+
+fn collect_candidates(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    dirs.into_iter()
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(ADB))
+        .filter(|path| file(path) && seen.insert(path.clone()))
+        .collect()
+}
+
+fn installed_candidates() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(exe) = env::current_exe()
         && let Some(dir) = exe.parent()
@@ -68,10 +129,7 @@ fn installed() -> Option<PathBuf> {
             home.join("Library/Android/sdk/platform-tools"),
         ]);
     }
-    dirs.into_iter()
-        .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(ADB))
-        .find(|path| file(path))
+    collect_candidates(dirs)
 }
 
 fn cache_dir() -> Option<PathBuf> {
@@ -105,7 +163,7 @@ async fn download(cache: &Path) -> Result<PathBuf, String> {
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         "linux"
     } else {
-        return Err("Установите ADB для вашей системы и добавьте его в PATH".into());
+        return Err("Установите ADB версии 1.0.40 или новее для вашей системы и добавьте его в PATH".into());
     };
     let url =
         format!("https://dl.google.com/android/repository/platform-tools-latest-{platform}.zip");
@@ -197,6 +255,64 @@ fn install(cache: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_and_check_adb_versions() {
+        assert_eq!(
+            parse_adb_version("Android Debug Bridge version 1.0.31\n"),
+            Some((1, 0, 31))
+        );
+        assert!(!version_supported("Android Debug Bridge version 1.0.31\n"));
+        assert!(!version_supported(
+            "Android Debug Bridge version 1.0.32\nRevision eac51f2bb6a8-android\n"
+        ));
+        assert!(!version_supported("Android Debug Bridge version 1.0.39"));
+
+        assert!(version_supported("Android Debug Bridge version 1.0.40"));
+        assert!(version_supported(
+            "\r\nAndroid Debug Bridge version 1.0.41\r\nVersion 35.0.2-12147458\r\n"
+        ));
+        assert!(version_supported("Android Debug Bridge version 1.0.41-debian"));
+        assert!(version_supported("Android Debug Bridge version 2.0.0"));
+
+        assert_eq!(parse_adb_version(""), None);
+        assert_eq!(parse_adb_version("not adb output"), None);
+        assert!(!version_supported(""));
+        assert!(!version_supported("Android Debug Bridge version unknown"));
+    }
+
+    #[test]
+    fn collect_candidates_filters_and_deduplicates() {
+        let scratch = Scratch::new().unwrap();
+        let dir_valid = scratch.0.join("valid");
+        let dir_empty = scratch.0.join("empty");
+        fs::create_dir_all(&dir_valid).unwrap();
+        fs::create_dir_all(&dir_empty).unwrap();
+        fs::write(dir_valid.join(ADB), b"fake-adb").unwrap();
+        fs::write(dir_empty.join(ADB), b"").unwrap();
+
+        let second_valid = scratch.0.join("valid2");
+        fs::create_dir_all(&second_valid).unwrap();
+        fs::write(second_valid.join(ADB), b"fake-adb-2").unwrap();
+
+        let candidates = collect_candidates([
+            PathBuf::from("relative/path"),
+            dir_empty,
+            dir_valid.clone(),
+            dir_valid.clone(),
+            second_valid.clone(),
+        ]);
+        assert_eq!(
+            candidates,
+            vec![dir_valid.join(ADB), second_valid.join(ADB)]
+        );
+    }
+
+    #[tokio::test]
+    async fn is_supported_adb_rejects_missing_binary() {
+        let scratch = Scratch::new().unwrap();
+        assert!(!is_supported_adb(&scratch.0.join(ADB)).await);
+    }
 
     #[tokio::test]
     #[ignore = "проверяет актуальный архив Android Platform Tools с сайта Google"]

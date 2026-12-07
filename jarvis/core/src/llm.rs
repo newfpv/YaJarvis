@@ -14,6 +14,27 @@ fn configured<'a>(s:&'a Settings,id:&str)->&'a str {
 
 pub const MEMORY_PROVIDERS: [&str; 3] = ["chatgpt", "gemini", "openai"];
 pub const GEMINI_TEXT_MODEL: &str = "gemini-3.8-flash";
+/// Запасная текстовая модель Gemini: лёгкая и обычно свободная, когда основная перегружена (#81).
+pub const GEMINI_TEXT_FALLBACK: &str = "gemini-3.5-flash-lite";
+/// Сколько ждём один текстовый ответ Gemini. Дольше ждать нет смысла: лучше спросить запасную модель.
+const GEMINI_TEXT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Перегрузка или таймаут модели, а не ключа: стоит сразу спросить другую модель.
+fn gemini_overloaded(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    ["ответил 503", "ответил 500", "ответил 502", "ответил 504", "unavailable", "high demand", "overloaded"]
+        .iter()
+        .any(|m| e.contains(m))
+        || err.contains("не ответил вовремя")
+}
+
+/// Текстовые модели Gemini по порядку, в конце запасная лёгкая модель.
+fn with_gemini_fallback(mut models: Vec<String>) -> Vec<String> {
+    if !models.iter().any(|m| m == GEMINI_TEXT_FALLBACK) {
+        models.push(GEMINI_TEXT_FALLBACK.to_string());
+    }
+    models
+}
 
 pub fn memory_available(host: &Host, settings: &Settings, provider: &str) -> bool {
     let configured = if provider == "chatgpt" {
@@ -127,11 +148,11 @@ pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,inst
     let provider=host.provider(id)?;let key=configured(s,id);
     let requested = p.effective_llm_model();
     // Gemini: явная текстовая модель профиля или текстовые пары к отмеченным живым моделям
-    let gemini_models: Vec<String> = if requested.starts_with("gemini-") && !crate::gemini_pool::is_live_model(requested) {
+    let gemini_models: Vec<String> = with_gemini_fallback(if requested.starts_with("gemini-") && !crate::gemini_pool::is_live_model(requested) {
         vec![requested.to_string()]
     } else {
         crate::gemini_pool::text_models(p)
-    };
+    });
     let model=match id {
         "gemini"=>gemini_models.first().map(String::as_str).unwrap_or(GEMINI_TEXT_MODEL),
         "grok"=>if requested.starts_with("grok-"){requested}else{"grok-4-1-fast-non-reasoning"},
@@ -171,15 +192,19 @@ pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,inst
                 if crate::gemini::search_blocked(model) {
                     crate::gemini::strip_search(&mut body);
                 }
+                let mut overloaded: Vec<String> = Vec::new();
                 for (i, cand) in cands.iter().enumerate() {
-                    let mut sent = provider.request(id, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), Duration::from_secs(60)).await;
+                    if overloaded.contains(&cand.model) {
+                        continue;
+                    }
+                    let mut sent = provider.request(id, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), GEMINI_TEXT_TIMEOUT).await;
                     // квоту съел поиск Google: повторяем тот же запрос без поиска, инструменты остаются
                     if let Err(err) = &sent
                         && crate::gemini::is_quota_error(err)
                         && crate::gemini::strip_search(&mut body)
                     {
                         crate::gemini::block_search(&cand.model);
-                        sent = provider.request(id, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), Duration::from_secs(60)).await;
+                        sent = provider.request(id, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), GEMINI_TEXT_TIMEOUT).await;
                     }
                     match sent {
                         Ok(val) => {
@@ -198,6 +223,14 @@ pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,inst
                                 log::warn!("Gemini (текст): {} | Что делать: {}", final_f.detail, final_f.action);
                                 return Err(final_f.detail);
                             }
+                            // Перегрузка у Google общая для модели: другие ключи той же модели не помогут.
+                            if gemini_overloaded(&err)
+                                && let Some(next) = cands[i + 1..].iter().find(|c| c.model != cand.model)
+                            {
+                                log::warn!("Gemini (текст): {} не ответила ({}). Пробую {}.", cand.model, err.chars().take(120).collect::<String>(), next.model);
+                                overloaded.push(cand.model.clone());
+                                continue;
+                            }
                             return Err(err);
                         }
                     }
@@ -207,7 +240,7 @@ pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,inst
                     None => return Err("Все ключи Gemini в лимите".into()),
                 }
             } else {
-                provider.request(id, json!({"op":"text","key":key,"model":model,"body":body}), Duration::from_secs(60)).await?
+                gemini_text_without_pool(&provider, key, &gemini_models, &body).await?
             }
         } else {
             provider.request(id, json!({"op":"text","key":key,"model":model,"body":body}), Duration::from_secs(60)).await?
@@ -262,6 +295,22 @@ async fn run_tool(tools: &Tools, defs: &[Value], call: &Call) -> Result<String, 
             format!("Инструмент не ответил за {limit} с")
         }
     })
+}
+
+/// Без пула ключей: один ключ, модели по порядку, на перегрузке переходим к следующей.
+async fn gemini_text_without_pool(provider: &crate::plugins::Runtime, key: &str, models: &[String], body: &Value) -> Result<Value, String> {
+    let mut last = String::from("Нет текстовой модели Gemini");
+    for model in models {
+        match provider.request("gemini", json!({"op":"text","key":key,"model":model,"body":body}), GEMINI_TEXT_TIMEOUT).await {
+            Ok(value) => return Ok(value),
+            Err(err) if gemini_overloaded(&err) => {
+                log::warn!("Gemini (текст): {model} не ответила ({}). Пробую следующую модель.", err.chars().take(120).collect::<String>());
+                last = err;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last)
 }
 
 async fn ask_plugin(host: &Host, id: &str, model: &str, instructions: &str, history: &[Turn], text: &str, tools: &Tools, defs: &[Value]) -> Result<AskReply, String> {
@@ -332,7 +381,16 @@ fn decode(id:&str,response:&Value)->Result<(String,Vec<Call>),String>{
     }
     if calls.len()>32{return Err("Модель вернула слишком много инструментов".into());}Ok((answer,calls))
 }
-#[cfg(test)]mod tests{use super::*;#[test]fn decodes_provider_tool_calls_without_speaking_thoughts(){
+#[cfg(test)]mod tests{use super::*;
+#[test]fn gemini_overload_and_timeout_move_to_the_fallback_model(){
+    assert!(gemini_overloaded("gemini ответил 503: [UNAVAILABLE] This model is currently experiencing high demand."));
+    assert!(gemini_overloaded("Провайдер не ответил вовремя"));
+    assert!(!gemini_overloaded("gemini ответил 429: RESOURCE_EXHAUSTED"));
+    assert!(!gemini_overloaded("gemini ответил 400: API key not valid"));
+    assert_eq!(with_gemini_fallback(vec!["gemini-3.8-flash".into()]), vec!["gemini-3.8-flash".to_string(), GEMINI_TEXT_FALLBACK.to_string()]);
+    assert_eq!(with_gemini_fallback(vec![GEMINI_TEXT_FALLBACK.into()]), vec![GEMINI_TEXT_FALLBACK.to_string()]);
+}
+#[test]fn decodes_provider_tool_calls_without_speaking_thoughts(){
     let (answer,calls)=decode("gemini",&json!({"candidates":[{"content":{"parts":[{"text":"private","thought":true},{"text":"Ответ"},{"functionCall":{"name":"test","args":{"a":1},"id":"x"}}]}}]})).unwrap();assert_eq!(answer,"Ответ");assert_eq!(calls[0].name,"test");assert_eq!(calls[0].arguments,"{\"a\":1}");
     let (_,calls)=decode("openai",&json!({"output":[{"type":"function_call","name":"x","arguments":"{}","call_id":"id"}]})).unwrap();assert_eq!(calls[0].id,"id");
 }

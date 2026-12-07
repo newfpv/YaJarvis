@@ -48,8 +48,10 @@ impl Engine {
             llm_model
         } else if !llm_engine.is_empty() {
             llm_engine
-        } else {
+        } else if !p.backend_model.is_empty() {
             &p.backend_model
+        } else {
+            &p.engine
         };
         let id = self.journal.new_turn("текст", model);
         self.journal.update(id, |t| {

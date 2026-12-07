@@ -61,7 +61,8 @@ export function profilePayload(profile, models) {
     else if (profile.tts_engine !== "elevenlabs") payload.voice = profile.tts_voice;
   } else {
     payload.mode = "live";
-    payload.llm_model = payload.backend_model = models.backend;
+    // Модель OpenAI нужна только движкам, которые ходят в OpenAI. Gemini и Grok берут свою (#81).
+    payload.llm_model = payload.backend_model = ["gemini", "grok"].includes(profile.engine) ? "" : models.backend;
     payload.llm_engine = payload.llm_plugin = profile.llm_plugin || "";
     payload.live_model = models.live;
     payload.gemini_models = profile.engine === "gemini" ? (models.geminiModels || []) : [];

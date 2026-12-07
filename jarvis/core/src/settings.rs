@@ -228,6 +228,24 @@ impl Profile {
         }
     }
 
+    /// Панель до 0.10.34 записывала живым профилям Gemini и Grok модель OpenAI (#81). Без своего
+    /// текстового движка эта модель всё равно не используется, но в панели и журнале путает.
+    pub fn drop_foreign_text_model(&mut self) {
+        if self.is_classic() || !self.effective_llm_engine().is_empty() {
+            return;
+        }
+        let own = match self.engine.as_str() {
+            "gemini" => "gemini-",
+            "grok" => "grok-",
+            _ => return,
+        };
+        for model in [&mut self.llm_model, &mut self.backend_model] {
+            if !model.is_empty() && !model.starts_with(own) {
+                model.clear();
+            }
+        }
+    }
+
     fn classic_defaults(&mut self) {
         self.mode = "classic".into();
         if self.tts_engine.is_empty() {
@@ -273,6 +291,8 @@ impl Profile {
     fn fill_defaults(&mut self, volume: i64, city: &str, tz: &str, led: &LedSettings) {
         if self.is_classic() {
             self.classic_defaults();
+        } else {
+            self.drop_foreign_text_model();
         }
         if self.volume <= 0 {
             self.volume = if volume > 0 { volume } else { 40 };
@@ -1236,6 +1256,27 @@ mod tests {
     fn night_window() {
         assert_eq!(hhmm("23:05"), Some(23 * 60 + 5));
         assert_eq!(hhmm("24:00"), None);
+    }
+
+    #[test]
+    fn gemini_and_grok_live_profiles_drop_openai_text_model() {
+        let mut s: Settings = serde_json::from_str(
+            r#"{"profiles":[
+                {"id":"g","mode":"live","engine":"gemini","live_model":"gemini-4-live","llm_model":"gpt-6-luna","backend_model":"gpt-6-luna"},
+                {"id":"x","mode":"live","engine":"grok","llm_model":"gpt-6-luna"},
+                {"id":"o","mode":"live","engine":"openai","llm_model":"gpt-6-luna","backend_model":"gpt-6-luna"},
+                {"id":"t","mode":"live","engine":"gemini","llm_model":"gemini-3.5-flash"},
+                {"id":"p","mode":"live","engine":"gemini","llm_plugin":"openrouter-lua","llm_model":"gpt-6-luna"}
+            ]}"#,
+        )
+        .unwrap();
+        migrate(&mut s);
+        let model = |id: &str| s.profiles.iter().find(|p| p.id == id).unwrap().effective_llm_model().to_string();
+        assert_eq!(model("g"), "");
+        assert_eq!(model("x"), "");
+        assert_eq!(model("o"), "gpt-6-luna");
+        assert_eq!(model("t"), "gemini-3.5-flash");
+        assert_eq!(model("p"), "gpt-6-luna");
     }
 
     #[test]

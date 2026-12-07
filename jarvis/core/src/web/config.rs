@@ -235,6 +235,7 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
     }
     p.llm_model = p.llm_model.trim().into();
     p.tts_model = p.tts_model.trim().into();
+    p.drop_foreign_text_model();
     for (id, msg) in [
         (&p.stt_engine, "Неверный идентификатор плагина распознавания"),
         (&p.llm_engine, "Неверный идентификатор текстового провайдера"),

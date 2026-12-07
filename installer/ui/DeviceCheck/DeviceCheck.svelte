@@ -16,9 +16,13 @@
     return [
       [speaker.root, "Root-доступ по ADB", speaker.root ? "есть" : "нужна разлоченная колонка"],
       [
-        !speaker.android,
-        "Прошивка на Linux",
-        speaker.android ? "Android-Станции пока не поддерживаются" : "подходит",
+        speaker.android || Boolean(speaker.userland),
+        "Прошивка колонки",
+        speaker.android
+          ? "Android (Станция Макс) — поддерживается"
+          : speaker.userland
+            ? `Linux, библиотека ${speaker.userland}`
+            : "не удалось определить",
       ],
       [
         Boolean(speaker.userland),

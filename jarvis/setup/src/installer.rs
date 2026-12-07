@@ -106,6 +106,7 @@ struct Speaker {
     need_mb: Option<u64>,
     space_ok: Option<bool>,
     problems: Vec<String>,
+    notes: Vec<String>,
     #[serde(skip)]
     storage: Storage,
     #[serde(skip)]
@@ -452,6 +453,7 @@ command -v app_process >/dev/null && echo app_process || true"#).await?;
         if sp.android {
             // Макс: Android-режим, системные проверки Buildroot не применимы
             sp.userland = "arm64".into();
+            sp.notes.push("Станция Макс: микрофон и звук через хелперы Android (helper.dex, audiosink)".into());
         } else {
             sp.problems
                 .extend(detect_compat_problems(field(1), arch, userland, field(6), &profile));

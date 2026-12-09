@@ -106,6 +106,33 @@ local function fmt_num(v)
   return tostring(v)
 end
 
+-- Read-only device descriptions are independent of control capabilities.
+local PROPERTY_LABELS = {
+  temperature = "температура", humidity = "влажность", battery_level = "заряд батареи",
+  pressure = "давление", illumination = "освещённость", co2_level = "углекислый газ",
+  power = "мощность", voltage = "напряжение", amperage = "сила тока",
+  open = "открытие", motion = "движение", water_leak = "протечка", smoke = "дым",
+}
+local function json_array() return jarvis.json.decode("[]") end
+local function property_instance(p)
+  local parameters = type(p.parameters) == "table" and p.parameters or {}
+  local state = type(p.state) == "table" and p.state or {}
+  return opt_str(parameters.instance) ~= "" and parameters.instance or opt_str(state.instance)
+end
+local function property_descriptors(d)
+  local out = json_array()
+  for _, p in ipairs(arr(d.properties)) do
+    local parameters = type(p.parameters) == "table" and p.parameters or {}
+    local instance = property_instance(p)
+    if instance ~= "" then
+      out[#out + 1] = { type = opt_str(p.type), instance = instance,
+        label = PROPERTY_LABELS[instance] or instance, unit = opt_str(parameters.unit),
+        retrievable = p.retrievable == true }
+    end
+  end
+  return out
+end
+
 local function describe_device(d)
   local parts = {}
   for _, c in ipairs(arr(d.capabilities)) do
@@ -147,6 +174,10 @@ local function describe_device(d)
     elseif kind == "toggle" then
       parts[#parts + 1] = "переключатель " .. instance
     end
+  end
+  for _, p in ipairs(property_descriptors(d)) do
+    parts[#parts + 1] = "показание " .. p.label .. " [" .. p.instance .. "]"
+      .. (p.unit ~= "" and " " .. p.unit or "")
   end
   return table.concat(parts, "; ")
 end
@@ -672,12 +703,12 @@ local function invalidate(st)
   st.catalog = nil
 end
 
-local function iot(st, method, path, body, timeout_ms)
+local function iot(st, method, path, body, timeout_ms, max_tries)
   if st.token == "" then error("Яндекс Умный дом не подключён") end
   local segs = {}
   for i = 1, #path do segs[i] = jarvis.urlencode(tostring(path[i])) end
   local url = api_base() .. table.concat(segs, "/")
-  local tries = (method == "GET") and 3 or 1
+  local tries = max_tries or ((method == "GET") and 3 or 1)
   local headers = {
     Authorization = "Bearer " .. st.token,
     ["Content-Type"] = "application/json",
@@ -722,6 +753,126 @@ local function get_catalog(st, force, timeout_ms)
   end
   error(res)
 end
+
+-- These handlers only use GET. Device IDs must belong to this account's catalog.
+local function active_read_state()
+  if not account_state or account_state.token == "" then
+    error("Яндекс Умный дом не подготовлен. Включите подключение Яндекса и повторите вопрос.")
+  end
+  if jarvis.network_check then jarvis.network_check() end
+  return account_state
+end
+local function read_devices(st, a)
+  a = type(a) == "table" and a or {}
+  local c = get_catalog(st, false, 3000)
+  local room_names = {}
+  for _, r in ipairs(arr(c.rooms)) do room_names[opt_str(r.id)] = opt_str(r.name) end
+  local query, room, property = norm(a.query), opt_str(a.room), opt_str(a.property)
+  local matches = {}
+  for _, d in ipairs(arr(c.devices)) do
+    local rname = room_names[opt_str(d.room)] or ""
+    local properties = property_descriptors(d)
+    local text = opt_str(d.name) .. " " .. rname .. " " .. opt_str(d.type)
+    for _, alias in ipairs(arr(d.aliases)) do text = text .. " " .. opt_str(alias) end
+    local has_property = property == ""
+    for _, prop in ipairs(properties) do
+      text = text .. " " .. prop.instance .. " " .. prop.label
+      if prop.instance == property then has_property = true end
+    end
+    local match = true
+    local normalized = norm(text)
+    for _, word in ipairs(split_words(query)) do
+      if not normalized:find(word, 1, true) then match = false; break end
+    end
+    if match and has_property and (room == "" or room_match(rname, room)) then
+      local capabilities = json_array()
+      for _, cap in ipairs(arr(d.capabilities)) do
+        local p = type(cap.parameters) == "table" and cap.parameters or {}
+        capabilities[#capabilities + 1] = { type = opt_str(cap.type), instance = opt_str(p.instance) }
+      end
+      matches[#matches + 1] = { id = opt_str(d.id), name = opt_str(d.name), room = rname,
+        type = opt_str(d.type), properties = properties, capabilities = capabilities }
+    end
+  end
+  table.sort(matches, function(x,y) return x.name == y.name and x.id < y.id or x.name < y.name end)
+  local offset = math.max(0, math.floor(tonumber(a.offset) or 0))
+  local limit = math.max(1, math.min(40, math.floor(tonumber(a.limit) or 20)))
+  local devices = json_array()
+  for i = offset + 1, math.min(#matches, offset + limit) do devices[#devices + 1] = matches[i] end
+  local out = { devices = devices, total = #matches }
+  if offset + limit < #matches then out.next_offset = offset + limit end
+  return out
+end
+local function reported_state(item, now)
+  local parameters = type(item.parameters) == "table" and item.parameters or {}
+  local state = type(item.state) == "table" and item.state or {}
+  local instance = opt_str(state.instance) ~= "" and state.instance or opt_str(parameters.instance)
+  local out = { type = opt_str(item.type), instance = instance, unit = opt_str(parameters.unit),
+    retrievable = item.retrievable == true, state_known = false }
+  local value = state.value
+  if type(value) == "boolean" or type(value) == "string" or is_finite(value) then
+    out.value, out.state_known = value, true
+  end
+  local updated = item.last_updated
+  if is_finite(updated) and updated > 0 then
+    out.last_updated_unix = updated
+    if updated <= now then
+      out.age_seconds = math.floor(now - updated)
+      out.stale = out.age_seconds >= 900
+    elseif updated > now + 60 then
+      out.timestamp_in_future = true
+    end
+  end
+  return out
+end
+local function read_device_state(st, a)
+  a = type(a) == "table" and a or {}
+  local id = opt_str(a.device_id)
+  if #id == 0 or #id > 256 then error("Нужен device_id из yandex_home_find_devices") end
+  local c, device = get_catalog(st, false, 3000), nil
+  for _, d in ipairs(arr(c.devices)) do if d.id == id then device = d; break end end
+  if not device then error("Устройство не найдено. Обновите поиск через yandex_home_find_devices.") end
+  -- Never substitute cached catalog readings when this request fails.
+  local fresh = iot(st, "GET", { "devices", id }, nil, 4500, 1)
+  if fresh.id ~= id then error("Яндекс вернул состояние другого устройства") end
+  local rooms = {}
+  for _, r in ipairs(arr(c.rooms)) do rooms[opt_str(r.id)] = opt_str(r.name) end
+  local now, properties, capabilities = jarvis.now() / 1000, json_array(), json_array()
+  for _, p in ipairs(arr(fresh.properties)) do
+    local item = reported_state(p, now)
+    item.label = PROPERTY_LABELS[item.instance] or item.instance
+    item.source = "last_reported"
+    properties[#properties + 1] = item
+  end
+  for _, cap in ipairs(arr(fresh.capabilities)) do
+    capabilities[#capabilities + 1] = reported_state(cap, now)
+  end
+  return { id = id, name = opt_str(fresh.name), type = opt_str(fresh.type),
+    room = rooms[opt_str(fresh.room)] or rooms[opt_str(device.room)] or "",
+    device_state = opt_str(fresh.state), fetched_at_unix = math.floor(now),
+    properties = properties, capabilities = capabilities,
+    note = "Это последние переданные Яндексу значения. state_known=false означает отсутствие показания. Если stale=true или устройство offline, сообщи это вместе со значением. Отсутствие age_seconds означает неизвестную давность. Показания properties и заданные параметры capabilities не смешивай." }
+end
+local READ_TOOLS = {
+  {
+    name = "yandex_home_find_devices",
+    description = "Найти устройства Яндекс Умного дома по названию, комнате или показанию. Поддерживает любые устройства, включая датчики. property — системное имя, например temperature, humidity, battery_level, power, open. Возвращает id и доступные свойства, без текущих показаний. При нескольких подходящих датчиках уточни устройство у хозяина. Для показаний вызови yandex_home_read_state.",
+    parameters = { type = "object", additionalProperties = false, properties = {
+      query = { type = "string", description = "Ключевые слова названия, например ИК пульт; пустая строка — все" },
+      room = { type = "string", description = "Название комнаты, если она указана хозяином" },
+      property = { type = "string", description = "Нужное свойство: temperature, humidity и др." },
+      offset = { type = "integer", minimum = 0 }, limit = { type = "integer", minimum = 1, maximum = 40 },
+    } },
+    handler = function(a) return read_devices(active_read_state(), a) end,
+  },
+  {
+    name = "yandex_home_read_state",
+    description = "Прочитать фактическое состояние устройства и все его показания в Яндекс Умном доме. Всегда вызывай для вопросов о температуре, влажности, батарее, состоянии и т.п.; не угадывай значения. device_id возьми из контекста дома или yandex_home_find_devices. Значения properties — измерения, capabilities могут быть заданными параметрами. Учитывай единицы, age_seconds, stale и offline; устаревшие данные называй последними известными. Только чтение, ничего не включает и не изменяет.",
+    parameters = { type = "object", additionalProperties = false,
+      properties = { device_id = { type = "string" } }, required = { "device_id" } },
+    handler = function(a) return read_device_state(active_read_state(), a) end,
+  },
+}
 
 local function apply_args(st, a, alice)
   local color = opt_str(a.color)
@@ -853,14 +1004,15 @@ local function build_context(st, room, alice)
     if kind:sub(1, 27) == "devices.types.smart_speaker" then
       local rn = rooms[opt_str(d.room)]
       if rn then speaker_room = rn end
-    elseif kind:sub(1, 20) ~= "devices.types.sensor" then
+    else
       local rname = rooms[opt_str(d.room)] or "—"
       local short_kind = kind:gsub("^devices%.types%.", "")
       lines[#lines + 1] = "\n- " .. opt_str(d.id) .. " «" .. opt_str(d.name) .. "» (" .. short_kind .. ", " .. rname .. "): " .. describe_device(d)
     end
   end
   table.sort(lines)
-  local parts = { "\n\nУмный дом хозяина (в инструмент smart_home передавай id):", table.concat(lines) }
+  local parts = { "\n\nУмный дом хозяина (для действий smart_home; для чтения yandex_home_read_state передавай id):", table.concat(lines),
+    "\nПоказания датчиков и текущие состояния получай инструментом yandex_home_read_state. Если нужного устройства нет в контексте — yandex_home_find_devices. Не угадывай значения по названию или диапазону. Учитывай время измерения; устаревшие показания называй последними известными. При нескольких датчиках уточняй источник. Чтение показаний не должно менять настройки устройств." }
   for _, g in ipairs(arr(c.groups)) do
     parts[#parts + 1] = "\n- группа " .. opt_str(g.id) .. " «" .. opt_str(g.name) .. "»"
   end
@@ -883,7 +1035,7 @@ local function catalog_view(c)
   for _, d in ipairs(arr(c.devices)) do
     devices[#devices + 1] = {
       id = opt_str(d.id), name = opt_str(d.name), room = opt_str(d.room),
-      type = opt_str(d.type), description = describe_device(d),
+      type = opt_str(d.type), description = describe_device(d), properties = property_descriptors(d),
     }
   end
   for _, s in ipairs(arr(c.scenarios)) do
@@ -945,6 +1097,7 @@ local function fast_cmd(st, text, room, alice)
 end
 
 return {
+  tools = READ_TOOLS,
   service = function(req)
     assert(req.method == "yandexhome", "Неизвестный сервис")
     local p = req.params or {}

@@ -1113,6 +1113,8 @@ mod tests {
             posts: Arc<Mutex<Vec<(String, Value)>>>,
             gets: Arc<AtomicUsize>,
             mode: Arc<AtomicU8>,
+            device: Arc<Mutex<Value>>,
+            device_gets: Arc<AtomicUsize>,
         }
         fn authorized(h: &HeaderMap) -> bool {
             h.get("authorization").is_some_and(|s| s == "Bearer test-token")
@@ -1123,6 +1125,13 @@ mod tests {
                 return StatusCode::UNAUTHORIZED.into_response();
             }
             Json(s.catalog.lock().unwrap().clone()).into_response()
+        }
+        async fn device_info(AxumState(s): AxumState<Fake>, Path(id): Path<String>, h: HeaderMap) -> Response {
+            s.device_gets.fetch_add(1, Ordering::Relaxed);
+            if !authorized(&h) { return StatusCode::UNAUTHORIZED.into_response(); }
+            if id != "test-climate" { return StatusCode::NOT_FOUND.into_response(); }
+            if s.mode.load(Ordering::Relaxed) == 9 { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
+            Json(s.device.lock().unwrap().clone()).into_response()
         }
         fn ack(id: &str, actions: &[Value]) -> Value {
             json!({"id": id, "capabilities": actions.iter().map(|a| json!({
@@ -1164,15 +1173,36 @@ mod tests {
             Json(json!({"status": if mode == 6 { "error" } else { "ok" }, "devices": devices})).into_response()
         }
 
-        let catalog_json: Value = serde_json::from_str(include_str!("../../../../jarvis/modules/yandexhome/src/catalog-test.json")).unwrap();
+        let mut catalog_json: Value = serde_json::from_str(include_str!("../../../../jarvis/modules/yandexhome/src/catalog-test.json")).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let device = json!({"status":"ok","id":"test-climate","name":"ИК пульт с датчиком","room":"r1",
+            "type":"devices.types.remote.ir","state":"online","properties":[
+                {"type":"devices.properties.float","parameters":{"instance":"temperature","unit":"unit.temperature.celsius"},
+                 "retrievable":false,"state":{"instance":"temperature","value":23.2},"last_updated":now-75},
+                {"type":"devices.properties.float","parameters":{"instance":"humidity","unit":"unit.percent"},
+                 "retrievable":false,"state":{"instance":"humidity","value":45},"last_updated":now-1900},
+                {"type":"devices.properties.float","parameters":{"instance":"battery_level"},"state":null},
+                {"type":"devices.properties.event","parameters":{"instance":"open"},"state":{"instance":"open","value":false}}
+            ],"capabilities":[{"type":"devices.capabilities.range","parameters":{"instance":"temperature"},
+                "state":{"instance":"temperature","value":22}}]});
+        let mut catalog_device = device.clone();
+        catalog_device["properties"][0]["state"]["value"] = 19.into();
+        catalog_json["devices"].as_array_mut().unwrap().extend([
+            catalog_device,
+            json!({"id":"other-climate","name":"Датчик климата","room":"r1","type":"devices.types.sensor.climate",
+                "properties":[{"type":"devices.properties.float","parameters":{"instance":"humidity","unit":"unit.percent"}}]})
+        ]);
         let fake = Fake {
             catalog: Arc::new(Mutex::new(catalog_json)),
             posts: Arc::default(),
             gets: Arc::default(),
             mode: Arc::default(),
+            device: Arc::new(Mutex::new(device)),
+            device_gets: Arc::default(),
         };
         let app = Router::new()
             .route("/v1.0/user/info", get(info))
+            .route("/v1.0/devices/{id}", get(device_info))
             .route("/v1.0/{*path}", post(action))
             .with_state(fake.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1280,6 +1310,51 @@ mod tests {
         assert_eq!(call("scenario-match", "Не запускать".into(), false).await.unwrap(), false);
         assert_eq!(call("fast", "Расскажи как включить свет".into(), false).await.unwrap()["handled"], false);
 
+        // Read tools use the same official account, include sensors, and never perform actions.
+        let tool = |name: &str, args: Value| {
+            let host = host.clone();
+            let name = name.to_string();
+            async move { host.call_tool(&name, &args.to_string()).await.unwrap() }
+        };
+        assert!(ctx_s.contains("Датчик климата"));
+        assert!(ctx_s.contains("yandex_home_read_state"));
+        assert!(!ctx_s.contains("test-token"));
+        let reads_before = fake.posts.lock().unwrap().len();
+        let found: Value = serde_json::from_str(&tool("yandex_home_find_devices", json!({"property":"humidity","room":"зале"})).await).unwrap();
+        assert_eq!(found["total"], 2);
+        assert!(found["devices"][0]["properties"][0].get("value").is_none());
+        let none: Value = serde_json::from_str(&tool("yandex_home_find_devices", json!({"query":"несуществующий"})).await).unwrap();
+        assert_eq!(none["devices"], json!([]));
+        let page: Value = serde_json::from_str(&tool("yandex_home_find_devices", json!({"property":"humidity","limit":1})).await).unwrap();
+        assert_eq!(page["next_offset"], 1);
+        let page2: Value = serde_json::from_str(&tool("yandex_home_find_devices", json!({"property":"humidity","limit":1,"offset":1})).await).unwrap();
+        assert_ne!(page["devices"][0]["id"], page2["devices"][0]["id"]);
+        let reading: Value = serde_json::from_str(&tool("yandex_home_read_state", json!({"device_id":"test-climate"})).await).unwrap();
+        assert_eq!(reading["properties"][0]["value"], 23.2); // not the cached catalog's 19
+        assert_eq!(reading["properties"][0]["retrievable"], false); // last reported values remain readable
+        assert!(reading["properties"][0]["age_seconds"].as_u64().unwrap() >= 75);
+        assert_eq!(reading["properties"][1]["stale"], true);
+        assert_eq!(reading["properties"][2]["state_known"], false);
+        assert!(reading["properties"][2].get("value").is_none());
+        assert_eq!(reading["properties"][3]["value"], false);
+        assert_eq!(reading["capabilities"][0]["value"], 22); // setpoints and measurements stay separate
+        assert!(!reading.to_string().contains("test-token"));
+        {
+            let mut d = fake.device.lock().unwrap();
+            d["properties"][0]["state"]["value"] = 0.into();
+            d["state"] = "offline".into();
+        }
+        let again: Value = serde_json::from_str(&tool("yandex_home_read_state", json!({"device_id":"test-climate"})).await).unwrap();
+        assert_eq!(again["properties"][0]["value"], 0);
+        assert_eq!(again["device_state"], "offline");
+        assert_eq!(fake.device_gets.load(Ordering::Relaxed), 2);
+        assert_eq!(fake.posts.lock().unwrap().len(), reads_before);
+        assert!(tool("yandex_home_read_state", json!({"device_id":"../user/info"})).await.contains("Устройство не найдено"));
+        assert_eq!(fake.device_gets.load(Ordering::Relaxed), 2);
+        fake.mode.store(9, Ordering::Relaxed);
+        assert!(tool("yandex_home_read_state", json!({"device_id":"test-climate"})).await.contains("503"));
+        fake.mode.store(0, Ordering::Relaxed);
+
         // Confirmation failures + no POST retry.
         for mode in 1..=8u8 {
             fake.mode.store(mode, Ordering::Relaxed);
@@ -1319,6 +1394,8 @@ mod tests {
         ] {
             *net_route.lock().unwrap() = bad_route.clone();
             assert!(call("control", json!({"device_ids":["l1"],"on":true}).to_string().into(), false).await.is_err(), "{bad_route:?}");
+            let read = tool("yandex_home_read_state", json!({"device_id":"test-climate"})).await;
+            assert!(read.contains("Ошибка Lua-плагина"), "{read}");
         }
         assert_eq!(fake.gets.load(Ordering::Relaxed), gets_before);
         *net_route.lock().unwrap() = json!({"error":"blocked"});

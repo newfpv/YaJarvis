@@ -1103,7 +1103,7 @@ mod tests {
             extract::{Path, State as AxumState},
             http::{HeaderMap, StatusCode},
             response::{IntoResponse, Response},
-            routing::{get, post},
+            routing::get,
         };
         use std::sync::atomic::{AtomicU8, AtomicUsize};
 
@@ -1129,7 +1129,7 @@ mod tests {
         async fn device_info(AxumState(s): AxumState<Fake>, Path(id): Path<String>, h: HeaderMap) -> Response {
             s.device_gets.fetch_add(1, Ordering::Relaxed);
             if !authorized(&h) { return StatusCode::UNAUTHORIZED.into_response(); }
-            if id != "test-climate" { return StatusCode::NOT_FOUND.into_response(); }
+            if id != "devices/test-climate" { return StatusCode::NOT_FOUND.into_response(); }
             if s.mode.load(Ordering::Relaxed) == 9 { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
             Json(s.device.lock().unwrap().clone()).into_response()
         }
@@ -1202,8 +1202,7 @@ mod tests {
         };
         let app = Router::new()
             .route("/v1.0/user/info", get(info))
-            .route("/v1.0/devices/{id}", get(device_info))
-            .route("/v1.0/{*path}", post(action))
+            .route("/v1.0/{*path}", get(device_info).post(action))
             .with_state(fake.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1.0/", listener.local_addr().unwrap());

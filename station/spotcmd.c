@@ -147,8 +147,10 @@ int main(int argc, char **argv) {
     SYM(sp_submit, "spotter_submit_raw_data");
     SYM(sp_next, "spotter_get_next_event");
     SYM(sp_phrase, "spotter_get_current_phrase");
-    SYM(err_msg, "spotter_error_get_message");
-    SYM(err_free, "spotter_error_free");
+    /* Older Station firmware exports the recognizer API without these diagnostic
+     * helpers. failed() already handles their absence; do not disable recognition. */
+    *(void **)&err_msg = dlsym(lib, "spotter_error_get_message");
+    *(void **)&err_free = dlsym(lib, "spotter_error_free");
     *(void **)&sp_reset_timings = dlsym(lib, "spotter_reset_timings");
 
     P err = NULL;

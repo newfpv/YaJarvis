@@ -1,5 +1,5 @@
 <script>
-  import { KINDS, KIND_LABEL, POWER, TYPED, catOf, details, domain, hasBrightness, iconOf, isOn, stateText, svg } from "./model.js";
+  import { KINDS, KIND_LABEL, POWER, TYPED, catOf, details, domain, hasBrightness, iconOf, isOn, kindOf, stateText, svg } from "./model.js";
 
   /** e — карточка из /panel; null закрывает окно. */
   /** siblings — другие сущности того же устройства HA, device — {name, model} для заголовка группы. */

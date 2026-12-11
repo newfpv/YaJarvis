@@ -2,16 +2,17 @@
   import {
     KINDS, KIND_LABEL, LIGHT_PRESETS, POWER, TYPED, catOf, details, domain,
     hasBrightness, hasColor, hasColorTemp, hasEffects, hexToRgb, iconOf, isOn,
-    kindOf, lightBubbleStyle, rgbToHex, stateText, svg,
+    kindOf, lightBubbleStyle, rgbToHex, shortName, stateText, svg,
   } from "./model.js";
 
   /** e — карточка из /panel; null закрывает окно. */
-  /** siblings — другие сущности того же устройства HA, device — {name, model} для заголовка группы. */
-  let { e, areas, haUrl, busy = false, siblings = [], device = null, onclose, onsave, onpress, onselect = () => {} } = $props();
+  /** siblings — другие сущности того же устройства HA, controls — его каналы/клавиши, device — {name, model} для заголовка группы. */
+  let { e, areas, haUrl, busy = false, siblings = [], controls = [], device = null, onclose, onsave, onpress, onselect = () => {} } = $props();
 
   let dialog;
   let name = $state("");
   let shownId = "";
+  let savedName = "";
 
   $effect(() => {
     if (!dialog) return;
@@ -23,8 +24,12 @@
     if (e && e.entity_id !== shownId) {
       shownId = e.entity_id;
       name = e.custom_name || "";
+      savedName = name;
     }
-    if (!e) shownId = "";
+    if (!e) {
+      shownId = "";
+      savedName = "";
+    }
   });
 
   let d = $derived(e ? domain(e) : "");
@@ -57,10 +62,24 @@
     if (rgb) onpress("turn_on", { rgb_color: rgb });
   }
 
+  let otherSiblings = $derived.by(() => {
+    if (controls.length < 2) return siblings;
+    const ids = new Set(controls.map((c) => c.entity_id));
+    return siblings.filter((x) => !ids.has(x.entity_id));
+  });
+
   function saveName() {
+    if (!e) return;
     const v = name.trim();
-    if (v === (e.custom_name || "")) return;
+    if (v === savedName) return;
+    savedName = v;
     onsave({ name: v });
+  }
+
+  function switchTo(id) {
+    if (!e || id === e.entity_id) return;
+    saveName();
+    onselect(id);
   }
 </script>
 
@@ -76,6 +95,22 @@
         </div>
         <button type="button" class="btn ghost close" aria-label="Закрыть" onclick={() => dialog.close()}>{@html svg("x")}</button>
       </header>
+
+      {#if controls.length > 1}
+        <div class="gang-tabs" role="tablist" aria-label="Клавиши и каналы устройства">
+          {#each controls as c (c.entity_id)}
+            {@const active = c.entity_id === e.entity_id}
+            {@const con = isOn(c)}
+            <button type="button" class="gang-tab" class:on={active} class:muted={c.excluded}
+              role="tab" aria-selected={active} title={c.name}
+              onclick={() => switchTo(c.entity_id)}>
+              <span class="gt-dot" class:lit={con}></span>
+              <span class="gt-name">{shortName(c, device?.name)}</span>
+              {#if c.excluded}<span class="gt-off" title="Джарвис не видит">{@html svg("eyeOff", "ti")}</span>{/if}
+            </button>
+          {/each}
+        </div>
+      {/if}
 
       {#if e.state !== "unavailable"}
         <section class="ctl">
@@ -195,7 +230,7 @@
           <div class="with-btn">
             <input id="dev-name" type="text" maxlength="60" bind:value={name} placeholder={e.ha_name}
               onkeydown={(ev) => { if (ev.key === "Enter") saveName(); }} onblur={saveName}>
-            {#if e.custom_name}<button type="button" class="btn ghost sm" onclick={() => { name = ""; onsave({ name: "" }); }}>Как в HA</button>{/if}
+            {#if e.custom_name}<button type="button" class="btn ghost sm" onclick={() => { name = ""; savedName = ""; onsave({ name: "" }); }}>Как в HA</button>{/if}
           </div>
           <small class="hint">Например: «Джарвис, включи {name.trim() || e.name}». В Home Assistant: «{e.ha_name}».</small>
         </div>
@@ -225,14 +260,14 @@
         {/if}
       </section>
 
-      {#if siblings.length}
+      {#if otherSiblings.length}
         <section class="sib">
           <h3>Ещё в этом устройстве{#if device?.name} · {device.name}{/if}</h3>
           {#if device?.model}<small class="hint">{device.model}</small>{/if}
           <div class="sib-list">
-            {#each siblings as x (x.entity_id)}
+            {#each otherSiblings as x (x.entity_id)}
               {@const xk = kindOf(x)}
-              <button type="button" class="sib-row" class:muted={x.excluded} onclick={() => onselect(x.entity_id)}>
+              <button type="button" class="sib-row" class:muted={x.excluded} onclick={() => switchTo(x.entity_id)}>
                 <span class="sib-ic">{@html svg(iconOf(x))}</span>
                 <span class="sib-n">{x.name}</span>
                 {#if TYPED.includes(domain(x))}
@@ -266,6 +301,18 @@
   .ttl p { margin: 2px 0 0; color: var(--fg2); font-size: 13px; }
   .close { width: 36px; padding: 0; flex: none; }
   .close :global(.i) { width: 18px; height: 18px; }
+  .gang-tabs { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px; border-radius: 12px; background: var(--card); border: 1px solid var(--line); }
+  .gang-tab { flex: 1 1 110px; min-width: 0; display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 34px;
+    padding: 6px 10px; border-radius: 9px; border: 1px solid transparent; background: none; color: var(--fg2); font: inherit;
+    font-size: 13px; font-weight: 500; cursor: pointer; transition: background-color .14s var(--ease), color .14s var(--ease), border-color .14s var(--ease); }
+  .gang-tab:hover { color: var(--fg); background: var(--raise); }
+  .gang-tab.on { background: var(--raise2); border-color: var(--line3); color: var(--fg); font-weight: 600; }
+  .gang-tab.muted { opacity: .65; }
+  .gt-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--line3); }
+  .gt-dot.lit { background: var(--acc); box-shadow: 0 0 8px color-mix(in srgb, var(--acc) 70%, transparent); }
+  .gt-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .gt-off { display: inline-grid; place-items: center; color: var(--fg3); flex: none; }
+  .gt-off :global(.ti) { width: 13px; height: 13px; }
   .bubble { display: grid; place-items: center; flex: none; width: 52px; height: 52px; border-radius: 16px; background: var(--raise); color: var(--fg2); }
   .bubble :global(.i) { width: 26px; height: 26px; }
   .bubble.on { background: var(--acc); color: var(--on-acc); }

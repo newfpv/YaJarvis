@@ -5,7 +5,7 @@
   import { getPanel } from "#state/panelContext.js";
   import { S, reload, speaker } from "#state/panelState.js";
   import HomeAssistant from "#components/ServiceEditor/HomeAssistant.svelte";
-  import { CATS, SCENARIO, buildUnits, catOrder, domain, isOn, isService, svg } from "./model.js";
+  import { CATS, SCENARIO, buildUnits, catOrder, deviceControls, domain, isOn, isService, svg } from "./model.js";
   import Tile from "./Tile.svelte";
   import DeviceSheet from "./DeviceSheet.svelte";
   import Connect from "./Connect.svelte";
@@ -301,6 +301,7 @@
       ? deviceEntities.filter((x) => x.device_id === openedEntity.device_id && x.entity_id !== openedEntity.entity_id).slice(0, 40)
       : [],
   );
+  let openedControls = $derived(deviceControls(deviceEntities, openedEntity));
   let openedDevice = $derived.by(() => {
     const d = openedEntity?.device_id ? devices[openedEntity.device_id] : null;
     return d ? { name: d.name, model: [d.manufacturer, d.model].filter(Boolean).join(" ") } : null;
@@ -490,7 +491,8 @@
           <div class="grid">
             {#each group.items as u (u.key)}
               <Tile e={u.primary} name={u.name} deviceName={u.deviceName} showRoom={room === "all"} extras={u.controls.slice(1)} more={moreOf(u)}
-                isBusy={(id) => busyIds.has(id)} busy={busyIds.has(u.primary.entity_id)} onopen={() => openedId = u.primary.entity_id}
+                isBusy={(id) => busyIds.has(id)} busy={busyIds.has(u.primary.entity_id)}
+                onopen={() => openedId = u.primary.entity_id} onopenEntity={(x) => openedId = x.entity_id}
                 onpress={(action, extra) => control(u.primary, action, extra)} onpressEntity={(x, action) => control(x, action)} />
             {/each}
           </div>
@@ -501,7 +503,8 @@
     <div class="grid">
       {#each visibleUnits as u (u.key)}
         <Tile e={u.primary} name={u.name} deviceName={u.deviceName} showRoom={room === "all"} extras={u.controls.slice(1)} more={moreOf(u)}
-                isBusy={(id) => busyIds.has(id)} busy={busyIds.has(u.primary.entity_id)} onopen={() => openedId = u.primary.entity_id}
+                isBusy={(id) => busyIds.has(id)} busy={busyIds.has(u.primary.entity_id)}
+                onopen={() => openedId = u.primary.entity_id} onopenEntity={(x) => openedId = x.entity_id}
                 onpress={(action, extra) => control(u.primary, action, extra)} onpressEntity={(x, action) => control(x, action)} />
       {/each}
     </div>
@@ -514,6 +517,7 @@
   haUrl={ha.url || ""}
   busy={openedEntity ? busyIds.has(openedEntity.entity_id) : false}
   siblings={openedSiblings}
+  controls={openedControls}
   device={openedDevice}
   onselect={(id) => openedId = id}
   onclose={() => openedId = null}

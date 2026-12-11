@@ -278,7 +278,7 @@ const byImportance = (a, b) =>
 export function shortName(e, deviceName) {
   const n = e.name || e.entity_id;
   if (deviceName && n.toLowerCase().startsWith(deviceName.toLowerCase())) {
-    const rest = n.slice(deviceName.length).trim();
+    const rest = n.slice(deviceName.length).replace(/^[\s_\-–—:·]+/, "").trim();
     if (rest) return rest;
   }
   return n;
@@ -321,6 +321,17 @@ export function buildUnits(list, devices = {}) {
     out.push(unit(key, members, dev));
   }
   return out;
+}
+
+/** Управляемые каналы одного прибора (например, клавиши выключателя) для переключения в шторке. */
+export function deviceControls(allEntities, entity) {
+  if (!entity?.device_id) return [];
+  const list = allEntities
+    .filter((x) => x.device_id === entity.device_id && isControl(x) && !isService(x))
+    .sort(byImportance);
+  if (list.length < 2 || list.length > HUB_CONTROLS) return [];
+  if (!list.some((x) => x.entity_id === entity.entity_id)) return [];
+  return list;
 }
 
 // ——— Конструктор «ЕСЛИ → ТО» и человекопонятные подписи ———

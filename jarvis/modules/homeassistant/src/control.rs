@@ -33,8 +33,8 @@ fn filter_attributes(attrs: &Value) -> Value {
     for (k, v) in obj {
         if matches!(
             k.as_str(),
-            "entity_picture" | "icon" | "access_token" | "supported_features" | "assumed_state"
-        ) {
+            "entity_picture" | "icon" | "access_token" | "supported_features" | "assumed_state" | "_ha_name"
+        ) || k.starts_with("_jarvis_") {
             continue;
         }
         if let Some(s) = v.as_str()

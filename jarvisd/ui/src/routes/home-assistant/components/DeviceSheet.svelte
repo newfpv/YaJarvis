@@ -1,4 +1,5 @@
 <script>
+  import { formatNumber, isNumericSensor } from "./model.js";
   import {
     KINDS, KIND_LABEL, LIGHT_PRESETS, POWER, TYPED, catOf, details, domain,
     hasBrightness, hasColor, hasColorTemp, hasEffects, hexToRgb, iconOf, isOn,
@@ -30,6 +31,15 @@
   let d = $derived(e ? domain(e) : "");
   let on = $derived(e ? isOn(e) : false);
   let typed = $derived(TYPED.includes(d));
+  let numericSensor = $derived(isNumericSensor(e));
+  let canRound = $derived(d === "sensor" && (numericSensor || Boolean(e?.round)));
+  let unitSuffix = $derived(e?.attributes?.unit_of_measurement ? ` ${e.attributes.unit_of_measurement}` : "");
+  let roundPreview = $derived.by(() => {
+    if (!numericSensor) return "";
+    const rounded = formatNumber(e.state, true);
+    const exact = formatNumber(e.state, false);
+    return rounded !== exact ? `В панели и голосом: ${rounded}${unitSuffix} вместо ${exact}${unitSuffix}` : "";
+  });
   let bright = $state(0);
   let colorHex = $state("#ffc46b");
   let minKelvin = $derived(e?.attributes?.min_color_temp_kelvin || 2000);
@@ -189,6 +199,16 @@
           <span><b>{e.excluded ? "Джарвис не видит это устройство" : "Джарвис видит и управляет голосом"}</b>
             <small>Скрытое не попадёт ни в «включи свет», ни в ответы модели</small></span>
         </label>
+
+        {#if canRound}
+          <label class="sw vis">
+            <input type="checkbox" checked={Boolean(e.round)} disabled={busy}
+              onchange={(ev) => onsave({ round: ev.currentTarget.checked })}>
+            <span class="tr"></span>
+            <span><b>Округлять до целых</b>
+              <small>{roundPreview || "Показывать и озвучивать целое число без десятых"}</small></span>
+          </label>
+        {/if}
 
         <div class="f">
           <label for="dev-name">Как называть голосом</label>

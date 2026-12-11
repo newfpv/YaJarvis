@@ -1835,3 +1835,50 @@ async fn panel_includes_color_attributes_and_controls_color_temp() {
         json!([10, 132, 255])
     );
 }
+
+#[tokio::test]
+async fn sensor_round_override_applies_to_panel_context_and_get_state() {
+    let mut temp = entity("sensor.temp", "24.2");
+    temp.attributes = json!({"friendly_name": "Температура", "device_class": "temperature", "unit_of_measurement": "°C"});
+    let mut raid = entity("sensor.raid", "51.6");
+    raid.attributes = json!({"friendly_name": "Место на рейде", "unit_of_measurement": "%"});
+    let mut scale = entity("sensor.scale", "70.5");
+    scale.attributes = json!({"friendly_name": "Весы", "unit_of_measurement": "kg"});
+    let mut zero = entity("sensor.zero", "-0.2");
+    zero.attributes = json!({"friendly_name": "Улица", "device_class": "temperature", "unit_of_measurement": "°C"});
+
+    let srv = server(vec![temp, raid, scale, zero]).await;
+    let ha = HomeAssistant::new().unwrap();
+    let base = json!({"url": srv.url, "token": "test-token"});
+    let edit = |cfg: Value, args: Value| json!({"op": "device.update", "config": cfg, "args": args});
+
+    let cfg = ha.request(edit(base.clone(), json!({"entity_id": "sensor.temp", "round": true}))).await.unwrap();
+    let cfg = ha.request(edit(cfg, json!({"entity_id": "sensor.raid", "round": true}))).await.unwrap();
+    let cfg = ha.request(edit(cfg, json!({"entity_id": "sensor.zero", "round": true}))).await.unwrap();
+    let cfg = ha.request(edit(cfg, json!({"entity_id": "sensor.scale", "round": true}))).await.unwrap();
+    assert_eq!(cfg["devices"]["sensor.temp"]["round"], true);
+
+    let cfg = ha.request(edit(cfg, json!({"entity_id": "sensor.scale", "round": false}))).await.unwrap();
+    assert!(cfg["devices"].get("sensor.scale").is_none(), "пустая правка удаляется");
+
+    let panel = ha.request(json!({"op": "panel", "config": cfg.clone()})).await.unwrap();
+    let card = |id: &str| panel["entities"].as_array().unwrap().iter().find(|c| c["entity_id"] == id).unwrap().clone();
+    assert_eq!(card("sensor.temp")["round"], true);
+    assert_eq!(card("sensor.temp")["state"], "24.2");
+    assert_eq!(card("sensor.scale")["round"], false);
+
+    let ctx = ha.request(json!({"op": "context", "config": cfg.clone()})).await.unwrap();
+    let ctx_s = ctx.as_str().unwrap();
+    assert!(ctx_s.contains("«Температура»: 24 °C"), "{ctx_s}");
+    assert!(ctx_s.contains("«Место на рейде»: 52 %"), "{ctx_s}");
+    assert!(ctx_s.contains("«Улица»: 0 °C"), "{ctx_s}");
+    assert!(ctx_s.contains("«Весы»: 70.5 kg"), "{ctx_s}");
+
+    let gres = ha
+        .request(json!({"op": "control", "config": cfg, "args": r#"{"action":"get_state","entity_id":"sensor.temp"}"#}))
+        .await
+        .unwrap();
+    let gs = gres.as_str().unwrap();
+    assert!(gs.contains(": 24 °C"), "{gs}");
+    assert!(!gs.contains("_jarvis_round"), "{gs}");
+}

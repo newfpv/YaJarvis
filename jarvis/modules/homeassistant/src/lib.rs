@@ -66,6 +66,8 @@ pub struct DeviceOverride {
     pub room: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub kind: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub round: bool,
 }
 
 /// Тип устройства, который задаёт пользователь: «основной свет» включается на «включи свет»,
@@ -75,7 +77,7 @@ const MAX_DEVICE_OVERRIDES: usize = 2000;
 
 impl DeviceOverride {
     fn is_empty(&self) -> bool {
-        self.name.is_empty() && self.room.is_empty() && self.kind.is_empty()
+        self.name.is_empty() && self.room.is_empty() && self.kind.is_empty() && !self.round
     }
 }
 
@@ -125,6 +127,9 @@ impl Config {
                 return Err("Неизвестный тип устройства.".into());
             }
             o.kind = kind.to_string();
+        }
+        if let Some(round) = args["round"].as_bool() {
+            o.round = round;
         }
         if o.is_empty() {
             self.devices.remove(&id);
@@ -259,6 +264,10 @@ impl Entity {
     pub(crate) fn kind(&self) -> &str {
         self.attributes["_jarvis_kind"].as_str().unwrap_or("")
     }
+    /// Округлять ли числовое значение датчика до целого (в панели и ответах Джарвиса).
+    pub(crate) fn round_state(&self) -> bool {
+        self.attributes["_jarvis_round"].as_bool().unwrap_or(false)
+    }
     pub(crate) fn name(&self) -> &str {
         self.attributes["friendly_name"]
             .as_str()
@@ -387,6 +396,15 @@ impl Entity {
                 other => other,
             }
             .into(),
+            "sensor" => {
+                if self.round_state()
+                    && let Some(rounded) = round_numeric_state(&self.state)
+                {
+                    rounded
+                } else {
+                    state_text(&self.state).to_string()
+                }
+            }
             _ => state_text(&self.state).to_string(),
         };
         if self.domain() == "sensor" {
@@ -933,6 +951,9 @@ impl Client {
         if !o.kind.is_empty() {
             e.attributes["_jarvis_kind"] = json!(o.kind);
         }
+        if o.round {
+            e.attributes["_jarvis_round"] = json!(true);
+        }
     }
 
     fn with_overrides(&self, mut entities: Vec<Entity>) -> Vec<Entity> {
@@ -1245,6 +1266,7 @@ impl Client {
                         || st.entity_meta.get(&e.entity_id).is_some_and(|m| m.entity_category.as_deref().is_some_and(|c| !c.is_empty())),
                     "custom_name": o.name,
                     "room": o.room,
+                    "round": o.round,
                 })
             })
             .collect();
@@ -1292,6 +1314,16 @@ pub(crate) fn norm(s: &str) -> String {
 
 fn bare(s: &str) -> String {
     jarvis_home_common::parser::strip_lead(s)
+}
+
+pub(crate) fn round_numeric_state(raw: &str) -> Option<String> {
+    let n: f64 = raw.trim().parse().ok()?;
+    if !n.is_finite() {
+        return None;
+    }
+    let r = n.round();
+    let r = if r == 0.0 { 0.0 } else { r };
+    Some(format!("{r:.0}"))
 }
 
 pub(crate) fn state_text(s: &str) -> &str {

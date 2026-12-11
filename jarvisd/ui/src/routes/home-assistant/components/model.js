@@ -74,6 +74,22 @@ const BINARY = {
   connectivity: ["На связи", "Нет связи"], plug: ["Вставлено", "Свободно"], problem: ["Проблема", "Норма"],
 };
 
+export function isNumericSensor(e) {
+  if (!e || domain(e) !== "sensor") return false;
+  if (["unavailable", "unknown", ""].includes(e.state)) return false;
+  return Number.isFinite(Number(e.state));
+}
+
+export function formatNumber(raw, round = false) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return raw;
+  if (round) {
+    const r = Math.round(n);
+    return String(r === 0 ? 0 : r);
+  }
+  return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
+}
+
 export function stateText(e) {
   const a = e.attributes || {};
   const d = domain(e);
@@ -83,9 +99,11 @@ export function stateText(e) {
     if (e.state === "off") return no;
   }
   if (a.unit_of_measurement && !["unavailable", "unknown"].includes(e.state)) {
-    const n = Number(e.state);
-    const v = Number.isFinite(n) && !Number.isInteger(n) ? n.toFixed(1).replace(/\.0$/, "") : e.state;
+    const v = formatNumber(e.state, Boolean(e.round));
     return `${v} ${a.unit_of_measurement}`;
+  }
+  if (d === "sensor" && e.round && isNumericSensor(e)) {
+    return formatNumber(e.state, true);
   }
   return STATES[e.state] || e.state;
 }

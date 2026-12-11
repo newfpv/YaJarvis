@@ -267,7 +267,7 @@ export function iconOf(e) {
 const CONTROL = ["light", "switch", "fan", "input_boolean", "humidifier", "media_player", "climate", "water_heater",
   "cover", "valve", "vacuum", "lawn_mower", "lock", "siren"];
 /** Больше стольких выходов — это шлюз или хаб: показываем выходы отдельными карточками. */
-const HUB_CONTROLS = 4;
+export const HUB_CONTROLS = 4;
 
 export const isControl = (e) => CONTROL.includes(domain(e)) && !e.sub;
 
@@ -302,8 +302,8 @@ function unit(key, members, dev) {
   };
 }
 
-/** Карточки устройств из видимых сущностей. devices — реестр HA из /panel. */
-export function buildUnits(list, devices = {}) {
+/** Карточки устройств из видимых сущностей. devices — реестр HA из /panel, splitDevices — Set<device_id> для разделения. */
+export function buildUnits(list, devices = {}, splitDevices = null) {
   const groups = new Map();
   for (const e of list) {
     const k = e.device_id || "e:" + e.entity_id;
@@ -314,8 +314,12 @@ export function buildUnits(list, devices = {}) {
   const out = [];
   for (const [key, members] of groups) {
     const dev = devices[key];
-    if (!key.startsWith("e:") && members.filter(isControl).length > HUB_CONTROLS) {
-      for (const m of members) out.push(unit("e:" + m.entity_id, [m], null));
+    const forceSplit = !key.startsWith("e:") && (
+      members.filter(isControl).length > HUB_CONTROLS
+      || Boolean(splitDevices?.has(key))
+    );
+    if (forceSplit) {
+      for (const m of members) out.push(unit("e:" + m.entity_id, [m], dev));
       continue;
     }
     out.push(unit(key, members, dev));

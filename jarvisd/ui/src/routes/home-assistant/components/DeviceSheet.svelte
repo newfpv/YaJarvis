@@ -7,7 +7,7 @@
 
   /** e — карточка из /panel; null закрывает окно. */
   /** siblings — другие сущности того же устройства HA, device — {name, model} для заголовка группы. */
-  let { e, areas, haUrl, busy = false, siblings = [], device = null, onclose, onsave, onpress, onselect = () => {} } = $props();
+  let { e, areas, haUrl, busy = false, siblings = [], device = null, canSplit = false, split = false, splitCount = 0, onclose, onsave, onsplit = () => {}, onpress, onselect = () => {} } = $props();
 
   let dialog;
   let name = $state("");
@@ -222,6 +222,24 @@
               {/each}
             </div>
           </div>
+        {/if}
+
+        {#if canSplit}
+          <label class="sw vis">
+            <input type="checkbox" checked={split} disabled={busy}
+              onchange={(ev) => onsplit(ev.currentTarget.checked)}>
+            <span class="tr"></span>
+            <span><b>Разделить на отдельные карточки</b>
+              <small>
+                {#if splitCount >= 2}
+                  Показать видимые сущности устройства отдельно ({splitCount})
+                {:else if splitCount === 1}
+                  Каждая видимая сущность устройства будет отдельной карточкой (сейчас видима 1 — включите нужные в списке ниже)
+                {:else}
+                  Каждая видимая сущность устройства будет отдельной карточкой (включите нужные в списке ниже)
+                {/if}
+              </small></span>
+          </label>
         {/if}
       </section>
 

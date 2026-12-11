@@ -55,6 +55,9 @@ pub struct Config {
     pub exclude_entities: Vec<String>,
     /// Ручные правки устройств со страницы «Умный дом»: имя, комната, тип.
     pub devices: BTreeMap<String, DeviceOverride>,
+    /// device_id устройств HA, видимые сущности которых показывать отдельными карточками.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub split_devices: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -87,6 +90,12 @@ fn clean_label(raw: &str, what: &str) -> Result<String, String> {
     Ok(v.to_string())
 }
 
+fn valid_device_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
 impl Config {
     fn apply_visibility(&mut self, args: &Value) -> Result<(), String> {
         let hidden = args["hidden"].as_bool().ok_or("Укажите видимость устройств")?;
@@ -97,6 +106,24 @@ impl Config {
         self.exclude_entities.retain(|id| !ids.contains(id.as_str()));
         if hidden {
             self.exclude_entities.extend(ids.into_iter().map(str::to_owned));
+        }
+        Ok(())
+    }
+
+    fn apply_device_split(&mut self, args: &Value) -> Result<(), String> {
+        let id = args["device_id"].as_str().unwrap_or("").trim();
+        if !valid_device_id(id) {
+            return Err("Неверный device_id".into());
+        }
+        let split = args["split"]
+            .as_bool()
+            .ok_or("Укажите режим отображения устройства")?;
+        self.split_devices.retain(|d| d != id);
+        if split {
+            if self.split_devices.len() >= MAX_DEVICE_OVERRIDES {
+                return Err("Слишком много разделённых устройств.".into());
+            }
+            self.split_devices.push(id.to_string());
         }
         Ok(())
     }
@@ -149,6 +176,14 @@ impl Config {
             clean_label(&o.room, "Комната")?;
             if !o.kind.is_empty() && !DEVICE_KINDS.contains(&o.kind.as_str()) {
                 return Err("Неизвестный тип устройства.".into());
+            }
+        }
+        if self.split_devices.len() > MAX_DEVICE_OVERRIDES {
+            return Err("Слишком много разделённых устройств.".into());
+        }
+        for id in &self.split_devices {
+            if !valid_device_id(id) {
+                return Err(format!("Неверный device_id: {id}"));
             }
         }
         Ok(())
@@ -614,6 +649,8 @@ impl HomeAssistant {
             let args = &p["args"];
             if args.get("entity_ids").is_some() {
                 cfg.apply_visibility(args)?;
+            } else if args.get("device_id").is_some() {
+                cfg.apply_device_split(args)?;
             } else {
                 cfg.apply_device_edit(args)?;
             }
@@ -628,6 +665,7 @@ impl HomeAssistant {
                 if p["config"].get("exclude_entities").is_none() { cfg.exclude_entities = old.exclude_entities; }
                 if p["config"].get("exclude_domains").is_none() { cfg.exclude_domains = old.exclude_domains; }
                 if p["config"].get("devices").is_none() { cfg.devices = old.devices; }
+                if p["config"].get("split_devices").is_none() { cfg.split_devices = old.split_devices; }
             }
             cfg.validate_devices()?;
             if cfg.token.is_empty() {
@@ -1258,7 +1296,13 @@ impl Client {
                 (id.clone(), json!({"name": d.name, "manufacturer": d.manufacturer, "model": d.model, "via": d.via, "area": area}))
             })
             .collect();
-        Ok(json!({"entities": cards, "areas": areas, "devices": devices, "live": st.connected}))
+        Ok(json!({
+            "entities": cards,
+            "areas": areas,
+            "devices": devices,
+            "split_devices": self.cfg.split_devices,
+            "live": st.connected,
+        }))
     }
 }
 

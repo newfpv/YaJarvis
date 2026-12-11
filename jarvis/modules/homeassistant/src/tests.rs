@@ -1835,3 +1835,38 @@ async fn panel_includes_color_attributes_and_controls_color_temp() {
         json!([10, 132, 255])
     );
 }
+
+#[tokio::test]
+async fn device_split_updates_and_preserves_in_panel_and_settings() {
+    let mut temp = entity("sensor.mi_temp", "12.7");
+    temp.attributes = json!({"friendly_name": "MI_sensor2 температура", "unit_of_measurement": "°C"});
+    let mut hum = entity("sensor.mi_hum", "34");
+    hum.attributes = json!({"friendly_name": "MI_sensor2 влажность", "unit_of_measurement": "%"});
+    let srv = server(vec![temp, hum]).await;
+    let ha = HomeAssistant::new().unwrap();
+    let base = json!({"url": srv.url, "token": "test-token"});
+    let edit = |cfg: Value, args: Value| json!({"op": "device.update", "config": cfg, "args": args});
+
+    assert!(ha.request(edit(base.clone(), json!({"device_id": "", "split": true}))).await.is_err());
+    assert!(ha.request(edit(base.clone(), json!({"device_id": "bad id", "split": true}))).await.is_err());
+
+    let cfg = ha.request(edit(base.clone(), json!({"device_id": "mi_sensor2_dev", "split": true}))).await.unwrap();
+    let cfg = ha.request(edit(cfg, json!({"device_id": "mi_sensor2_dev", "split": true}))).await.unwrap();
+    assert_eq!(cfg["split_devices"], json!(["mi_sensor2_dev"]));
+
+    let panel = ha.request(json!({"op": "panel", "config": cfg.clone()})).await.unwrap();
+    assert_eq!(panel["split_devices"], json!(["mi_sensor2_dev"]));
+
+    let validated = ha
+        .request(json!({
+            "op": "settings.validate",
+            "config": {"url": srv.url, "token": ""},
+            "previous": cfg,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(validated["split_devices"], json!(["mi_sensor2_dev"]));
+
+    let unsplit = ha.request(edit(validated, json!({"device_id": "mi_sensor2_dev", "split": false}))).await.unwrap();
+    assert!(unsplit.get("split_devices").is_none());
+}

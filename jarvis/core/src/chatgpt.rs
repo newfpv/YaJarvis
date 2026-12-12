@@ -97,6 +97,7 @@ pub struct ChatGptSession {
     first_audio:AtomicBool,
     /// Тайминги текущей реплики: конец фразы хозяина, первый текст ответа, был ли уже голос.
     turn:Mutex<TurnTiming>,
+    max_face: bool,
     last_input: Mutex<Option<Instant>>,
     proxy: Option<Arc<crate::vpn::Proxy>>,
     last_failure: Mutex<Option<crate::voice_error::VoiceFailure>>,
@@ -124,6 +125,7 @@ impl ChatGptSession {
             memory: o.memory,
             rt: rt.clone(),
             brain: o.brain,
+            max_face: crate::hardware::max_assistant_script(&o.host.data_dir).is_some(),
             pending: Mutex::default(),
             overflow_samples: AtomicUsize::default(),
             out_tx: Mutex::new(Some(tx)),
@@ -334,6 +336,70 @@ struct TurnTiming {
     user_at: Option<Instant>,
     bot_at: Option<Instant>,
     voice_logged: bool,
+    expression: FaceExpression,
+    expression_text: String,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FaceExpression {
+    #[default]
+    Neutral,
+    Joy,
+    Surprise,
+    Empathy,
+}
+
+impl FaceExpression {
+    fn from_reply(text: &str) -> Self {
+        let text = text.to_lowercase().replace('ё', "е");
+        for (cues, expression) in [
+            (&["мне жаль", "сочувствую", "понимаю, как тяжело", "понимаю, как тебе тяжело"][..], Self::Empathy),
+            (&["ничего себе", "вот это да", "не ожидал", "удивительно"][..], Self::Surprise),
+            (&["поздравляю", "отличная новость", "здорово!", "ура!", "рад за тебя", "рада за тебя"][..], Self::Joy),
+        ] {
+            if cues.iter().any(|cue| text.contains(cue)) {
+                return expression;
+            }
+        }
+        Self::Neutral
+    }
+
+    fn from_delegation(task: &str) -> (Self, &str) {
+        let task = task.trim_start();
+        for (prefix, expression) in [
+            ("[[emotion:joy]]", Self::Joy),
+            ("[[emotion:surprise]]", Self::Surprise),
+            ("[[emotion:empathy]]", Self::Empathy),
+            ("[[emotion:neutral]]", Self::Neutral),
+        ] {
+            if let Some(task) = task.strip_prefix(prefix) {
+                return (expression, task.trim_start());
+            }
+        }
+        (Self::Neutral, task)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn send(self) {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixDatagram};
+
+        let Ok(socket) = UnixDatagram::unbound() else { return };
+        if socket.set_nonblocking(true).is_err() {
+            return;
+        }
+        let Ok(destination) = SocketAddr::from_abstract_name(b"yajarvis-max-voice-level") else { return };
+        let code = match self {
+            Self::Neutral => 16,
+            Self::Joy => 17,
+            Self::Surprise => 18,
+            Self::Empathy => 19,
+        };
+        let _ = socket.send_to_addr(&[code], &destination);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn send(self) {}
 }
 
 /// Событие голосовой сессии от плагина chatgpt.
@@ -350,6 +416,9 @@ pub fn module_voice_event(p: Value) {
         "speech_started" => s.dialog.heard_input(Instant::now()),
         "user" if p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true) => {
             *s.turn.lock().unwrap() = TurnTiming { user_at: Some(Instant::now()), ..Default::default() };
+            if s.max_face {
+                FaceExpression::Neutral.send();
+            }
             s.dialog.on_user_final(text)
         }
         "user" => s.dialog.on_user(text),
@@ -358,6 +427,14 @@ pub fn module_voice_event(p: Value) {
                 let mut turn = s.turn.lock().unwrap();
                 if turn.bot_at.is_none() && !turn.voice_logged && !text.trim().is_empty() {
                     turn.bot_at = Some(Instant::now());
+                }
+                if s.max_face && turn.expression == FaceExpression::Neutral && turn.expression_text.len() < 768 {
+                    turn.expression_text.extend(text.chars().take(128));
+                    let expression = FaceExpression::from_reply(&turn.expression_text);
+                    if expression != FaceExpression::Neutral {
+                        turn.expression = expression;
+                        expression.send();
+                    }
                 }
             }
             s.dialog.on_bot(text)
@@ -442,6 +519,15 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     let task = params.get("task").or(params.get("Task")).and_then(Value::as_str).unwrap_or("");
     let s = SESSIONS.lock().unwrap().get(id).and_then(Weak::upgrade).ok_or("session closed")?;
     let brain = s.brain.clone().ok_or("brain unavailable")?;
+    let (expression, task) = if s.max_face {
+        FaceExpression::from_delegation(task)
+    } else {
+        (FaceExpression::Neutral, task)
+    };
+    if expression != FaceExpression::Neutral {
+        s.turn.lock().unwrap().expression = expression;
+        expression.send();
+    }
     let raw_task = task.to_string();
     let user_text = s.dialog.utterance().1;
     let full_task = s.with_history(task);

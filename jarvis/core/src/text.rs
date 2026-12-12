@@ -80,6 +80,9 @@ impl Engine {
                     Ok(answer) | Err(answer) => answer,
                 });
             }
+            if let Some((source, query)) = crate::music::max_media_request(&self.host, command) {
+                return Ok(self.music.play_with_source(&self.host, &query, Some(&source), false).await);
+            }
             match self.host.command_outcome(command, skip_plugin.as_deref()).await {
                 crate::plugins::CommandOutcome::Handled(answer) => return Ok(answer),
                 crate::plugins::CommandOutcome::Passthrough => {

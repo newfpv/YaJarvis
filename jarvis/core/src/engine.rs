@@ -1514,7 +1514,7 @@ impl Engine {
                     let enabled = e.store.wake_enabled() && !e.recording_word.load(Ordering::Acquire);
                     let want_local = enabled && crate::vqe_ctl::is_standalone_vqe();
                     if let Some(a) = e.alice_wake.get() {
-                        if want_local && want_alice_spotter {
+                        if enabled && want_alice_spotter && (want_local || a.uses_max_audio_bridge()) {
                             a.feed(&raw);
                         } else {
                             a.stop_now();
@@ -1734,7 +1734,9 @@ impl Engine {
         if !self.store.wake_enabled() || self.recording_word.load(Ordering::Acquire) {
             return;
         }
-        if !crate::vqe_ctl::is_standalone_vqe() {
+        let uses_max_audio_bridge = wake_key == "alice"
+            && self.alice_wake.get().is_some_and(|spotter| spotter.uses_max_audio_bridge());
+        if !crate::vqe_ctl::is_standalone_vqe() && !uses_max_audio_bridge {
             return;
         }
         let (allowed, target_profile_id, active_id) = self.store.with(|s| {
@@ -2308,6 +2310,9 @@ impl Engine {
         let mut out = self.instructions_with_wake(s, p, phrase);
         if p.engine == "chatgpt" && !p.is_classic() {
             out += rules::CHATGPT_LIVE_DELEGATION_RULES;
+            if crate::hardware::max_assistant_script(&self.data).is_some() {
+                out += rules::MAX_FACE_EXPRESSION_RULES;
+            }
         }
         out
     }
@@ -3819,6 +3824,16 @@ impl Engine {
             log::info!("Джарвис: «{text}» → будильник по умолчанию ({from})");
             note("будильник", &answer);
             return HandleResult::DoneSay(answer);
+        }
+        if let Some((source, query)) = crate::music::max_media_request(&self.host, &cmd) {
+            quiet();
+            let answer = self.rt.block_on(self.music.play_with_source(&self.host, &query, Some(&source), false));
+            note("музыка", &answer);
+            return if answer.starts_with("Включил ") {
+                HandleResult::Done
+            } else {
+                HandleResult::DoneSay(answer)
+            };
         }
         if fastcmd::youtube_request(&cmd)
             || (crate::music::parse_play_intent(&cmd).is_some()

@@ -1,0 +1,15 @@
+[package]
+name = "max-alisa-spot"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+libc = "=0.2.191"
+max-wake = { git = "https://github.com/nickspring/pulsar-max.git", rev = "4e10906b6c83f0f1a0757cc2bbd00cfb606c4b27" }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

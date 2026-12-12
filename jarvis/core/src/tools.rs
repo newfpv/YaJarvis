@@ -692,7 +692,9 @@ impl Tools {
         let standalone = self.store.with(|s| s.standalone_no_alice);
         let has_yandex_music = music_providers.iter().any(|p| p.id == "yandex-music");
         if self.music.is_some() && has_music {
-            let who = if standalone {
+            let who = if crate::music::max_playback_policy(&self.host) && has_yandex_music {
+                "На Максе используй play_music с source: yandex-music для музыки, песен, альбомов и конкретных треков, если человек не назвал другой источник. На «включи музыку» передай query: моя волна и source: yandex-music. Для видео, подкастов, интервью и другого немузыкального контента передавай source: youtube. Если человек явно просит YouTube, всегда выбирай youtube, даже для музыки. Для обычного «расскажи» ответь сам голосом. Штатной Алисе воспроизведение не передавай.".to_string()
+            } else if standalone {
                 if has_yandex_music {
                     "Режим без Алисы: для любой музыки, «Моей волны», лайков и плейлистов используй play_music (по умолчанию — «Яндекс Музыка»; если просят YouTube — передай source: \"youtube\").".to_string()
                 } else {
@@ -834,15 +836,24 @@ impl Tools {
             && let Some(m) = &self.music
         {
             let q = field("query");
-            if q.is_empty() {
-                return "Не понял, что включить.".into();
-            }
             let user_text = self
                 .session_ctx
                 .lock()
                 .unwrap()
                 .as_ref()
                 .map(|ctx| (ctx.user_turn)().text);
+            let src = field("source");
+            let queued = a.get("queue").and_then(Value::as_bool) == Some(true);
+            if !queued
+                && let Some((source, query)) = crate::music::max_plain_music_target(
+                    &self.host, user_text.as_deref().unwrap_or(&q),
+                )
+            {
+                return m(query.into(), Some(source.into())).await;
+            }
+            if q.is_empty() {
+                return "Не понял, что включить.".into();
+            }
             let normalized = normalize_play_music_query(&q, user_text.as_deref());
             if normalized != q
                 && let Some(u) = user_text.as_deref()
@@ -852,9 +863,8 @@ impl Tools {
                     crate::plugins::clip(u, 80)
                 );
             }
-            let src = field("source");
-            let source = (!src.is_empty()).then_some(src);
-            if a.get("queue").and_then(Value::as_bool) == Some(true)
+            let source = crate::music::voice_playback_source(&self.host, user_text.as_deref(), &src);
+            if queued
                 && let Some(mq) = &self.music_queue
             {
                 return mq(normalized, source).await;
@@ -1104,6 +1114,11 @@ impl Tools {
             }
             if let Some(question) = fastcmd::clarification(&cmd) {
                 return question.into();
+            }
+            if let Some((source, query)) = crate::music::max_media_request(&self.host, &cmd)
+                && let Some(m) = &self.music
+            {
+                return m(query, Some(source)).await;
             }
             if fastcmd::youtube_request(&cmd) {
                 return if self.host.provider("youtube").is_ok() {

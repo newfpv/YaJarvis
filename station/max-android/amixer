@@ -1,0 +1,53 @@
+#!/system/bin/sh
+set -eu
+
+if [ "${1:-}" = -c ]; then
+    [ "${2:-}" = 0 ] || exit 2
+    shift 2
+fi
+[ "${2:-}" = Master ] || exit 2
+action="$1"
+argument="${3:-}"
+
+volume() {
+    /system/bin/media volume --stream 3 --get |
+        /system/bin/sed -n 's/^.*volume is \([0-9][0-9]*\) in range \[0\.\.\([0-9][0-9]*\)\]$/\1 \2/p'
+}
+
+set -- $(volume)
+[ "$#" -eq 2 ] && [ "$2" -gt 0 ] || exit 1
+index="$1"
+maximum="$2"
+saved="${0%/*}/muted-media-index"
+
+case "$action:$argument" in
+    sget:) ;;
+    sset:mute)
+        if [ "$index" -gt 0 ]; then
+            umask 077
+            printf '%s\n' "$index" > "$saved"
+        fi
+        index=0
+        ;;
+    sset:unmute)
+        if [ -f "$saved" ] && [ "$index" -eq 0 ]; then
+            index="$(cat "$saved")"
+        fi
+        ;;
+    sset:*%)
+        percent="${argument%%%}"
+        case "$percent" in ''|*[!0-9]*) exit 2 ;; esac
+        [ "$percent" -le 100 ] || exit 2
+        index=$(((percent * maximum + 50) / 100))
+        ;;
+    *) exit 2 ;;
+esac
+
+if [ "$action" = sset ]; then
+    result="$(/system/bin/media volume --stream 3 --set "$index" --get)"
+    printf '%s\n' "$result" | /system/bin/grep -Fq "volume is $index in range" || exit 1
+    if [ "$argument" != mute ]; then
+        /system/bin/rm -f "$saved"
+    fi
+fi
+printf 'Master: [%s%%]\n' "$(((100 * index + maximum / 2) / maximum))"

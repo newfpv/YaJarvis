@@ -70,6 +70,11 @@
   import { api, tip, toast } from "#helpers/core.js";
   import { S, reload } from "#state/panelState.js";
   import Alarms from "./Alarms/Alarms.svelte";
+  import MaxAssistant from "./MaxAssistant.svelte";
+  import MaxLighting from "./MaxLighting.svelte";
+  import MaxWifi from "./MaxWifi.svelte";
+
+  const maxControls = $derived(state.plugins?.enabled?.includes("max-display-preview"));
   import Lighting from "./Lighting/Lighting.svelte";
   import NightMode from "./NightMode/NightMode.svelte";
   import styles from "./Speaker.module.css";
@@ -427,7 +432,13 @@
   "Через что Джарвис может управлять домом и откуда включать музыку. Можно оставить несколько: быстрые команды сначала пробуют Smart Life по домашней сети, потом Алису, а сложные просьбы модель решает сама теми способами, что здесь включены",
   homeFields)}
 
+{#snippet maxAssistantFields()}<MaxAssistant />{/snippet}
+{#if state.standalone?.max_assistant}
+  {@render settingSection("Кто слушает микрофон", "Переключение между штатной Алисой и Джарвисом", maxAssistantFields)}
+{/if}
+
 {#snippet standaloneFields()}
+  {#if !state.standalone?.max_assistant}
   {@render toggle("Режим без Алисы", "standalone_no_alice", !!settings.standalone_no_alice,
     saveNoAlice,
     "Отключает передачу команд штатной Алисе: таймеры, громкость, Bluetooth и умный дом выполняются силами Джарвиса и локальных интеграций.")}
@@ -449,6 +460,7 @@
   {/if}
   {#if settings.standalone_no_alice}
     <p class="muted">Слова активации («Джарвис», «Алиса», «Яндекс» и свои фразы) выбираются галочками отдельно для каждого ассистента в меню слева.</p>
+  {/if}
   {/if}
   {@render toggle("Локальные таймеры и будильники", "native_timers", settings.native_timers !== false,
     (value) => saveToggle("native_timers", value, "Локальные таймеры и будильники включены", "Локальные таймеры и будильники выключены"),
@@ -490,9 +502,15 @@
     </button>
   </div>
 {/snippet}
+{#snippet maxWifiFields()}<MaxWifi />{/snippet}
+{#if state.standalone?.max_network}
+  {@render settingSection("Wi-Fi", "Подключение Макса к сети из панели", maxWifiFields)}
+{:else}
 {@render settingSection("Смена Wi-Fi",
   "Переключение колонки на новую сеть с телефона без Алисы (страница 192.168.4.1)",
   wifiSetupFields)}
+
+{/if}
 
 {#snippet locationFields()}
   <div class="f">
@@ -635,11 +653,17 @@
   "На каком языке вы говорите с Джарвисом. Распознавание речи и ответы будут на нём — так он не «услышит» испанский там, где был русский",
   languageFields)}
 
-<NightMode {night} now={settings.night_now} leds={state.speaker.leds} {pending} save={saveNight} />
+<NightMode {night} now={settings.night_now} leds={!maxControls && state.speaker.leds} {pending} save={saveNight} />
 
+{#snippet lightingFields()}<Lighting />{/snippet}
+{#snippet maxLightingFields()}<MaxLighting />{/snippet}
+{#if maxControls}
+  {@render settingSection("Подсветка", "Табло и кольцо Макса", maxLightingFields)}
+{:else}
 {#snippet lightingFields()}
   <Lighting />
 {/snippet}
 {@render settingSection("Подсветка",
   "Кольцо Джарвиса. Цвета у каждого ассистента свои — в его настройках. У Алисы подсветка своя и не меняется",
   lightingFields)}
+{/if}

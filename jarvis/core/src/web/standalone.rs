@@ -10,7 +10,7 @@ use axum::{
     Json,
     extract::{Path, Query, State},
     http::StatusCode,
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
@@ -619,17 +619,123 @@ pub async fn alarm_item_sound_test(
     }
 }
 
-pub async fn bt_get(State(app): State<App>) -> Json<Value> {
+static MAX_WIFI_CONNECT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static MAX_BT_CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub async fn max_display(
+    State(app): State<App>,
+    headers: axum::http::HeaderMap,
+    gif: axum::body::Bytes,
+) -> Response {
+    if max_network_script(&app.data_dir).is_none() {
+        return reply(StatusCode::NOT_FOUND, json!({"error": "Загрузка GIF доступна на Максе"}));
+    }
+    if !(14..=24_576).contains(&gif.len())
+        || !matches!(&gif[..6], b"GIF87a" | b"GIF89a")
+        || gif[6..10] != [25, 0, 16, 0]
+    {
+        return bad("Нужен GIF размером 25 × 16, не больше 24 КБ");
+    }
+    let Some(cookie) = headers.get(axum::http::header::COOKIE) else {
+        return reply(StatusCode::UNAUTHORIZED, json!({"error": "Войдите в панель Джарвиса"}));
+    };
+    let message = "Макс не подтвердил показ GIF";
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8))
+        .build()
+    else {
+        return bad(message);
+    };
+    match client.post("http://127.0.0.1:8081/show")
+        .header("Content-Type", "image/gif")
+        .header("Origin", "http://127.0.0.1:8081")
+        .header("Cookie", cookie)
+        .body(gif)
+        .send().await
+    {
+        Ok(response) if response.status().is_success() => {
+            reply(StatusCode::OK, json!({"ok": true, "message": "GIF отправлен на табло"}))
+        }
+        Ok(response) if response.status() == StatusCode::SERVICE_UNAVAILABLE => {
+            bad("Сначала настройте локальное подключение Макса")
+        }
+        _ => bad(message),
+    }
+}
+
+pub(super) fn max_network_script(data_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    data_dir.parent()
+        .map(|dir| dir.join("bin/max-network"))
+        .filter(|script| script.is_file())
+}
+
+async fn max_network(script: std::path::PathBuf, action: &str, body: Value) -> Result<Value, String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncWriteExt;
+
+    let result = tokio::time::timeout(Duration::from_secs(22), async {
+        let mut child = tokio::process::Command::new(script)
+            .arg(action)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        if let Some(mut input) = child.stdin.take() {
+            input.write_all(body.to_string().as_bytes()).await?;
+        }
+        child.wait_with_output().await
+    })
+    .await
+    .map_err(|_| "Служба Android не ответила вовремя")?
+    .map_err(|_| "Не удалось вызвать службу Android")?;
+
+    if !result.status.success() {
+        return Err("Не удалось выполнить команду Android".into());
+    }
+    let value: Value = serde_json::from_slice(&result.stdout)
+        .map_err(|_| "Служба Android вернула некорректный ответ")?;
+    if let Some(error) = value["error"].as_str() {
+        return Err(error.to_string());
+    }
+    Ok(value)
+}
+
+fn android_reply(result: Result<Value, String>) -> Response {
+    match result {
+        Ok(value) => reply(StatusCode::OK, value),
+        Err(error) => bad(error),
+    }
+}
+
+pub async fn bt_get(State(app): State<App>) -> Response {
+    if let Some(script) = max_network_script(&app.data_dir) {
+        return android_reply(max_network(script, "bt-status", Value::Null).await);
+    }
     let st = tokio::task::spawn_blocking(crate::bluetooth::status)
         .await
         .unwrap_or_default();
     let mut v = json!(st);
     v["name"] = json!(app.store.with(|s| s.bt_name.clone()));
-    Json(v)
+    Json(v).into_response()
 }
 
 pub async fn bt_post(State(app): State<App>, Json(v): Json<Value>) -> Response {
     let action = v["action"].as_str().unwrap_or("").to_string();
+    if let Some(script) = max_network_script(&app.data_dir) {
+        let command = match action.as_str() {
+            "pair" | "on" => "bt-pair",
+            "off" => "bt-off",
+            "name" => "bt-name",
+            _ => return bad("Неизвестное действие Bluetooth"),
+        };
+        let Ok(_lock) = MAX_BT_CHANGE.try_lock() else {
+            return bad("Подождите завершения текущей команды Bluetooth");
+        };
+        return android_reply(max_network(script, command, v).await);
+    }
     let name = v["name"].as_str().map(str::to_string);
     if action == "name" {
         let Some(name) = name.as_deref().and_then(crate::bluetooth::clean_name) else {
@@ -665,7 +771,10 @@ pub async fn bt_post(State(app): State<App>, Json(v): Json<Value>) -> Response {
     }
 }
 
-pub async fn wifi_get() -> Json<Value> {
+pub async fn wifi_get(State(app): State<App>) -> Response {
+    if let Some(script) = max_network_script(&app.data_dir) {
+        return android_reply(max_network(script, "wifi-status", Value::Null).await);
+    }
     let (status, networks) = tokio::task::spawn_blocking(|| {
         (
             crate::wifi::status(),
@@ -674,10 +783,16 @@ pub async fn wifi_get() -> Json<Value> {
     })
     .await
     .unwrap_or_default();
-    Json(json!({"status": status, "networks": networks}))
+    Json(json!({"status": status, "networks": networks})).into_response()
 }
 
-pub async fn wifi_scan() -> Response {
+pub async fn wifi_scan(State(app): State<App>) -> Response {
+    if let Some(script) = max_network_script(&app.data_dir) {
+        let Ok(_lock) = MAX_WIFI_CONNECT.try_lock() else {
+            return bad("Подождите завершения текущей команды Wi-Fi");
+        };
+        return android_reply(max_network(script, "wifi-scan", Value::Null).await);
+    }
     match tokio::task::spawn_blocking(crate::wifi::scan).await {
         Ok(Ok(list)) => reply(StatusCode::OK, json!({"networks": list})),
         Ok(Err(e)) => bad(e),
@@ -685,7 +800,13 @@ pub async fn wifi_scan() -> Response {
     }
 }
 
-pub async fn wifi_connect(Json(v): Json<Value>) -> Response {
+pub async fn wifi_connect(State(app): State<App>, Json(v): Json<Value>) -> Response {
+    if let Some(script) = max_network_script(&app.data_dir) {
+        let Ok(_lock) = MAX_WIFI_CONNECT.try_lock() else {
+            return bad("Подождите завершения текущей команды Wi-Fi");
+        };
+        return android_reply(max_network(script, "wifi-connect", v).await);
+    }
     let ssid = v["ssid"].as_str().unwrap_or("").to_string();
     let psk = v["psk"].as_str().unwrap_or("").to_string();
     match tokio::task::spawn_blocking(move || crate::wifi::connect(&ssid, &psk)).await {
@@ -794,6 +915,60 @@ pub async fn hw_loopback() -> Response {
         Ok(Ok(v)) => reply(StatusCode::OK, v),
         Ok(Err(e)) => bad(e),
         Err(e) => bad(e.to_string()),
+    }
+}
+
+async fn max_assistant_command(script: std::path::PathBuf, command: &'static str) -> Result<Value, String> {
+    let output = tokio::process::Command::new("/system/bin/sh")
+        .arg(script)
+        .arg(command)
+        .kill_on_drop(command == "status")
+        .output()
+        .await
+        .map_err(|_| "Не удалось запустить переключение микрофона Макса")?;
+    let result = String::from_utf8_lossy(&output.stdout);
+    let status = result.lines().last().unwrap_or("").trim();
+    if output.status.success() && matches!(status, "alice" | "jarvis" | "unavailable") {
+        return Ok(json!({"mode": status}));
+    }
+    let diagnostic = format!("{}\n{}", result, String::from_utf8_lossy(&output.stderr));
+    let message = if diagnostic.contains("Switch in progress") {
+        "Переключение уже идёт"
+    } else if diagnostic.contains("microphone switch is off") {
+        "Включите микрофон кнопкой на колонке и повторите"
+    } else if diagnostic.contains("Alice restored") {
+        "Джарвис не смог получить микрофон. Микрофон возвращён Алисе"
+    } else {
+        "Не удалось получить подтверждение от микрофона Макса"
+    };
+    Err(message.into())
+}
+
+pub async fn max_assistant_get(State(app): State<App>) -> Response {
+    let Some(script) = crate::hardware::max_assistant_script(&app.data_dir) else {
+        return reply(StatusCode::NOT_FOUND, json!({"error": "Переключатель микрофона доступен на Максе"}));
+    };
+    match tokio::time::timeout(Duration::from_secs(8), max_assistant_command(script, "status")).await {
+        Ok(Ok(value)) => reply(StatusCode::OK, value),
+        Ok(Err(message)) => bad(message),
+        Err(_) => bad("Макс не сообщил состояние микрофона вовремя"),
+    }
+}
+
+pub async fn max_assistant_set(State(app): State<App>, Json(body): Json<Value>) -> Response {
+    let Some(script) = crate::hardware::max_assistant_script(&app.data_dir) else {
+        return reply(StatusCode::NOT_FOUND, json!({"error": "Переключатель микрофона доступен на Максе"}));
+    };
+    let target = match body["mode"].as_str() {
+        Some("alice") => "alice",
+        Some("jarvis") => "jarvis",
+        _ => return bad("Выберите Алису или Джарвиса"),
+    };
+    // Finish the handoff even if the browser leaves the page.
+    match tokio::spawn(max_assistant_command(script, target)).await {
+        Ok(Ok(value)) => reply(StatusCode::OK, value),
+        Ok(Err(message)) => bad(message),
+        Err(_) => bad("Не удалось переключить микрофон Макса"),
     }
 }
 

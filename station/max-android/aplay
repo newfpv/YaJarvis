@@ -1,0 +1,29 @@
+#!/system/bin/sh
+set -eu
+
+rate=16000
+channels=1
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -q|-) shift ;;
+        -D) shift 2 ;;
+        -r) rate="$2"; shift 2 ;;
+        -c) channels="$2"; shift 2 ;;
+        -f) [ "$2" = S16_LE ] || exit 2; shift 2 ;;
+        -t) [ "$2" = raw ] || exit 2; shift 2 ;;
+        *) exit 2 ;;
+    esac
+done
+case "$channels" in 1|2) ;; *) exit 2 ;; esac
+case "$rate" in 16000|24000|44100|48000) ;; *) exit 2 ;; esac
+unset LD_LIBRARY_PATH
+bindir="${0%/*}"
+export ANDROID_DATA="${ANDROID_DATA:-/data}"
+export ANDROID_ROOT="${ANDROID_ROOT:-/system}"
+if [ -z "${BOOTCLASSPATH:-}" ]; then
+    BOOTCLASSPATH="$(cat "$bindir/boot-classpath")"
+    [ -n "$BOOTCLASSPATH" ] || exit 1
+    export BOOTCLASSPATH
+fi
+export CLASSPATH="$bindir/playback.jar"
+exec /system/bin/app_process /system/bin PcmPlayback "$rate" "$channels"

@@ -277,6 +277,7 @@ pub fn router(app: App) -> Router {
         .route("/api/timers/{id}/sound/test", post(standalone::alarm_item_sound_test))
         .route("/api/timers/dismiss", post(standalone::timers_dismiss))
         .route("/api/bluetooth", get(standalone::bt_get).post(standalone::bt_post))
+        .route("/api/max/display", post(standalone::max_display))
         .route("/api/wifi", get(standalone::wifi_get))
         .route("/api/wifi/scan", post(standalone::wifi_scan))
         .route("/api/wifi/connect", post(standalone::wifi_connect))
@@ -288,6 +289,7 @@ pub fn router(app: App) -> Router {
         .route("/api/bio/{id}", delete(standalone::bio_delete))
         .route("/api/hw/vqe", get(standalone::vqe_get))
         .route("/api/hw/loopback", post(standalone::hw_loopback))
+        .route("/api/standalone/max-assistant", get(standalone::max_assistant_get).post(standalone::max_assistant_set))
         .route("/api/standalone/no-alice", post(standalone::no_alice))
         .route("/api/standalone/reboot", post(standalone::reboot))
         .route_layer(middleware::from_fn_with_state(app.clone(), auth::require));

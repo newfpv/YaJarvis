@@ -1,0 +1,15 @@
+#!/system/bin/sh
+set -eu
+[ "$#" -eq 1 ]
+rate=$1
+base="$(cd "${0%/*}/.." && pwd)"
+
+if [ "$(cat "/proc/$PPID/comm" 2>/dev/null || true)" != jarvisd ]; then
+    exec "$base/bin/aplay" -q -t raw -f S16_LE -r "$rate" -c 1
+fi
+
+unset LD_LIBRARY_PATH
+export ANDROID_DATA="${ANDROID_DATA:-/data}" ANDROID_ROOT="${ANDROID_ROOT:-/system}"
+export BOOTCLASSPATH="${BOOTCLASSPATH:-$(cat "$base/bin/boot-classpath")}"
+export CLASSPATH="$base/bin/playback-voice.jar"
+exec /system/bin/app_process /system/bin PcmPlaybackVoice "$rate"

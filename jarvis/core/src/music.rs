@@ -1448,6 +1448,96 @@ fn classify_target(target: &str, shuffle: bool) -> Option<PlayIntent> {
     None
 }
 
+pub(crate) fn max_playback_policy(host: &Host) -> bool {
+    crate::hardware::max_assistant_script(&host.data_dir).is_some()
+}
+
+pub(crate) fn max_plain_music_target(host: &Host, text: &str) -> Option<(&'static str, &'static str)> {
+    let normalized = fastcmd::norm_text(text);
+    let command = fastcmd::strip_lead(&normalized);
+    let command = command.strip_suffix(" пожалуйста").unwrap_or(&command);
+    if !max_playback_policy(host) || !matches!(
+        command,
+        "включи музыку" | "включи мне музыку" | "поставь музыку" | "поставь мне музыку"
+            | "запусти музыку" | "давай музыку" | "включи просто музыку" | "просто включи музыку"
+    ) {
+        return None;
+    }
+    if host.music_provider("yandex-music").is_some() {
+        Some(("yandex-music", "моя волна"))
+    } else {
+        host.music_provider("youtube").map(|_| ("youtube", "популярные песни музыка"))
+    }
+}
+
+fn spoken_media_kind(text: &str) -> Option<&'static str> {
+    let command = fastcmd::norm_text(text);
+    command.split_whitespace().find_map(|word| {
+        if ["видео", "ролик", "подкаст", "интервью", "лекци", "аудиокниг",
+            "документал", "стендап", "обзор", "фильм", "сериал"].iter().any(|stem| word.starts_with(stem)) {
+            Some("youtube")
+        } else if ["музык", "песн", "песен", "трек", "альбом", "волну", "волна",
+            "плейлист", "клип"].iter().any(|stem| word.starts_with(stem)) {
+            Some("yandex-music")
+        } else {
+            None
+        }
+    })
+}
+
+pub(crate) fn max_media_request(host: &Host, text: &str) -> Option<(String, String)> {
+    if let Some((source, query)) = max_plain_music_target(host, text) {
+        return Some((source.into(), query.into()));
+    }
+    if !max_playback_policy(host) || wants_keep_talking(text) {
+        return None;
+    }
+    let providers = host.music_providers();
+    let command = fastcmd::strip_lead(&fastcmd::norm_text(text));
+    let explicit_source = match_source_hint(&providers, &command);
+    let source_free = strip_source_phrases(&command, &providers);
+    let rest = PLAY_VERBS.iter().find_map(|verb| source_free.strip_prefix(verb))?;
+    let rest = rest.strip_prefix("мне ").unwrap_or(rest);
+    let rest = rest.strip_suffix(" пожалуйста").unwrap_or(rest).trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let source = explicit_source.or_else(|| spoken_media_kind(rest).map(str::to_string))?;
+    if !providers.iter().any(|provider| provider.id == source) {
+        return None;
+    }
+    let query = ["трек ", "песню ", "композицию "].iter()
+        .find_map(|prefix| rest.strip_prefix(prefix)).unwrap_or(rest);
+    let query = query.replace(" группы ", " ").replace(" исполнителя ", " ");
+    Some((source, query))
+}
+
+pub(crate) fn voice_playback_source(
+    host: &Host,
+    original: Option<&str>,
+    requested: &str,
+) -> Option<String> {
+    let tool_source = (!requested.is_empty()).then(|| requested.to_string());
+    let Some(text) = original.filter(|s| !s.trim().is_empty()) else {
+        return tool_source;
+    };
+    if !max_playback_policy(host) {
+        return tool_source;
+    }
+    let providers = host.music_providers();
+    if let Some(source) = match_source_hint(&providers, text) {
+        return Some(source);
+    }
+    if let Some(kind) = spoken_media_kind(text) {
+        if providers.iter().any(|provider| provider.id == kind) {
+            return Some(kind.into());
+        }
+    }
+    tool_source.or_else(|| {
+        providers.iter().any(|provider| provider.id == "yandex-music").then(|| "yandex-music".into())
+    })
+}
+
 pub fn parse_play_intent(text: &str) -> Option<PlayIntent> {
     if wants_keep_talking(text) {
         return None;

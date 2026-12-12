@@ -1,0 +1,52 @@
+{
+  "id": "max-display-preview",
+  "name": "Индикация Станции Макс",
+  "version": "1.2.0",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "category": "system",
+  "permissions": [
+    "events",
+    "storage"
+  ],
+  "settings": [
+    {
+      "key": "screen",
+      "type": "bool",
+      "label": "Лицо на табло",
+      "default": true
+    },
+    {
+      "key": "ring",
+      "type": "bool",
+      "label": "Кольцо диалога",
+      "default": true
+    },
+    {
+      "key": "brightness",
+      "type": "number",
+      "label": "Яркость анимации",
+      "min": 10,
+      "max": 100,
+      "default": 100
+    },
+    {
+      "key": "skin",
+      "type": "select",
+      "label": "Лицо",
+      "default": "classic",
+      "options": [
+        "classic",
+        "mochi",
+        "bubu",
+        "niko",
+        "lumi",
+        "nova",
+        "orbit",
+        "retro",
+        "aura"
+      ]
+    }
+  ]
+}

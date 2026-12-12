@@ -1,0 +1,8 @@
+#!/system/bin/sh
+set -eu
+base=$(CDPATH= cd "$(dirname "$0")/.." && pwd)
+cd "$base"
+export ANDROID_DATA=/data ANDROID_ROOT=/system
+export BOOTCLASSPATH="$(cat bin/boot-classpath)"
+export CLASSPATH="$base/bin/max-network.jar"
+exec /system/bin/app_process /system/bin MaxNetwork "$@"

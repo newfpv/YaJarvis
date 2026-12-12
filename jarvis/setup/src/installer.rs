@@ -25,6 +25,7 @@ use std::{
 
 mod adb;
 mod discovery;
+mod max_android;
 
 include!(concat!(env!("OUT_DIR"), "/ui_files.rs"));
 
@@ -493,6 +494,9 @@ impl Setup {
             return Err("Нужен IP вашей колонки в домашней сети".into());
         }
         self.adb(&["connect", &target.to_string()], 10).await?;
+        if let Some(speaker) = max_android::inspect(self, target).await? {
+            return Ok(speaker);
+        }
         let info = self.shell(target, r#"PATH="/usr/sbin:/usr/bin:/sbin:/bin:$PATH"; export PATH; id -u; uname -m; head -c 160 /proc/device-tree/model 2>/dev/null | tr -d '\000\n'; printf '\n'; df -k /data 2>/dev/null | awk 'END{print $4}'; awk '/MemTotal/{print $2}' /proc/meminfo; b=$({ dd if=/system/vendor/quasar/maind bs=1 count=20 2>/dev/null | od -An -tu1 2>/dev/null || od -An -tu1 -N20 /system/vendor/quasar/maind 2>/dev/null || hexdump -v -n 20 -e '1/1 "%u "' /system/vendor/quasar/maind 2>/dev/null || dd if=/system/vendor/quasar/maind bs=1 count=20 2>/dev/null | od -t u1 2>/dev/null; } | tr '\n' ' '); if [ -z "$(printf '%s' "$b" | tr -d ' \t')" ] && [ -f /system/vendor/quasar/maind ]; then if [ -r /lib/ld-linux-aarch64.so.1 ] && [ ! -r /lib/ld-linux-armhf.so.3 ]; then b=elf_arm64; elif [ -r /lib/ld-linux-armhf.so.3 ] && [ ! -r /lib/ld-linux-aarch64.so.1 ]; then b=elf_armhf; fi; fi; printf '%s\n' "$b"; m=""; test -d /etc/init.d || m="${m}init.d,"; command -v start-stop-daemon >/dev/null || m="${m}start-stop-daemon,"; if [ -z "$m" ]; then echo ready; else echo "missing:${m%,}"; fi
 d=/data/opt/jarvisd
 if [ -f "$d/jarvisd.prev-rust" ]; then du -k "$d/jarvisd.prev-rust" 2>/dev/null | awk '{print $1}'; else echo 0; fi
@@ -980,9 +984,13 @@ fn payload_dir() -> (Option<PathBuf>, bool) {
 
 async fn payload(app: &Setup, arch: &str) -> Result<Vec<u8>, String> {
     let name = format!("station-{arch}.zip");
+    payload_named(app, &name).await
+}
+
+async fn payload_named(app: &Setup, name: &str) -> Result<Vec<u8>, String> {
     let (dir, explicit) = payload_dir();
     if let Some(dir) = dir {
-        let local_name = name.clone();
+        let local_name = name.to_owned();
         let local = tokio::task::spawn_blocking(move || local_payload(&dir, &local_name, !explicit))
             .await
             .map_err(|error| error.to_string())??;
@@ -1034,7 +1042,7 @@ async fn payload(app: &Setup, arch: &str) -> Result<Vec<u8>, String> {
         .text()
         .await
         .map_err(|e| e.to_string())?;
-    verify_payload(&bytes, &sums, &name)?;
+    verify_payload(&bytes, &sums, name)?;
     Ok(bytes)
 }
 
@@ -1294,6 +1302,9 @@ async fn install_on(app: &Setup, input: Install) -> Result<String, String> {
         && !(6..=72).contains(&input.password.len())
     {
         return Err("Пароль панели должен содержать от 6 до 72 байт".into());
+    }
+    if sp.android {
+        return max_android::install(app, input).await;
     }
     app.log(&format!("Определена архитектура колонки: {}", sp.arch));
     let bytes = payload(app, &sp.arch).await?;

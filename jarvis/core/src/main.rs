@@ -18,6 +18,7 @@ mod speakervol;
 mod cmdspot;
 mod counter;
 mod memory;
+mod max_expression;
 mod mp3_stream;
 mod music;
 mod engine;

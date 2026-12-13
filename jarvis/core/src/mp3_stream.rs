@@ -182,6 +182,7 @@ fn output_command(helper: Option<&Path>) -> tokio::process::Command {
         Some(helper) => {
             let mut command = tokio::process::Command::new(helper);
             command
+                .env("YAJARVIS_MUSIC", "1")
                 .env("LD_LIBRARY_PATH", "/system/vendor/quasar/libs")
                 .arg("48000");
             command

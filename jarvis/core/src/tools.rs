@@ -15,6 +15,241 @@ fn def(name: &str) -> Value {
     DEFS.get(name).cloned().unwrap_or(Value::Null)
 }
 
+const MAX_DISPLAY: &str = "max-display-preview";
+
+fn max_controls(host: &Host) -> bool {
+    crate::music::max_playback_policy(host)
+        && host.running_ids().iter().any(|id| id == MAX_DISPLAY)
+}
+
+type LightingSettings = serde_json::Map<String, Value>;
+
+const RING_TARGETS: &[&str] = &["музыкальное кольцо", "кольцо под музыку", "подсветку кольца", "подсветку под музыку", "кольцо", "подсветку"];
+
+fn lighting_target<'a>(command: &'a str, targets: &[&str]) -> Option<&'a str> {
+    let value = targets.iter().find_map(|target| command.strip_prefix(target)?.strip_prefix(' '))?;
+    Some(value.strip_prefix("на ").or_else(|| value.strip_prefix("в ")).or_else(|| value.strip_prefix("до ")).unwrap_or(value))
+}
+
+fn lighting_color(value: &str) -> Option<&'static str> {
+    let value = value.strip_suffix(" цвет").unwrap_or(value);
+    match value {
+        "переливание" | "радуга" | "радугу" | "радугой" | "радужный" | "радужную" => Some("Переливание"),
+        "голубой" | "голубую" | "голубым" | "синий" | "синюю" | "синим" => Some("Голубой"),
+        "фиолетовый" | "фиолетовую" | "фиолетовым" => Some("Фиолетовый"),
+        "розовый" | "розовую" | "розовым" => Some("Розовый"),
+        "красный" | "красную" | "красным" => Some("Красный"),
+        "янтарный" | "янтарную" | "янтарным" | "оранжевый" | "оранжевую" | "оранжевым" => Some("Янтарный"),
+        "зеленый" | "зеленую" | "зеленым" => Some("Зелёный"),
+        "белый" | "белую" | "белым" => Some("Белый"),
+        _ => None,
+    }
+}
+
+fn lighting_pattern(value: &str) -> Option<&'static str> {
+    match value.trim_start_matches("режим ") {
+        "пульсация" | "пульсацию" | "пульсацией" => Some("Пульсация"),
+        "комета" | "комету" | "кометой" => Some("Комета"),
+        "две волны" | "двумя волнами" => Some("Две волны"),
+        "фоновый свет" | "фоновым светом" => Some("Фоновый свет"),
+        _ => None,
+    }
+}
+
+fn lighting_level(value: &str) -> Option<u8> {
+    let value = [" процентов", " процента", " процент"].iter()
+        .find_map(|suffix| value.strip_suffix(suffix)).unwrap_or(value);
+    let level = match value {
+        "максимум" | "полную" | "сто" => 100,
+        "минимум" => 10,
+        _ => value.parse().ok().or_else(|| {
+            let (tens, units) = value.split_once(' ').unwrap_or((value, ""));
+            let tens = ["", "десять", "двадцать", "тридцать", "сорок", "пятьдесят", "шестьдесят", "семьдесят", "восемьдесят", "девяносто"]
+                .iter().position(|word| *word == tens)? as u8;
+            let units = ["", "один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять"]
+                .iter().position(|word| *word == units)? as u8;
+            (tens >= 2 || units == 0).then_some(tens * 10 + units)
+        })?,
+    };
+    (10..=100).contains(&level).then_some(level)
+}
+
+fn parse_max_lighting(text: &str) -> Option<LightingSettings> {
+    if text.trim_end().ends_with('?') {
+        return None;
+    }
+    let command = fastcmd::strip_lead(&fastcmd::norm_text(text));
+    let command = command.strip_prefix("пожалуйста ").unwrap_or(&command);
+    let command = command.strip_suffix(" пожалуйста").unwrap_or(command);
+    let (verb, target) = command.split_once(' ')?;
+    let enable = match verb {
+        "включи" | "включите" => Some(true),
+        "выключи" | "отключи" | "выключите" | "отключите" => Some(false),
+        _ => None,
+    };
+    if let Some(enable) = enable {
+        let key = match target {
+            "стробоскоп" | "стробоскопы" | "стробоскоп на кольце" | "стробоскопы на кольце"
+            | "белые вспышки" | "белые вспышки на кольце" | "белые вспышки под музыку" => "music_flash",
+            "лицо" | "лицо на табло" | "лицо джарвиса" | "лицо на экране" => "screen",
+            "кольцо диалога" | "кольцо разговора" | "подсветку диалога" => "ring",
+            "кольцо под музыку" | "музыкальное кольцо" | "подсветку под музыку" => "music_ring",
+            "танец лица" | "танец лица под музыку" | "танец лица при вызове" => "music_dance",
+            _ => "",
+        };
+        if !key.is_empty() {
+            let mut changes = LightingSettings::from_iter([(key.into(), Value::Bool(enable))]);
+            if enable && key == "music_flash" {
+                changes.insert("music_ring".into(), Value::Bool(true));
+            }
+            return Some(changes);
+        }
+        if !enable {
+            return None;
+        }
+    } else if !matches!(verb, "поменяй" | "измени" | "смени" | "переключи" | "поставь" | "установи" | "выставь" | "сделай") {
+        return None;
+    }
+    let (key, value) = if let Some(value) = lighting_target(target, &["яркость кольца под музыку", "яркость музыкального кольца", "яркость кольца", "яркость подсветки"]) {
+        ("music_brightness", Value::from(lighting_level(value)?))
+    } else if let Some(value) = lighting_target(target, &["яркость анимации", "яркость экрана", "яркость табло", "яркость лица"]) {
+        ("brightness", Value::from(lighting_level(value)?))
+    } else if let Some(value) = lighting_target(target, &["лицо джарвиса", "лицо на табло", "лицо", "скин"]) {
+        let value = match value {
+            "классика" | "классику" | "классическое" => "classic",
+            "мочи" | "моти" => "mochi",
+            "бубу" => "bubu",
+            "нико" => "niko",
+            "луми" => "lumi",
+            "нова" | "нову" => "nova",
+            "орбит" => "orbit",
+            "ретро" => "retro",
+            "аура" | "ауру" => "aura",
+            value => value,
+        };
+        ("skin", lighting_option("skin", value)?)
+    } else if let Some(value) = lighting_target(target, &["цвет музыкального кольца", "цвет кольца", "цвет подсветки"]) {
+        ("music_color", Value::from(lighting_color(value)?))
+    } else if let Some(value) = lighting_target(target, &["режим музыкального кольца", "режим кольца", "режим подсветки", "рисунок кольца"]) {
+        ("music_pattern", Value::from(lighting_pattern(value)?))
+    } else if let Some(value) = target.strip_prefix("режим ") {
+        ("music_pattern", Value::from(lighting_pattern(value)?))
+    } else {
+        let value = lighting_target(target, RING_TARGETS)
+            .or_else(|| target.strip_suffix(" подсветку"))?;
+        match lighting_color(value) {
+            Some(color) => ("music_color", Value::from(color)),
+            None => ("music_pattern", Value::from(lighting_pattern(value)?)),
+        }
+    };
+    Some(LightingSettings::from_iter([(key.into(), value)]))
+}
+
+pub(crate) fn max_lighting_command(host: &Host, text: &str) -> Option<String> {
+    let mut changes = parse_max_lighting(text)?;
+    if !max_controls(host) {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let current = host.settings(MAX_DISPLAY);
+    if changes.keys().any(|key| !current.contains_key(key)) {
+        return Some("Обнови модуль индикации Макса.".into());
+    }
+    changes.retain(|key, value| current.get(key) != Some(value));
+    if !changes.is_empty() && let Err(error) = host.set_settings(MAX_DISPLAY, &changes) {
+        return Some(format!("Не удалось изменить индикацию. {error}"));
+    }
+    log::info!("Макс: подсветка применена локально за {} мс", started.elapsed().as_millis());
+    Some("Готово.".into())
+}
+
+fn lighting_option(key: &str, value: &str) -> Option<Value> {
+    let manifest = DISPLAY_SETTINGS["settings"].as_array()?;
+    let options = manifest.iter().find(|field| field["key"] == key)?["options"].as_array()?;
+    options.iter().find(|option| option.as_str().is_some_and(|s| fastcmd::norm_text(s) == fastcmd::norm_text(value))).cloned()
+}
+
+fn lighting_changes(args: &Value) -> Option<serde_json::Map<String, Value>> {
+    let mut changes = serde_json::Map::new();
+    for item in args.get("changes")?.as_array()? {
+        let key = item.get("key")?.as_str()?;
+        let raw = item.get("value")?.as_str()?.trim();
+        let value = match key {
+            "music_ring" | "music_flash" | "music_dance" | "screen" | "ring" =>
+                Value::Bool(raw.parse().ok()?),
+            "music_brightness" | "brightness" => {
+                let level = raw.parse::<u8>().ok()?;
+                if !(10..=100).contains(&level) { return None; }
+                Value::from(level)
+            }
+            "music_color" | "music_pattern" | "skin" => lighting_option(key, raw)?,
+            _ => return None,
+        };
+        if changes.insert(key.to_owned(), value).is_some() { return None; }
+    }
+    Some(changes)
+}
+
+static DISPLAY_SETTINGS: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../station/max-android/display.json")).unwrap()
+});
+
+fn max_lighting(host: &Host, args: &Value) -> String {
+    if !max_controls(host) {
+        return "Индикация Макса недоступна.".into();
+    }
+    let Some(change) = lighting_changes(args) else { return "Уточни настройки подсветки.".into() };
+    let current = host.settings(MAX_DISPLAY);
+    if change.keys().any(|key| !current.contains_key(key)) {
+        return "Обнови модуль индикации Макса.".into();
+    }
+    if !change.is_empty() && let Err(error) = host.set_settings(MAX_DISPLAY, &change) {
+        return format!("Не удалось изменить индикацию. {error}");
+    }
+    let mut settings = host.settings(MAX_DISPLAY);
+    settings.retain(|key, _| DISPLAY_SETTINGS["settings"].as_array().unwrap().iter().any(|s| s["key"] == key.as_str()));
+    Value::Object(settings).to_string()
+}
+
+#[test]
+fn lighting_edits_are_partial_and_validated_as_a_group() {
+    let mut args = json!({"changes":[{"key":"music_color","value":"фиолетовый"},{"key":"music_brightness","value":"45"}]});
+    assert_eq!(Value::Object(lighting_changes(&args).unwrap()), json!({"music_color":"Фиолетовый","music_brightness":45}));
+    args["changes"][1]["value"] = json!("120");
+    assert!(lighting_changes(&args).is_none());
+}
+
+#[test]
+fn explicit_max_lighting_commands_are_local() {
+    for (text, expected) in [
+        ("Алиса, поменяй цвет кольца на оранжевый", json!({"music_color":"Янтарный"})),
+        ("Сделай фиолетовую подсветку", json!({"music_color":"Фиолетовый"})),
+        ("Переключи кольцо на две волны", json!({"music_pattern":"Две волны"})),
+        ("Включи режим комета", json!({"music_pattern":"Комета"})),
+        ("Выставь яркость кольца под музыку на 45%", json!({"music_brightness":45})),
+        ("Установи яркость лица на 35 процентов", json!({"brightness":35})),
+        ("Сделай яркость кольца сорок пять процентов", json!({"music_brightness":45})),
+        ("Смени лицо Джарвиса на Нову", json!({"skin":"nova"})),
+        ("Отключи лицо на экране", json!({"screen":false})),
+        ("Выключи кольцо диалога", json!({"ring":false})),
+        ("Включи кольцо под музыку", json!({"music_ring":true})),
+        ("Отключи танец лица", json!({"music_dance":false})),
+        ("Включи стробоскоп на кольце", json!({"music_flash":true,"music_ring":true})),
+    ] {
+        assert_eq!(parse_max_lighting(text).map(Value::Object), Some(expected), "{text}");
+    }
+    for text in [
+        "Включи музыку",
+        "Включи фиолетовую лампу",
+        "Сделай что-нибудь с радужной подсветкой на свой вкус",
+        "Поменяй цвет кольца на белый и поставь музыку",
+        "Установи яркость кольца на 101%",
+        "Включи стробоскоп?",
+    ] {
+        assert_eq!(parse_max_lighting(text), None, "{text}");
+    }
+}
+
 pub type MusicPlayFn = Arc<dyn Fn(String, Option<String>) -> crate::plugins::BoxFut<String> + Send + Sync>;
 pub type MusicFn = Arc<dyn Fn(String) -> crate::plugins::BoxFut<String> + Send + Sync>;
 pub type MusicFastFn=Arc<dyn Fn(String)->crate::plugins::BoxFut<Option<String>>+Send+Sync>;
@@ -678,6 +913,9 @@ impl Tools {
 
     pub async fn definitions_except(&self, skip_plugin: Option<&str>) -> Vec<Value> {
         let mut defs = vec![def("set_speaker_volume")];
+        if max_controls(&self.host) {
+            defs.push(def("max_lighting"));
+        }
         let available=|ch|async move {self.ready(ch) && self.use_ch(ch) && self.vendor(ch,"devices",Value::Null,Duration::from_secs(5)).await.ok().and_then(|v|v.as_array().map(Vec::len)).unwrap_or(0)>0};
         let (ha,xiaomi,smartlife)=tokio::join!(async{self.use_ch("homeassistant") && self.ha_alive().await},available("xiaomi"),available("smartlife"));
         if ha {
@@ -692,7 +930,9 @@ impl Tools {
         let standalone = self.store.with(|s| s.standalone_no_alice);
         let has_yandex_music = music_providers.iter().any(|p| p.id == "yandex-music");
         if self.music.is_some() && has_music {
-            let who = if standalone {
+            let who = if crate::music::max_playback_policy(&self.host) && has_yandex_music {
+                "На Максе используй play_music с source: yandex-music для музыки, песен, альбомов и конкретных треков, если человек не назвал другой источник. На «включи музыку» передай query: моя волна и source: yandex-music. Для видео, подкастов, интервью и другого немузыкального контента передавай source: youtube. Если человек явно просит YouTube, всегда выбирай youtube, даже для музыки. Для обычного «расскажи» ответь сам голосом. Штатной Алисе воспроизведение не передавай.".to_string()
+            } else if standalone {
                 if has_yandex_music {
                     "Режим без Алисы: для любой музыки, «Моей волны», лайков и плейлистов используй play_music (по умолчанию — «Яндекс Музыка»; если просят YouTube — передай source: \"youtube\").".to_string()
                 } else {
@@ -803,6 +1043,9 @@ impl Tools {
 
     pub async fn call(&self, name: &str, args: &str) -> String {
         let a: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+        if name == "max_lighting" {
+            return max_lighting(&self.host, &a);
+        }
         if name == "set_speaker_volume" {
             let Some(level) = a["level"].as_i64().filter(|n| (0..=10).contains(n)) else {
                 return "Выберите целый уровень громкости от 0 до 10.".into();
@@ -834,15 +1077,27 @@ impl Tools {
             && let Some(m) = &self.music
         {
             let q = field("query");
-            if q.is_empty() {
-                return "Не понял, что включить.".into();
-            }
             let user_text = self
                 .session_ctx
                 .lock()
                 .unwrap()
                 .as_ref()
                 .map(|ctx| (ctx.user_turn)().text);
+            if user_text.as_deref().is_some_and(crate::music::is_spoken_story_request) {
+                return "Пользователь просит рассказать историю голосом. Ответь сам.".into();
+            }
+            let src = field("source");
+            let queued = a.get("queue").and_then(Value::as_bool) == Some(true);
+            if !queued
+                && let Some((source, query)) = crate::music::max_plain_music_target(
+                    &self.host, user_text.as_deref().unwrap_or(&q),
+                )
+            {
+                return m(query.into(), Some(source.into())).await;
+            }
+            if q.is_empty() {
+                return "Не понял, что включить.".into();
+            }
             let normalized = normalize_play_music_query(&q, user_text.as_deref());
             if normalized != q
                 && let Some(u) = user_text.as_deref()
@@ -852,9 +1107,8 @@ impl Tools {
                     crate::plugins::clip(u, 80)
                 );
             }
-            let src = field("source");
-            let source = (!src.is_empty()).then_some(src);
-            if a.get("queue").and_then(Value::as_bool) == Some(true)
+            let source = crate::music::voice_playback_source(&self.host, user_text.as_deref(), &src);
+            if queued
                 && let Some(mq) = &self.music_queue
             {
                 return mq(normalized, source).await;
@@ -874,6 +1128,9 @@ impl Tools {
                 .unwrap()
                 .as_ref()
                 .map(|ctx| (ctx.user_turn)().text);
+            if user_text.as_deref().is_some_and(crate::music::is_spoken_story_request) {
+                return "Пользователь просит рассказать историю голосом. Ответь сам.".into();
+            }
             let normalized = normalize_music_control_command(&c, user_text.as_deref());
             if normalized != c
                 && let Some(u) = user_text.as_deref()
@@ -1104,6 +1361,11 @@ impl Tools {
             }
             if let Some(question) = fastcmd::clarification(&cmd) {
                 return question.into();
+            }
+            if let Some((source, query)) = crate::music::max_media_request(&self.host, &cmd)
+                && let Some(m) = &self.music
+            {
+                return m(query, Some(source)).await;
             }
             if fastcmd::youtube_request(&cmd) {
                 return if self.host.provider("youtube").is_ok() {

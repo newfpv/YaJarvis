@@ -130,6 +130,7 @@ const IDLE_STOP: Duration = Duration::from_secs(120);
 pub struct CmdSpotter {
     path: PathBuf,
     model: Option<PathBuf>,
+    max_audio_bridge: bool,
     words: Option<std::collections::BTreeSet<String>>,
     on_hit: OnHit,
     st: Arc<Mutex<St>>,
@@ -196,6 +197,7 @@ impl CmdSpotter {
         path.exists().then(|| CmdSpotter {
             path,
             model: None,
+            max_audio_bridge: false,
             words: station_words(),
             on_hit,
             st: Arc::default(),
@@ -204,20 +206,28 @@ impl CmdSpotter {
     }
 
     pub fn new_with_model(data: &Path, model: PathBuf, on_hit: OnHit) -> Option<CmdSpotter> {
-        let path = data.join("spotcmd");
+        let is_max_model = max_alisa_model().as_deref() == Some(model.as_path());
+        let path = data.join(if is_max_model { "max-alisa-spot" } else { "spotcmd" });
         #[cfg(target_os = "linux")]
-        if let Err(reason) = prepare_spotcmd(&path) {
-            log::info!("активация: распознаватель недоступен: {reason}");
-            return None;
+        if !is_max_model {
+            if let Err(reason) = prepare_spotcmd(&path) {
+                log::info!("активация: распознаватель недоступен: {reason}");
+                return None;
+            }
         }
-        (path.exists() && model.join("flags.txt").is_file()).then(|| CmdSpotter {
+        (path.is_file() && model.join("flags.txt").is_file()).then(|| CmdSpotter {
             path,
             model: Some(model),
+            max_audio_bridge: is_max_model,
             words: None,
             on_hit,
             st: Arc::default(),
             active: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub fn uses_max_audio_bridge(&self) -> bool {
+        self.max_audio_bridge
     }
 
     pub fn stop_now(&self) {
@@ -411,7 +421,17 @@ fn valid_model_by_type<'a>(v: &'a serde_json::Value, kind: &str) -> Option<&'a P
     }
 }
 
+fn max_alisa_model() -> Option<PathBuf> {
+    let path = std::env::var_os("JARVIS_MAX_MODEL_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/data/local/yajarvis-alisa-model"));
+    (path.join("flags.txt").is_file() && path.join("model.tflite").is_file()).then_some(path)
+}
+
 pub fn activation_model_dir_for(kind: &str) -> Option<PathBuf> {
+    if kind == "alisa" && let Some(model) = max_alisa_model() {
+        return Some(model);
+    }
     let model_type = format!("activation/{kind}");
     let config = std::fs::read("/data/quasar/data/spotter.json")
         .ok()

@@ -61,6 +61,9 @@ impl Engine {
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         let iot_sound = Arc::new(std::sync::Mutex::new(None::<String>));
         let work = async {
+            if let Some(answer) = crate::tools::max_lighting_command(&self.host, command) {
+                return Ok(answer);
+            }
             if crate::music::is_set_current_track_as_alarm(command) {
                 return Ok(crate::music::set_current_track_as_default_alarm(
                     &self.music,
@@ -79,6 +82,9 @@ impl Engine {
                 return Ok(match self.tools.switch_profile(&target) {
                     Ok(answer) | Err(answer) => answer,
                 });
+            }
+            if let Some((source, query)) = crate::music::max_media_request(&self.host, command) {
+                return Ok(self.music.play_with_source(&self.host, &query, Some(&source), false).await);
             }
             match self.host.command_outcome(command, skip_plugin.as_deref()).await {
                 crate::plugins::CommandOutcome::Handled(answer) => return Ok(answer),

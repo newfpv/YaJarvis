@@ -27,3 +27,9 @@ pub fn station_model() -> &'static Model {
         )
     })
 }
+
+pub fn max_assistant_script(data_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    data_dir.parent()
+        .map(|dir| dir.join("assistant-mode.sh"))
+        .filter(|script| script.is_file())
+}

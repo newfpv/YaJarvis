@@ -79,17 +79,19 @@
   </div>
   <p class={styles.state} aria-live="polite">{headline}</p>
   {#if bt?.supported}
+    {#if bt.can_rename !== false}
     <form class={styles.name} onsubmit={rename}>
       <label for="bt-name">Имя в Bluetooth</label>
       <input id="bt-name" type="text" maxlength="32" autocomplete="off" bind:value={name} oninput={() => { nameTouched = true; }}>
       <button class="btn primary save" type="submit" disabled={busy || !name.trim() || name.trim() === current}>Сохранить</button>
     </form>
+    {/if}
     <div class={styles.actions}>
       <button class="btn primary" type="button" disabled={busy} onclick={() => act("pair")}>
-        {@html icon("bluetooth")}{bt.discoverable ? "Ещё 2 минуты на подключение" : "Подключить устройство"}
+        {@html icon("bluetooth")}{bt.discoverable ? "Продлить режим сопряжения" : "Подключить устройство"}
       </button>
       {#if bt.powered}
-        <button class="btn ghost" type="button" disabled={busy} onclick={() => act("off")}>Выключить Bluetooth</button>
+        <button class="btn ghost" type="button" disabled={busy} onclick={() => act("off")}>{bt.can_rename === false ? "Выключить режим Bluetooth-колонки" : "Выключить Bluetooth"}</button>
       {/if}
     </div>
   {/if}

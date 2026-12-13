@@ -16,6 +16,25 @@
   },
   "type": "function"
  },
+ "max_lighting": {
+  "type": "function",
+  "name": "max_lighting",
+  "description": "Управлять подсветкой и лицом самой колонки Макс. В changes включай только явно запрошенные изменения. Для чтения передай пустой массив. music_ring — подсветка под музыку, music_pattern — рисунок (Пульсация, Комета, Две волны, Фоновый свет), music_flash — белые вспышки (только по прямой просьбе), music_dance — танец лица, ring — кольцо диалога, screen — показ лица. Для переключателей используй true или false. music_brightness — яркость музыкального кольца, brightness — яркость лица (10–100). music_color — Переливание, Голубой, Фиолетовый, Розовый, Красный, Янтарный, Зелёный или Белый. skin — classic, mochi, bubu, niko, lumi, nova, orbit, retro или aura.",
+  "parameters": {
+   "type": "object",
+   "additionalProperties": false,
+   "required": ["changes"],
+   "properties": {
+    "changes": {"type":"array","items":{
+     "type":"object","additionalProperties":false,"required":["key","value"],
+     "properties":{
+      "key":{"type":"string","enum":["music_ring","music_pattern","music_color","music_flash","music_brightness","music_dance","screen","ring","brightness","skin"]},
+      "value":{"type":"string"}
+     }
+    }}
+   }
+  }
+ },
  "set_speaker_volume": {
   "description": "Выставить громкость этой колонки от 0 до 10. Вызывай при явной просьбе пользователя, например «громкость 5» или «поставь звук на половину». Подтверждай изменение после результата инструмента.",
   "name": "set_speaker_volume",

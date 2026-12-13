@@ -28,6 +28,12 @@ pub struct Remote {
     pub status: String,
 }
 
+impl Remote {
+    fn keeps_provider_selected(&self) -> bool {
+        self.active || self.playing || self.proposal
+    }
+}
+
 const LOCAL_RESUME_WINDOW: Duration = Duration::from_secs(300);
 const RECENT_HISTORY_FILE: &str = "music-history.json";
 const RECENT_HISTORY_MAX: usize = 60;
@@ -627,15 +633,14 @@ impl Music {
             "music.state" => {
                 if let Ok(st) = serde_json::from_value::<Remote>(data) {
                     let mut active = self.active_provider.lock().unwrap();
-                    let cur_active = self.state.lock().unwrap().active;
+                    let cur_active = self.state.lock().unwrap().keeps_provider_selected();
                     if active.as_deref().is_some_and(|id| id != provider_id)
                         && cur_active
-                        && !st.playing
-                        && !st.active
+                        && !st.keeps_provider_selected()
                     {
                         return;
                     }
-                    if st.active || st.playing {
+                    if st.keeps_provider_selected() {
                         *active = Some(provider_id.to_owned());
                     } else if active.as_deref() == Some(provider_id) {
                         *active = None;
@@ -747,12 +752,12 @@ impl Music {
             .filter(|e| !e.is_empty())
             .map(str::to_owned);
         if let Some(st) = parse_music_response_state(&out)? {
-            let plays_now = self.state.lock().unwrap().active;
+            let plays_now = self.state.lock().unwrap().keeps_provider_selected();
             let mut active = self.active_provider.lock().unwrap();
             // Ответ неактивного источника на library/search: его покой не затирает играющий плагин (#65).
             let other_plays = plays_now && active.as_deref().is_some_and(|id| id != target.id);
-            if !(other_plays && !st.active && !st.playing) {
-                if st.active || st.playing {
+            if !(other_plays && !st.keeps_provider_selected()) {
+                if st.keeps_provider_selected() {
                     *active = Some(target.id.clone());
                 } else if active.as_deref() == Some(target.id.as_str()) {
                     *active = None;
@@ -868,7 +873,7 @@ impl Music {
             if !was_playing && st.playing && self.alice.lock().unwrap().playing() {
                 let _ = self.alice_control("pause", &Value::Null).await;
             }
-            if !st.active && !st.playing && self.active_provider_id().as_deref() == Some(target.id.as_str()) {
+            if !st.keeps_provider_selected() && self.active_provider_id().as_deref() == Some(target.id.as_str()) {
                 *self.active_provider.lock().unwrap() = None;
             }
         }
@@ -1186,6 +1191,9 @@ impl Music {
     }
 
     pub async fn control(&self, host: &Host, text: &str) -> Option<String> {
+        if is_spoken_story_request(text) {
+            return None;
+        }
         let command = command(text);
         if self.use_alice() && let Some((op, args, answer)) = &command {
             if *op == "status" { return Some(self.alice.lock().unwrap().description()); }
@@ -1195,8 +1203,10 @@ impl Music {
                 Err(e) => format!("Не получилось: {e}"),
             });
         }
-        if self.state().proposal {
-            match self.call(host, "respond", json!({"text":text})).await {
+        if self.state().proposal
+            && let Some(provider_id) = self.active_provider_id()
+        {
+            match self.call_provider(host, &provider_id, "respond", json!({"text":text})).await {
                 Ok(v) if v["ok"].as_bool() == Some(true) => {
                     return Some(v["answer"].as_str().unwrap_or("").into());
                 }
@@ -1223,6 +1233,15 @@ impl Music {
             Ok(_) => answer.into(),
         })
     }
+}
+
+pub(crate) fn is_spoken_story_request(text: &str) -> bool {
+    let normalized = fastcmd::norm_text(text);
+    let text = fastcmd::strip_lead(&normalized);
+    let mut words = text.split_whitespace();
+    let request = words.find(|word| !["а", "ну", "давай", "ладно", "хорошо", "пожалуйста"].contains(word));
+    matches!(request, Some("расскажи" | "расскажите" | "придумай" | "пошути" | "рассмеши"))
+        && !words.any(|word| ["включи", "поставь", "запусти", "проиграй"].contains(&word))
 }
 
 /// Приводит ответ провайдера на `op = "related"` / `"next"` к формату `Включил «...».`,
@@ -1446,6 +1465,122 @@ fn classify_target(target: &str, shuffle: bool) -> Option<PlayIntent> {
         }
     }
     None
+}
+
+pub(crate) fn max_playback_policy(host: &Host) -> bool {
+    crate::hardware::max_assistant_script(&host.data_dir).is_some()
+}
+
+fn max_music_command(text: &str) -> String {
+    let command = fastcmd::strip_lead(&fastcmd::norm_text(text));
+    if let Some(rest) = ["привет ", "здравствуй ", "здравствуйте ", "доброе утро ", "добрый день ", "добрый вечер "]
+        .iter()
+        .find_map(|greeting| command.strip_prefix(greeting))
+    {
+        return fastcmd::strip_lead(rest);
+    }
+    command
+}
+
+fn names_ring_setting(target: &str) -> bool {
+    let target = target.strip_prefix("музыкальное ").unwrap_or(target);
+    ["кольцо", "подсветку кольца", "режим кольца"].iter().any(|name| {
+        target == *name || target.strip_prefix(name).is_some_and(|tail| tail.starts_with(' '))
+    })
+}
+
+pub(crate) fn max_plain_music_target(host: &Host, text: &str) -> Option<(&'static str, &'static str)> {
+    let command = max_music_command(text);
+    let command = command.strip_suffix(" пожалуйста").unwrap_or(&command);
+    if !max_playback_policy(host) || !matches!(
+        command,
+        "включи музыку" | "включи мне музыку" | "поставь музыку" | "поставь мне музыку"
+            | "запусти музыку" | "давай музыку" | "включи просто музыку" | "просто включи музыку"
+    ) {
+        return None;
+    }
+    if host.music_provider("yandex-music").is_some() {
+        Some(("yandex-music", "моя волна"))
+    } else {
+        host.music_provider("youtube").map(|_| ("youtube", "популярные песни музыка"))
+    }
+}
+
+fn spoken_media_kind(text: &str) -> Option<&'static str> {
+    let command = fastcmd::norm_text(text);
+    command.split_whitespace().find_map(|word| {
+        if ["видео", "ролик", "подкаст", "интервью", "лекци", "аудиокниг",
+            "документал", "стендап", "обзор", "фильм", "сериал"].iter().any(|stem| word.starts_with(stem)) {
+            Some("youtube")
+        } else if ["музык", "песн", "песен", "трек", "альбом", "волну", "волна",
+            "плейлист", "клип"].iter().any(|stem| word.starts_with(stem)) {
+            Some("yandex-music")
+        } else {
+            None
+        }
+    })
+}
+
+pub(crate) fn max_media_request(host: &Host, text: &str) -> Option<(String, String)> {
+    if let Some((source, query)) = max_plain_music_target(host, text) {
+        return Some((source.into(), query.into()));
+    }
+    if !max_playback_policy(host) || wants_keep_talking(text) {
+        return None;
+    }
+    let providers = host.music_providers();
+    let command = max_music_command(text);
+    let explicit_source = match_source_hint(&providers, &command);
+    let source_free = strip_source_phrases(&command, &providers);
+    let rest = PLAY_VERBS.iter().find_map(|verb| source_free.strip_prefix(verb))?;
+    let rest = rest.strip_prefix("мне ").unwrap_or(rest);
+    let rest = rest.strip_suffix(" пожалуйста").unwrap_or(rest).trim();
+    if rest.is_empty() || names_ring_setting(rest) {
+        return None;
+    }
+    let source = explicit_source.or_else(|| spoken_media_kind(rest).map(str::to_string))?;
+    if !providers.iter().any(|provider| provider.id == source) {
+        return None;
+    }
+    let query = ["трек ", "песню ", "композицию "].iter()
+        .find_map(|prefix| rest.strip_prefix(prefix)).unwrap_or(rest);
+    let query = query.replace(" группы ", " ").replace(" исполнителя ", " ");
+    Some((source, query))
+}
+
+#[test]
+fn max_music_command_handles_greeting_before_request() {
+    assert_eq!(max_music_command("Привет. Включи музыку"), "включи музыку");
+    assert_eq!(max_music_command("Добрый вечер, поставь песню Привет"), "поставь песню привет");
+    assert_eq!(max_music_command("Привет"), "привет");
+    assert!(names_ring_setting("музыкальное кольцо в режим комета"));
+    assert!(!names_ring_setting("песню кольцо"));
+}
+
+pub(crate) fn voice_playback_source(
+    host: &Host,
+    original: Option<&str>,
+    requested: &str,
+) -> Option<String> {
+    let tool_source = (!requested.is_empty()).then(|| requested.to_string());
+    let Some(text) = original.filter(|s| !s.trim().is_empty()) else {
+        return tool_source;
+    };
+    if !max_playback_policy(host) {
+        return tool_source;
+    }
+    let providers = host.music_providers();
+    if let Some(source) = match_source_hint(&providers, text) {
+        return Some(source);
+    }
+    if let Some(kind) = spoken_media_kind(text) {
+        if providers.iter().any(|provider| provider.id == kind) {
+            return Some(kind.into());
+        }
+    }
+    tool_source.or_else(|| {
+        providers.iter().any(|provider| provider.id == "yandex-music").then(|| "yandex-music".into())
+    })
 }
 
 pub fn parse_play_intent(text: &str) -> Option<PlayIntent> {
@@ -3006,6 +3141,28 @@ mod tests {
         m.event_from("youtube", "exit", Value::Null);
         assert!(!m.state().active);
         assert_eq!(m.active_provider_id(), None);
+    }
+
+    #[test]
+    fn pending_proposal_stays_with_its_source_until_cleared() {
+        let music = Music::default();
+        music.event_from("youtube", "music.state", json!({"proposal":true}));
+        music.event_from("yandex-music", "music.state", json!({"active":false}));
+        assert_eq!(music.active_provider_id().as_deref(), Some("youtube"));
+        assert!(music.state().proposal);
+        assert!(!music.playing());
+        music.event_from("youtube", "music.state", json!({"proposal":false}));
+        assert_eq!(music.active_provider_id(), None);
+        assert!(!music.state().proposal);
+    }
+
+    #[test]
+    fn spoken_stories_are_not_music_commands() {
+        assert!(is_spoken_story_request("Алиса, расскажи невероятно грустную историю"));
+        assert!(is_spoken_story_request("Хорошо, расскажи какую-нибудь смешную"));
+        assert!(!is_spoken_story_request("Нет, предложи другой ролик"));
+        assert!(!is_spoken_story_request("Включи песню «Расскажи»"));
+        assert!(!is_spoken_story_request("Расскажи историю и включи песню"));
     }
 
     #[test]

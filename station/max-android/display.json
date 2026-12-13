@@ -1,0 +1,94 @@
+{
+  "id": "max-display-preview",
+  "name": "Индикация Станции Макс",
+  "version": "1.3.5",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "category": "system",
+  "provides": ["commands", "events"],
+  "permissions": [
+    "commands",
+    "events",
+    "storage"
+  ],
+  "settings": [
+    {
+      "key": "screen",
+      "type": "bool",
+      "label": "Лицо на табло",
+      "default": true
+    },
+    {
+      "key": "ring",
+      "type": "bool",
+      "label": "Кольцо диалога",
+      "default": true
+    },
+    {
+      "key": "music_ring",
+      "type": "bool",
+      "label": "Кольцо под музыку",
+      "default": true
+    },
+    {
+      "key": "music_pattern",
+      "type": "select",
+      "label": "Рисунок музыкального кольца",
+      "default": "Пульсация",
+      "options": ["Пульсация", "Комета", "Две волны", "Фоновый свет"]
+    },
+    {
+      "key": "music_color",
+      "type": "select",
+      "label": "Цвет кольца под музыку",
+      "default": "Переливание",
+      "options": ["Переливание", "Голубой", "Фиолетовый", "Розовый", "Красный", "Янтарный", "Зелёный", "Белый"]
+    },
+    {
+      "key": "music_brightness",
+      "type": "number",
+      "label": "Яркость кольца под музыку",
+      "min": 10,
+      "max": 100,
+      "default": 65
+    },
+    {
+      "key": "music_dance",
+      "type": "bool",
+      "label": "Танец лица под музыку",
+      "default": true
+    },
+    {
+      "key": "music_flash",
+      "type": "bool",
+      "label": "Белые вспышки на сильных ударах",
+      "default": false
+    },
+    {
+      "key": "brightness",
+      "type": "number",
+      "label": "Яркость анимации",
+      "min": 10,
+      "max": 100,
+      "default": 100
+    },
+    {
+      "key": "skin",
+      "type": "select",
+      "label": "Лицо",
+      "default": "classic",
+      "options": [
+        "classic",
+        "mochi",
+        "bubu",
+        "niko",
+        "lumi",
+        "nova",
+        "orbit",
+        "retro",
+        "aura"
+      ]
+    }
+  ]
+}

@@ -36,3 +36,6 @@ testdata/private/
 
 # Rust
 jarvis/target/
+android/vqe-bridge-arm64
+android/jarvis-vqe-android-arm64
+android/aaudio-sink-arm64

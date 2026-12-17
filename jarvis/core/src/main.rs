@@ -292,6 +292,13 @@ fn main() {
             std::process::exit(1);
         }
     };
+    if f.data.join("no-alice").is_file() {
+        let _ = store.update(|s| -> Result<(), std::io::Error> {
+            s.standalone_no_alice = true;
+            s.native_timers = true;
+            Ok(())
+        });
+    }
     jlog::set_timezone(&store.with(|s| s.timezone.clone()));
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

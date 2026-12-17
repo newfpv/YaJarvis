@@ -10,13 +10,14 @@ use std::{
     process::Command,
     sync::{
         LazyLock, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::{Duration, Instant},
 };
 
 const DIRECT_MASTER_PCT: [i64; 11] = [0, 15, 25, 35, 45, 55, 65, 75, 85, 93, 100];
 static MUTED: AtomicBool = AtomicBool::new(false);
+static PRE_MUTE_PCT: AtomicI64 = AtomicI64::new(-1);
 
 pub fn is_alice_available() -> bool {
     std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], 9875).into(), Duration::from_millis(300)).is_ok()
@@ -427,8 +428,52 @@ pub fn parse_volume_line(b: &str) -> (Option<f64>, String) {
     (Some((v * 20.0).round() / 2.0), stamp) // 0.55 → 5.5
 }
 
+fn has_android_media() -> bool {
+    Path::new("/system/bin/media").is_file()
+}
+
+fn parse_android_media_volume(s: &str) -> Option<i64> {
+    let idx = s.find("volume is ")?;
+    let rest = &s[idx + "volume is ".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<i64>().ok().map(|v| v.clamp(0, 100))
+}
+
+fn android_media_get() -> Option<i64> {
+    let out = Command::new("/system/bin/media")
+        .env("ANDROID_ROOT", "/system")
+        .env("ANDROID_DATA", "/data")
+        .args(["volume", "--stream", "3", "--get"])
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    parse_android_media_volume(&stdout).or_else(|| parse_android_media_volume(&stderr))
+}
+
+fn android_media_set(pct: i64) -> Result<(), String> {
+    let pct = pct.clamp(0, 100).to_string();
+    let out = Command::new("/system/bin/media")
+        .env("ANDROID_ROOT", "/system")
+        .env("ANDROID_DATA", "/data")
+        .args(["volume", "--stream", "3", "--set", &pct])
+        .output()
+        .map_err(|e| format!("media volume: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err("media volume не смог изменить громкость".into())
+    }
+}
+
 /// Регулятор Master в процентах.
 fn master_percent() -> Option<i64> {
+    if has_android_media() {
+        return android_media_get();
+    }
     // -c 0 — сразу карта колонки: без него amixer разбирает весь конфиг ALSA и во время музыки думает 2+ с
     let out = Command::new("amixer").args(["-c", "0", "sget", "Master"]).output().ok().filter(|o| o.status.success());
     let out = out.or_else(|| Command::new("amixer").args(["sget", "Master"]).output().ok())?;
@@ -441,6 +486,9 @@ fn master_percent() -> Option<i64> {
 
 /// Master и его уровень в дБ: «Playback 140 [55%] [-23.00dB]».
 fn master_state() -> Option<(i64, Option<f64>)> {
+    if has_android_media() {
+        return android_media_get().map(|p| (p, None));
+    }
     let out = Command::new("amixer").args(["-c", "0", "sget", "Master"]).output().ok().filter(|o| o.status.success());
     let out = out.or_else(|| Command::new("amixer").args(["sget", "Master"]).output().ok())?;
     parse_master(&String::from_utf8_lossy(&out.stdout))
@@ -596,6 +644,30 @@ pub fn duck_end() {
 }
 
 fn amixer_set(args: &[&str]) -> Result<(), String> {
+    if has_android_media() {
+        for &arg in args {
+            match arg {
+                "mute" => {
+                    if let Some(cur) = android_media_get().filter(|&p| p > 0) {
+                        PRE_MUTE_PCT.store(cur, Ordering::Relaxed);
+                    }
+                    return android_media_set(0);
+                }
+                "unmute" => {
+                    let prev = PRE_MUTE_PCT.swap(-1, Ordering::Relaxed);
+                    let pct = if prev > 0 { prev } else { direct_master_pct(4) };
+                    return android_media_set(pct);
+                }
+                s if s.ends_with('%') => {
+                    if let Ok(pct) = s.trim_end_matches('%').parse::<i64>() {
+                        return android_media_set(pct);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Err("неподдерживаемый аргумент media volume".into());
+    }
     let ok = Command::new("amixer")
         .args(["-c", "0", "sset", "Master"])
         .args(args)
@@ -1436,6 +1508,14 @@ mod voice_step_tests {
         assert!(events(&log, -1, hit).is_empty());
         assert!(events("", -1, hit).is_empty());
     }
+    #[test]
+    fn parses_android_media_volume_output() {
+        assert_eq!(parse_android_media_volume("[v] volume is 3 in range [0..100]\n"), Some(3));
+        assert_eq!(parse_android_media_volume("[v] volume is 55 in range [0..100]"), Some(55));
+        assert_eq!(parse_android_media_volume("[v] volume is 120 in range [0..100]"), Some(100));
+        assert_eq!(parse_android_media_volume("error"), None);
+    }
+
     #[test]
     fn one_native_event_only_satisfies_one_hit_even_across_rotated_logs() {
         let hit = ms("2026-11-27T13:48:07.045Z");

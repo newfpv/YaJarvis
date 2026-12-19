@@ -150,7 +150,7 @@
     hasOptions = optionsExist;
     if (!available) return;
     if (nextEngine === "classic" || nextEngine === "eleven_realtime") {
-      choose(ttsSelections.get(provider) || "", false);
+      choose(ttsSelections.get(provider) || (provider === "station" ? "zahar" : ""), false);
     }
     if (provider === "elevenlabs") {
       if (elevenVoices === null && !elevenError) void refreshEleven();
@@ -369,9 +369,22 @@
     }
   }
 
-  function pickCatalog(id) {
+  function pickCatalog(id, label) {
     choose(id);
     catalogDialog?.close();
+    sayHello(id, label);
+  }
+
+  // Явный выбор голоса в списке: голос сразу представляется («Привет, я Захар, голос вашей станции»).
+  // Новый выбор прерывает прошлую пробу (см. preview), а при загрузке страницы проба не запускается.
+  function sayHello(id, label) {
+    if (!ready || noneTts || !id) return;
+    void preview(id, id, label, { name: label });
+  }
+
+  function pickVoice(id, label) {
+    choose(id);
+    sayHello(id, label);
   }
 
   function wakeQuery() {
@@ -432,13 +445,13 @@
     {#each items as item (item.id)}
       <div class="voice {styles.voice}" class:on={selected === item.id} data-v={item.id}>
         <button class="vn {styles.choice}" type="button" aria-label={"Выбрать голос " + item.name}
-          aria-pressed={selected === item.id} onclick={() => choose(item.id)}>
+          aria-pressed={selected === item.id} onclick={() => pickVoice(item.id, item.name)}>
           <b>{item.name}</b><small>{item.note || ""}</small>
         </button>
         <button class="ib {styles.action}" type="button" data-play={item.id}
           title={previewVoice === item.id ? (previewPhase === "playing" ? "Говорит на колонке" : "Готовлю образец на колонке…") : "Послушать на колонке"}
           aria-label={previewVoice === item.id ? (previewPhase === "playing" ? "Воспроизводится голос " : "Готовится голос ") + item.name : "Послушать голос " + item.name} aria-busy={previewVoice === item.id}
-          disabled={previewVoice === item.id} onclick={() => preview(item.id, item.id, item.name)}>
+          disabled={previewVoice === item.id} onclick={() => preview(item.id, item.id, item.name, { name: item.name })}>
           {#if previewVoice === item.id && previewPhase === "playing"}
             <span class={styles.equalizer} aria-hidden="true"><i></i><i></i><i></i></span>
           {:else if previewVoice === item.id}
@@ -473,7 +486,11 @@
 <section class="sec" id="profile-voice">
   <div class="sec-h">
     <h2>Голос</h2>
-    <p>Кнопка рядом с голосом — колонка скажет им пробную фразу. Первый раз это около цента, дальше фраза играет с самой колонки бесплатно</p>
+    {#if classic && ttsProvider === "station"}
+      <p>Кнопка рядом с голосом — колонка скажет им пробную фразу. Голоса станции бесплатные: ключи не нужны, нужен только интернет</p>
+    {:else}
+      <p>Кнопка рядом с голосом — колонка скажет им пробную фразу. Первый раз это около цента, дальше фраза играет с самой колонки бесплатно</p>
+    {/if}
   </div>
   <div class="sec-b">
     <div id="voices" class="vgroups">
@@ -696,7 +713,7 @@
               title={previewVoice === item.id ? "Готовлю образец на колонке…" : "Послушать на колонке"}
               aria-label={"Послушать голос " + item.name} aria-busy={previewVoice === item.id}
               disabled={previewVoice === item.id}
-              onclick={() => preview(item.id, item.id, item.name, { live_model: "gemini-4-live", no_cache: true })}>
+              onclick={() => preview(item.id, item.id, item.name, { live_model: "gemini-4-live", no_cache: true, name: item.name })}>
               {#if previewVoice === item.id && previewPhase === "playing"}
                 <span class={styles.equalizer} aria-hidden="true"><i></i><i></i><i></i></span>
               {:else if previewVoice === item.id}
@@ -717,7 +734,7 @@
               {@html icon("heart")}
             </button>
             <button class="btn sm" class:primary={draft.voice === item.id} type="button"
-              onclick={() => pickCatalog(item.id)}>{draft.voice === item.id ? "Выбран" : "Выбрать"}</button>
+              onclick={() => pickCatalog(item.id, item.name)}>{draft.voice === item.id ? "Выбран" : "Выбрать"}</button>
           </div>
         {:else}
           <p class="note">Ничего не нашлось.</p>

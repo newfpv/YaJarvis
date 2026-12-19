@@ -17,6 +17,31 @@ use std::{
 };
 
 const PHRASE: &str = "Привет! Я Джарвис. Так звучит мой голос.";
+
+/// Фраза пробы: голос представляется своим именем («Привет, я Захар, голос вашей станции.»).
+/// Без имени (старые вызовы) — прежняя общая фраза.
+pub(super) fn intro_phrase(name: &str) -> String {
+    let spoken = spoken_voice_name(name);
+    if spoken.is_empty() {
+        PHRASE.to_string()
+    } else {
+        format!("Привет, я {spoken}, голос вашей станции.")
+    }
+}
+
+/// Имя голоса для произношения: до первого пояснения («Захар — мужской», «Rachel (US)»), без управляющих символов.
+fn spoken_voice_name(name: &str) -> String {
+    let cleaned: String = name.chars().filter(|c| !c.is_control()).collect();
+    let head = cleaned
+        .split(['—', '–', '(', '[', '|', '·', ',', ':', '\n'])
+        .next()
+        .unwrap_or("");
+    let head = head.split(" - ").next().unwrap_or("").trim();
+    if head.chars().count() > 40 || !head.chars().any(char::is_alphanumeric) {
+        return String::new();
+    }
+    head.to_string()
+}
 const INSTRUCTIONS: &str =
     "Ты озвучиваешь пробную фразу. Произнеси её дословно, ничего не добавляй.";
 pub(super) const WAKE_REPLY_INSTRUCTIONS: &str =
@@ -199,6 +224,9 @@ pub(crate) struct Request {
     /// Проба из полного каталога голосов: не читать и не писать кеш образцов.
     #[serde(default)]
     no_cache: bool,
+    /// Название голоса из списка панели: проба «представляется» им. Пусто — общая фраза.
+    #[serde(default)]
+    name: String,
 }
 
 impl Request {
@@ -350,13 +378,14 @@ impl Engine {
     /// Returns true when the sample was played from disk.
     pub(crate) async fn preview(self: Arc<Self>, request: Request) -> Result<bool, String> {
         let use_cache = !request.no_cache;
+        let phrase = intro_phrase(&request.name);
         let profile = request.profile()?;
         let seq = self.previews.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.previews.begin(seq, &profile.engine, &profile.voice);
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         let engine = self.clone();
         let result =
-            tokio::task::spawn_blocking(move || engine.preview_blocking(profile, seq, epoch, use_cache))
+            tokio::task::spawn_blocking(move || engine.preview_blocking(profile, seq, epoch, use_cache, &phrase))
                 .await
                 .map_err(|_| "Проверка голоса прервана".to_string())?;
         self.previews.finish(seq, &result);
@@ -371,7 +400,7 @@ impl Engine {
         self.previews.cancel();
     }
 
-    fn preview_blocking(&self, profile: Profile, seq: u64, epoch: u64, use_cache: bool) -> Result<bool, String> {
+    fn preview_blocking(&self, profile: Profile, seq: u64, epoch: u64, use_cache: bool, phrase: &str) -> Result<bool, String> {
         let _serial = self.previews.player.lock().unwrap();
         let cancelled = || {
             self.previews.generation.load(Ordering::SeqCst) != seq
@@ -401,7 +430,7 @@ impl Engine {
 
         self.previews.phase(seq, "checking_cache", false);
         let directory = self.data.join("voice-samples");
-        let path = directory.join(cache_name(&profile));
+        let path = directory.join(sample_name(&profile, phrase));
         let cached = if use_cache { Sample::read(&path) } else { None };
         let from_cache = cached.is_some();
         let sample = match cached {
@@ -424,7 +453,7 @@ impl Engine {
                     return Err(INTERRUPTED.into());
                 }
                 self.previews.phase(seq, "generating", false);
-                let result = capture(&*session, &cancelled);
+                let result = capture(&*session, phrase, &cancelled);
                 self.previews.clear_session(seq);
                 session.close();
                 result?
@@ -557,7 +586,7 @@ impl Drop for PreviewSpeaker<'_> {
     }
 }
 
-fn capture(session: &dyn Session, cancelled: &impl Fn() -> bool) -> Result<Sample, String> {
+fn capture(session: &dyn Session, phrase: &str, cancelled: &impl Fn() -> bool) -> Result<Sample, String> {
     let started = Instant::now();
     let ready = session.ready(Duration::from_secs(10));
     log::info!(
@@ -575,7 +604,7 @@ fn capture(session: &dyn Session, cancelled: &impl Fn() -> bool) -> Result<Sampl
     capture_phrase(
         session,
         &output,
-        PHRASE,
+        phrase,
         Duration::from_secs(25).saturating_sub(started.elapsed()),
         cancelled,
         true,
@@ -664,10 +693,6 @@ pub(super) fn capture_phrase(
         );
     }
     Ok(sample)
-}
-
-fn cache_name(profile: &Profile) -> String {
-    sample_name(profile, PHRASE)
 }
 
 pub(super) fn sample_name(profile: &Profile, phrase: &str) -> String {
@@ -778,7 +803,7 @@ mod tests {
             Ok(())
         }
         fn say(&self, text: &str) -> Result<(), String> {
-            assert_eq!(text, PHRASE);
+            assert!(!text.is_empty());
             Ok(())
         }
         fn close(&self) {
@@ -881,7 +906,7 @@ mod tests {
                 dialog: crate::session::Dialog::new(Arc::new(Journal::default()), "test", "test"),
                 closed: None,
             };
-            let original = capture(&voice, &|| false).unwrap();
+            let original = capture(&voice, PHRASE, &|| false).unwrap();
             let hit = Sample::decode(&original.encode()).unwrap();
             assert_eq!(hit.rate, rate);
             assert_eq!(hit.pcm.len() / hit.rate, 2);
@@ -890,5 +915,40 @@ mod tests {
         }
         // The Go cache was raw PCM without a sample rate.
         assert!(Sample::decode(&vec![0; 48_000 * 2]).is_none());
+    }
+
+    #[test]
+    fn intro_phrase_uses_voice_name() {
+        assert_eq!(intro_phrase("Захар"), "Привет, я Захар, голос вашей станции.");
+        assert_eq!(intro_phrase("  Charon "), "Привет, я Charon, голос вашей станции.");
+        assert_eq!(intro_phrase("Rachel (American, calm)"), "Привет, я Rachel, голос вашей станции.");
+        assert_eq!(intro_phrase("Алиса — женский, голос штатной Алисы"), "Привет, я Алиса, голос вашей станции.");
+        assert_eq!(intro_phrase("Voice - narration"), "Привет, я Voice, голос вашей станции.");
+    }
+
+    #[test]
+    fn intro_phrase_falls_back_without_a_usable_name() {
+        assert_eq!(intro_phrase(""), PHRASE);
+        assert_eq!(intro_phrase("   "), PHRASE);
+        assert_eq!(intro_phrase("(скрыто)"), PHRASE);
+        assert_eq!(intro_phrase("---"), PHRASE);
+        assert_eq!(intro_phrase(&"я".repeat(41)), PHRASE);
+    }
+
+    #[test]
+    fn each_voice_name_gets_its_own_cached_sample() {
+        let profile = Profile { mode: "classic".into(), engine: "classic".into(), tts_engine: "station".into(), tts_voice: "zahar".into(), ..Default::default() };
+        let a = sample_name(&profile, &intro_phrase("Захар"));
+        let b = sample_name(&profile, &intro_phrase("Ермил"));
+        assert_ne!(a, b);
+        assert_eq!(a, sample_name(&profile, &intro_phrase("Захар")));
+    }
+
+    #[test]
+    fn request_name_is_optional() {
+        let r: Request = serde_json::from_str(r#"{"engine":"classic","voice":"zahar","tts_engine":"station"}"#).unwrap();
+        assert_eq!(intro_phrase(&r.name), PHRASE);
+        let r: Request = serde_json::from_str(r#"{"engine":"classic","voice":"zahar","tts_engine":"station","name":"Захар"}"#).unwrap();
+        assert_eq!(intro_phrase(&r.name), "Привет, я Захар, голос вашей станции.");
     }
 }

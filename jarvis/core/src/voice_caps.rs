@@ -35,6 +35,7 @@ const VOCAB: &[(&str, &str, &str, &str)] = &[
 pub const OPENAI_MODEL: &str = "gpt-4o-mini-tts";
 pub const ELEVEN_TAG_MODEL_PREFIX: &str = "eleven_v3";
 
+#[cfg(test)]
 fn from_vocab(ids: &[&str]) -> Vec<Emotion> {
     ids.iter()
         .filter_map(|id| VOCAB.iter().find(|v| v.0 == *id))

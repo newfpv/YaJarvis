@@ -62,6 +62,7 @@ fn subscribe_frame() -> Vec<u8> {
     rpc_frame(20, &sub)
 }
 
+#[cfg(test)]
 fn vocalize_frame(text: &str) -> Vec<u8> {
     vocalize_frame_with(text, None)
 }

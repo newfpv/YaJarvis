@@ -49,6 +49,23 @@
     },
   ];
 
+  // «Голос станции»: штатный голос Яндекса без ключей. Это только озвучка: разговору нужны ещё «мозг» и распознавание речи.
+  const STATION = {
+    title: "Голос станции (Яндекс, Захар)",
+    subtitle: "Озвучка и распознавание речи без ключей",
+    note: "Озвучивает и слушает без ключей; для разговора остаётся подключить только «мозг» — ниже",
+  };
+  const BRAINS = [
+    { id: "gemini", name: "Google Gemini", note: "бесплатный старт по ключу" },
+    { id: "openai", name: "OpenAI", note: "ключ API" },
+    { id: "grok", name: "xAI Grok", note: "ключ API" },
+    { id: "chatgpt", name: "ChatGPT (подписка)", note: "вход в аккаунт" },
+  ];
+  const EARS = [
+    { id: "elevenlabs", name: "ElevenLabs Scribe", note: "по ключу ElevenLabs" },
+    { id: "openai", name: "OpenAI", note: "по ключу API" },
+  ];
+
   const OPTIONAL_EXTRAS = [
     { id: "yandex-music", plugin: "yandex-music", title: "Яндекс Музыка", desc: "Треки, Моя волна и лайки напрямую на колонке." },
     { id: "youtube", plugin: "youtube", title: "YouTube", desc: "Клипы и подкасты голосом, вход для плейлистов." },
@@ -77,6 +94,17 @@
   let netCheckSig = $state("");
   let savingProfile = $state(false);
   let finishing = $state(false);
+
+  // «Голос станции» + свой «мозг» и распознавание речи (профиль «Свой пайплайн»)
+  let pipeline = $state(false);
+  let stationVoice = $state("zahar");
+  let stationVoices = $state.raw([]);
+  let stationVoicesError = $state("");
+  let previewing = $state("");
+  let brainChoice = $state("");
+  let earChoice = $state("");
+  let pipeEditor = $state("");
+  let installingVosk = $state(false);
 
   let optionalServiceId = $state("");
   let installingOpt = $state("");
@@ -125,6 +153,49 @@
     return voiceServiceEntries.find((v) => v.service?.item?.on) || null;
   });
 
+  let brainOptions = $derived.by(() => {
+    void rev;
+    void snapshot;
+    return [
+      ...BRAINS.map((b) => ({ ...b, kind: "service", ready: Boolean(getService(b.id)?.item?.on) })),
+      ...(snapshot.text_plugins || []).map((p) => ({ id: p.id, name: p.name || p.id, note: "плагин", kind: "plugin", ready: true })),
+    ];
+  });
+
+  let earOptions = $derived.by(() => {
+    void rev;
+    void snapshot;
+    return [
+      { id: "station", name: "Распознавание станции (Яндекс)", note: "без ключей", kind: "builtin", ready: true },
+      ...EARS.map((b) => ({ ...b, kind: "service", ready: Boolean(getService(b.id)?.item?.on) })),
+      ...(snapshot.stt_plugins || []).map((p) => ({ id: p.id, name: p.name || p.id, note: "локальный плагин", kind: "plugin", ready: true })),
+    ];
+  });
+
+  let brainPick = $derived(
+    brainOptions.find((o) => o.id === brainChoice && o.ready) || brainOptions.find((o) => o.ready) || null,
+  );
+  let earPick = $derived(
+    earOptions.find((o) => o.id === earChoice && o.ready) || earOptions.find((o) => o.ready) || null,
+  );
+  let pipelineReady = $derived(Boolean(brainPick && earPick));
+  let voskPlugin = $derived.by(() => {
+    void rev;
+    return { installed: plInstalled("vosk"), official: plOfficial("vosk") };
+  });
+  let stationVoiceInfo = $derived(stationVoices.find((v) => v.id === stationVoice) || null);
+  // Сервисы по ключу, которые входят в цепочку: их проверяем живым запросом. Локальные плагины сети не требуют.
+  let chainServiceIds = $derived(
+    [...new Set([brainPick, earPick].filter((o) => o?.kind === "service").map((o) => o.id))],
+  );
+  let checkIds = $derived(pipeline ? chainServiceIds : configuredVoiceIds);
+
+  let pipelineEditor = $derived.by(() => {
+    void rev;
+    void snapshot;
+    return pipeEditor ? getService(pipeEditor) : null;
+  });
+
   let selectedServiceEditor = $derived.by(() => {
     void rev;
     void snapshot;
@@ -141,7 +212,7 @@
   let checkSig = $derived.by(() => {
     const v = snapshot.vless || {};
     const vpnFlag = vpnMode === "need" ? "need" : "direct";
-    const keysSig = configuredVoiceIds.map((id) => {
+    const keysSig = checkIds.map((id) => {
       const svc = getService(id);
       const useVpn = snapshot.vpn?.[id] !== false ? "1" : "0";
       return `${id}:${svc?.item?.state || ""}:v${useVpn}`;
@@ -163,17 +234,20 @@
         : false,
   );
 
-  let step2Unlocked = $derived(configuredVoiceIds.length > 0);
+  let step2Unlocked = $derived(pipeline ? pipelineReady : configuredVoiceIds.length > 0);
 
   let verifiedVoiceEntries = $derived.by(() => {
     const results = netCheck && !netCheck.pending && netCheckSig === checkSig ? netCheck.results : null;
     if (!results) return [];
-    return configuredVoiceIds.map((id) => [id, results[id] || null]);
+    return checkIds.map((id) => [id, results[id] || null]);
   });
 
+  // Цепочка только из локальных частей (плагины): проверять по сети нечего.
   let step3Unlocked = $derived(
-    verifiedVoiceEntries.length > 0
-      && verifiedVoiceEntries.every(([, r]) => Boolean(r && r.ok === true)),
+    pipeline && pipelineReady && checkIds.length === 0
+      ? true
+      : verifiedVoiceEntries.length > 0
+        && verifiedVoiceEntries.every(([, r]) => Boolean(r && r.ok === true)),
   );
 
   let highestUnlocked = $derived.by(() => {
@@ -232,6 +306,14 @@
   });
 
   onMount(() => {
+    const current = (snapshot.profiles || []).find((p) => p.id === snapshot.active) || snapshot.profiles?.[0];
+    if (current?.engine === "classic" && current.tts_engine === "station") {
+      pipeline = true;
+      stationVoice = current.tts_voice || "zahar";
+      brainChoice = current.llm_engine || "";
+      earChoice = current.stt_engine || "";
+      void loadStationVoices();
+    }
     void plLoad().finally(() => {
       pluginsLoading = false;
       rev += 1;
@@ -330,7 +412,111 @@
     }
   }
 
+  async function loadStationVoices() {
+    if (stationVoices.length) return;
+    try {
+      const data = await api("GET", "/api/tts/voices?provider=station");
+      stationVoices = data.voices || [];
+      stationVoicesError = "";
+    } catch (error) {
+      stationVoicesError = error.message;
+    }
+  }
+
+  function pickStationTile() {
+    pipeline = true;
+    selectedVoice = "";
+    void loadStationVoices();
+  }
+
+  function pickServiceTile(id) {
+    pipeline = false;
+    selectedVoice = id;
+  }
+
+  // Клик по голосу выбирает его и сразу проигрывает пробу («Привет, я Джарвис.» + об эмоциях): тот же механизм, что в профиле.
+  async function pickStationVoice(id) {
+    stationVoice = id;
+    previewing = id;
+    try {
+      await api("POST", "/api/preview", { voice: id, engine: "classic", mode: "classic", tts_engine: "station", tts_model: "" });
+    } catch (error) {
+      if (previewing === id) toast(error.message, true);
+    } finally {
+      if (previewing === id) previewing = "";
+    }
+  }
+
+  function chooseBrain(option) {
+    if (option.ready) {
+      brainChoice = option.id;
+      pipeEditor = "";
+    } else {
+      pipeEditor = option.id;
+    }
+  }
+
+  function chooseEar(option) {
+    if (option.ready) {
+      earChoice = option.id;
+      pipeEditor = "";
+    } else {
+      pipeEditor = option.id;
+    }
+  }
+
+  async function setupVosk() {
+    installingVosk = true;
+    try {
+      const installed = plInstalled("vosk");
+      if (!installed && voskPlugin.official) {
+        await plInstall(voskPlugin.official.repo || plRepo(), "vosk", refreshWizard);
+      } else if (installed && !installed.enabled) {
+        await plEnable("vosk", true, refreshWizard);
+      }
+    } finally {
+      installingVosk = false;
+    }
+  }
+
+  async function applyPipelineAndGoVerify() {
+    if (!pipelineReady) {
+      toast("Подключите «мозг» и распознавание речи", true);
+      return;
+    }
+    savingProfile = true;
+    try {
+      const current = snapshot.profiles?.find((p) => p.id === snapshot.active) || snapshot.profiles?.[0];
+      if (!current) throw new Error("Нет профиля ассистента");
+      await api("PUT", "/api/profile", {
+        ...current,
+        mode: "classic",
+        engine: "classic",
+        stt_engine: earPick.id,
+        stt_model: "",
+        llm_engine: brainPick.id,
+        llm_plugin: brainPick.kind === "plugin" ? brainPick.id : "",
+        llm_model: "",
+        tts_engine: "station",
+        tts_model: "",
+        tts_voice: stationVoice,
+        voice: stationVoice,
+        live_model: "",
+        gemini_models: [],
+      });
+      await reload();
+      rev += 1;
+      netCheck = null;
+      step = 3;
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      savingProfile = false;
+    }
+  }
+
   async function applyProfileAndGoVerify(preferredEngine) {
+    if (pipeline) return applyPipelineAndGoVerify();
     const chosen = preferredEngine || activeVoiceEntry?.id || "";
     const entry = voiceServiceEntries.find((v) => v.id === chosen && v.service?.item?.on)
       || voiceServiceEntries.find((v) => v.service?.item?.on);
@@ -369,18 +555,18 @@
       const results = await api("POST", "/api/test/net", {});
       if (netCheckSig !== sig || checkSig !== sig) return;
       netCheck = { pending: false, results: results || {} };
-      const allOk = configuredVoiceIds.length > 0
-        && configuredVoiceIds.every((id) => results?.[id]?.ok === true);
+      const allOk = checkIds.length > 0
+        && checkIds.every((id) => results?.[id]?.ok === true);
       if (allOk) {
         toast("Проверка пройдена — колонка готова!");
       } else {
-        const failed = configuredVoiceIds.filter((id) => !results?.[id]?.ok);
+        const failed = checkIds.filter((id) => !results?.[id]?.ok);
         toast(`Проблема со связью: ${failed.map((id) => NET_NAMES[id] || id).join(", ")}`, true);
       }
     } catch (error) {
       if (netCheckSig !== sig) return;
       const errMap = {};
-      for (const id of configuredVoiceIds) {
+      for (const id of checkIds) {
         errMap[id] = { ok: false, error: error.message };
       }
       netCheck = { pending: false, results: errMap };
@@ -410,6 +596,11 @@
   }
 
   function jumpToFixVoice(serviceId) {
+    if (pipeline) {
+      pipeEditor = serviceId;
+      step = 2;
+      return;
+    }
     const match = VOICES.find((v) => v.serviceId === serviceId);
     selectedVoice = match ? match.id : serviceId;
     step = 2;
@@ -686,13 +877,26 @@
         {/if}
 
         <div class={styles.engineGrid}>
+          <button
+            type="button"
+            class={[styles.engineCard, { [styles.selected]: pipeline, [styles.ready]: pipeline && pipelineReady }]}
+            data-engine="station"
+            onclick={pickStationTile}
+          >
+            <div class={styles.choiceHead}>
+              <b>{STATION.title}</b>
+              {#if pipeline && pipelineReady}<span class={styles.badgeOk}>Готов</span>{:else}<span class={styles.badge}>Без ключей</span>{/if}
+            </div>
+            <small>{STATION.subtitle}</small>
+            <small>{STATION.note}</small>
+          </button>
           {#each voiceServiceEntries as v (v.id)}
             {@const ready = Boolean(v.service?.item?.on)}
-            {@const active = selectedVoice === v.id}
+            {@const active = !pipeline && selectedVoice === v.id}
             <button
               type="button"
               class={[styles.engineCard, { [styles.selected]: active, [styles.ready]: ready }]}
-              onclick={() => { selectedVoice = v.id; }}
+              onclick={() => pickServiceTile(v.id)}
             >
               <div class={styles.choiceHead}>
                 <b>{v.title}</b>
@@ -703,7 +907,111 @@
           {/each}
         </div>
 
-        {#if selectedServiceEditor}
+        {#if pipeline}
+          <div class={styles.editorPanel} id="wz-station">
+            <div class={styles.editorHead}>
+              <b>{STATION.title}</b>
+              <span class="st ok"><i></i>озвучка работает без ключей</span>
+            </div>
+            <p class="muted">{STATION.note}. Нужны три части: голос, распознавание речи (уже есть, без ключей) и «мозг».</p>
+
+            <div class={styles.pipeSection}>
+              <b>1. Голос <span class={styles.badgeOk}>готов</span></b>
+              <small class="muted">Нажмите на голос — колонка сразу скажет «Привет, я Джарвис.» и честно назовёт, умеет ли он эмоции.</small>
+              {#if stationVoicesError}
+                <span class={styles.probeMsg}>{stationVoicesError}</span>
+              {:else if !stationVoices.length}
+                <div class="row"><span class="spin"></span><span class="muted">Загружаю голоса…</span></div>
+              {:else}
+                <div class={styles.voiceList}>
+                  {#each stationVoices as v (v.id)}
+                    <button
+                      type="button"
+                      class={[styles.voiceItem, { [styles.selected]: stationVoice === v.id }]}
+                      aria-pressed={stationVoice === v.id}
+                      disabled={previewing === v.id}
+                      title={v.emotions?.length ? "Умеет: " + v.emotions.map((e) => e.name).join(", ") : "Этот голос не меняет эмоции"}
+                      onclick={() => pickStationVoice(v.id)}
+                    >
+                      <b>{v.name}</b>
+                      <small>{v.note || ""}</small>
+                      <small class={styles.emotionTag}>эмоции: {v.emotion_support ? "есть" : "нет"}</small>
+                      {#if previewing === v.id}<span class="spin"></span>{/if}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+
+            <div class={styles.pipeSection}>
+              <b>2. «Мозг» {#if brainPick}<span class={styles.badgeOk}>готов · {brainPick.name}</span>{:else}<span class={styles.badge}>не подключён</span>{/if}</b>
+              <small class="muted">Кто думает и отвечает. Gemini — бесплатный старт по ключу; подойдут также OpenAI, Grok, ChatGPT по подписке и текстовые плагины.</small>
+              <div class={styles.optRow}>
+                {#each brainOptions as o (o.kind + o.id)}
+                  <button
+                    type="button"
+                    class={["btn sm", brainPick?.id === o.id && o.ready ? "primary" : o.ready ? "" : "ghost"]}
+                    aria-pressed={brainPick?.id === o.id && o.ready}
+                    onclick={() => chooseBrain(o)}
+                  >{o.name}{o.ready ? "" : " — подключить"}</button>
+                {/each}
+              </div>
+            </div>
+
+            <div class={styles.pipeSection}>
+              <b>3. Распознавание речи {#if earPick}<span class={styles.badgeOk}>готово · {earPick.name}</span>{:else}<span class={styles.badge}>не подключено</span>{/if}</b>
+              <small class="muted">Превращает вашу речь в текст. По умолчанию — распознавание станции (то же, что у Алисы, без ключей); можно взять ключ ElevenLabs или OpenAI либо локальный плагин (например, Vosk).</small>
+              <div class={styles.optRow}>
+                {#each earOptions as o (o.kind + o.id)}
+                  <button
+                    type="button"
+                    class={["btn sm", earPick?.id === o.id && o.ready ? "primary" : o.ready ? "" : "ghost"]}
+                    aria-pressed={earPick?.id === o.id && o.ready}
+                    onclick={() => chooseEar(o)}
+                  >{o.name}{o.ready ? "" : " — подключить"}</button>
+                {/each}
+                {#if voskPlugin.official || voskPlugin.installed}
+                  {#if !(snapshot.stt_plugins || []).some((p) => p.id === "vosk")}
+                    <button type="button" class="btn sm ghost" disabled={installingVosk} onclick={setupVosk}>
+                      {installingVosk ? "Ставлю…" : voskPlugin.installed ? "Включить Vosk (локально)" : "Установить Vosk (локально)"}
+                    </button>
+                  {/if}
+                {/if}
+              </div>
+            </div>
+
+            {#if pipelineEditor}
+              <div class={styles.editorPanel}>
+                <div class={styles.editorHead}>
+                  <b>{pipelineEditor.item.name}</b>
+                  <span class={["st", pipelineEditor.status.cls]}><i></i>{pipelineEditor.status.text}</span>
+                </div>
+                <ServiceEditor service={pipelineEditor.item} state={snapshot} refresh={refreshWizard} />
+                <div class={styles.editorFoot}>
+                  <button type="button" class="btn ghost" onclick={() => { pipeEditor = ""; }}>Свернуть</button>
+                </div>
+              </div>
+            {/if}
+
+            <ul class={styles.checklist} aria-label="Что готово">
+              <li class={styles.ok}>Озвучка: голос станции · {stationVoiceInfo?.name || stationVoice}</li>
+              <li class={brainPick ? styles.ok : styles.bad}>«Мозг»: {brainPick ? brainPick.name : "не хватает — подключите Gemini, OpenAI или плагин"}</li>
+              <li class={earPick ? styles.ok : styles.bad}>Распознавание речи: {earPick ? earPick.name : "не хватает — выберите распознавание станции, ключ ElevenLabs/OpenAI или плагин Vosk"}</li>
+            </ul>
+
+            <div class={styles.editorFoot}>
+              <button type="button" class="btn ghost" onclick={() => { pipeline = false; }}>Свернуть настройки</button>
+              <button
+                type="button"
+                class={["btn primary", styles.bigBtn]}
+                disabled={!pipelineReady || savingProfile}
+                onclick={applyPipelineAndGoVerify}
+              >
+                {savingProfile ? "Сохраняю…" : "Готово — перейти к проверке →"}
+              </button>
+            </div>
+          </div>
+        {:else if selectedServiceEditor}
           {@const currentMeta = VOICES.find((v) => v.id === selectedVoice)}
           <div class={styles.editorPanel}>
             <div class={styles.editorHead}>
@@ -737,7 +1045,9 @@
           <div class={styles.bannerOk}>
             {@html icon("done")}
             <div>
-              <b>Подключено: {configuredVoiceIds.map((id) => NET_NAMES[id] || id).join(", ")}</b>
+              <b>{pipeline
+                ? `Цепочка собрана: голос станции · ${brainPick?.name} · ${earPick?.name}`
+                : `Подключено: ${configuredVoiceIds.map((id) => NET_NAMES[id] || id).join(", ")}`}</b>
               <small>Нажмите «Далее к проверке», чтобы колонка сама убедилась, что ключ и регион работают.</small>
             </div>
           </div>
@@ -749,7 +1059,7 @@
 
         <div class={styles.panel}>
           <div class={styles.panelHead}>
-            <b>Что проверяем: {configuredVoiceIds.map((id) => NET_NAMES[id] || id).join(", ")}</b>
+            <b>Что проверяем: {checkIds.length ? checkIds.map((id) => NET_NAMES[id] || id).join(", ") : "локальные части цепочки"}</b>
             <span class="muted">
               {vpnMode === "need" && snapshot.vless?.set
                 ? `через VPN (${snapshot.vless.name || snapshot.vless.host})`
@@ -757,18 +1067,23 @@
             </span>
           </div>
 
-          <button
-            type="button"
-            class={["btn", step3Unlocked ? "" : "primary", styles.bigBtn, styles.bigBtnWide]}
-            disabled={Boolean(netCheck?.pending)}
-            onclick={runVoiceTest}
-          >
-            {#if netCheck?.pending}
-              <span class="spin"></span>Проверяю подключение к ИИ…
-            {:else}
-              {@html icon("bolt")} {netCheck ? "Проверить ещё раз" : "Проверить подключение и голос"}
-            {/if}
-          </button>
+          {#if pipeline}
+            <p class="muted">Голос и распознавание станции по сети не проверяются: голос уже прозвучал при выборе на прошлом шаге. Проверяем «мозг» (и распознавание, если выбрано по ключу).</p>
+          {/if}
+          {#if !(pipeline && checkIds.length === 0)}
+            <button
+              type="button"
+              class={["btn", step3Unlocked ? "" : "primary", styles.bigBtn, styles.bigBtnWide]}
+              disabled={Boolean(netCheck?.pending)}
+              onclick={runVoiceTest}
+            >
+              {#if netCheck?.pending}
+                <span class="spin"></span>Проверяю подключение к ИИ…
+              {:else}
+                {@html icon("bolt")} {netCheck ? "Проверить ещё раз" : "Проверить подключение и голос"}
+              {/if}
+            </button>
+          {/if}
 
           {#if verifiedVoiceEntries.length > 0}
             <div class={styles.probeList}>
@@ -822,7 +1137,9 @@
           </div>
           <div class={styles.summaryItem}>
             <small>Главный ассистент</small>
-            <b>{activeVoiceEntry?.title || configuredVoiceIds.map((id) => NET_NAMES[id] || id).join(", ")}</b>
+            <b>{pipeline
+              ? `Свой пайплайн · голос станции (${stationVoiceInfo?.name || stationVoice}) · ${brainPick?.name || "—"} · ${earPick?.name || "—"}`
+              : activeVoiceEntry?.title || configuredVoiceIds.map((id) => NET_NAMES[id] || id).join(", ")}</b>
           </div>
         </div>
 
@@ -907,7 +1224,11 @@
       </div>
     {:else if step === 2 && !step2Unlocked}
       <div class={styles.gateHint}>
-        Выберите одного ассистента выше и вставьте рабочий ключ или войдите в аккаунт.
+        {#if pipeline}
+          Станция озвучивает и слушает без ключей, но думать ей нечем. Не хватает: {[!brainPick && "«мозга»", !earPick && "распознавания речи"].filter(Boolean).join(" и ")} — подключите выше.
+        {:else}
+          Выберите одного ассистента выше и вставьте рабочий ключ или войдите в аккаунт.
+        {/if}
       </div>
     {:else if step === 3 && !step3Unlocked}
       <div class={styles.gateHint}>

@@ -16,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
 const PHRASE: &str = "Привет! Я Джарвис. Так звучит мой голос.";
 const INSTRUCTIONS: &str =
     "Ты озвучиваешь пробную фразу. Произнеси её дословно, ничего не добавляй.";
@@ -351,16 +352,27 @@ impl Engine {
     pub(crate) async fn preview(self: Arc<Self>, request: Request) -> Result<bool, String> {
         let use_cache = !request.no_cache;
         let profile = request.profile()?;
+        // Проба представляется «Джарвисом» и честно говорит, умеет ли этот голос эмоции (по его возможностям).
+        let phrase = crate::voice_caps::preview_phrase(&self.preview_emotions(&profile).await);
         let seq = self.previews.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.previews.begin(seq, &profile.engine, &profile.voice);
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         let engine = self.clone();
         let result =
-            tokio::task::spawn_blocking(move || engine.preview_blocking(profile, seq, epoch, use_cache))
+            tokio::task::spawn_blocking(move || engine.preview_blocking(profile, seq, epoch, use_cache, &phrase))
                 .await
                 .map_err(|_| "Проверка голоса прервана".to_string())?;
         self.previews.finish(seq, &result);
         result
+    }
+
+    /// Эмоции голоса пробы: у классического конвейера по озвучке, у живых движков — нет.
+    async fn preview_emotions(&self, profile: &Profile) -> Vec<crate::voice_caps::Emotion> {
+        if !profile.is_classic() {
+            return Vec::new();
+        }
+        let voice = if profile.tts_voice.is_empty() { &profile.voice } else { &profile.tts_voice };
+        crate::voice_caps::resolve(&self.host, profile.effective_tts_engine(), voice, &profile.tts_model).await
     }
 
     pub(crate) fn preview_status(&self) -> serde_json::Value {
@@ -371,7 +383,7 @@ impl Engine {
         self.previews.cancel();
     }
 
-    fn preview_blocking(&self, profile: Profile, seq: u64, epoch: u64, use_cache: bool) -> Result<bool, String> {
+    fn preview_blocking(&self, profile: Profile, seq: u64, epoch: u64, use_cache: bool, phrase: &str) -> Result<bool, String> {
         let _serial = self.previews.player.lock().unwrap();
         let cancelled = || {
             self.previews.generation.load(Ordering::SeqCst) != seq
@@ -401,7 +413,7 @@ impl Engine {
 
         self.previews.phase(seq, "checking_cache", false);
         let directory = self.data.join("voice-samples");
-        let path = directory.join(cache_name(&profile));
+        let path = directory.join(sample_name(&profile, phrase));
         let cached = if use_cache { Sample::read(&path) } else { None };
         let from_cache = cached.is_some();
         let sample = match cached {
@@ -424,7 +436,7 @@ impl Engine {
                     return Err(INTERRUPTED.into());
                 }
                 self.previews.phase(seq, "generating", false);
-                let result = capture(&*session, &cancelled);
+                let result = capture(&*session, phrase, &cancelled);
                 self.previews.clear_session(seq);
                 session.close();
                 result?
@@ -557,7 +569,7 @@ impl Drop for PreviewSpeaker<'_> {
     }
 }
 
-fn capture(session: &dyn Session, cancelled: &impl Fn() -> bool) -> Result<Sample, String> {
+fn capture(session: &dyn Session, phrase: &str, cancelled: &impl Fn() -> bool) -> Result<Sample, String> {
     let started = Instant::now();
     let ready = session.ready(Duration::from_secs(10));
     log::info!(
@@ -575,7 +587,7 @@ fn capture(session: &dyn Session, cancelled: &impl Fn() -> bool) -> Result<Sampl
     capture_phrase(
         session,
         &output,
-        PHRASE,
+        phrase,
         Duration::from_secs(25).saturating_sub(started.elapsed()),
         cancelled,
         true,
@@ -664,10 +676,6 @@ pub(super) fn capture_phrase(
         );
     }
     Ok(sample)
-}
-
-fn cache_name(profile: &Profile) -> String {
-    sample_name(profile, PHRASE)
 }
 
 pub(super) fn sample_name(profile: &Profile, phrase: &str) -> String {
@@ -778,7 +786,7 @@ mod tests {
             Ok(())
         }
         fn say(&self, text: &str) -> Result<(), String> {
-            assert_eq!(text, PHRASE);
+            assert!(!text.is_empty());
             Ok(())
         }
         fn close(&self) {
@@ -881,7 +889,7 @@ mod tests {
                 dialog: crate::session::Dialog::new(Arc::new(Journal::default()), "test", "test"),
                 closed: None,
             };
-            let original = capture(&voice, &|| false).unwrap();
+            let original = capture(&voice, PHRASE, &|| false).unwrap();
             let hit = Sample::decode(&original.encode()).unwrap();
             assert_eq!(hit.rate, rate);
             assert_eq!(hit.pcm.len() / hit.rate, 2);
@@ -890,5 +898,23 @@ mod tests {
         }
         // The Go cache was raw PCM without a sample rate.
         assert!(Sample::decode(&vec![0; 48_000 * 2]).is_none());
+    }
+
+    #[test]
+    fn preview_phrase_changes_the_cache_key() {
+        let profile = Profile { mode: "classic".into(), engine: "classic".into(), tts_engine: "station".into(), tts_voice: "zahar".into(), ..Default::default() };
+        let none = sample_name(&profile, &crate::voice_caps::preview_phrase(&[]));
+        let some = sample_name(
+            &profile,
+            &crate::voice_caps::preview_phrase(&crate::voice_caps::builtin_emotions("openai", "")),
+        );
+        assert_ne!(none, some);
+        assert_eq!(none, sample_name(&profile, &crate::voice_caps::preview_phrase(&[])));
+    }
+
+    #[test]
+    fn request_has_no_name_field_requirement() {
+        let r: Request = serde_json::from_str(r#"{"engine":"classic","voice":"zahar","tts_engine":"station","name":"Захар"}"#).unwrap();
+        assert_eq!(r.voice, "zahar");
     }
 }

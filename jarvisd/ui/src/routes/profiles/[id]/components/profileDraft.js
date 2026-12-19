@@ -21,6 +21,7 @@ export function createProfile(base, state) {
   if (isClassicProfile(profile)) {
     profile.tts_engine ||= profile.engine === "openai" ? "openai" : "elevenlabs";
     if (profile.tts_engine === "openai") profile.tts_voice ||= profile.voice || "alloy";
+    if (profile.tts_engine === "station") profile.tts_voice ||= "zahar";
     profile.engine = "classic";
     profile.stt_engine ||= "elevenlabs";
   } else {
@@ -50,8 +51,8 @@ export function profilePayload(profile, models) {
   delete payload.wake_word;
   if (profile.engine === "classic") {
     payload.mode = "classic";
-    payload.stt_model = models.stt;
-    payload.tts_model = profile.tts_engine === "none" ? "" : models.tts;
+    payload.stt_model = profile.stt_engine === "station" ? "" : models.stt;
+    payload.tts_model = profile.tts_engine === "none" || profile.tts_engine === "station" ? "" : models.tts;
     payload.live_model = "";
     payload.gemini_models = [];
     payload.llm_plugin = builtInLlm.includes(profile.llm_engine) ? "" : profile.llm_engine;

@@ -62,11 +62,19 @@ fn subscribe_frame() -> Vec<u8> {
     rpc_frame(20, &sub)
 }
 
+#[cfg(test)]
 fn vocalize_frame(text: &str) -> Vec<u8> {
-    // START_VOCALIZE=18, events=true, TVocalizeDirective(text, Append=1).
+    vocalize_frame_with(text, None)
+}
+
+/// START_VOCALIZE=18, events=true, TVocalizeDirective(text=1, Append=1, voice=3).
+fn vocalize_frame_with(text: &str, voice: Option<&str>) -> Vec<u8> {
     let mut directive = vec![];
     pb_bytes(1, text.as_bytes(), &mut directive);
     pb_int(2, 1, &mut directive);
+    if let Some(voice) = voice.filter(|v| !v.is_empty()) {
+        pb_bytes(3, voice.as_bytes(), &mut directive);
+    }
     let mut method = vec![];
     pb_int(1, 18, &mut method);
     pb_int(3, 1, &mut method);
@@ -221,7 +229,48 @@ pub fn vocalize(text: &str, timeout: Duration, cancelled: impl Fn() -> bool) -> 
 
 /// Отменить текущую озвучку Алисы (например, по «Стоп» или новой активации).
 pub fn cancel_vocalize() {
-    let addr: SocketAddr = "127.0.0.1:9875".parse().unwrap();
+    cancel_vocalize_at(IPC_ADDR.parse().unwrap());
+}
+
+/// Адрес локального канала Алисы.
+pub const IPC_ADDR: &str = "127.0.0.1:9875";
+/// Текст ошибки, когда Алиса сообщила ON_ALICE_ERROR (например, не знает такой голос).
+pub const TTS_ERROR: &str = "штатный TTS Алисы сообщил об ошибке";
+
+/// Чем кончилась озвучка через Алису.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Vocalized {
+    /// Алиса сообщила, что договорила (TTS_COMPLETED).
+    Completed,
+    /// Остановили снаружи (отмена), Алисе отправлена команда остановки.
+    Cancelled,
+    /// События не пришли или оборвались: Алиса могла говорить, момента конца не знаем.
+    Unobserved,
+}
+
+/// Кадр события AliceCapability (для подставных серверов в тестах).
+#[cfg(test)]
+pub(crate) fn test_event_frame(event_code: u64) -> Vec<u8> {
+    let mut ev = vec![];
+    pb_int(1, event_code, &mut ev);
+    let mut remote = vec![];
+    pb_bytes(7, b"AliceCapability", &mut remote);
+    pb_bytes(18, &ev, &mut remote);
+    let mut env = vec![];
+    pb_bytes(252, &remote, &mut env);
+    pb_int(253, 210, &mut env);
+    let mut out = (env.len() as u32).to_le_bytes().to_vec();
+    out.extend(env);
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn test_cancel_frame() -> Vec<u8> {
+    cancel_frame()
+}
+
+/// Отменить текущую озвучку Алисы на заданном адресе.
+pub fn cancel_vocalize_at(addr: SocketAddr) {
     if let Ok(mut c) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(400)) {
         let _ = c.set_write_timeout(Some(Duration::from_millis(500)));
         let _ = c.write_all(&cancel_frame());
@@ -235,26 +284,39 @@ fn vocalize_on(
     timeout: Duration,
     cancelled: impl Fn() -> bool,
 ) -> Result<(), String> {
+    vocalize_on_voice(addr, text, None, timeout, Duration::from_secs(3), cancelled).map(|_| ())
+}
+
+/// Озвучить фразу выбранным голосом (`TVocalizeDirective.Voice`, например `zahar`) и дождаться конца по событиям.
+/// `grace` — сколько ждать первого события озвучки (синтез по сети может занять секунды).
+pub(crate) fn vocalize_on_voice(
+    addr: SocketAddr,
+    text: &str,
+    voice: Option<&str>,
+    timeout: Duration,
+    grace: Duration,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vocalized, String> {
     let text = text.trim();
     if text.is_empty() {
-        return Ok(());
+        return Ok(Vocalized::Cancelled);
     }
     if cancelled() {
-        return Ok(());
+        return Ok(Vocalized::Cancelled);
     }
     let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1))
         .map_err(|e| format!("Алиса недоступна: {e}"))?;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
     let mut payload = subscribe_frame();
-    payload.extend_from_slice(&vocalize_frame(text));
+    payload.extend_from_slice(&vocalize_frame_with(text, voice));
     stream
         .write_all(&payload)
         .map_err(|e| format!("не удалось отправить фразу Алисе: {e}"))?;
 
     let started_at = Instant::now();
     // Если прошивка не шлёт события поля 18, не блокируем поток на весь таймаут.
-    let no_event_grace = Duration::from_secs(3).min(timeout);
+    let no_event_grace = grace.min(timeout);
     let mut tts_started = false;
     let mut len_buf = [0u8; 4];
     let mut len_got = 0usize;
@@ -263,12 +325,12 @@ fn vocalize_on(
         if cancelled() {
             let _ = stream.write_all(&cancel_frame());
             std::thread::sleep(Duration::from_millis(50));
-            return Ok(());
+            return Ok(Vocalized::Cancelled);
         }
         match stream.read(&mut len_buf[len_got..]) {
             Ok(0) => {
                 return if tts_started {
-                    Ok(())
+                    Ok(Vocalized::Unobserved)
                 } else {
                     Err("Алиса закрыла соединение до начала озвучки".into())
                 };
@@ -289,7 +351,7 @@ fn vocalize_on(
                     if cancelled() {
                         let _ = stream.write_all(&cancel_frame());
                         std::thread::sleep(Duration::from_millis(50));
-                        return Ok(());
+                        return Ok(Vocalized::Cancelled);
                     }
                     if started_at.elapsed() >= timeout {
                         break;
@@ -314,8 +376,8 @@ fn vocalize_on(
                 if let Some(code) = extract_alice_event(&body) {
                     match code {
                         6 => tts_started = true,            // TTS_STARTED
-                        1 if tts_started => return Ok(()),  // TTS_COMPLETED
-                        4 => return Err("штатный TTS Алисы сообщил об ошибке".into()), // ON_ALICE_ERROR
+                        1 if tts_started => return Ok(Vocalized::Completed), // TTS_COMPLETED
+                        4 => return Err(TTS_ERROR.into()), // ON_ALICE_ERROR
                         _ => {}
                     }
                 }
@@ -327,13 +389,13 @@ fn vocalize_on(
                 ) =>
             {
                 if !tts_started && started_at.elapsed() >= no_event_grace {
-                    return Ok(());
+                    return Ok(Vocalized::Unobserved);
                 }
             }
             Err(e) => return Err(format!("ошибка канала Алисы: {e}")),
         }
     }
-    Ok(())
+    Ok(Vocalized::Unobserved)
 }
 
 pub const MAIND_LOG: &str = "/data/quasar/daemons_logs/maind.log";
@@ -811,6 +873,23 @@ mod tests {
         vocalize_on(addr, "Длинная фраза", Duration::from_secs(3), || cancelled.load(Ordering::SeqCst)).unwrap();
         server.join().unwrap();
         assert!(got_cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn vocalize_frame_carries_the_voice_field() {
+        let vf = super::vocalize_frame_with("Привет", Some("zahar"));
+        let env = decode_fields(&vf[4..]).unwrap();
+        let PbVal::Bytes(remote_bytes) = env.get(&252).unwrap() else { panic!() };
+        let remote = decode_fields(remote_bytes).unwrap();
+        let PbVal::Bytes(method_bytes) = remote.get(&8).unwrap() else { panic!() };
+        let method = decode_fields(method_bytes).unwrap();
+        let PbVal::Bytes(dir_bytes) = method.get(&13).unwrap() else { panic!() };
+        let dir = decode_fields(dir_bytes).unwrap();
+        assert!(matches!(dir.get(&3), Some(PbVal::Bytes(b)) if *b == b"zahar"));
+        // без голоса поле не пишется: Алиса говорит своим
+        let plain = super::vocalize_frame("Привет");
+        assert_eq!(plain, super::vocalize_frame_with("Привет", None));
+        assert_eq!(plain, super::vocalize_frame_with("Привет", Some("")));
     }
 
     #[test]

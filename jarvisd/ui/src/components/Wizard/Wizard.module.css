@@ -509,3 +509,95 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.pipeSection {
+  display: grid;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--raise);
+  border: 1px solid var(--line);
+}
+
+.pipeSection > b {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 14.5px;
+}
+
+.voiceList {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px;
+}
+
+.voiceItem {
+  display: grid;
+  gap: 2px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--bg);
+  border: 2px solid var(--line);
+  color: var(--fg);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.voiceItem:hover {
+  border-color: var(--line2);
+}
+
+.voiceItem.selected {
+  border-color: var(--acc);
+  background: color-mix(in srgb, var(--acc) 10%, var(--bg));
+}
+
+.voiceItem small {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--fg2);
+}
+
+.emotionTag {
+  white-space: nowrap;
+}
+
+.optRow {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.checklist {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 13.5px;
+}
+
+.checklist li::before {
+  display: inline-block;
+  width: 1.4em;
+  font-weight: 700;
+}
+
+.checklist li.ok {
+  color: var(--ok);
+}
+
+.checklist li.ok::before {
+  content: "✓";
+}
+
+.checklist li.bad {
+  color: var(--bad);
+}
+
+.checklist li.bad::before {
+  content: "✗";
+}

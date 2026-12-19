@@ -146,6 +146,12 @@ pub struct Profile {
     pub tts_model: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub tts_engine: String,
+    /// Подстраивать эмоции голоса под тон беседы (классический конвейер). Пусто — включено, если у голоса есть эмоции.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adaptive_emotions: Option<bool>,
+    /// «Голос станции»: если Яндекс недоступен, говорить через Алису. Пусто — включено.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub station_alice_fallback: Option<bool>,
     pub stt_engine: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub stt_model: String,

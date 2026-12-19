@@ -144,7 +144,7 @@ pub async fn tts_voices(
         return bad("Неверный идентификатор плагина озвучки");
     }
     match app.plugins.plugin_tts_voices(provider).await {
-        Ok(voices) => super::reply(axum::http::StatusCode::OK, json!({"voices": voices})),
+        Ok(voices) => super::reply(axum::http::StatusCode::OK, json!({"voices": crate::voice_caps::normalize_voice_items(voices)})),
         Err(e) => bad(e),
     }
 }

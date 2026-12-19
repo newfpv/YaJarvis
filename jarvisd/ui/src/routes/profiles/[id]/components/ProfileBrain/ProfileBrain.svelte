@@ -126,7 +126,11 @@
               {@render options(providers.stt)}
             </select>
           </div>
-          {@render stageModel("stt", "Модель STT", sttKind, models.stt[sttKind])}
+          {#if profile.stt_engine !== "station"}
+            {@render stageModel("stt", "Модель STT", sttKind, models.stt[sttKind])}
+          {:else}
+            <p class="note" id="p-stt-station-note">Тот же облачный распознаватель Яндекса, что у Алисы: ключи не нужны, нужен интернет. Языки: русский и английский.</p>
+          {/if}
         </div>
         <div class="grid g2">
           <div class="f">
@@ -231,10 +235,13 @@
             {@render options(providers.tts)}
           </select>
         </div>
-        {#if profile.tts_engine !== "none"}
+        {#if profile.tts_engine !== "none" && profile.tts_engine !== "station"}
           {@render stageModel("tts", "Модель озвучки", ttsKind, models.tts[ttsKind])}
         {/if}
       </div></div>
+    {/if}
+    {#if engineReady && classic && ttsProvider === "station"}
+      <p class="note" id="p-station-note">Говорит тот же облачный синтез Яндекса, что и штатная Алиса: ключи и подключения не нужны, но нужен интернет. Голос по умолчанию — Захар, другие выбираются ниже в разделе «Голос».</p>
     {/if}
     {#if engineReady && ttsProvider === "elevenlabs"}
       <div id="p-el-voices-bar">

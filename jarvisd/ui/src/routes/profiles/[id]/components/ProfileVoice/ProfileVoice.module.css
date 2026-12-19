@@ -325,3 +325,7 @@
     padding: 10px;
   }
 }
+
+.emotions {
+  white-space: nowrap;
+}

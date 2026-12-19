@@ -23,6 +23,11 @@ pub trait Session: Send + Sync {
     fn ready(&self, timeout: Duration) -> Result<(), String>;
     /// Попросить произнести ровно эту фразу.
     fn say(&self, text: &str) -> Result<(), String>;
+    /// Реплику сейчас говорит не наш плеер, а внешний источник (Алиса): движок закрывает микрофон от эха,
+    /// считает диалог не простаивающим и показывает «говорит». Для всех остальных движков `false`.
+    fn external_speech(&self) -> bool {
+        false
+    }
     /// То же с эмоцией реплики (id из списка эмоций голоса; пусто — нейтрально). Движки без выбора эмоции её игнорируют.
     fn say_emotion(&self, text: &str, _emotion: &str) -> Result<(), String> {
         self.say(text)

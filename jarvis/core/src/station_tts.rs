@@ -8,11 +8,22 @@
 //!   ← бинарные кадры: 4 байта номера потока (big-endian) + PCM s16le 24 кГц (формат `audio/x-pcm;bit=16;rate=24000`)
 //!   ← `{"streamcontrol":{"streamId":N,"action":0,...}}` — конец потока.
 //! Ошибка (например, неизвестный голос) приходит как `System.EventException`.
+//!
+//! Запасной путь: если прямой синтез недоступен (нет сети, отказ, таймаут), фразу произносит сама Алиса через локальный
+//! IPC (`START_VOCALIZE` с полем `Voice`). Звук тогда играет она, а не наш плеер; эмоции и скорость в этом пути не работают.
+//! После сбоя прямой путь пропускается на `RETRY_AFTER`, потом пробуется снова — на запасном не залипаем.
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
@@ -342,6 +353,174 @@ async fn synthesize_at(
     Ok(pcm)
 }
 
+/// Сколько после сбоя прямого синтеза идти сразу через Алису, не трогая недоступный сервер.
+pub const RETRY_AFTER: Duration = Duration::from_secs(45);
+
+const INPUT_ERRORS: &[&str] = &["Нечего озвучивать", "Некорректное имя голоса"];
+
+/// Отказ из-за самого запроса или голоса — запасной путь не поможет, показываем ошибку как есть.
+fn is_request_error(err: &str) -> bool {
+    err.starts_with("Яндекс не знает голос") || INPUT_ERRORS.contains(&err)
+}
+
+/// Состояние запасного пути: до какого момента прямой синтез не трогаем.
+#[derive(Default)]
+pub struct Cooldown {
+    state: Mutex<CooldownState>,
+}
+
+#[derive(Default)]
+struct CooldownState {
+    until: Option<Instant>,
+    fell_back: bool,
+}
+
+impl Cooldown {
+    fn direct_blocked(&self, now: Instant) -> bool {
+        self.state.lock().unwrap().until.is_some_and(|until| until > now)
+    }
+
+    fn failed(&self, now: Instant) {
+        let mut st = self.state.lock().unwrap();
+        st.until = Some(now + RETRY_AFTER);
+        st.fell_back = true;
+    }
+
+    /// true, если до этого говорили через Алису (для записи о возврате).
+    fn recovered(&self) -> bool {
+        let mut st = self.state.lock().unwrap();
+        st.until = None;
+        std::mem::take(&mut st.fell_back)
+    }
+}
+
+static COOLDOWN: std::sync::LazyLock<Cooldown> = std::sync::LazyLock::new(Cooldown::default);
+
+/// Что получилось: звук для нашего плеера или реплика уже произнесена Алисой.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Spoken {
+    Pcm(Vec<u8>),
+    ByAlice,
+}
+
+/// Настройки запасного пути для одной реплики.
+#[derive(Clone)]
+pub struct Fallback {
+    /// Говорить через Алису, если Яндекс недоступен.
+    pub enabled: bool,
+    /// Поднят, пока говорит Алиса: движок закрывает микрофон от эха и не считает диалог простаивающим.
+    pub speaking: Arc<AtomicBool>,
+}
+
+/// Сколько примерно говорит Алиса, если события озвучки не пришли: ~13 знаков в секунду плюс запас.
+fn speech_estimate(text: &str) -> Duration {
+    Duration::from_millis(1500 + text.chars().count() as u64 * 80).min(Duration::from_secs(120))
+}
+
+/// Пока реплику говорит Алиса: поднимает флаг, а при обрыве (перебили, «стоп», закрыли разговор) останавливает её.
+struct AliceSpeech {
+    addr: SocketAddr,
+    speaking: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    needs_stop: AtomicBool,
+}
+
+impl Drop for AliceSpeech {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        self.speaking.store(false, Ordering::SeqCst);
+        if self.needs_stop.load(Ordering::SeqCst) {
+            let addr = self.addr;
+            std::thread::spawn(move || crate::alice::cancel_vocalize_at(addr));
+        }
+    }
+}
+
+async fn via_alice(addr: SocketAddr, text: &str, voice: &str, fb: &Fallback) -> Result<(), String> {
+    let guard = AliceSpeech {
+        addr,
+        speaking: fb.speaking.clone(),
+        cancel: Arc::new(AtomicBool::new(false)),
+        needs_stop: AtomicBool::new(false),
+    };
+    fb.speaking.store(true, Ordering::SeqCst);
+    let estimate = speech_estimate(text);
+    let (t, v, cancel) = (text.to_string(), voice.to_string(), guard.cancel.clone());
+    // Первое событие озвучки Алиса присылает после синтеза по сети: ждём его не меньше 8 секунд.
+    let outcome = tokio::task::spawn_blocking(move || {
+        crate::alice::vocalize_on_voice(
+            addr,
+            &t,
+            Some(&v),
+            estimate * 2 + Duration::from_secs(10),
+            Duration::from_secs(8),
+            || cancel.load(Ordering::SeqCst),
+        )
+    })
+    .await
+    .map_err(|_| "Озвучка через Алису прервана".to_string())?;
+    match outcome {
+        Ok(crate::alice::Vocalized::Completed | crate::alice::Vocalized::Cancelled) => Ok(()),
+        Ok(crate::alice::Vocalized::Unobserved) => {
+            // событий нет: Алиса, скорее всего, говорит — ждём по оценке длительности
+            guard.needs_stop.store(true, Ordering::SeqCst);
+            tokio::time::sleep(estimate).await;
+            guard.needs_stop.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        Err(e) if e == crate::alice::TTS_ERROR && !VOICES.iter().any(|(id, _, _)| *id == voice) => {
+            Err(format!("Яндекс не знает голос «{voice}»"))
+        }
+        Err(e) if e == crate::alice::TTS_ERROR => Err("Алиса не смогла озвучить фразу".to_string()),
+        Err(e) => Err(format!("Алиса не смогла озвучить фразу: {e}")),
+    }
+}
+
+/// Озвучить реплику: прямой синтез, а если он недоступен — через Алису (если `fb.enabled`).
+pub async fn say(text: &str, voice: &str, language: &str, speed: f64, emotion: &str, fb: Fallback) -> Result<Spoken, String> {
+    say_at(URL, crate::alice::IPC_ADDR.parse().unwrap(), &COOLDOWN, text, voice, language, speed, emotion, fb).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn say_at(
+    url: &str,
+    alice: SocketAddr,
+    cooldown: &Cooldown,
+    text: &str,
+    voice: &str,
+    language: &str,
+    speed: f64,
+    emotion: &str,
+    fb: Fallback,
+) -> Result<Spoken, String> {
+    let voice = if voice.trim().is_empty() { DEFAULT_VOICE } else { voice.trim() };
+    if !fb.enabled {
+        return synthesize_at(url, text, voice, language, speed, emotion).await.map(Spoken::Pcm);
+    }
+    if !cooldown.direct_blocked(Instant::now()) {
+        match synthesize_at(url, text, voice, language, speed, emotion).await {
+            Ok(pcm) => {
+                if cooldown.recovered() {
+                    log::info!("Голос станции: прямой синтез Яндекса снова доступен");
+                }
+                return Ok(Spoken::Pcm(pcm));
+            }
+            Err(e) if is_request_error(&e) => return Err(e),
+            Err(e) => {
+                cooldown.failed(Instant::now());
+                log::warn!("Голос станции: прямой синтез недоступен ({e}), говорю через Алису");
+            }
+        }
+    }
+    if text.trim().is_empty() {
+        return Err("Нечего озвучивать".into());
+    }
+    if !valid_voice(voice) {
+        return Err("Некорректное имя голоса".into());
+    }
+    via_alice(alice, text, voice, &fb).await.map(|()| Spoken::ByAlice)
+}
+
 /// Запрос в формате озвучивающих плагинов (`text`, `voice`, `language`, `speed`, `emotion`) → `{audio, rate}` в base64.
 pub async fn speak(request: &Value) -> Result<Value, String> {
     let text = request["text"].as_str().unwrap_or("");
@@ -532,6 +711,156 @@ mod tests {
             synthesize_at("http://127.0.0.1:9/", "да", "bad voice", "ru", 1.0, "").await.unwrap_err(),
             "Некорректное имя голоса"
         );
+    }
+
+    /// Поддельный канал Алисы: после запроса шлёт события с задержками, запоминает всё, что получил.
+    fn fake_alice(events: Vec<(u64, u64)>) -> (SocketAddr, Arc<Mutex<Vec<u8>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let Ok((mut sock, _)) = listener.accept() else { return };
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(40)));
+            let mut buf = [0u8; 2048];
+            let mut pending = events.into_iter();
+            let mut next = pending.next();
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(4) {
+                match sock.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => log.lock().unwrap().extend_from_slice(&buf[..n]),
+                    Err(_) => {}
+                }
+                if let Some((code, after_ms)) = next
+                    && started.elapsed() >= Duration::from_millis(after_ms)
+                {
+                    let _ = sock.write_all(&crate::alice::test_event_frame(code));
+                    next = pending.next();
+                }
+            }
+        });
+        (addr, seen)
+    }
+
+    fn fallback_on() -> Fallback {
+        Fallback { enabled: true, speaking: Arc::new(AtomicBool::new(false)) }
+    }
+
+    const DEAD: &str = "http://127.0.0.1:9/uni.ws";
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_alice_with_the_voice_and_then_skips_the_dead_server() {
+        let cooldown = Cooldown::default();
+        let (alice, seen) = fake_alice(vec![(6, 50), (1, 150)]);
+        let got = say_at(DEAD, alice, &cooldown, "Привет, мир", "zahar", "ru", 1.0, "", fallback_on()).await;
+        assert_eq!(got, Ok(Spoken::ByAlice));
+        let sent = seen.lock().unwrap().clone();
+        assert!(contains(&sent, b"zahar"), "голос ушёл Алисе");
+        assert!(contains(&sent, "Привет, мир".as_bytes()));
+        assert!(cooldown.direct_blocked(Instant::now()), "после сбоя пауза без обращений к серверу");
+        // пока пауза идёт, прямой путь даже не пробуем: адрес-пустышка ответил бы сразу ошибкой, а Алиса говорит
+        let (alice2, _) = fake_alice(vec![(6, 20), (1, 60)]);
+        let again = say_at(DEAD, alice2, &cooldown, "Ещё раз", "zahar", "ru", 1.0, "", fallback_on()).await;
+        assert_eq!(again, Ok(Spoken::ByAlice));
+    }
+
+    #[tokio::test]
+    async fn returns_to_the_direct_path_when_the_server_is_back() {
+        let cooldown = Cooldown::default();
+        let (alice, _) = fake_alice(vec![(6, 20), (1, 60)]);
+        say_at(DEAD, alice, &cooldown, "раз", "zahar", "ru", 1.0, "", fallback_on()).await.unwrap();
+        // пауза кончилась (сдвигаем её в прошлое), сервер снова работает
+        cooldown.state.lock().unwrap().until = Some(Instant::now() - Duration::from_secs(1));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/uni.ws", listener.local_addr().unwrap());
+        tokio::spawn(fake_uniproxy(listener));
+        let (never, seen) = fake_alice(vec![]);
+        let got = say_at(&url, never, &cooldown, "два", "zahar", "ru", 1.0, "", fallback_on()).await.unwrap();
+        assert!(matches!(got, Spoken::Pcm(ref p) if p.len() == 12));
+        assert!(!cooldown.direct_blocked(Instant::now()));
+        assert!(!cooldown.state.lock().unwrap().fell_back, "возврат на прямой путь отмечен");
+        assert!(seen.lock().unwrap().is_empty(), "Алису не трогали");
+    }
+
+    #[tokio::test]
+    async fn unknown_voice_is_an_error_not_a_reason_to_fall_back() {
+        let cooldown = Cooldown::default();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/uni.ws", listener.local_addr().unwrap());
+        tokio::spawn(fake_uniproxy(listener));
+        let (alice, seen) = fake_alice(vec![(6, 10), (1, 20)]);
+        let err = say_at(&url, alice, &cooldown, "Привет", "alena", "ru", 1.0, "", fallback_on()).await.unwrap_err();
+        assert_eq!(err, "Яндекс не знает голос «alena»");
+        assert!(!cooldown.direct_blocked(Instant::now()));
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn alice_error_for_an_unknown_voice_is_a_voice_error() {
+        let cooldown = Cooldown::default();
+        let (alice, _) = fake_alice(vec![(4, 10)]);
+        let err = say_at(DEAD, alice, &cooldown, "Привет", "alena", "ru", 1.0, "", fallback_on()).await.unwrap_err();
+        assert_eq!(err, "Яндекс не знает голос «alena»");
+        let (alice, _) = fake_alice(vec![(4, 10)]);
+        let err = say_at(DEAD, alice, &Cooldown::default(), "Привет", "zahar", "ru", 1.0, "", fallback_on()).await.unwrap_err();
+        assert_eq!(err, "Алиса не смогла озвучить фразу");
+    }
+
+    #[tokio::test]
+    async fn fallback_can_be_switched_off() {
+        let (alice, seen) = fake_alice(vec![(6, 10), (1, 20)]);
+        let fb = Fallback { enabled: false, speaking: Arc::new(AtomicBool::new(false)) };
+        let err = say_at(DEAD, alice, &Cooldown::default(), "Привет", "zahar", "ru", 1.0, "", fb).await.unwrap_err();
+        assert!(err.starts_with("Нет связи с синтезом Яндекса"), "{err}");
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn speaking_flag_is_up_while_alice_talks_and_down_after() {
+        let (alice, _) = fake_alice(vec![(6, 20), (1, 400)]);
+        let fb = fallback_on();
+        let flag = fb.speaking.clone();
+        let task = tokio::spawn(async move { say_at(DEAD, alice, &Cooldown::default(), "Привет", "zahar", "ru", 1.0, "", fb).await });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(flag.load(Ordering::SeqCst), "микрофон должен быть закрыт, пока говорит Алиса");
+        assert_eq!(task.await.unwrap(), Ok(Spoken::ByAlice));
+        assert!(!flag.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_reply_stops_alice() {
+        let (alice, seen) = fake_alice(vec![(6, 20)]);
+        let fb = fallback_on();
+        let flag = fb.speaking.clone();
+        let spoken = tokio::time::timeout(
+            Duration::from_millis(400),
+            say_at(DEAD, alice, &Cooldown::default(), "Длинная фраза", "zahar", "ru", 1.0, "", fb),
+        )
+        .await;
+        assert!(spoken.is_err(), "реплику оборвали (перебили или «стоп»)");
+        assert!(!flag.load(Ordering::SeqCst));
+        let cancel = crate::alice::test_cancel_frame();
+        let mut got = false;
+        for _ in 0..40 {
+            if contains(&seen.lock().unwrap(), &cancel) {
+                got = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(got, "Алисе ушла команда остановки");
+    }
+
+    #[test]
+    fn estimate_grows_with_text_and_is_capped() {
+        assert!(speech_estimate("да") < speech_estimate(&"слово ".repeat(40)));
+        assert_eq!(speech_estimate(&"а".repeat(100_000)), Duration::from_secs(120));
     }
 
     /// Живая проверка на настоящем сервере Яндекса (нужен интернет): `cargo test -- --ignored station_live`.

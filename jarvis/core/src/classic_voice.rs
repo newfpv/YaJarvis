@@ -10,6 +10,8 @@ pub struct Classic {
     out:Mutex<Option<SyncSender<Vec<i16>>>>,audio:Mutex<Option<Receiver<Vec<i16>>>>,
     closed:AtomicBool,generation:AtomicU64,interrupted:AtomicBool,stop:tokio::sync::Notify,
     last_failure:Mutex<Option<crate::voice_error::VoiceFailure>>,
+    /// Реплику говорит сама Алиса («Голос станции» без прямого синтеза): плеер молчит, но микрофон нужно закрыть от эха.
+    external_speech:Arc<AtomicBool>,
 }
 struct Context {
     host:Arc<Host>,tools:Arc<Tools>,settings:Settings,profile:Profile,instructions:String,phrase:String,
@@ -27,7 +29,7 @@ impl Classic {
     pub fn open_with(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32)->Arc<Self>{
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
-        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),stop:tokio::sync::Notify::new(),last_failure:Mutex::new(None)});
+        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),stop:tokio::sync::Notify::new(),last_failure:Mutex::new(None),external_speech:Arc::new(AtomicBool::new(false))});
         let single_reply = profile.single_reply;
         let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,history:Mutex::new(Vec::new()),gemini_pool,proxy,emotions:tokio::sync::OnceCell::new()});
         rt.spawn(async move {
@@ -395,6 +397,15 @@ impl Classic {
                     Err(e) => { self.record_failure(context, "elevenlabs", crate::voice_error::Stage::Connect, &e); return Err(e); }
                 }
             },
+            crate::station_tts::ID=>{
+                let fallback=crate::station_tts::Fallback{enabled:context.profile.station_alice_fallback.unwrap_or(true),speaking:self.external_speech.clone()};
+                match crate::station_tts::say(text,voice,&context.settings.language,1.0,&emotion,fallback).await {
+                    Ok(crate::station_tts::Spoken::Pcm(pcm))=>json!({"audio":B64.encode(pcm),"rate":crate::station_tts::RATE}),
+                    // реплику уже произнесла Алиса
+                    Ok(crate::station_tts::Spoken::ByAlice)=>return Ok(()),
+                    Err(e)=>{ self.record_failure(context, crate::station_tts::ID, crate::voice_error::Stage::Connect, &e); return Err(e); }
+                }
+            },
             id=>match context.host.plugin_tts(id,json!({"text":text,"voice":voice,"model":context.profile.tts_model,"language":context.settings.language,"emotion":emotion})).await {
                 Ok(v) => v,
                 Err(e) => { self.record_failure(context, id, crate::voice_error::Stage::Connect, &e); return Err(e); }
@@ -425,6 +436,7 @@ impl Session for Classic {
     fn rate(&self)->usize{24000}
     fn ready(&self,_:Duration)->Result<(),String>{Ok(())}
     fn say(&self,text:&str)->Result<(),String>{self.say_emotion(text,"")}
+    fn external_speech(&self)->bool{self.external_speech.load(Ordering::SeqCst)}
     fn say_emotion(&self,text:&str,emotion:&str)->Result<(),String>{self.say.try_send((text.to_string(),emotion.to_string())).map_err(|e|e.to_string())}
     fn close(&self){self.closed.store(true,Ordering::SeqCst);self.stop.notify_one();}
     fn dialog(&self)->&Dialog{&self.dialog}

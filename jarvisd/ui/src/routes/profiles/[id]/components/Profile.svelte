@@ -150,7 +150,7 @@
 <ProfileVoice bind:this={voice} initial={{
   voice: initial.voice, ttsVoice: initial.tts_voice, voiceFallback: initial.voice_fallback || "",
   ttsProvider: initial.engine === "eleven_realtime" ? "elevenlabs" : initial.tts_engine,
-  volume: initial.volume, adaptiveEmotions: initial.adaptive_emotions,
+  volume: initial.volume, adaptiveEmotions: initial.adaptive_emotions, stationAliceFallback: initial.station_alice_fallback,
   elevenVolumeBoost: initial.eleven_volume_boost ?? true,
   elevenOutput: profile.engine === "eleven_realtime" || ttsProvider === "elevenlabs",
 }} onedit={edit} {previewModels} profileId={isNew ? "" : initial.id} />

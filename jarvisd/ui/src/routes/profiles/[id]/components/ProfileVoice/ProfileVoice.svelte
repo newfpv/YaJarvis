@@ -124,6 +124,7 @@
     return emotionsOf(known || { id: selected });
   });
   let adaptiveEmotions = $derived(draft.adaptiveEmotions ?? true);
+  let aliceFallback = $derived(draft.stationAliceFallback ?? true);
   let customItems = $derived(customVoices.map((item) => ({ id: item.id, name: item.name, note: item.prompt, custom: true })));
 
   onMount(() => {
@@ -657,6 +658,16 @@
         <div><button class="btn" id="v-create" type="submit" disabled={savingVoice}>Создать голос</button></div>
       </form>
     </details>
+    {#if classic && ttsProvider === "station"}
+      <label class="sw">
+        <input type="checkbox" id="p-station-fallback" checked={aliceFallback}
+          onchange={(event) => {
+            draft.stationAliceFallback = event.currentTarget.checked;
+            onedit({ station_alice_fallback: draft.stationAliceFallback });
+          }}>
+        <span class="tr"></span>Если Яндекс недоступен — говорить через Алису {@html tip("Когда прямой синтез Яндекса не отвечает (нет интернета, отказ сервера), реплику произнесёт сама Алиса выбранным голосом. Эмоции и скорость в этом режиме не работают. Через минуту Джарвис снова попробует прямой синтез.")}
+      </label>
+    {/if}
     {#if selectedEmotions.length}
       <label class="sw">
         <input type="checkbox" id="p-adaptive-emotions" checked={adaptiveEmotions}

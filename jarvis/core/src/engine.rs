@@ -289,6 +289,12 @@ struct EchoWindow {
 }
 
 impl EchoWindow {
+    /// Говорит внешний источник (Алиса): микрофон закрыт, пока она говорит, и ещё `tail` после.
+    fn external(&mut self, now: Instant, tail: Duration) {
+        let until = now + tail;
+        self.mute_until = Some(self.mute_until.map_or(until, |old| old.max(until)));
+    }
+
     fn played(&mut self, now: Instant, pcm: &[i16], rate: usize) {
         self.played_with_tail(now, pcm, rate, ECHO_TAIL);
     }
@@ -3322,6 +3328,7 @@ impl Engine {
         let x = sess.clone().unwrap();
         let out = out.unwrap();
         let mut tick = Instant::now();
+        let mut external_speaking = false;
         loop {
             let received = out.recv_timeout(Duration::from_millis(20));
             let waiting_for_audio = matches!(&received, Err(RecvTimeoutError::Timeout));
@@ -3430,6 +3437,29 @@ impl Engine {
                             }
                         }
                     }
+                }
+            }
+            // Реплику говорит сама Алиса (запасной путь «Голоса станции»): плеер молчит, но это обычная речь —
+            // микрофон закрыт от эха, диалог не простаивает, подсветка «говорит».
+            if x.external_speech() {
+                self.st.lock().unwrap().echo.external(Instant::now(), ECHO_TAIL);
+                x.dialog().touch();
+                answered = true;
+                if !external_speaking {
+                    external_speaking = true;
+                    if p.single_reply {
+                        x.dialog().block_followups();
+                    }
+                    self.leds.set(Mode::Speaking);
+                    events.speaking_start();
+                }
+            } else if external_speaking {
+                external_speaking = false;
+                x.dialog().touch();
+                events.speaking_end(false);
+                if !x.dialog().followups_blocked() {
+                    self.leds.set(Mode::Listening);
+                    events.listening("after_reply", None);
                 }
             }
             if x.interrupted() {

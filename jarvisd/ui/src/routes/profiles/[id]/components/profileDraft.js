@@ -51,7 +51,7 @@ export function profilePayload(profile, models) {
   delete payload.wake_word;
   if (profile.engine === "classic") {
     payload.mode = "classic";
-    payload.stt_model = models.stt;
+    payload.stt_model = profile.stt_engine === "station" ? "" : models.stt;
     payload.tts_model = profile.tts_engine === "none" || profile.tts_engine === "station" ? "" : models.tts;
     payload.live_model = "";
     payload.gemini_models = [];

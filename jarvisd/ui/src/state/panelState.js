@@ -151,10 +151,10 @@ export const voiceEnabled = (engine) => {
   return builtin.includes(id) || !!S.plugins?.enabled?.includes(id);
 };
 export const isClassicProfile = (p) => !!p && p.engine !== "eleven_realtime" && (p.mode === "classic" || p.engine === "elevenlabs" || p.engine === "classic");
-export const sttReady = (id) => ["openai", "elevenlabs"].includes(id) ? voiceEnabled(id) : (S.stt_plugins || []).some((x) => x.id === id);
+export const sttReady = (id) => id === "station" ? true : ["openai", "elevenlabs"].includes(id) ? voiceEnabled(id) : (S.stt_plugins || []).some((x) => x.id === id);
 export const ttsReady = (id) => id === "none" || id === "station" ? true : ["openai", "elevenlabs"].includes(id) ? voiceEnabled(id) : (S.tts_plugins || []).some((x) => x.id === id);
-export const classicEnabled = () =>
-  voiceEnabled("openai") || voiceEnabled("elevenlabs") || (S.stt_plugins || []).length > 0;
+// «Свой пайплайн» доступен всегда: распознавание и озвучка станции работают без ключей и подключений.
+export const classicEnabled = () => true;
 export const engineName = (p) => {
   if (isClassicProfile(p)) {
     const stt = p.stt_engine || "elevenlabs";
@@ -162,6 +162,7 @@ export const engineName = (p) => {
     if (!sttReady(stt) || !ttsReady(tts)) return "Плагин пайплайна выключен";
     if (p.llm_engine === "local") return tts === "none" ? "Локальный · без озвучки" : "Локальный (без LLM)";
     if (tts === "none") return "Пайплайн · без озвучки";
+    if (stt === "station" && tts === "station") return "Пайплайн · голос и слух станции";
     if (tts === "station") return "Пайплайн · голос станции";
     return stt === "elevenlabs" && tts === "elevenlabs" ? "ElevenLabs" : "Пайплайн";
   }

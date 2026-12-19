@@ -48,6 +48,8 @@ const defaultTextProviders = [
 ];
 const noneTtsProvider = ["none", "Без озвучки (только сигналы)"];
 // Встроенный голос колонки (Яндекс, по умолчанию Захар): без ключей и подключений.
+// Встроенное распознавание речи станции (то же облако Яндекса, что у Алисы): без ключей.
+export const stationSttProvider = ["station", "Распознавание станции (Яндекс, без ключей)"];
 export const stationTtsProvider = ["station", "Голос станции (Яндекс, Захар)"];
 
 export const modelKind = (provider) => provider === "elevenlabs" || provider === "openai" ? provider : "custom";
@@ -102,7 +104,7 @@ export function brainOptions(state, profile) {
   const geminiModels = savedGemini.length ? [...new Set(savedGemini)] : (defaultGemini ? [defaultGemini] : []);
   return {
     providers: {
-      stt: providerOptions([["elevenlabs", "ElevenLabs Scribe"], ["openai", "OpenAI"]], state.stt_plugins, profile.stt_engine),
+      stt: providerOptions([["elevenlabs", "ElevenLabs Scribe"], ["openai", "OpenAI"]], state.stt_plugins, profile.stt_engine, { suffix: [stationSttProvider] }),
       llm: providerOptions(textProviders, state.text_plugins, profile.llm_engine, { prefix: defaultTextProviders }),
       tts: providerOptions([["elevenlabs", "ElevenLabs"], ["openai", "OpenAI"]], state.tts_plugins, profile.tts_engine, { suffix: [stationTtsProvider, noneTtsProvider] }),
       text: optionsWithCurrent((state.text_plugins || []).map(({ id, name }) => [id, name]),

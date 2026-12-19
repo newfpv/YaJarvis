@@ -126,7 +126,11 @@
               {@render options(providers.stt)}
             </select>
           </div>
-          {@render stageModel("stt", "Модель STT", sttKind, models.stt[sttKind])}
+          {#if profile.stt_engine !== "station"}
+            {@render stageModel("stt", "Модель STT", sttKind, models.stt[sttKind])}
+          {:else}
+            <p class="note" id="p-stt-station-note">Тот же облачный распознаватель Яндекса, что у Алисы: ключи не нужны, нужен интернет. Языки: русский и английский.</p>
+          {/if}
         </div>
         <div class="grid g2">
           <div class="f">

@@ -277,7 +277,7 @@ pub fn provider_display(provider: &str) -> &'static str {
         "openai" | "live" => "OpenAI",
         "grok" => "Grok",
         "elevenlabs" | "eleven_realtime" => "ElevenLabs",
-        "station" => "Голос станции",
+        "station" => "Яндекс",
         "classic" => "Джарвис",
         _ => "AI",
     }

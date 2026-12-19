@@ -52,8 +52,8 @@
   // «Голос станции»: штатный голос Яндекса без ключей. Это только озвучка: разговору нужны ещё «мозг» и распознавание речи.
   const STATION = {
     title: "Голос станции (Яндекс, Захар)",
-    subtitle: "Озвучка без ключей",
-    note: "Озвучивает без ключей; для разговора нужны ещё распознавание речи и «мозг» — подключите ниже",
+    subtitle: "Озвучка и распознавание речи без ключей",
+    note: "Озвучивает и слушает без ключей; для разговора остаётся подключить только «мозг» — ниже",
   };
   const BRAINS = [
     { id: "gemini", name: "Google Gemini", note: "бесплатный старт по ключу" },
@@ -166,6 +166,7 @@
     void rev;
     void snapshot;
     return [
+      { id: "station", name: "Распознавание станции (Яндекс)", note: "без ключей", kind: "builtin", ready: true },
       ...EARS.map((b) => ({ ...b, kind: "service", ready: Boolean(getService(b.id)?.item?.on) })),
       ...(snapshot.stt_plugins || []).map((p) => ({ id: p.id, name: p.name || p.id, note: "локальный плагин", kind: "plugin", ready: true })),
     ];
@@ -912,7 +913,7 @@
               <b>{STATION.title}</b>
               <span class="st ok"><i></i>озвучка работает без ключей</span>
             </div>
-            <p class="muted">{STATION.note}. Нужны три части: голос, «мозг» и распознавание речи.</p>
+            <p class="muted">{STATION.note}. Нужны три части: голос, распознавание речи (уже есть, без ключей) и «мозг».</p>
 
             <div class={styles.pipeSection}>
               <b>1. Голос <span class={styles.badgeOk}>готов</span></b>
@@ -959,7 +960,7 @@
 
             <div class={styles.pipeSection}>
               <b>3. Распознавание речи {#if earPick}<span class={styles.badgeOk}>готово · {earPick.name}</span>{:else}<span class={styles.badge}>не подключено</span>{/if}</b>
-              <small class="muted">Превращает вашу речь в текст: по ключу ElevenLabs или OpenAI либо локальным плагином (например, Vosk) без ключей.</small>
+              <small class="muted">Превращает вашу речь в текст. По умолчанию — распознавание станции (то же, что у Алисы, без ключей); можно взять ключ ElevenLabs или OpenAI либо локальный плагин (например, Vosk).</small>
               <div class={styles.optRow}>
                 {#each earOptions as o (o.kind + o.id)}
                   <button
@@ -995,7 +996,7 @@
             <ul class={styles.checklist} aria-label="Что готово">
               <li class={styles.ok}>Озвучка: голос станции · {stationVoiceInfo?.name || stationVoice}</li>
               <li class={brainPick ? styles.ok : styles.bad}>«Мозг»: {brainPick ? brainPick.name : "не хватает — подключите Gemini, OpenAI или плагин"}</li>
-              <li class={earPick ? styles.ok : styles.bad}>Распознавание речи: {earPick ? earPick.name : "не хватает — ключ ElevenLabs/OpenAI или плагин Vosk"}</li>
+              <li class={earPick ? styles.ok : styles.bad}>Распознавание речи: {earPick ? earPick.name : "не хватает — выберите распознавание станции, ключ ElevenLabs/OpenAI или плагин Vosk"}</li>
             </ul>
 
             <div class={styles.editorFoot}>
@@ -1067,7 +1068,7 @@
           </div>
 
           {#if pipeline}
-            <p class="muted">Голос станции проверять по сети не нужно: он уже прозвучал при выборе на прошлом шаге. Проверяем «мозг» и распознавание речи по ключу.</p>
+            <p class="muted">Голос и распознавание станции по сети не проверяются: голос уже прозвучал при выборе на прошлом шаге. Проверяем «мозг» (и распознавание, если выбрано по ключу).</p>
           {/if}
           {#if !(pipeline && checkIds.length === 0)}
             <button
@@ -1224,7 +1225,7 @@
     {:else if step === 2 && !step2Unlocked}
       <div class={styles.gateHint}>
         {#if pipeline}
-          Голос станции — только озвучка. Не хватает: {[!brainPick && "«мозга»", !earPick && "распознавания речи"].filter(Boolean).join(" и ")} — подключите выше.
+          Станция озвучивает и слушает без ключей, но думать ей нечем. Не хватает: {[!brainPick && "«мозга»", !earPick && "распознавания речи"].filter(Boolean).join(" и ")} — подключите выше.
         {:else}
           Выберите одного ассистента выше и вставьте рабочий ключ или войдите в аккаунт.
         {/if}

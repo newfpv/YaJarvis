@@ -40,6 +40,7 @@ mod quasar_state;
 mod rules;
 mod session;
 mod settings;
+mod station_stt;
 mod station_tts;
 mod voice_caps;
 mod timers;

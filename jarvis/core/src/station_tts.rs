@@ -39,7 +39,7 @@ pub const DEFAULT_VOICE: &str = "zahar";
 /// Частота PCM, который отдаёт синтез.
 pub const RATE: u32 = 24000;
 
-const URL: &str = "https://uniproxy.alice.yandex.net/uni.ws";
+pub(crate) const URL: &str = "https://uniproxy.alice.yandex.net/uni.ws";
 const FORMAT: &str = "audio/x-pcm;bit=16;rate=24000";
 /// Длинный текст режем по предложениям: сервер не принимает очень большие запросы.
 const CHUNK_CHARS: usize = 700;
@@ -167,7 +167,7 @@ pub fn split_text(text: &str, max: usize) -> Vec<String> {
     out
 }
 
-fn message_id() -> String {
+pub(crate) fn message_id() -> String {
     let mut b = [0u8; 16];
     let _ = getrandom::fill(&mut b);
     let h = hex::encode(b);
@@ -230,7 +230,7 @@ fn friendly_error(raw: &str, voice: &str) -> String {
     format!("Синтез Яндекса отклонил запрос: {clipped}")
 }
 
-async fn connect(url: &str) -> Result<WebSocketStream<reqwest::Upgraded>, String> {
+pub(crate) async fn connect(url: &str) -> Result<WebSocketStream<reqwest::Upgraded>, String> {
     let client = reqwest::Client::builder()
         .http1_only()
         .connect_timeout(CONNECT_TIMEOUT)

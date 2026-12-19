@@ -907,7 +907,7 @@ impl Host {
     }
 
     pub fn supports_stt(&self, id: &str) -> bool {
-        self.inner.lock().unwrap().plugins.get(id)
+        id == crate::station_stt::ID || self.inner.lock().unwrap().plugins.get(id)
             .and_then(|plugin| plugin.rt.as_ref())
             .is_some_and(Runtime::supports_stt)
     }
@@ -990,6 +990,9 @@ impl Host {
     }
 
     pub async fn plugin_stt(&self, id: &str, request: Value) -> Result<Value, String> {
+        if id == crate::station_stt::ID {
+            return crate::station_stt::recognize(&request).await;
+        }
         let runtime = {
             let installed = self.inner.lock().unwrap();
             installed.plugins.get(id).and_then(|plugin| plugin.rt.as_ref())

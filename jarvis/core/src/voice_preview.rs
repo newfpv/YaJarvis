@@ -16,32 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
 const PHRASE: &str = "Привет! Я Джарвис. Так звучит мой голос.";
-
-/// Фраза пробы: голос представляется своим именем («Привет, я Захар, голос вашей станции.»).
-/// Без имени (старые вызовы) — прежняя общая фраза.
-pub(super) fn intro_phrase(name: &str) -> String {
-    let spoken = spoken_voice_name(name);
-    if spoken.is_empty() {
-        PHRASE.to_string()
-    } else {
-        format!("Привет, я {spoken}, голос вашей станции.")
-    }
-}
-
-/// Имя голоса для произношения: до первого пояснения («Захар — мужской», «Rachel (US)»), без управляющих символов.
-fn spoken_voice_name(name: &str) -> String {
-    let cleaned: String = name.chars().filter(|c| !c.is_control()).collect();
-    let head = cleaned
-        .split(['—', '–', '(', '[', '|', '·', ',', ':', '\n'])
-        .next()
-        .unwrap_or("");
-    let head = head.split(" - ").next().unwrap_or("").trim();
-    if head.chars().count() > 40 || !head.chars().any(char::is_alphanumeric) {
-        return String::new();
-    }
-    head.to_string()
-}
 const INSTRUCTIONS: &str =
     "Ты озвучиваешь пробную фразу. Произнеси её дословно, ничего не добавляй.";
 pub(super) const WAKE_REPLY_INSTRUCTIONS: &str =
@@ -224,9 +200,6 @@ pub(crate) struct Request {
     /// Проба из полного каталога голосов: не читать и не писать кеш образцов.
     #[serde(default)]
     no_cache: bool,
-    /// Название голоса из списка панели: проба «представляется» им. Пусто — общая фраза.
-    #[serde(default)]
-    name: String,
 }
 
 impl Request {
@@ -378,8 +351,9 @@ impl Engine {
     /// Returns true when the sample was played from disk.
     pub(crate) async fn preview(self: Arc<Self>, request: Request) -> Result<bool, String> {
         let use_cache = !request.no_cache;
-        let phrase = intro_phrase(&request.name);
         let profile = request.profile()?;
+        // Проба представляется «Джарвисом» и честно говорит, умеет ли этот голос эмоции (по его возможностям).
+        let phrase = crate::voice_caps::preview_phrase(&self.preview_emotions(&profile).await);
         let seq = self.previews.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.previews.begin(seq, &profile.engine, &profile.voice);
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
@@ -390,6 +364,15 @@ impl Engine {
                 .map_err(|_| "Проверка голоса прервана".to_string())?;
         self.previews.finish(seq, &result);
         result
+    }
+
+    /// Эмоции голоса пробы: у классического конвейера по озвучке, у живых движков — нет.
+    async fn preview_emotions(&self, profile: &Profile) -> Vec<crate::voice_caps::Emotion> {
+        if !profile.is_classic() {
+            return Vec::new();
+        }
+        let voice = if profile.tts_voice.is_empty() { &profile.voice } else { &profile.tts_voice };
+        crate::voice_caps::resolve(&self.host, profile.effective_tts_engine(), voice, &profile.tts_model).await
     }
 
     pub(crate) fn preview_status(&self) -> serde_json::Value {
@@ -918,37 +901,20 @@ mod tests {
     }
 
     #[test]
-    fn intro_phrase_uses_voice_name() {
-        assert_eq!(intro_phrase("Захар"), "Привет, я Захар, голос вашей станции.");
-        assert_eq!(intro_phrase("  Charon "), "Привет, я Charon, голос вашей станции.");
-        assert_eq!(intro_phrase("Rachel (American, calm)"), "Привет, я Rachel, голос вашей станции.");
-        assert_eq!(intro_phrase("Алиса — женский, голос штатной Алисы"), "Привет, я Алиса, голос вашей станции.");
-        assert_eq!(intro_phrase("Voice - narration"), "Привет, я Voice, голос вашей станции.");
-    }
-
-    #[test]
-    fn intro_phrase_falls_back_without_a_usable_name() {
-        assert_eq!(intro_phrase(""), PHRASE);
-        assert_eq!(intro_phrase("   "), PHRASE);
-        assert_eq!(intro_phrase("(скрыто)"), PHRASE);
-        assert_eq!(intro_phrase("---"), PHRASE);
-        assert_eq!(intro_phrase(&"я".repeat(41)), PHRASE);
-    }
-
-    #[test]
-    fn each_voice_name_gets_its_own_cached_sample() {
+    fn preview_phrase_changes_the_cache_key() {
         let profile = Profile { mode: "classic".into(), engine: "classic".into(), tts_engine: "station".into(), tts_voice: "zahar".into(), ..Default::default() };
-        let a = sample_name(&profile, &intro_phrase("Захар"));
-        let b = sample_name(&profile, &intro_phrase("Ермил"));
-        assert_ne!(a, b);
-        assert_eq!(a, sample_name(&profile, &intro_phrase("Захар")));
+        let none = sample_name(&profile, &crate::voice_caps::preview_phrase(&[]));
+        let some = sample_name(
+            &profile,
+            &crate::voice_caps::preview_phrase(&crate::voice_caps::builtin_emotions("openai", "")),
+        );
+        assert_ne!(none, some);
+        assert_eq!(none, sample_name(&profile, &crate::voice_caps::preview_phrase(&[])));
     }
 
     #[test]
-    fn request_name_is_optional() {
-        let r: Request = serde_json::from_str(r#"{"engine":"classic","voice":"zahar","tts_engine":"station"}"#).unwrap();
-        assert_eq!(intro_phrase(&r.name), PHRASE);
+    fn request_has_no_name_field_requirement() {
         let r: Request = serde_json::from_str(r#"{"engine":"classic","voice":"zahar","tts_engine":"station","name":"Захар"}"#).unwrap();
-        assert_eq!(intro_phrase(&r.name), "Привет, я Захар, голос вашей станции.");
+        assert_eq!(r.voice, "zahar");
     }
 }

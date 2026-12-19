@@ -327,6 +327,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "text_plugins": app.plugins.text_plugins(),
         "stt_plugins": app.plugins.stt_plugins(),
         "tts_plugins": app.plugins.tts_plugins(),
+        "voice_emotions": crate::voice_caps::engine_table(),
         "station_tts": {"id": crate::station_tts::ID, "name": crate::station_tts::NAME, "voice": crate::station_tts::DEFAULT_VOICE},
         "repo": crate::DEFAULT_REPO,
         "security": super::remote_access::checks(&app.data_dir).await,

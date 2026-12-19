@@ -54,8 +54,36 @@ pub const VOICES: &[(&str, &str, &str)] = &[
     ("good_oksana", "Оксана (мягкая)", "женский"),
 ];
 
+/// Эмоции голосов Яндекса. Пусто у всех: поле `emotion` у `TTS.Generate` принимается, но звук не меняет
+/// (замер на 7 голосах: длительность, высота тона и громкость в пределах шума). Если у какого-то голоса
+/// эмоции появятся, достаточно вписать сюда его id и список id эмоций из `voice_caps`.
+const VOICE_EMOTIONS: &[(&str, &[&str])] = &[];
+
+/// Эмоции голоса: пустой список — «эмоций нет».
+pub fn emotions(voice: &str) -> Vec<crate::voice_caps::Emotion> {
+    let voice = if voice.is_empty() { DEFAULT_VOICE } else { voice };
+    VOICE_EMOTIONS
+        .iter()
+        .find(|(id, _)| *id == voice)
+        .map(|(_, list)| {
+            list.iter()
+                .map(|id| crate::voice_caps::Emotion { id: (*id).into(), name: crate::voice_caps::display_name(id) })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn voices() -> Value {
-    Value::Array(VOICES.iter().map(|(id, name, note)| json!({"id": id, "name": name, "note": note})).collect())
+    Value::Array(
+        VOICES
+            .iter()
+            .map(|(id, name, note)| {
+                let list = emotions(id);
+                json!({"id": id, "name": name, "note": note,
+                       "emotion_support": !list.is_empty(), "emotions": crate::voice_caps::emotions_json(&list)})
+            })
+            .collect(),
+    )
 }
 
 /// Допустимое имя голоса: так оно попадёт в запрос серверу.
@@ -135,10 +163,14 @@ fn message_id() -> String {
     format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
 }
 
-fn generate_event(message_id: &str, text: &str, voice: &str, lang: &str, speed: f64) -> String {
+fn generate_event(message_id: &str, text: &str, voice: &str, lang: &str, speed: f64, emotion: Option<&str>) -> String {
+    let mut payload = json!({"text": text, "voice": voice, "lang": lang, "format": FORMAT, "speed": speed});
+    if let Some(emotion) = emotion {
+        payload["emotion"] = json!(emotion);
+    }
     json!({"event": {
         "header": {"namespace": "TTS", "name": "Generate", "messageId": message_id},
-        "payload": {"text": text, "voice": voice, "lang": lang, "format": FORMAT, "speed": speed},
+        "payload": payload,
     }})
     .to_string()
 }
@@ -234,9 +266,10 @@ async fn synthesize_chunk(
     voice: &str,
     lang: &str,
     speed: f64,
+    emotion: Option<&str>,
 ) -> Result<Vec<u8>, String> {
     let id = message_id();
-    ws.send(Message::text(generate_event(&id, text, voice, lang, speed)))
+    ws.send(Message::text(generate_event(&id, text, voice, lang, speed, emotion)))
         .await
         .map_err(|_| "Обрыв соединения с синтезом Яндекса".to_string())?;
     let mut stream: Option<u32> = None;
@@ -271,11 +304,18 @@ async fn synthesize_chunk(
 }
 
 /// Озвучить `text`: PCM s16le моно на `RATE` Гц.
-pub async fn synthesize(text: &str, voice: &str, language: &str, speed: f64) -> Result<Vec<u8>, String> {
-    synthesize_at(URL, text, voice, language, speed).await
+pub async fn synthesize(text: &str, voice: &str, language: &str, speed: f64, emotion: &str) -> Result<Vec<u8>, String> {
+    synthesize_at(URL, text, voice, language, speed, emotion).await
 }
 
-async fn synthesize_at(url: &str, text: &str, voice: &str, language: &str, speed: f64) -> Result<Vec<u8>, String> {
+async fn synthesize_at(
+    url: &str,
+    text: &str,
+    voice: &str,
+    language: &str,
+    speed: f64,
+    emotion: &str,
+) -> Result<Vec<u8>, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("Нечего озвучивать".into());
@@ -287,10 +327,12 @@ async fn synthesize_at(url: &str, text: &str, voice: &str, language: &str, speed
     let text: String = text.chars().take(MAX_TEXT_CHARS).collect();
     let speed = if speed.is_finite() { speed.clamp(0.5, 2.0) } else { 1.0 };
     let lang = lang_tag(language);
+    // эмоция уходит на сервер только если она есть в списке голоса
+    let emotion = emotions(voice).into_iter().find(|e| e.id == emotion).map(|e| e.id);
     let mut ws = connect(url).await?;
     let mut pcm = Vec::new();
     for part in split_text(&text, CHUNK_CHARS) {
-        pcm.extend(synthesize_chunk(&mut ws, &part, voice, lang, speed).await?);
+        pcm.extend(synthesize_chunk(&mut ws, &part, voice, lang, speed, emotion.as_deref()).await?);
     }
     let _ = ws.close(None).await;
     if pcm.len() < 2 {
@@ -300,13 +342,14 @@ async fn synthesize_at(url: &str, text: &str, voice: &str, language: &str, speed
     Ok(pcm)
 }
 
-/// Запрос в формате озвучивающих плагинов (`text`, `voice`, `language`, `speed`) → `{audio, rate}` в base64.
+/// Запрос в формате озвучивающих плагинов (`text`, `voice`, `language`, `speed`, `emotion`) → `{audio, rate}` в base64.
 pub async fn speak(request: &Value) -> Result<Value, String> {
     let text = request["text"].as_str().unwrap_or("");
     let voice = request["voice"].as_str().unwrap_or("");
     let language = request["language"].as_str().unwrap_or("ru");
     let speed = request["speed"].as_f64().unwrap_or(1.0);
-    let pcm = synthesize(text, voice, language, speed).await?;
+    let emotion = request["emotion"].as_str().unwrap_or("");
+    let pcm = synthesize(text, voice, language, speed, emotion).await?;
     Ok(json!({"audio": B64.encode(pcm), "rate": RATE}))
 }
 
@@ -321,6 +364,24 @@ mod tests {
         assert_eq!(VOICES[0].0, "zahar");
         assert!(VOICES.iter().all(|(id, _, _)| valid_voice(id)));
         assert_eq!(voices().as_array().unwrap().len(), VOICES.len());
+    }
+
+    #[test]
+    fn yandex_voices_report_no_emotions_explicitly() {
+        assert!(emotions("zahar").is_empty());
+        assert!(emotions("").is_empty());
+        for v in voices().as_array().unwrap() {
+            assert_eq!(v["emotion_support"], false);
+            assert_eq!(v["emotions"], json!([]));
+        }
+    }
+
+    #[test]
+    fn emotion_goes_into_the_request_only_when_given() {
+        let with: Value = serde_json::from_str(&generate_event("i", "т", "zahar", "ru-RU", 1.0, Some("good"))).unwrap();
+        assert_eq!(with["event"]["payload"]["emotion"], "good");
+        let without: Value = serde_json::from_str(&generate_event("i", "т", "zahar", "ru-RU", 1.0, None)).unwrap();
+        assert!(without["event"]["payload"].get("emotion").is_none());
     }
 
     #[test]
@@ -389,7 +450,7 @@ mod tests {
 
     #[test]
     fn generate_event_carries_voice_and_pcm_format() {
-        let v: Value = serde_json::from_str(&generate_event("id1", "Привет", "zahar", "ru-RU", 1.0)).unwrap();
+        let v: Value = serde_json::from_str(&generate_event("id1", "Привет", "zahar", "ru-RU", 1.0, None)).unwrap();
         assert_eq!(v["event"]["header"]["namespace"], "TTS");
         assert_eq!(v["event"]["header"]["name"], "Generate");
         assert_eq!(v["event"]["header"]["messageId"], "id1");
@@ -439,7 +500,7 @@ mod tests {
         tokio::spawn(fake_uniproxy(listener));
         // два предложения по 30 символов при лимите 700 — одна часть; поэтому режем явно длинным текстом
         let text = format!("{} {}", "а".repeat(600) + ".", "б".repeat(600) + ".");
-        let pcm = synthesize_at(&url, &text, "zahar", "ru", 1.0).await.unwrap();
+        let pcm = synthesize_at(&url, &text, "zahar", "ru", 1.0, "").await.unwrap();
         // две части × 12 байт; чужой поток отброшен
         assert_eq!(pcm.len(), 24);
         assert_eq!(i16::from_le_bytes([pcm[0], pcm[1]]), 1);
@@ -451,7 +512,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/uni.ws", listener.local_addr().unwrap());
         tokio::spawn(fake_uniproxy(listener));
-        let pcm = synthesize_at(&url, "Привет", "", "ru", 1.0).await.unwrap();
+        let pcm = synthesize_at(&url, "Привет", "", "ru", 1.0, "").await.unwrap();
         assert_eq!(pcm.len(), 12);
     }
 
@@ -460,15 +521,15 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/uni.ws", listener.local_addr().unwrap());
         tokio::spawn(fake_uniproxy(listener));
-        let err = synthesize_at(&url, "Привет", "alena", "ru", 1.0).await.unwrap_err();
+        let err = synthesize_at(&url, "Привет", "alena", "ru", 1.0, "").await.unwrap_err();
         assert_eq!(err, "Яндекс не знает голос «alena»");
     }
 
     #[tokio::test]
     async fn rejects_empty_text_and_bad_voice_without_network() {
-        assert!(synthesize_at("http://127.0.0.1:9/", "  ", "zahar", "ru", 1.0).await.is_err());
+        assert!(synthesize_at("http://127.0.0.1:9/", "  ", "zahar", "ru", 1.0, "").await.is_err());
         assert_eq!(
-            synthesize_at("http://127.0.0.1:9/", "да", "bad voice", "ru", 1.0).await.unwrap_err(),
+            synthesize_at("http://127.0.0.1:9/", "да", "bad voice", "ru", 1.0, "").await.unwrap_err(),
             "Некорректное имя голоса"
         );
     }
@@ -477,7 +538,7 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn station_live_zahar_says_hello() {
-        let pcm = synthesize("Привет, я Джарвис", "zahar", "ru", 1.0).await.unwrap();
+        let pcm = synthesize("Привет, я Джарвис", "zahar", "ru", 1.0, "").await.unwrap();
         assert!(pcm.len() > 24000 * 2 / 2, "слишком короткий звук: {} байт", pcm.len());
         let samples: Vec<i16> = pcm.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
         let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap();

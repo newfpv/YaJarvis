@@ -23,6 +23,10 @@ pub trait Session: Send + Sync {
     fn ready(&self, timeout: Duration) -> Result<(), String>;
     /// Попросить произнести ровно эту фразу.
     fn say(&self, text: &str) -> Result<(), String>;
+    /// То же с эмоцией реплики (id из списка эмоций голоса; пусто — нейтрально). Движки без выбора эмоции её игнорируют.
+    fn say_emotion(&self, text: &str, _emotion: &str) -> Result<(), String> {
+        self.say(text)
+    }
     fn close(&self);
     fn dialog(&self) -> &Dialog;
     /// Доп. усиление голоса движка (ChatGPT по подписке приходит тише).

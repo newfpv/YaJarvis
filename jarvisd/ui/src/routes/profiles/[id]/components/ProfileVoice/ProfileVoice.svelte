@@ -118,6 +118,12 @@
     const meta = catalog?.find((item) => item.id === draft.voice);
     return { id: draft.voice, name: meta?.name || draft.voice, note: meta ? catalogNote(meta) : "из каталога Gemini 4" };
   });
+  let selectedEmotions = $derived.by(() => {
+    if (!classic || !selected || !ready) return [];
+    const known = pluginVoicesState?.items?.find((item) => item.id === selected);
+    return emotionsOf(known || { id: selected });
+  });
+  let adaptiveEmotions = $derived(draft.adaptiveEmotions ?? true);
   let customItems = $derived(customVoices.map((item) => ({ id: item.id, name: item.name, note: item.prompt, custom: true })));
 
   onMount(() => {
@@ -201,12 +207,36 @@
       const items = new Map();
       for (const item of voices || []) {
         const id = item.id || item.voice_id || item.ID;
-        if (id) items.set(id, { id, name: item.name || id, note: item.note || item.Note });
+        if (id) items.set(id, { id, name: item.name || id, note: item.note || item.Note, emotions: Array.isArray(item.emotions) ? item.emotions : [] });
       }
       pluginVoices.set(provider, { items: [...items.values()] });
     } catch (error) {
       if (!signal.aborted) pluginVoices.set(provider, { error: error.message });
     }
+  }
+
+  // Эмоции голоса: у плагинов и «Голоса станции» их сообщает сам голос (поле emotions), у OpenAI и ElevenLabs
+  // это зависит от модели озвучки, у живых движков отдельного выбора эмоции нет.
+  function modelEmotions(provider, model) {
+    const row = S.voice_emotions?.[provider];
+    if (!row) return [];
+    if (row.models) return !model || row.models.includes(model) ? row.emotions : [];
+    if (row.model_prefix) return String(model || "").startsWith(row.model_prefix) ? row.emotions : [];
+    return [];
+  }
+
+  function currentTtsModel() {
+    try { return previewModels("classic").tts_model || ""; } catch { return ""; }
+  }
+
+  function emotionsOf(item) {
+    if (!classic || !item) return [];
+    return Array.isArray(item.emotions) ? item.emotions : modelEmotions(ttsProvider, currentTtsModel());
+  }
+
+  function emotionTitle(item) {
+    const list = emotionsOf(item);
+    return list.length ? "Умеет: " + list.map((e) => e.name).join(", ") : "Этот голос не меняет эмоции";
   }
 
   function choose(id, dirty = true) {
@@ -379,7 +409,7 @@
   // Новый выбор прерывает прошлую пробу (см. preview), а при загрузке страницы проба не запускается.
   function sayHello(id, label) {
     if (!ready || noneTts || !id) return;
-    void preview(id, id, label, { name: label });
+    void preview(id, id, label);
   }
 
   function pickVoice(id, label) {
@@ -446,12 +476,13 @@
       <div class="voice {styles.voice}" class:on={selected === item.id} data-v={item.id}>
         <button class="vn {styles.choice}" type="button" aria-label={"Выбрать голос " + item.name}
           aria-pressed={selected === item.id} onclick={() => pickVoice(item.id, item.name)}>
-          <b>{item.name}</b><small>{item.note || ""}</small>
+          <b>{item.name}</b>
+          <small>{item.note || ""}{item.note ? " · " : ""}<span class={styles.emotions} title={emotionTitle(item)}>эмоции: {emotionsOf(item).length ? "есть" : "нет"}</span></small>
         </button>
         <button class="ib {styles.action}" type="button" data-play={item.id}
           title={previewVoice === item.id ? (previewPhase === "playing" ? "Говорит на колонке" : "Готовлю образец на колонке…") : "Послушать на колонке"}
           aria-label={previewVoice === item.id ? (previewPhase === "playing" ? "Воспроизводится голос " : "Готовится голос ") + item.name : "Послушать голос " + item.name} aria-busy={previewVoice === item.id}
-          disabled={previewVoice === item.id} onclick={() => preview(item.id, item.id, item.name, { name: item.name })}>
+          disabled={previewVoice === item.id} onclick={() => preview(item.id, item.id, item.name)}>
           {#if previewVoice === item.id && previewPhase === "playing"}
             <span class={styles.equalizer} aria-hidden="true"><i></i><i></i><i></i></span>
           {:else if previewVoice === item.id}
@@ -626,6 +657,16 @@
         <div><button class="btn" id="v-create" type="submit" disabled={savingVoice}>Создать голос</button></div>
       </form>
     </details>
+    {#if selectedEmotions.length}
+      <label class="sw">
+        <input type="checkbox" id="p-adaptive-emotions" checked={adaptiveEmotions}
+          onchange={(event) => {
+            draft.adaptiveEmotions = event.currentTarget.checked;
+            onedit({ adaptive_emotions: draft.adaptiveEmotions });
+          }}>
+        <span class="tr"></span>Подстраивать эмоции под тон разговора {@html tip("Джарвис сам выбирает эмоцию голоса по тону собеседника и смыслу ответа: " + selectedEmotions.map((e) => e.name).join(", ") + ". Если выключить, голос всегда нейтральный.")}
+      </label>
+    {/if}
     <div class="f">
       <label for="p-vol">Громкость голоса {@html tip("Насколько голос Джарвиса громче или тише остального звука колонки. Общая громкость колонки — на главной: голос меняется вместе с ней мягче. Голосом: «Джарвис, громче/тише».")}<b id="p-vol-v" class="val">{draft.volume}%</b></label>
       <input type="range" id="p-vol" min="10" max="100" step="5" value={draft.volume} oninput={changeVolume}>
@@ -713,7 +754,7 @@
               title={previewVoice === item.id ? "Готовлю образец на колонке…" : "Послушать на колонке"}
               aria-label={"Послушать голос " + item.name} aria-busy={previewVoice === item.id}
               disabled={previewVoice === item.id}
-              onclick={() => preview(item.id, item.id, item.name, { live_model: "gemini-4-live", no_cache: true, name: item.name })}>
+              onclick={() => preview(item.id, item.id, item.name, { live_model: "gemini-4-live", no_cache: true })}>
               {#if previewVoice === item.id && previewPhase === "playing"}
                 <span class={styles.equalizer} aria-hidden="true"><i></i><i></i><i></i></span>
               {:else if previewVoice === item.id}

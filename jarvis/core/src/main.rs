@@ -41,6 +41,7 @@ mod rules;
 mod session;
 mod settings;
 mod station_tts;
+mod voice_caps;
 mod timers;
 mod tools;
 mod updates;

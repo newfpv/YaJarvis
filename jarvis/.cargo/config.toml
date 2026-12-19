@@ -3,3 +3,8 @@ linker = "rust-lld"
 
 [target.armv7-unknown-linux-musleabihf]
 linker = "rust-lld"
+
+# Станция 1 (Android 6 = API 23): упакованные относительные релокации (APS2, поддерживаются с API 23).
+# PIE-бинарник ядра несёт ~0,5 МБ .rela.dyn; упаковка экономит ~430 КБ флеша и страниц при загрузке.
+[target.aarch64-linux-android]
+rustflags = ["-C", "link-arg=-Wl,--pack-dyn-relocs=android"]

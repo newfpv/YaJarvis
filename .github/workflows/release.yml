@@ -18,11 +18,17 @@ jobs:
       - run: npm ci
       - run: npm run build:panel
       - run: rustup update stable
-      - run: rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
+      - run: rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf aarch64-linux-android
       - run: sudo apt-get install -y libclang-dev
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.15.2
+      # Yandex Station 1 (Android 6, API 23): the core and the microphone/speaker helpers are built by the NDK.
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r25c
+          add-to-path: false
       - run: cargo test --locked --workspace --all-features --exclude jarvis-setup
         working-directory: jarvis
       - run: sh build.sh
@@ -30,6 +36,8 @@ jobs:
           VERSION: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
           JARVIS_UI: ${{ github.workspace }}/build/ui/panel
+          STATION_ARCHES: arm64 armv7 android-arm64
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
       - uses: actions/upload-artifact@v4
         with:
           name: station

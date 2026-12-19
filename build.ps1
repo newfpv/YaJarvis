@@ -21,6 +21,8 @@ function Write-LfFile($Path, $Content) {
 $targets = @{
     arm64 = @{ Rust = 'aarch64-unknown-linux-musl'; Zig = 'aarch64-linux-musl'; Cpu = ''; CMake = 'aarch64' }
     armv7 = @{ Rust = 'armv7-unknown-linux-musleabihf'; Zig = 'arm-linux-musleabihf'; Cpu = 'cortex_a7'; CMake = 'armv7' }
+    # Yandex Station 1 (Android 6, API 23): built by the Android NDK, zig is not used.
+    'android-arm64' = @{ Rust = 'aarch64-linux-android' }
 }
 $arches = if ($env:STATION_ARCHES) { $env:STATION_ARCHES.Trim() -split '\s+' } else { 'arm64', 'armv7' }
 foreach ($arch in $arches) {
@@ -30,10 +32,29 @@ foreach ($arch in $arches) {
 }
 $version = if ($env:VERSION) { $env:VERSION -creplace '^v' } else { 'dev' }
 $repo = if ($env:REPO) { $env:REPO } else { 'newfpv/YaJarvis' }
-$zigName = if ($env:ZIG) { $env:ZIG } else { 'zig' }
-$zig = (Get-Command $zigName -CommandType Application | Select-Object -First 1).Source
+$needZig = [bool]($arches | Where-Object { $_ -cne 'android-arm64' })
+$needAndroid = $arches -contains 'android-arm64'
+if ($needZig) {
+    $zigName = if ($env:ZIG) { $env:ZIG } else { 'zig' }
+    $zig = (Get-Command $zigName -CommandType Application | Select-Object -First 1).Source
+}
 foreach ($name in 'cargo', 'cmake', 'ninja', 'python', 'tar.exe') {
     $null = Get-Command $name -CommandType Application
+}
+if ($needAndroid) {
+    if (-not $env:ANDROID_NDK_HOME) { throw 'ANDROID_NDK_HOME (Android NDK r25 or newer) is required for android-arm64' }
+    $ndkBin = Get-ChildItem -LiteralPath (Join-Path $env:ANDROID_NDK_HOME 'toolchains/llvm/prebuilt') -Directory | Select-Object -First 1
+    $ndkBin = Join-Path $ndkBin.FullName 'bin'
+    # The NDK ships clang wrappers as .cmd on Windows and as plain scripts elsewhere.
+    $ndkClang = foreach ($suffix in '.cmd', '.exe', '') {
+        $candidate = Join-Path $ndkBin "aarch64-linux-android23-clang$suffix"
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $candidate; break }
+    }
+    if (-not $ndkClang) { throw "NDK clang not found in $ndkBin" }
+    $ndkAr = foreach ($suffix in '.exe', '') {
+        $candidate = Join-Path $ndkBin "llvm-ar$suffix"
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $candidate; break }
+    }
 }
 
 $workspace = Join-Path $PSScriptRoot 'jarvis'
@@ -48,7 +69,7 @@ Push-Location -LiteralPath $PSScriptRoot
 try {
     $ref = $env:JARVIS_PLUGIN_REF
     if (-not $ref) { $ref = Invoke-BuildTool git rev-parse HEAD }
-    Set-BuildEnv ZIG $zig
+    if ($needZig) { Set-BuildEnv ZIG $zig }
     Set-BuildEnv JARVIS_VERSION $version
     Set-BuildEnv JARVIS_REPO $repo
     Set-BuildEnv JARVIS_PLUGIN_REF $ref
@@ -63,8 +84,9 @@ try {
     }
     $null = New-Item -ItemType Directory -Force -Path $out, $tools
 
-    # Preserve arguments such as -IC:/path, which PowerShell -File interprets as parameters.
-    Write-LfFile (Join-Path $tools 'zig.py') @'
+    if ($needZig) {
+        # Preserve arguments such as -IC:/path, which PowerShell -File interprets as parameters.
+        Write-LfFile (Join-Path $tools 'zig.py') @'
 import os
 import subprocess
 import sys
@@ -80,19 +102,20 @@ if tool == "cc":
     args = [arg for arg in args if not arg.startswith("--target=")]
 sys.exit(subprocess.call(command + args))
 '@
-    $cc = Join-Path $tools 'cc.cmd'
-    $ar = Join-Path $tools 'ar.cmd'
-    [IO.File]::WriteAllLines($cc, @('@echo off', 'python "%~dp0zig.py" cc %*'), $utf8)
-    [IO.File]::WriteAllLines($ar, @('@echo off', 'python "%~dp0zig.py" ar %*'), $utf8)
+        $cc = Join-Path $tools 'cc.cmd'
+        $ar = Join-Path $tools 'ar.cmd'
+        [IO.File]::WriteAllLines($cc, @('@echo off', 'python "%~dp0zig.py" cc %*'), $utf8)
+        [IO.File]::WriteAllLines($ar, @('@echo off', 'python "%~dp0zig.py" ar %*'), $utf8)
 
-    $armhf = '-target', 'arm-linux-gnueabihf.2.30', '-mcpu=cortex_a7'
-    Invoke-BuildTool $zig cc @armhf -shared -fPIC -O2 -s -o (Join-Path $tools 'vqe_tap-armhf.so') station/vqe_tap.c -ldl
-    Invoke-BuildTool $zig cc -target aarch64-linux-gnu.2.30 -shared -fPIC -O2 -s -o (Join-Path $tools 'vqe_tap-arm64.so') station/vqe_tap.c -ldl
-    Invoke-BuildTool $zig cc @armhf -O2 -s -o (Join-Path $tools 'spotcmd') station/spotcmd.c -ldl
-    $spotcmdArm64 = Join-Path $tools 'spotcmd-arm64'
-    Invoke-BuildTool $zig cc -target aarch64-linux-gnu.2.30 -O2 -s -o $spotcmdArm64 station/spotcmd.c -ldl
-    Set-BuildEnv JARVIS_SPOTCMD_ARM64_PATH $spotcmdArm64
-    Invoke-BuildTool $zig cc -target arm-linux-gnueabihf.2.17 -Os -s -o (Join-Path $tools 'mini1-pcm') station/mini1-pcm.c -ldl
+        $armhf = '-target', 'arm-linux-gnueabihf.2.30', '-mcpu=cortex_a7'
+        Invoke-BuildTool $zig cc @armhf -shared -fPIC -O2 -s -o (Join-Path $tools 'vqe_tap-armhf.so') station/vqe_tap.c -ldl
+        Invoke-BuildTool $zig cc -target aarch64-linux-gnu.2.30 -shared -fPIC -O2 -s -o (Join-Path $tools 'vqe_tap-arm64.so') station/vqe_tap.c -ldl
+        Invoke-BuildTool $zig cc @armhf -O2 -s -o (Join-Path $tools 'spotcmd') station/spotcmd.c -ldl
+        $spotcmdArm64 = Join-Path $tools 'spotcmd-arm64'
+        Invoke-BuildTool $zig cc -target aarch64-linux-gnu.2.30 -O2 -s -o $spotcmdArm64 station/spotcmd.c -ldl
+        Set-BuildEnv JARVIS_SPOTCMD_ARM64_PATH $spotcmdArm64
+        Invoke-BuildTool $zig cc -target arm-linux-gnueabihf.2.17 -Os -s -o (Join-Path $tools 'mini1-pcm') station/mini1-pcm.c -ldl
+    }
 
     $catalog = Get-Content -LiteralPath 'plugins/index.json' -Encoding UTF8 -Raw | ConvertFrom-Json
     $builds = @()
@@ -100,32 +123,45 @@ sys.exit(subprocess.call(command + args))
     foreach ($arch in $arches) {
         $target = $targets[$arch]
         $key = $target.Rust.Replace('-', '_')
-        Set-BuildEnv JARVIS_ZIG_TARGET $target.Zig
-        Set-BuildEnv JARVIS_ZIG_CPU $target.Cpu
-        Set-BuildEnv JARVIS_CMAKE_CPU $target.CMake
-        Set-BuildEnv JARVIS_CMAKE_CC ($cc.Replace('\', '/'))
-        Set-BuildEnv JARVIS_CMAKE_AR ($ar.Replace('\', '/'))
-        Set-BuildEnv "CC_$key" $cc
-        Set-BuildEnv "AR_$key" $ar
-        Set-BuildEnv "CMAKE_TOOLCHAIN_FILE_$key" ((Join-Path $PSScriptRoot 'scripts/aarch64-musl.cmake').Replace('\', '/'))
-        Set-BuildEnv "CMAKE_GENERATOR_$key" 'Ninja'
-        if ($arch -eq 'armv7') {
-            $probe = Join-Path $tools 'include-probe.c'
-            Write-LfFile $probe ''
-            $includeOutput = & {
-                # Zig prints the include list to stderr even on success.
-                $ErrorActionPreference = 'Continue'
-                & $cc -E -v -x c $probe 2>&1
+        if ($arch -eq 'android-arm64') {
+            Set-BuildEnv "CC_$key" $ndkClang
+            Set-BuildEnv "AR_$key" $ndkAr
+            Set-BuildEnv ('CARGO_TARGET_' + $key.ToUpperInvariant() + '_LINKER') $ndkClang
+            Set-BuildEnv "CMAKE_GENERATOR_$key" 'Ninja'
+            Set-BuildEnv ANDROID_NDK_ROOT $env:ANDROID_NDK_HOME
+            Set-BuildEnv ANDROID_PLATFORM 'android-23'
+            Set-BuildEnv LIBOPUS_ANDROID_PLATFORM 'android-23'
+            # rquickjs (YouTube plugin) has no prebuilt Android bindings: bindgen needs libclang and the NDK headers.
+            $sysroot = (Join-Path (Split-Path $ndkBin -Parent) 'sysroot').Replace('\', '/')
+            Set-BuildEnv "BINDGEN_EXTRA_CLANG_ARGS_$key" "--sysroot=`"$sysroot`""
+        } else {
+            Set-BuildEnv JARVIS_ZIG_TARGET $target.Zig
+            Set-BuildEnv JARVIS_ZIG_CPU $target.Cpu
+            Set-BuildEnv JARVIS_CMAKE_CPU $target.CMake
+            Set-BuildEnv JARVIS_CMAKE_CC ($cc.Replace('\', '/'))
+            Set-BuildEnv JARVIS_CMAKE_AR ($ar.Replace('\', '/'))
+            Set-BuildEnv "CC_$key" $cc
+            Set-BuildEnv "AR_$key" $ar
+            Set-BuildEnv "CMAKE_TOOLCHAIN_FILE_$key" ((Join-Path $PSScriptRoot 'scripts/aarch64-musl.cmake').Replace('\', '/'))
+            Set-BuildEnv "CMAKE_GENERATOR_$key" 'Ninja'
+            if ($arch -eq 'armv7') {
+                $probe = Join-Path $tools 'include-probe.c'
+                Write-LfFile $probe ''
+                $includeOutput = & {
+                    # Zig prints the include list to stderr even on success.
+                    $ErrorActionPreference = 'Continue'
+                    & $cc -E -v -x c $probe 2>&1
+                }
+                if ($LASTEXITCODE -ne 0) { throw ($includeOutput -join "`n") }
+                $includes = [regex]::Match(($includeOutput -join "`n"), '(?s)#include <\.\.\.> search starts here:\s*(.*?)End of search list\.').Groups[1].Value.Trim()
+                if (-not $includes) { throw 'Could not find Zig include directories for ARMv7 bindgen' }
+                $flags = foreach ($path in ($includes -split '\r?\n')) {
+                    # Zig can print paths relative to the repository root. Cargo runs bindgen elsewhere.
+                    $includeDir = (Resolve-Path -LiteralPath $path.Trim()).Path
+                    '-isystem "' + $includeDir.Replace('\', '/') + '"'
+                }
+                Set-BuildEnv "BINDGEN_EXTRA_CLANG_ARGS_$key" ("-nostdinc " + ($flags -join ' '))
             }
-            if ($LASTEXITCODE -ne 0) { throw ($includeOutput -join "`n") }
-            $includes = [regex]::Match(($includeOutput -join "`n"), '(?s)#include <\.\.\.> search starts here:\s*(.*?)End of search list\.').Groups[1].Value.Trim()
-            if (-not $includes) { throw 'Could not find Zig include directories for ARMv7 bindgen' }
-            $flags = foreach ($path in ($includes -split '\r?\n')) {
-                # Zig can print paths relative to the repository root. Cargo runs bindgen elsewhere.
-                $includeDir = (Resolve-Path -LiteralPath $path.Trim()).Path
-                '-isystem "' + $includeDir.Replace('\', '/') + '"'
-            }
-            Set-BuildEnv "BINDGEN_EXTRA_CLANG_ARGS_$key" ("-nostdinc " + ($flags -join ' '))
         }
 
         $cargoArgs = 'build', '--locked', '--release', '--target', $target.Rust
@@ -142,17 +178,27 @@ sys.exit(subprocess.call(command + args))
         $core = Join-Path $release 'jarvis'
         Copy-Item -LiteralPath $core -Destination (Join-Path $stage 'jarvisd') -Force
         Copy-Item -LiteralPath (Join-Path $release 'jarvis-supervisor') -Destination $stage -Force
-        foreach ($name in 'vqe_tap-armhf.so', 'vqe_tap-arm64.so', 'spotcmd', 'mini1-pcm') {
-            Copy-Item -LiteralPath (Join-Path $tools $name) -Destination $stage -Force
+        if ($arch -eq 'android-arm64') {
+            # No ALSA, glibc or init.d on Android: the microphone hook, a speaker helper (OpenSL ES, shipped as
+            # mini1-pcm, the name the core looks for) and an empty "android" marker for jarvisd.sh.
+            [IO.File]::WriteAllBytes((Join-Path $stage 'android'), [byte[]]@())
+            Invoke-BuildTool $ndkClang -shared -fPIC -O2 -s '-Wl,--version-script=station/vqe_tap.map' -o (Join-Path $stage 'vqe_tap-arm64.so') station/vqe_tap.c -ldl
+            Invoke-BuildTool $ndkClang -O2 -s -o (Join-Path $stage 'mini1-pcm') station/android-pcm.c -lOpenSLES
+            $stageNames = 'android', 'jarvisd', 'jarvis-supervisor', 'vqe_tap-arm64.so', 'mini1-pcm', 'wake.bin', 'oww.bin', 'wake_oww.bin', 'jarvisd.sh'
+        } else {
+            foreach ($name in 'vqe_tap-armhf.so', 'vqe_tap-arm64.so', 'spotcmd', 'mini1-pcm') {
+                Copy-Item -LiteralPath (Join-Path $tools $name) -Destination $stage -Force
+            }
+            $stageNames = 'jarvisd', 'jarvis-supervisor', 'vqe_tap-armhf.so', 'vqe_tap-arm64.so',
+                'spotcmd', 'mini1-pcm', 'wake.bin', 'oww.bin', 'wake_oww.bin', 'jarvisd.sh', 'S98jarvisd'
         }
         foreach ($name in 'wake.bin', 'oww.bin', 'wake_oww.bin') {
             Copy-Item -LiteralPath (Join-Path $PSScriptRoot "models/$name") -Destination $stage -Force
         }
-        foreach ($name in 'jarvisd.sh', 'S98jarvisd') {
+        foreach ($name in ($stageNames | Where-Object { $_ -in 'jarvisd.sh', 'S98jarvisd' })) {
             Write-LfFile (Join-Path $stage $name) ([IO.File]::ReadAllText((Join-Path $PSScriptRoot "station/$name")))
         }
-        $packageFiles = foreach ($name in 'jarvisd', 'jarvis-supervisor', 'vqe_tap-armhf.so', 'vqe_tap-arm64.so',
-            'spotcmd', 'mini1-pcm', 'wake.bin', 'oww.bin', 'wake_oww.bin', 'jarvisd.sh', 'S98jarvisd') {
+        $packageFiles = foreach ($name in $stageNames) {
             Join-Path $stage $name
         }
         Compress-Archive -LiteralPath $packageFiles -DestinationPath (Join-Path $out "station-$arch.zip") -Force

@@ -24,7 +24,7 @@ fn main() -> io::Result<()> {
     let runtime = args
         .next()
         .map(PathBuf::from)
-        .unwrap_or_else(|| "/tmp/jarvisd".into());
+        .unwrap_or_else(|| jarvis_station::run_path!().into());
     fs::create_dir_all(&runtime)?;
     #[cfg(unix)]
     unsafe {
@@ -61,11 +61,7 @@ impl Backoff {
 }
 
 fn parse_vm_rss_kb(status: &str) -> Option<u64> {
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmRSS:"))
-        .and_then(|rest| rest.split_whitespace().next())
-        .and_then(|num| num.parse::<u64>().ok())
+    jarvis_station::procfs::status_field(status, "VmRSS")?.parse().ok()
 }
 
 fn max_rss_kb() -> Option<u64> {

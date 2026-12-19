@@ -1,5 +1,20 @@
+/// Каталог в памяти для сокетов, pid и журнала: на Linux-станциях это /tmp, на Android /tmp нет, но /dev это tmpfs.
+#[cfg(not(target_os = "android"))]
+#[macro_export]
+macro_rules! run_path {
+    () => { "/tmp/jarvisd" };
+    ($f:literal) => { concat!("/tmp/jarvisd/", $f) };
+}
+#[cfg(target_os = "android")]
+#[macro_export]
+macro_rules! run_path {
+    () => { "/dev/jarvisd" };
+    ($f:literal) => { concat!("/dev/jarvisd/", $f) };
+}
+
 pub mod backup;
 pub mod model;
+pub mod procfs;
 pub mod quasar;
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +33,19 @@ pub const FAILURE: &str = "update-rust.error";
 pub const MAX_BINARY: u64 = 32 << 20;
 // Стабильный идентификатор формата для OTA-обновлений с 0.10.x — менять нельзя.
 pub const IDENTITY: &str = "yajavis-rust-1";
+/// Внешний проигрыватель PCM (моно s16le на stdin, частота аргументом) там, где нет aplay: Станция Мини 1
+/// (`station/mini1-pcm.c`) и Android (`station/android-pcm.c`, OpenSL ES). Имя файла — часть формата пакета
+/// и установленных колонок, поэтому историческое.
+pub const PCM_HELPER: &str = "mini1-pcm";
+
+/// Проигрыватель PCM рядом с данными, выше по пути (данные плагина лежат внутри каталога ядра)
+/// или в штатном каталоге установки.
+pub fn find_pcm_helper(data: &Path) -> Option<std::path::PathBuf> {
+    data.ancestors()
+        .map(|dir| dir.join(PCM_HELPER))
+        .chain([Path::new("/data/opt/jarvisd").join(PCM_HELPER)])
+        .find(|path| path.is_file())
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Image {
@@ -36,7 +64,10 @@ pub struct Pending {
 }
 
 pub fn arch() -> &'static str {
-    if cfg!(target_arch = "aarch64") {
+    // Станция 1 (Android 6): свои сборки с NDK, musl-пакеты для Linux-станций туда не годятся.
+    if cfg!(all(target_os = "android", target_arch = "aarch64")) {
+        "android-arm64"
+    } else if cfg!(target_arch = "aarch64") {
         "arm64"
     } else if cfg!(target_arch = "arm") {
         "armv7"

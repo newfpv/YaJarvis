@@ -120,11 +120,11 @@
   }
 
   async function rebootSpeaker() {
-    if (rebooting || rebootSent || job?.reboot_state === "waiting" || !job?.adb_address) return;
+    if (rebooting || rebootSent || job?.reboot_state === "waiting" || !job?.address) return;
     rebootError = "";
     rebooting = true;
     try {
-      await api("POST", "/api/reboot", { ip: job.adb_address });
+      await api("POST", "/api/reboot", { ip: job.address });
       rebootSent = true;
       restartPoll();
     } catch (failure) {
@@ -189,7 +189,7 @@
 {#if job?.done}
   <div class="step-footer">
     <div class={styles.actions}>
-      {#if job.reboot_needed && job.adb_address}
+      {#if job.reboot_needed && job.address}
         <button class="btn accent wide" type="button" onclick={rebootSpeaker} disabled={rebooting || rebootSent || job.reboot_state === "waiting"}>
           {rebooting
             ? "Отправляю команду…"

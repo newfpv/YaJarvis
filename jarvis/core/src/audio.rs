@@ -73,7 +73,7 @@ impl Mic {
         last > 0 && now_ms().saturating_sub(last) < 3000
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn received_frames(&self) -> bool {
         self.seen.load(Ordering::Relaxed) != 0
     }
@@ -83,7 +83,7 @@ impl Mic {
         if self.online() {
             return String::new();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let no_mic = std::path::Path::new("/data/opt/jarvisd/no-mic").exists();
             let no_alice = !no_mic
@@ -99,11 +99,11 @@ impl Mic {
             }
             return why_from_state(no_mic, no_alice, &maps, model_id, has_hifi_dsp);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         String::new()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn socket_hint(&self) -> Option<&'static str> {
         use std::{io::Read, os::unix::fs::FileTypeExt};
         if !self.path.metadata().is_ok_and(|m| m.file_type().is_socket()) {
@@ -222,7 +222,8 @@ const LIVE_LAG_OK: f64 = 0.2;
 pub struct Player {
     cur: Mutex<Option<Playing>>,
     generation: AtomicU64,
-    mini1_pcm: Option<PathBuf>,
+    /// Свой проигрыватель вместо aplay (Мини 1, Android), см. [`jarvis_station::PCM_HELPER`].
+    pcm_helper: Option<PathBuf>,
     /// 0..100, читается на каждом куске.
     pub volume: Box<dyn Fn() -> i64 + Send + Sync>,
     /// Поправка к громкости голоса от громкости самой колонки (1 — без поправки).
@@ -231,9 +232,9 @@ pub struct Player {
 
 impl Player {
     pub fn new(data: &Path, volume: Box<dyn Fn() -> i64 + Send + Sync>, trim: Box<dyn Fn() -> f64 + Send + Sync>) -> Arc<Player> {
-        let helper = data.join("mini1-pcm");
-        let mini1_pcm = helper.is_file().then_some(helper);
-        Arc::new(Player { cur: Mutex::default(), generation: AtomicU64::new(0), mini1_pcm, volume, trim })
+        let helper = data.join(jarvis_station::PCM_HELPER);
+        let pcm_helper = helper.is_file().then_some(helper);
+        Arc::new(Player { cur: Mutex::default(), generation: AtomicU64::new(0), pcm_helper, volume, trim })
     }
 
     pub fn playing(&self) -> bool {
@@ -245,13 +246,13 @@ impl Player {
         self.stop(true);
         let generation = self.generation.load(Ordering::Acquire);
         let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
-        let bypass = if self.mini1_pcm.is_none() {
+        let bypass = if self.pcm_helper.is_none() {
             crate::speakervol::duck_before_voice();
             crate::speakervol::duck_gain().zip(crate::speakervol::bypass_pcm())
         } else {
             None
         };
-        let mut cmd = if let Some(helper) = &self.mini1_pcm {
+        let mut cmd = if let Some(helper) = &self.pcm_helper {
             let mut cmd = Command::new(helper);
             cmd.env("LD_LIBRARY_PATH", "/system/vendor/quasar/libs").arg(out.to_string());
             cmd
@@ -464,12 +465,12 @@ fn quiet_chunk(pcm: &[i16]) -> bool {
 /// Pipe к aplay по умолчанию 64 КБ (~0.7 с при 48 кГц моно): отставание в нём не видно и не
 /// догоняется. Ужимаем до 16 КБ, остальное ждёт в нашей очереди, где мы его видим.
 fn shrink_pipe(stdin: &ChildStdin) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     unsafe {
         use std::os::unix::io::AsRawFd;
         libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 16 * 1024);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = stdin;
 }
 
@@ -566,7 +567,7 @@ pub fn send_wav(sock: &std::path::Path, wav: &std::path::Path) -> std::io::Resul
 }
 
 /// Причина отсутствия сигнала с микрофона на Linux-колонке по результатам диагностики.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn why_from_state(
     no_mic: bool,
     no_alice: bool,

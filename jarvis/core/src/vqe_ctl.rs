@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 #[cfg(unix)]
 use std::path::Path;
 
-pub const DEFAULT_CTL_SOCKET: &str = "/tmp/jarvisd/vqe.ctl";
+pub const DEFAULT_CTL_SOCKET: &str = jarvis_station::run_path!("vqe.ctl");
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
@@ -23,7 +23,7 @@ pub struct VqeStatus {
     pub muted: bool,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn elf_userland(path: &std::path::Path) -> Option<&'static str> {
     use std::io::Read;
     let mut header = [0u8; 20];
@@ -38,12 +38,12 @@ pub(crate) fn elf_userland(path: &std::path::Path) -> Option<&'static str> {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn detect_userland_in(paths: &[&std::path::Path]) -> Option<&'static str> {
     paths.iter().find_map(|p| elf_userland(p))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn detect_station_userland(data_dir: &std::path::Path) -> Option<&'static str> {
     let tap = data_dir.join("vqe_tap.so");
     if let Some(ul) = detect_userland_in(&[
@@ -62,7 +62,7 @@ pub(crate) fn detect_station_userland(data_dir: &std::path::Path) -> Option<&'st
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 #[allow(dead_code)]
 fn write_executable_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
@@ -94,7 +94,7 @@ fn write_executable_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Res
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn bundled_vqe(userland: &str) -> Option<&'static [u8]> {
     match userland {
         #[cfg(bundled_vqe_armhf)]
@@ -105,7 +105,7 @@ fn bundled_vqe(userland: &str) -> Option<&'static [u8]> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn bundled_bio(userland: &str) -> Option<&'static [u8]> {
     match userland {
         #[cfg(bundled_bio_armhf)]
@@ -116,7 +116,7 @@ fn bundled_bio(userland: &str) -> Option<&'static [u8]> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn ensure_helper(data_dir: &std::path::Path, name: &str, userland: &str, bytes: &[u8]) {
     let target = data_dir.join(name);
     let existed = target.is_file();
@@ -140,7 +140,7 @@ fn ensure_helper(data_dir: &std::path::Path, name: &str, userland: &str, bytes: 
 
 /// Устанавливает/обновляет встроенные бинарники `jarvis-vqe` и `jarvis-bio` на колонке.
 pub fn ensure_station_helpers(data_dir: &std::path::Path) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if !data_dir.join("jarvisd.sh").is_file() {
             return;
@@ -155,7 +155,7 @@ pub fn ensure_station_helpers(data_dir: &std::path::Path) {
             ensure_helper(data_dir, "jarvis-bio", ul, bytes);
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = data_dir;
 }
 
@@ -198,9 +198,9 @@ pub fn verify_no_alice_ready(data_dir: &std::path::Path) -> Result<(), String> {
     ensure_station_helpers(data_dir);
     #[cfg(unix)]
     {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let expected = detect_station_userland(data_dir);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let expected = {
             let tap = data_dir.join("vqe_tap.so");
             detect_userland_in(&[tap.as_path()])
@@ -261,7 +261,7 @@ fn request(payload: &Value, timeout_ms: u64) -> Result<String, String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let reply_path = format!("/tmp/jarvisd/.ctl-reply-{}-{ns}.sock", std::process::id());
+    let reply_path = format!("{}/.ctl-reply-{}-{ns}.sock", jarvis_station::run_path!(), std::process::id());
     struct Guard(String);
     impl Drop for Guard {
         fn drop(&mut self) {

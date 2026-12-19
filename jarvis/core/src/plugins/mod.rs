@@ -219,7 +219,7 @@ impl Manifest {
         if self.main.is_empty() || self.main.contains("..") || self.main.starts_with('/') || self.main.contains('\\') {
             return Err("main плагина — имя файла внутри архива".into());
         }
-        if self.kind == "rust" && (!cfg!(target_os = "linux") || self.arch != arch()
+        if self.kind == "rust" && (!cfg!(any(target_os = "linux", target_os = "android")) || self.arch != arch()
             || self.api != PLUGIN_API || self.main.contains('/')
             || matches!(self.main.as_str(), "data" | "data.json" | "plugin.json" | ".")
             || !self.main.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c)))
@@ -590,7 +590,7 @@ pub struct Host {
 }
 
 pub fn arch() -> &'static str {
-    if cfg!(target_arch = "arm") { "armv7" } else if cfg!(target_arch = "aarch64") { "arm64" } else { std::env::consts::ARCH }
+    jarvis_station::arch()
 }
 
 impl Inner {
@@ -1258,9 +1258,7 @@ impl Host {
         let dir = self.inner.lock().unwrap().plugins.get(id).map(|p| p.dir.clone()).ok_or("нет такого плагина")?;
         self.stop(id).await;
         for path in [dir, self.dir().join(format!("{id}.old")), self.dir().join(format!("{id}.tmp"))] {
-            std::fs::remove_dir_all(path).or_else(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }
-            }).map_err(|error| error.to_string())?;
+            crate::blocking::block_in_place(|| crate::blocking::remove_dir_all_if_exists(&path)).map_err(|error| error.to_string())?;
         }
         let mut g = self.inner.lock().unwrap();
         g.plugins.remove(id);

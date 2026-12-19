@@ -36,7 +36,7 @@ pub fn boot_id() -> Option<String> {
 }
 
 fn reboot_origin(data_dir: &Path) -> Result<String, String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if data_dir == Path::new("/data/opt/jarvisd")
         && unsafe { libc::geteuid() } == 0
         && (Path::new("/etc/init.d/S98jarvisd").is_file() || Path::new("/etc/init.d/S96jarvisd").is_file())
@@ -356,21 +356,21 @@ impl Host {
         }
         let dst = self.dir().join(&m.id);
         let tmp = self.dir().join(format!("{}.tmp", m.id));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-        if let Err(e) = unpack_plan_to_dir(&mut zr, &plan, &tmp) {
+        // распаковка (модели Vosk — десятки МБ на флеш) не должна занимать воркер рантайма
+        crate::blocking::block_in_place(|| {
             let _ = std::fs::remove_dir_all(&tmp);
-            return Err(e);
-        }
+            std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
+            unpack_plan_to_dir(&mut zr, &plan, &tmp).inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&tmp);
+            })
+        })?;
         drop(zr);
         if !can_apply() {
             let _ = std::fs::remove_dir_all(&tmp);
             return Err(INSTALL_DEFERRED.into());
         }
         let bak = self.dir().join(format!("{}.old", m.id));
-        if bak.exists() {
-            std::fs::remove_dir_all(&bak).map_err(|e| e.to_string())?;
-        }
+        crate::blocking::block_in_place(|| crate::blocking::remove_dir_all_if_exists(&bak)).map_err(|e| e.to_string())?;
         if had {
             self.stop(&m.id).await;
         }
@@ -440,7 +440,7 @@ impl Host {
                 return Err(if error.is_empty() { "Процесс плагина завершился".into() } else { error });
             }
         }
-        let _ = std::fs::remove_dir_all(&bak);
+        let _ = crate::blocking::block_in_place(|| std::fs::remove_dir_all(&bak));
         log::info!("плагины: установлен {} {} ({source})", m.id, m.version);
         Ok(Installation { manifest: m, changed: true, reboot_from })
     }

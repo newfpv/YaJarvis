@@ -28,11 +28,32 @@ jobs:
           printf '%s\n' "$syms" | grep -E 'YandexVqeC_GetOutputChannelData($|[[:space:]])' | grep -qv '@@ALSA_'
           gcc -O2 -Wall -Wextra -Werror -o /tmp/jarvis-vqe station/jarvis_vqe.c -ldl -lm
           gcc -O2 -Wall -Wextra -Werror -o /tmp/jarvis-bio station/jarvis_bio.c -ldl -lm
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r25c
+          add-to-path: false
+      - name: Verify Android helpers (vqe_tap, android-pcm)
+        run: |
+          ndk=${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin
+          "$ndk/aarch64-linux-android23-clang" -shared -fPIC -O2 -Wall -Wextra -Werror -Wl,--version-script=station/vqe_tap.map -o /tmp/vqe_tap-android.so station/vqe_tap.c -ldl
+          "$ndk/llvm-readelf" --dyn-syms -W /tmp/vqe_tap-android.so | grep -q 'snd_pcm_readi@@ALSA_0.9'
+          "$ndk/aarch64-linux-android23-clang" -O2 -Wall -Wextra -Werror -o /tmp/android-pcm station/android-pcm.c -lOpenSLES
       - run: rustup update stable
       - run: cargo test --locked --workspace --all-features
         working-directory: jarvis
       - run: cargo check --locked -p jarvis --no-default-features
         working-directory: jarvis
+      - name: Check the Android (Station 1) build
+        shell: bash
+        run: |
+          rustup target add aarch64-linux-android
+          ndk=${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin
+          export CC_aarch64_linux_android=$ndk/aarch64-linux-android23-clang AR_aarch64_linux_android=$ndk/llvm-ar
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$ndk/aarch64-linux-android23-clang
+          export ANDROID_NDK_ROOT=${{ steps.ndk.outputs.ndk-path }} ANDROID_PLATFORM=android-23 LIBOPUS_ANDROID_PLATFORM=android-23
+          cd jarvis
+          cargo check --locked --target aarch64-linux-android -p jarvis -p jarvis-station
       - name: Check clean setup and official plugin lifecycle
         shell: bash
         run: |

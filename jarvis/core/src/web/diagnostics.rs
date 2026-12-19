@@ -26,7 +26,7 @@ fn log_path(data_dir: &Path, source: &str) -> PathBuf {
         "alice" => Path::new("/data/quasar/daemons_logs/maind.log").to_path_buf(),
         "media" => Path::new("/data/quasar/daemons_logs/mediad.log").to_path_buf(),
         _ => {
-            let standard = Path::new("/tmp/jarvisd/jarvisd.log");
+            let standard = Path::new(jarvis_station::run_path!("jarvisd.log"));
             if standard.exists() {
                 standard.to_path_buf()
             } else {
@@ -675,7 +675,7 @@ fn environment_section(data_dir: &Path) -> String {
         ("jarvis-bio".into(), data_dir.join("jarvis-bio")),
         ("vqe_tap.so".into(), data_dir.join("vqe_tap.so")),
         ("no-alice".into(), data_dir.join("no-alice")),
-        ("/tmp/jarvisd/mic.sock".into(), PathBuf::from("/tmp/jarvisd/mic.sock")),
+        (jarvis_station::run_path!("mic.sock").into(), PathBuf::from(jarvis_station::run_path!("mic.sock"))),
     ];
     for (name, path) in files {
         let _ = writeln!(out, "file {name}: {}", if path.exists() { "есть" } else { "нет" });
@@ -693,16 +693,10 @@ fn environment_section(data_dir: &Path) -> String {
     }
     let wanted = ["jarvisd", "maind", "mediad", "jarvis-vqe", "spotcmd", "aplay", "mini1-pcm", "quasar", "youtube", "plugin"];
     let mut seen = std::collections::BTreeMap::<String, usize>::new();
-    if let Ok(dir) = std::fs::read_dir("/proc") {
-        for entry in dir.flatten() {
-            let name = entry.file_name();
-            if !name.to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
-                continue;
-            }
-            let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default().trim().to_string();
-            if wanted.iter().any(|w| comm.contains(w)) {
-                *seen.entry(comm).or_default() += 1;
-            }
+    for (_, path) in jarvis_station::procfs::processes() {
+        let comm = std::fs::read_to_string(path.join("comm")).unwrap_or_default().trim().to_string();
+        if wanted.iter().any(|w| comm.contains(w)) {
+            *seen.entry(comm).or_default() += 1;
         }
     }
     let procs: Vec<String> = seen.iter().map(|(k, v)| format!("{k}×{v}")).collect();
@@ -1047,8 +1041,8 @@ pub async fn report(State(app): State<App>) -> Response {
         tokio::task::spawn_blocking(move || {
             let vol = super::vol();
             let free = crate::plugins::install::free_mb(&data_dir);
-            let tap_seen = read_tap_note(Path::new("/tmp/jarvisd/mic.sock.seen"));
-            let tap_diag = read_tap_note(Path::new("/tmp/jarvisd/mic.sock.diag"));
+            let tap_seen = read_tap_note(Path::new(jarvis_station::run_path!("mic.sock.seen")));
+            let tap_diag = read_tap_note(Path::new(jarvis_station::run_path!("mic.sock.diag")));
             let read_tail = |src: &str, max: usize| {
                 tail(&log_path(&data_dir, src), max, "").map_err(|_| "(журнала нет)".to_string())
             };

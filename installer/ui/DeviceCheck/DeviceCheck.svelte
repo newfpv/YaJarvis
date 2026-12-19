@@ -3,7 +3,7 @@
 
   let { api, upload, selectedSpeaker, onBack, onContinue, onRestored, onUninstalled } = $props();
   let speaker = $derived($selectedSpeaker);
-  let adbAddress = $derived(speaker?.adb_address ?? speaker?.ip);
+  let address = $derived(speaker?.address ?? speaker?.ip);
   let problems = $derived(speaker?.problems ?? []);
   let uninstalling = $state(false);
   let restoring = $state(false);
@@ -14,12 +14,12 @@
       /launch\.json|init\.d|start-stop-daemon|aplay|профил/.test(problem),
     );
     return [
-      [speaker.root, "Root-доступ по ADB", speaker.root ? "есть" : "нужна разлоченная колонка"],
       [
-        !speaker.android,
-        "Прошивка на Linux",
-        speaker.android ? "Android-Станции пока не поддерживаются" : "подходит",
+        speaker.root,
+        speaker.transport === "ssh" ? "Root-доступ по SSH" : "Root-доступ по ADB",
+        speaker.root ? "есть" : "нужна разлоченная колонка",
       ],
+      [true, "Прошивка", speaker.android ? "Android (Станция 1)" : "Linux"],
       [
         Boolean(speaker.userland),
         "Микрофон Алисы",
@@ -33,9 +33,10 @@
     ];
   }
 
-  function technicalDetails(speaker, adbAddress) {
+  function technicalDetails(speaker, address) {
     return [
-      ["Адрес ADB", adbAddress],
+      [speaker.transport === "ssh" ? "Адрес (SSH)" : "Адрес (ADB)", address],
+      ...(speaker.ssh_key ? [["Ключ SSH", speaker.ssh_key]] : []),
       ["Модель", speaker.model || "?"],
       ["Процессор", speaker.arch || "?"],
       ["Алиса / микрофон", speaker.userland || "?"],
@@ -52,11 +53,12 @@
   }
 
   async function uninstall() {
-    if (uninstalling || restoring || !confirm("Удалить Джарвиса с колонки? Она перезагрузится, Алиса останется как была.")) return;
+    const aftermath = speaker.android ? "Алиса останется как была." : "Она перезагрузится, Алиса останется как была.";
+    if (uninstalling || restoring || !confirm(`Удалить Джарвиса с колонки? ${aftermath}`)) return;
 
     uninstalling = true;
     try {
-      await api("POST", "/api/uninstall", { ip: adbAddress });
+      await api("POST", "/api/uninstall", { ip: address });
       onUninstalled();
     } catch (error) {
       alert(error.message);
@@ -69,7 +71,7 @@
     const input = event.currentTarget;
     const file = input.files?.[0];
     input.value = "";
-    if (!file || restoring || uninstalling || !adbAddress) return;
+    if (!file || restoring || uninstalling || !address) return;
     restoreError = "";
     restoring = true;
     try {
@@ -77,7 +79,7 @@
       if (!confirm(`Восстановить бэкап (версия ${info.app_version || "?"}, файлов: ${info.files}) на эту колонку? Текущие настройки будут заменены.`)) {
         return;
       }
-      await api("POST", "/api/restore", { ip: adbAddress, backup_id: info.id });
+      await api("POST", "/api/restore", { ip: address, backup_id: info.id });
       onRestored();
     } catch (error) {
       restoreError = error.message;
@@ -103,7 +105,7 @@
     {@const available = speaker.staging_mb ?? speaker.free_mb}
     {@const needed = speaker.need_mb}
     <span class="eyebrow">
-      {adbAddress} · {speaker.installed ? `Джарвис ${speaker.installed} — обновим, настройки сохранятся` : "проверка устройства"}
+      {address} · {speaker.installed ? `Джарвис ${speaker.installed} — обновим, настройки сохранятся` : "проверка устройства"}
     </span>
     <h1 class={styles.heading}>{speaker.model || "Колонка"}</h1>
     <div class={styles.tiles}>
@@ -149,7 +151,7 @@
     <details class={styles.technicalDetails}>
       <summary>Технические сведения</summary>
       <dl class={styles.technicalValues}>
-        {#each technicalDetails(speaker, adbAddress) as [label, value]}
+        {#each technicalDetails(speaker, address) as [label, value]}
           <dt>{label}</dt>
           <dd>{value}</dd>
         {/each}

@@ -136,7 +136,7 @@ pub struct CmdSpotter {
     active: Arc<AtomicBool>,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn elf_arch(path: &Path) -> Option<(u8, u16)> {
     use std::io::Read;
     let mut header = [0; 20];
@@ -145,7 +145,7 @@ fn elf_arch(path: &Path) -> Option<(u8, u16)> {
         .then(|| (header[4], u16::from_le_bytes([header[18], header[19]])))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn prepare_spotcmd(path: &Path) -> Result<(), &'static str> {
     let library = Path::new("/system/vendor/quasar/libs/libyandex_evil.so");
     let arch = elf_arch(library).ok_or("штатная библиотека команд недоступна")?;
@@ -188,7 +188,7 @@ impl CmdSpotter {
     /// None — программы spotcmd рядом нет (не та колонка или старая установка).
     pub fn new(data: &Path, on_hit: OnHit) -> Option<CmdSpotter> {
         let path = data.join("spotcmd");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Err(reason) = prepare_spotcmd(&path) {
             log::info!("команды: распознаватель недоступен: {reason}");
             return None;
@@ -205,7 +205,7 @@ impl CmdSpotter {
 
     pub fn new_with_model(data: &Path, model: PathBuf, on_hit: OnHit) -> Option<CmdSpotter> {
         let path = data.join("spotcmd");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Err(reason) = prepare_spotcmd(&path) {
             log::info!("активация: распознаватель недоступен: {reason}");
             return None;

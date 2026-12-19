@@ -913,7 +913,7 @@ impl Host {
     }
 
     pub fn supports_tts(&self, id: &str) -> bool {
-        self.inner.lock().unwrap().plugins.get(id)
+        id == crate::station_tts::ID || self.inner.lock().unwrap().plugins.get(id)
             .and_then(|plugin| plugin.rt.as_ref())
             .is_some_and(Runtime::supports_tts)
     }
@@ -1008,6 +1008,9 @@ impl Host {
     }
 
     pub async fn plugin_tts(&self, id: &str, request: Value) -> Result<Value, String> {
+        if id == crate::station_tts::ID {
+            return crate::station_tts::speak(&request).await;
+        }
         let runtime = {
             let installed = self.inner.lock().unwrap();
             installed.plugins.get(id).and_then(|plugin| plugin.rt.as_ref())
@@ -1026,6 +1029,9 @@ impl Host {
     }
 
     pub async fn plugin_tts_voices(&self, id: &str) -> Result<Value, String> {
+        if id == crate::station_tts::ID {
+            return Ok(crate::station_tts::voices());
+        }
         let runtime = {
             let installed = self.inner.lock().unwrap();
             installed.plugins.get(id).and_then(|plugin| plugin.rt.as_ref())

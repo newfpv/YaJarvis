@@ -339,7 +339,7 @@ impl Classic {
                 )
                 .await;
         }
-        let voice=if !context.profile.tts_voice.is_empty(){context.profile.tts_voice.as_str()}else if !context.profile.voice.is_empty(){context.profile.voice.as_str()}else if provider=="openai"{"alloy"}else{""};
+        let voice=if !context.profile.tts_voice.is_empty(){context.profile.tts_voice.as_str()}else if !context.profile.voice.is_empty(){context.profile.voice.as_str()}else if provider=="openai"{"alloy"}else if provider==crate::station_tts::ID{crate::station_tts::DEFAULT_VOICE}else{""};
         let result=match provider {
             "openai"=>{
                 let model=if context.profile.tts_model.is_empty(){"gpt-4o-mini-tts"}else{&context.profile.tts_model};

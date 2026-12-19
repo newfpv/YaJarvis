@@ -47,6 +47,8 @@ const defaultTextProviders = [
   ["local", "Только команды (без LLM)"],
 ];
 const noneTtsProvider = ["none", "Без озвучки (только сигналы)"];
+// Встроенный голос колонки (Яндекс, по умолчанию Захар): без ключей и подключений.
+export const stationTtsProvider = ["station", "Голос станции (Яндекс, Захар)"];
 
 export const modelKind = (provider) => provider === "elevenlabs" || provider === "openai" ? provider : "custom";
 
@@ -102,7 +104,7 @@ export function brainOptions(state, profile) {
     providers: {
       stt: providerOptions([["elevenlabs", "ElevenLabs Scribe"], ["openai", "OpenAI"]], state.stt_plugins, profile.stt_engine),
       llm: providerOptions(textProviders, state.text_plugins, profile.llm_engine, { prefix: defaultTextProviders }),
-      tts: providerOptions([["elevenlabs", "ElevenLabs"], ["openai", "OpenAI"]], state.tts_plugins, profile.tts_engine, { suffix: [noneTtsProvider] }),
+      tts: providerOptions([["elevenlabs", "ElevenLabs"], ["openai", "OpenAI"]], state.tts_plugins, profile.tts_engine, { suffix: [stationTtsProvider, noneTtsProvider] }),
       text: optionsWithCurrent((state.text_plugins || []).map(({ id, name }) => [id, name]),
         profile.llm_plugin, `${profile.llm_plugin} (отключён)`),
     },

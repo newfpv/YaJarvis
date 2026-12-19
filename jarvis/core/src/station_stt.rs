@@ -103,8 +103,9 @@ fn friendly_error(raw: &str) -> String {
     format!("Распознавание Яндекса отклонило запрос: {clipped}")
 }
 
-/// Реплика (PCM s16le 16 кГц моно) → текст. Пустая строка — речи не расслышано.
-pub async fn transcribe(pcm: &[i16], language: &str) -> Result<String, String> {
+/// Реплика (PCM s16le 16 кГц моно) → текст на настоящем сервере; нужна живой проверке.
+#[cfg(test)]
+async fn transcribe(pcm: &[i16], language: &str) -> Result<String, String> {
     transcribe_at(crate::station_tts::URL, pcm, language, RESULT_TIMEOUT).await
 }
 

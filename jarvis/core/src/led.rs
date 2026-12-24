@@ -2055,6 +2055,22 @@ impl St {
     }
 }
 
+fn led_sort_key(path: &Path) -> (String, u32, String) {
+    let raw = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let trimmed = raw.trim_end_matches(|c: char| c.is_ascii_digit());
+    let num = raw[trimmed.len()..].parse::<u32>().unwrap_or(0);
+    let color = ["red", "green", "blue", "white"]
+        .iter()
+        .find(|c| trimmed.contains(*c))
+        .copied()
+        .unwrap_or("");
+    let prefix = trimmed.replacen(color, "", 1);
+    (prefix, num, color.to_string())
+}
+
 impl Leds {
     pub fn new(source: Box<dyn Fn() -> LedSettings + Send + Sync>) -> Arc<Leds> {
         Self::new_at(source, Path::new("/sys/class/leds"))
@@ -2065,7 +2081,7 @@ impl Leds {
         let mut clock = vec![];
         let mut groups: BTreeMap<String, usize> = BTreeMap::new();
         let mut entries: Vec<PathBuf> = std::fs::read_dir(sys).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
-        entries.sort();
+        entries.sort_by_key(|p| led_sort_key(p));
         for e in entries {
             let name = e.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
             let Some(color) = ["red", "green", "blue", "white"].iter().rev().find(|c| name.contains(*c))
@@ -4109,5 +4125,21 @@ mod tests {
         assert!(!leds.inner.st.lock().unwrap().firmware_music);
         leds.flash_volume_step(5.0, 1);
         assert!(leds.inner.st.lock().unwrap().vol_flash.is_some());
+    }
+
+    #[test]
+    fn led_sort_key_orders_numeric_channels_naturally() {
+        let mut names = vec![
+            PathBuf::from("/sys/class/leds/red10"),
+            PathBuf::from("/sys/class/leds/red2"),
+            PathBuf::from("/sys/class/leds/red1"),
+            PathBuf::from("/sys/class/leds/green2"),
+        ];
+        names.sort_by_key(|p| led_sort_key(p));
+        let ordered: Vec<_> = names
+            .iter()
+            .filter_map(|p| p.file_name().and_then(|s| s.to_str()))
+            .collect();
+        assert_eq!(ordered, vec!["red1", "green2", "red2", "red10"]);
     }
 }

@@ -291,9 +291,14 @@ pub fn verify_no_alice_ready(data_dir: &std::path::Path) -> Result<(), String> {
 }
 
 pub fn ctl_path() -> std::path::PathBuf {
-    std::env::var_os("JARVIS_VQE_CTL")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_CTL_SOCKET))
+    if let Some(p) = std::env::var_os("JARVIS_VQE_CTL") {
+        return std::path::PathBuf::from(p);
+    }
+    let android = std::path::Path::new("/data/local/tmp/jarvisd/vqe.ctl");
+    if !Path::new(DEFAULT_CTL_SOCKET).exists() && android.exists() {
+        return android.to_path_buf();
+    }
+    std::path::PathBuf::from(DEFAULT_CTL_SOCKET)
 }
 
 pub fn is_standalone_vqe() -> bool {
@@ -337,8 +342,12 @@ fn request(payload: &Value, timeout_ms: u64) -> Result<String, String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let reply_path = format!("/tmp/jarvisd/.ctl-reply-{}-{ns}.sock", std::process::id());
-    struct Guard(String);
+    let reply_dir = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/tmp"));
+    let reply_path = reply_dir.join(format!(".ctl-reply-{}-{ns}.sock", std::process::id()));
+    struct Guard(std::path::PathBuf);
     impl Drop for Guard {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);

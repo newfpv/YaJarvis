@@ -14,6 +14,7 @@
   let draftRoom = $state("");
 
   let zigbee = $derived(data.zigbee || {});
+  let station2 = $derived(zigbee.driver === "ezsp");
   let devices = $derived([...(data.devices || [])].sort((a, b) => (a.room || "яя").localeCompare(b.room || "яя", "ru") || a.name.localeCompare(b.name, "ru")));
   let rooms = $derived([...new Set(devices.map((d) => d.room).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ru")));
   let shown = $derived(room === "all" ? devices : devices.filter((d) => (d.room || "") === (room === "__none__" ? "" : room)));
@@ -27,6 +28,7 @@
   }
 
   async function permit(seconds) {
+    if (station2 && seconds && !confirm("Открыть сеть Zigbee на 3 минуты для новых устройств? Уже привязанные устройства достаточно активировать без сопряжения.")) return;
     permitBusy = true;
     try {
       await api("POST", "/api/home/zigbee/permit", { seconds });
@@ -89,8 +91,15 @@
   <span class="zb-ic">{@html svg("bolt")}</span>
   <div class="zb-b">
     {#if zigbee.running}
-      <b>Zigbee на колонке</b>
-      <p>Канал {zigbee.channel || "—"} · сеть {zigbee.pan}. Устройства работают без Алисы, облака и Home Assistant.</p>
+      {#if station2}
+        <b>Zigbee на Станции 2 · канал {zigbee.channel}</b>
+        {#if !searching}
+          <p>Уже подключённые устройства появятся после первого сообщения. Нажмите привязанную кнопку или коротко нажмите кнопку спящего датчика.</p>
+        {/if}
+      {:else}
+        <b>Zigbee на колонке</b>
+        <p>Канал {zigbee.channel || "—"} · сеть {zigbee.pan}. Устройства работают без Алисы, облака и Home Assistant.</p>
+      {/if}
     {:else if zigbee.available}
       <b>Zigbee не запущен</b>
       <p>{zigbee.note || "Запускается…"}</p>
@@ -128,7 +137,7 @@
 {#if devices.length === 0}
   <div class="empty">
     <b>Устройств пока нет</b>
-    <p>{zigbee.running ? "Нажмите «Добавить устройство» и переведите лампу, розетку, датчик или кнопку в режим сопряжения." : "Когда Zigbee заработает, здесь появятся подключённые устройства."}</p>
+    <p>{zigbee.running ? (station2 ? "Датчики появятся при следующей передаче показаний. Для нового устройства нажмите «Добавить устройство»." : "Нажмите «Добавить устройство» и переведите лампу, розетку, датчик или кнопку в режим сопряжения.") : "Когда Zigbee заработает, здесь появятся подключённые устройства."}</p>
   </div>
 {:else}
   <div class="grid">
@@ -146,7 +155,7 @@
           {/if}
         </div>
         <b class="name">{d.name}</b>
-        <span class="st-line">{d.interviewed ? (brief(d) || KINDS[d.kind] || "Устройство") : "Подключается…"}{room === "all" && d.room ? " · " + d.room : ""}</span>
+        <span class="st-line">{d.interviewed ? (brief(d) || KINDS[d.kind] || "Устройство") : station2 ? (brief(d) || "Идёт опрос…") : "Подключается…"}{room === "all" && d.room ? " · " + d.room : ""}</span>
         {#if d.kind === "light" && on && d.endpoints?.some((e) => e.inputs.includes(8))}
           <input class="rng" type="range" min="1" max="100" value={d.state?.brightness ?? 100} aria-label={"Яркость: " + d.name}
             onchange={(ev) => control(d, { brightness: Number(ev.currentTarget.value) })}>

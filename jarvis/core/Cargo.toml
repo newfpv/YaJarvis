@@ -21,6 +21,7 @@ jarvis-chatgpt = { path = "../modules/chatgpt" }
 jarvis-cloud = { path = "../modules/cloud", features = ["openai", "gemini", "grok", "elevenlabs"] }
 jarvis-native-plugins = { path = "../native-plugins", optional = true }
 jarvis-station = { path = "../station-runtime" }
+jarvis-station2-ezsp = { path = "../modules/station2-ezsp" }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 mlua = { version = "0.11.4", optional = true, features = ["lua54", "vendored", "serialize", "send"] }
 jarvis-dsp = { path = "../dsp" }

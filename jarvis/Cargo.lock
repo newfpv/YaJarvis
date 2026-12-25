@@ -1263,6 +1263,7 @@ dependencies = [
  "jarvis-native-plugins",
  "jarvis-plugin-sdk",
  "jarvis-station",
+ "jarvis-station2-ezsp",
  "jiff",
  "libc",
  "libopus_sys",
@@ -1373,6 +1374,16 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "jarvis-station2-ezsp"
+version = "0.11.4"
+dependencies = [
+ "getrandom 0.3.4",
+ "zigbee-ash",
+ "zigbee-ezsp",
+ "zigbee-primitives",
 ]
 
 [[package]]
@@ -3154,7 +3165,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
 dependencies = [
  "pin-project-lite",
+ "tracing-attributes",
  "tracing-core",
+]
+
+[[package]]
+name = "tracing-attributes"
+version = "0.1.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -3717,6 +3740,38 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "zigbee-ash"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0bb2a186e43192770fd2f23d0df0581e56d7973f3a040efe25d361b1c37320d"
+dependencies = [
+ "crc",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "zigbee-ezsp"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "99fe5ad9c18f630768b0da8487fcdb444ad07a2a066b4f529826bdafc8b83c49"
+dependencies = [
+ "thiserror 2.0.21",
+ "tracing",
+ "zigbee-primitives",
+]
+
+[[package]]
+name = "zigbee-primitives"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b6b4d334b79508b1e63da1ddbb3ffac0b8ab1656f08d5dc47ba608aae4f7ba1"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

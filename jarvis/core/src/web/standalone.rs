@@ -1221,6 +1221,9 @@ pub(crate) async fn set_no_alice(app: &App, enabled: bool) -> Result<(bool, bool
                 log::warn!("no-alice: требуется перезагрузка колонки (/system/vendor/quasar/run.sh не найден)");
                 return Ok((false, true));
             } else {
+                if !enabled {
+                    crate::home::stop_station2().await;
+                }
                 // Режим меняется сразу: скрипт в отдельном сеансе перезапускает Алису и Джарвиса.
                 let launched = detached_script(&app.data_dir, &["no-alice", "apply"]);
                 return Ok((launched, !launched));

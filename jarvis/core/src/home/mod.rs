@@ -159,6 +159,13 @@ pub fn get() -> Option<Arc<Home>> {
     HOME.get().cloned()
 }
 
+pub(crate) async fn stop_station2() {
+    let coordinator = get().and_then(|h| h.zigbee.lock().unwrap().clone());
+    if let Some(c) = coordinator {
+        c.stop_station2().await;
+    }
+}
+
 fn now_s() -> i64 {
     jiff::Timestamp::now().as_second()
 }
@@ -233,8 +240,11 @@ impl Home {
                         *h.zigbee_note.lock().unwrap() = String::new();
                         *h.zigbee.lock().unwrap() = Some(c.clone());
                         // устройства, которые не успели опросить
-                        let todo: Vec<(String, u16)> =
-                            h.devices.lock().unwrap().values().filter(|d| !d.interviewed && d.nwk != 0).map(|d| (d.ieee.clone(), d.nwk)).collect();
+                        let station2 = zigbee::is_station2();
+                        let todo: Vec<_> = h.devices.lock().unwrap().values()
+                            .filter(|d| d.nwk != 0 && d.poll_kind(station2).is_some())
+                            .map(|d| (d.ieee.clone(), d.nwk))
+                            .collect();
                         for (ieee, nwk) in todo {
                             c.spawn_interview(ieee, nwk);
                         }
@@ -244,6 +254,10 @@ impl Home {
                     Err(e) => {
                         log::warn!("zigbee: запуск не удался ({attempt}): {e}");
                         *h.zigbee_note.lock().unwrap() = format!("Zigbee не запустился: {e}");
+                        // Один сеанс ASH начинается со сброса NCP. Не повторяем его в цикле.
+                        if zigbee::is_station2() {
+                            return;
+                        }
                     }
                 }
                 drop(h);
@@ -306,7 +320,12 @@ impl Home {
 
     pub fn snapshot(&self) -> Value {
         let z = self.zigbee.lock().unwrap().clone();
-        let zigbee = match &z {
+        let mut zigbee = match &z {
+            Some(c) if zigbee::is_station2() => {
+                let i = c.info.lock().unwrap().clone();
+                json!({"available":true, "running":i.formed, "channel":i.channel, "permit_left":c.permit_left(),
+                    "note": if i.formed { "" } else { "Связь с Zigbee прервана. Проверьте журнал и перезапустите Джарвиса." }})
+            }
             Some(c) => {
                 let i = c.info.lock().unwrap().clone();
                 json!({"available": true, "running": true, "channel": i.channel, "pan": format!("{:04X}", i.pan),
@@ -314,13 +333,34 @@ impl Home {
             }
             None => json!({"available": zigbee::hardware_present(), "running": false, "permit_left": 0, "note": self.zigbee_note.lock().unwrap().clone()}),
         };
+        if zigbee::is_station2() {
+            zigbee["driver"] = json!("ezsp");
+        }
         let log: Vec<Value> = self.log.lock().unwrap().iter().rev().take(30).map(|(t, s)| json!({"at": t, "text": s})).collect();
         json!({"zigbee": zigbee, "devices": self.devices(), "scenarios": self.scenarios(), "log": log})
     }
 
-    pub fn permit(&self, seconds: u16) -> Result<(), String> {
+    pub fn permit(&self, seconds: u16, retry: Option<&str>) -> Result<(), String> {
+        let target = if let Some(hash) = retry.and_then(|id| id.strip_prefix("sha256:")) {
+            if !zigbee::is_station2() || !(1..=90).contains(&seconds)
+                || hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+                return Err("Неверный отпечаток или длительность поиска".into());
+            }
+            Some(zigbee::RetryTarget::Fingerprint(hash.to_ascii_lowercase()))
+        } else if let Some(id) = retry {
+            let d = self.device(id).ok_or("Устройство не найдено")?;
+            if d.interviewed || !d.endpoints.is_empty() || !d.model.is_empty()
+                || !zigbee::is_station2() || !(1..=90).contains(&seconds)
+                || id != format!("zb:{}", d.ieee) || d.ieee.len() != 16
+            {
+                return Err("Повторный поиск доступен только для неопознанного устройства".into());
+            }
+            Some(zigbee::RetryTarget::Device(u64::from_str_radix(&d.ieee, 16).map_err(|_| "Неверный адрес Zigbee")?))
+        } else {
+            None
+        };
         let c = self.zigbee.lock().unwrap().clone().ok_or_else(|| self.not_running())?;
-        c.permit_join(seconds)?;
+        c.permit_join(seconds, target)?;
         self.push_log(if seconds > 0 { "Поиск новых устройств Zigbee" } else { "Поиск устройств остановлен" });
         Ok(())
     }
@@ -353,10 +393,19 @@ impl Home {
     }
 
     pub fn remove_device(&self, id: &str) -> Result<(), String> {
-        let d = self.devices.lock().unwrap().remove(id).ok_or("устройство не найдено")?;
-        if let Some(c) = self.zigbee.lock().unwrap().clone() {
-            let _ = c.leave(&d.ieee, d.nwk);
-        }
+        let d = if zigbee::is_station2() {
+            let d = self.device(id).ok_or("устройство не найдено")?;
+            let c = self.zigbee.lock().unwrap().clone().ok_or_else(|| self.not_running())?;
+            c.leave(&d.ieee, d.nwk)?;
+            self.devices.lock().unwrap().remove(id);
+            d
+        } else {
+            let d = self.devices.lock().unwrap().remove(id).ok_or("устройство не найдено")?;
+            if let Some(c) = self.zigbee.lock().unwrap().clone() {
+                let _ = c.leave(&d.ieee, d.nwk);
+            }
+            d
+        };
         self.save_devices();
         self.push_log(&format!("Удалено: {}", d.name));
         Ok(())
@@ -371,6 +420,12 @@ impl Home {
             // яркость и цвет включают лампу сами (move to level with on/off), но не всякая лампа так умеет
             if d.state.get("on") == Some(&json!(false)) && cmd.get("on").is_none() {
                 cmd["on"] = json!(true);
+            }
+        }
+        if zigbee::is_station2() {
+            c.verify(d.nwk, &d.ieee)?;
+            if cmd == json!({"refresh": true}) {
+                return c.read_device(d.nwk, &d.endpoints);
             }
         }
         zigbee::control(&c, d.nwk, &d.endpoints, &d.model, &d.manufacturer, Some(&self.library), &cmd)?;
@@ -502,13 +557,35 @@ impl Home {
     }
 }
 
+impl Device {
+    fn poll_kind(&self, station2: bool) -> Option<zigbee::PollKind> {
+        if !self.interviewed || (station2 && self.model.is_empty()) {
+            return Some(zigbee::PollKind::Interview);
+        }
+        let missing = |key: &str| !self.state.get(key).is_some_and(Value::is_number);
+        if station2 && self.model == "TS0201" && (missing("temperature") || missing("humidity")) {
+            return Some(zigbee::PollKind::Readings);
+        }
+        None
+    }
+}
+
 impl zigbee::Sink for Home {
+    fn poll_kind(&self, ieee: &str, nwk: u16) -> Option<zigbee::PollKind> {
+        self.devices.lock().unwrap().get(&format!("zb:{ieee}")).filter(|d| d.nwk == nwk).and_then(|d| d.poll_kind(zigbee::is_station2()))
+    }
+
     fn zigbee(&self, ev: Event) {
         match ev {
             Event::Joined { ieee, nwk } => {
                 let id = format!("zb:{ieee}");
                 let fresh = {
                     let mut ds = self.devices.lock().unwrap();
+                    if zigbee::is_station2() {
+                        for old in ds.values_mut().filter(|d| d.nwk == nwk && d.ieee != ieee) {
+                            old.nwk = 0;
+                        }
+                    }
                     let fresh = !ds.contains_key(&id);
                     let d = ds.entry(id.clone()).or_insert_with(|| Device {
                         id: id.clone(),
@@ -557,7 +634,7 @@ impl zigbee::Sink for Home {
                             d.name = base;
                         }
                     }
-                    if interviewed {
+                    if interviewed && (!zigbee::is_station2() || !d.interviewed) {
                         d.interviewed = true;
                         done_name = Some(d.name.clone());
                     }

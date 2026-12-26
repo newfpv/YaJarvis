@@ -141,6 +141,27 @@
       "icon": "voice",
       "description": "Общение с Джарвисом в Telegram текстом и голосовыми сообщениями (ГС) с выполнением действий на колонке и отправкой сообщений с неё. Напоминания и режим тишины.",
       "min_core": "0.10.26"
+    },
+    {
+      "id": "nnmm-weather-hourly",
+      "category": "info",
+      "name": "Погода по часам",
+      "kind": "lua",
+      "version": "0.1.2",
+      "size": 33364,
+      "icon": "cloud",
+      "description": "Почасовой прогноз через Open-Meteo и MET Norway, поиск населённых пунктов, прогноз по частям суток и быстрые команды."
+    },
+    {
+      "id": "nnmm-amneziawg",
+      "kind": "rust",
+      "category": "system",
+      "name": "AmneziaWG Bridge",
+      "version": "0.1.1",
+      "size": 3030167,
+      "icon": "shield",
+      "description": "Локальный AmneziaWG/WireGuard → SOCKS5 с авторизацией, без системных маршрутов. ARM64; требует отдельного мастера импорта и штатного VPN.",
+      "min_core": "0.11.5"
     }
   ]
 }

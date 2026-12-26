@@ -1,5 +1,5 @@
 <script>
-  import { api, toast } from "#helpers/core.js";
+  import { api, tip, toast } from "#helpers/core.js";
   import { svg } from "../model.js";
   import { KINDS, brief, iconFor, isPowered, ago } from "./home.js";
 
@@ -9,6 +9,7 @@
   let openedId = $state("");
   let busy = $state("");
   let permitBusy = $state(false);
+  let zigbeeBusy = $state(false);
   let showLog = $state(false);
   let draftName = $state("");
   let draftRoom = $state("");
@@ -35,6 +36,21 @@
       toast(e.message, true);
     } finally {
       permitBusy = false;
+    }
+  }
+
+  async function toggleZigbee(ev) {
+    const input = ev.currentTarget;
+    const on = input.checked;
+    zigbeeBusy = true;
+    try {
+      await api("PUT", "/api/settings", { zigbee_enabled: on });
+      await reload();
+    } catch (e) {
+      input.checked = !on;
+      toast(e.message, true);
+    } finally {
+      zigbeeBusy = false;
     }
   }
 
@@ -100,6 +116,17 @@
     {/if}
     {#if searching}
       <p class="pair"><span class="dot"></span>Ищу новые устройства — ещё {zigbee.permit_left} с. Переведите устройство в режим сопряжения: обычно это долгое нажатие кнопки до мигания, у ламп — 5–6 раз включить и выключить.</p>
+    {/if}
+    <div class="zb-ctl">
+      <label class="sw">
+        <input type="checkbox" checked={zigbee.enabled !== false} disabled={zigbeeBusy} onchange={toggleZigbee}>
+        <span class="tr"></span>
+        <span>Встроенный Zigbee</span>
+      </label>
+      {@html tip("Настройка применяется после перезагрузки Джарвиса.")}
+    </div>
+    {#if zigbee.restart_required}
+      <p class="zb-restart">Изменение применится после перезапуска Джарвиса.</p>
     {/if}
   </div>
   {#if zigbee.running}
@@ -241,6 +268,9 @@
   .zb-acts :global(.ti) { width: 14px; height: 14px; }
   .pair { display: flex; gap: 8px; align-items: baseline; color: var(--fg) !important; }
   .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--acc); animation: pulse 1.2s ease-in-out infinite; }
+  .zb-ctl { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+  .zb-ctl .sw { font-size: 13px; }
+  .zb-b .zb-restart { color: var(--warn); }
   @keyframes pulse { 50% { opacity: .3; } }
 
   .fchips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }

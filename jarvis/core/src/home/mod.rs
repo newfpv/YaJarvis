@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, Weak, mpsc},
+    sync::{Arc, Mutex, OnceLock, Weak, atomic::{AtomicBool, Ordering}, mpsc},
     time::{Duration, Instant},
 };
 use zigbee::{Coordinator, Endpoint, Event};
@@ -146,6 +146,7 @@ pub struct Home {
     scenarios: Mutex<Vec<Scenario>>,
     zigbee: Mutex<Option<Arc<Coordinator>>>,
     zigbee_note: Mutex<String>,
+    zigbee_start_enabled: AtomicBool,
     log: Mutex<VecDeque<(i64, String)>>,
     pub(crate) hooks: OnceLock<Hooks>,
     signals: Mutex<Option<mpsc::Sender<Signal>>>,
@@ -161,6 +162,22 @@ pub fn get() -> Option<Arc<Home>> {
 
 fn now_s() -> i64 {
     jiff::Timestamp::now().as_second()
+}
+
+const ZIGBEE_DISABLED_NOTE: &str = "Встроенный Zigbee выключен в настройках.";
+
+/// Почему встроенный Zigbee не запускается на этой загрузке. `None` — можно запускать.
+fn zigbee_start_block_note(hardware: bool, no_alice: bool, enabled: bool) -> Option<&'static str> {
+    if !hardware {
+        return Some("На этой колонке нет модуля Zigbee.");
+    }
+    if !enabled {
+        return Some(ZIGBEE_DISABLED_NOTE);
+    }
+    if !no_alice {
+        return Some("Zigbee работает в режиме без Алисы: сейчас модулем пользуется Алиса.");
+    }
+    None
 }
 
 impl Home {
@@ -181,6 +198,7 @@ impl Home {
             scenarios: Mutex::new(scenarios),
             zigbee: Mutex::new(None),
             zigbee_note: Mutex::new(String::new()),
+            zigbee_start_enabled: AtomicBool::new(true),
             log: Mutex::new(VecDeque::new()),
             hooks: OnceLock::new(),
             signals: Mutex::new(None),
@@ -192,8 +210,10 @@ impl Home {
         h
     }
 
-    /// Запустить сценарии и (если можно) Zigbee. `no_alice` — колонка работает без Алисы.
-    pub fn start(self: &Arc<Self>, hooks: Hooks, no_alice: bool) {
+    /// Запустить сценарии и (если можно) Zigbee. `no_alice` — колонка работает без Алисы,
+    /// `zigbee_enabled` — сохранённая настройка встроенного Zigbee на момент старта.
+    pub fn start(self: &Arc<Self>, hooks: Hooks, no_alice: bool, zigbee_enabled: bool) {
+        self.zigbee_start_enabled.store(zigbee_enabled, Ordering::Relaxed);
         let _ = self.hooks.set(hooks);
         let (tx, rx) = mpsc::channel();
         *self.signals.lock().unwrap() = Some(tx);
@@ -209,12 +229,8 @@ impl Home {
                 }
             }
         });
-        if !zigbee::hardware_present() {
-            *self.zigbee_note.lock().unwrap() = "На этой колонке нет модуля Zigbee.".into();
-            return;
-        }
-        if !no_alice {
-            *self.zigbee_note.lock().unwrap() = "Zigbee работает в режиме без Алисы: сейчас модулем пользуется Алиса.".into();
+        if let Some(note) = zigbee_start_block_note(zigbee::hardware_present(), no_alice, zigbee_enabled) {
+            *self.zigbee_note.lock().unwrap() = note.into();
             return;
         }
         let w = Arc::downgrade(self);
@@ -262,6 +278,11 @@ impl Home {
                 std::thread::sleep(Duration::from_secs(20));
             }
         });
+    }
+
+    /// Значение `zigbee_enabled`, с которым запущен текущий jarvisd.
+    pub fn zigbee_enabled_at_start(&self) -> bool {
+        self.zigbee_start_enabled.load(Ordering::Relaxed)
     }
 
     fn me(&self) -> Option<Arc<Home>> {
@@ -331,6 +352,9 @@ impl Home {
     }
 
     pub fn permit(&self, seconds: u16) -> Result<(), String> {
+        if !self.zigbee_enabled_at_start() {
+            return Err(ZIGBEE_DISABLED_NOTE.into());
+        }
         let c = self.zigbee.lock().unwrap().clone().ok_or_else(|| self.not_running())?;
         c.permit_join(seconds)?;
         self.push_log(if seconds > 0 { "Поиск новых устройств Zigbee" } else { "Поиск устройств остановлен" });
@@ -365,6 +389,12 @@ impl Home {
     }
 
     pub fn remove_device(&self, id: &str) -> Result<(), String> {
+        if self.device(id).is_none() {
+            return Err("устройство не найдено".into());
+        }
+        if !self.zigbee_enabled_at_start() {
+            return Err(ZIGBEE_DISABLED_NOTE.into());
+        }
         let d = self.devices.lock().unwrap().remove(id).ok_or("устройство не найдено")?;
         if let Some(c) = self.zigbee.lock().unwrap().clone() {
             let _ = c.leave(&d.ieee, d.nwk);
@@ -377,6 +407,9 @@ impl Home {
     /// Выполнить команду на устройстве (блокирующе — вызывать из потока или spawn_blocking).
     pub fn control(&self, id: &str, cmd: &Value) -> Result<(), String> {
         let d = self.device(id).ok_or("устройство не найдено")?;
+        if !self.zigbee_enabled_at_start() {
+            return Err(ZIGBEE_DISABLED_NOTE.into());
+        }
         let c = self.zigbee.lock().unwrap().clone().ok_or_else(|| self.not_running())?;
         let mut cmd = cmd.clone();
         if cmd.get("brightness").is_some() || cmd.get("color").is_some() || cmd.get("temperature_k").is_some() {
@@ -687,6 +720,55 @@ mod tests {
         assert_eq!(infer_kind(&d), "sensor");
         d.kind = "sensor".into();
         assert_eq!(default_name(&d), "Датчик климата");
+    }
+
+    #[test]
+    fn zigbee_start_gate_and_disabled_permit() {
+        assert_eq!(zigbee_start_block_note(false, true, true), Some("На этой колонке нет модуля Zigbee."));
+        assert_eq!(zigbee_start_block_note(false, false, false), Some("На этой колонке нет модуля Zigbee."));
+        assert_eq!(zigbee_start_block_note(true, true, false), Some(ZIGBEE_DISABLED_NOTE));
+        assert_eq!(zigbee_start_block_note(true, false, false), Some(ZIGBEE_DISABLED_NOTE));
+        assert_eq!(
+            zigbee_start_block_note(true, false, true),
+            Some("Zigbee работает в режиме без Алисы: сейчас модулем пользуется Алиса.")
+        );
+        assert_eq!(zigbee_start_block_note(true, true, true), None);
+
+        let dir = std::env::temp_dir().join(format!("jarvis-home-zb-{}", crate::settings::rand_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = Home::open(dir.clone());
+        assert!(h.zigbee_enabled_at_start());
+        h.zigbee_start_enabled.store(false, Ordering::Relaxed);
+        assert!(!h.zigbee_enabled_at_start());
+        assert_eq!(h.permit(180).unwrap_err(), ZIGBEE_DISABLED_NOTE);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn zigbee_disabled_at_start_keeps_devices_and_blocks_control_and_remove() {
+        use zigbee::Sink;
+        let dir = std::env::temp_dir().join(format!("jarvis-home-zb-dev-{}", crate::settings::rand_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = Home::open(dir.clone());
+        h.zigbee(Event::Joined { ieee: "00000000000000aa".into(), nwk: 0x1100 });
+        let id = "zb:00000000000000aa";
+        assert!(h.device(id).is_some());
+        h.zigbee_start_enabled.store(false, Ordering::Relaxed);
+
+        assert_eq!(h.control(id, &json!({"on": true})).unwrap_err(), ZIGBEE_DISABLED_NOTE);
+        assert!(h.device(id).unwrap().state.is_empty());
+        assert_eq!(h.remove_device(id).unwrap_err(), ZIGBEE_DISABLED_NOTE);
+        assert!(h.device(id).is_some(), "запись устройства должна остаться");
+
+        let d = h.update_device(id, &json!({"name": "Лампа в зале", "room": "Зал", "kind": "socket"})).unwrap();
+        assert_eq!((d.name.as_str(), d.room.as_str(), d.kind.as_str()), ("Лампа в зале", "Зал", "socket"));
+        let saved: Store = serde_json::from_slice(&std::fs::read(dir.join("home-devices.json")).unwrap()).unwrap();
+        assert!(saved.devices.contains_key(id), "device-запись должна остаться в home-devices.json");
+
+        assert_eq!(h.control("zb:нет", &json!({"on": true})).unwrap_err(), "устройство не найдено");
+        assert_eq!(h.remove_device("zb:нет").unwrap_err(), "устройство не найдено");
+        assert_eq!(h.remove_device(id).unwrap_err(), ZIGBEE_DISABLED_NOTE);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

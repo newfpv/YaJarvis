@@ -83,6 +83,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "modes",
         "radio",
         "standalone_no_alice",
+        "zigbee_enabled",
         "native_timers",
         "alarm_button_only",
         "alarm_repeat",
@@ -112,7 +113,12 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         if v.is_null() {
             return Err(invalid(format!("Пустое значение: {k}")));
         }
-        if k == "radio" {
+        if k == "zigbee_enabled" {
+            let on = v
+                .as_bool()
+                .ok_or_else(|| invalid("zigbee_enabled должен быть true/false"))?;
+            out[k] = on.into();
+        } else if k == "radio" {
             out["radio_off"] = (!v
                 .as_bool()
                 .ok_or_else(|| invalid("radio должен быть true/false"))?)
@@ -676,6 +682,24 @@ mod tests {
             assert!(patch_settings(&mut s, &json!({"alarm_prep": {"devices": [bad]}})).is_err(), "{bad}");
         }
         assert_eq!(s.alarm_prep.devices, ["light.bed", "cover.blind"]);
+    }
+
+    #[test]
+    fn patch_zigbee_enabled_accepts_only_bool() {
+        let mut s = Settings::default();
+        assert!(s.zigbee_enabled);
+        s.volume = 42;
+        patch_settings(&mut s, &json!({"zigbee_enabled": false})).unwrap();
+        assert!(!s.zigbee_enabled);
+        assert_eq!(s.volume, 42);
+        for bad in [json!("false"), json!(0), json!(null)] {
+            assert!(patch_settings(&mut s, &json!({"zigbee_enabled": bad.clone()})).is_err(), "{bad}");
+        }
+        assert!(!s.zigbee_enabled);
+        assert_eq!(s.volume, 42);
+        patch_settings(&mut s, &json!({"zigbee_enabled": true, "volume": 55})).unwrap();
+        assert!(s.zigbee_enabled);
+        assert_eq!(s.volume, 55);
     }
 
     #[test]

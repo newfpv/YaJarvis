@@ -788,6 +788,9 @@ pub struct Settings {
     #[serde(deserialize_with = "nd")]
     pub home_use: BTreeMap<String, bool>,
     pub standalone_no_alice: bool,
+    /// Встроенный Zigbee в jarvisd (не внешний probe/Z2M). Применяется после перезапуска.
+    #[serde(default = "default_true")]
+    pub zigbee_enabled: bool,
     /// Устаревшее поле автономного режима при загрузке старого JSON; переносится в `Profile.wake_words`.
     #[serde(default, skip_serializing)]
     pub standalone_wake: String,
@@ -964,6 +967,7 @@ impl Default for Settings {
             home_via: "alice".into(),
             home_use: BTreeMap::new(),
             standalone_no_alice: false,
+            zigbee_enabled: true,
             standalone_wake: String::new(),
             wake_words_migrated: true,
             bt_name: String::new(),
@@ -1980,6 +1984,31 @@ mod tests {
         s.profiles[0].gemini_agent_id = "deep-research-pro-preview-12-2025".into();
         s.normalize();
         assert_eq!(s.profiles[0].gemini_agent_id, "gemini-3.8-flash");
+    }
+
+    #[test]
+    fn zigbee_enabled_defaults_true_and_persists() {
+        assert!(Settings::default().zigbee_enabled);
+        let old: Settings = serde_json::from_str(r#"{"volume":40}"#).unwrap();
+        assert!(old.zigbee_enabled);
+        let off: Settings = serde_json::from_str(r#"{"zigbee_enabled":false}"#).unwrap();
+        assert!(!off.zigbee_enabled);
+
+        let dir = std::env::temp_dir().join(format!("jarvis-zigbee-{}", rand_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let store = Store::open(&path).unwrap();
+        assert!(store.get().zigbee_enabled);
+        let v: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["zigbee_enabled"], true);
+        store
+            .update(|s| {
+                s.zigbee_enabled = false;
+                Ok::<(), io::Error>(())
+            })
+            .unwrap();
+        assert!(!Store::open(&path).unwrap().get().zigbee_enabled);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

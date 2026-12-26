@@ -835,11 +835,63 @@ fn palette_of(s: &LedSettings, m: &ColorMatrix) -> Palette {
     }
 }
 
+/// Кольцо Станции 1: файлов в sysfs у него нет, поэтому каналы получают условные пути `i2c-ring/<светодиод>/<цвет>`,
+/// а записи в них копятся в кадре и уходят на шину в [`flush_ring`].
+#[cfg(target_os = "android")]
+static RING: std::sync::OnceLock<Mutex<crate::led_ring::Ring>> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "android")]
+fn ring_chans() -> Vec<Chan> {
+    let ring = match crate::led_ring::Ring::open(Path::new("/dev/i2c-0")) {
+        Ok(ring) => ring,
+        Err(e) => {
+            log::info!("подсветка: кольцо не найдено: {e}");
+            return vec![];
+        }
+    };
+    let _ = RING.set(Mutex::new(ring));
+    (0..crate::led_ring::LEDS)
+        .flat_map(|led| ["red", "green", "blue"].map(|color| (led, color)))
+        .map(|(group, color)| Chan {
+            path: PathBuf::from(format!("i2c-ring/{group}/{}", color_idx(color))),
+            color: color.into(),
+            color_idx: color_idx(color),
+            max: 255,
+            group,
+            last: -1,
+            trig: String::new(),
+        })
+        .collect()
+}
+
+#[cfg(target_os = "android")]
+fn write_ring(p: &Path, v: i64) -> bool {
+    let Some(channel) = p.to_str().and_then(|p| p.strip_prefix("i2c-ring/")) else { return false };
+    if let Some(ring) = RING.get()
+        && let Some((led, color)) = channel.split_once('/')
+        && let (Ok(led), Ok(color)) = (led.parse(), color.parse())
+    {
+        ring.lock().unwrap().set(led, color, v.clamp(0, 255) as u8);
+    }
+    true
+}
+
+fn flush_ring() {
+    #[cfg(target_os = "android")]
+    if let Some(ring) = RING.get() {
+        ring.lock().unwrap().flush();
+    }
+}
+
 fn read_int(p: &Path) -> i64 {
     std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(-1)
 }
 
 fn write(p: &Path, v: i64) -> bool {
+    #[cfg(target_os = "android")]
+    if write_ring(p, v) {
+        return true;
+    }
     let mut buf = [0u8; 24];
     let mut cur = std::io::Cursor::new(&mut buf[..]);
     if write!(cur, "{v}").is_err() { return false; }
@@ -2075,6 +2127,11 @@ impl St {
     }
 
     fn frame(&mut self) {
+        self.draw();
+        flush_ring();
+    }
+
+    fn draw(&mut self) {
         self.dim = self.ambient_dim(Instant::now());
         if let Some(display) = &mut self.midi.display {
             display.set_dim(self.dim);
@@ -2371,6 +2428,11 @@ impl Leds {
                 last: -1,
                 trig: String::new(),
             });
+        }
+        #[cfg(target_os = "android")]
+        if chans.is_empty() {
+            chans = ring_chans();
+            groups.extend((0..crate::led_ring::LEDS).map(|n| (n.to_string(), n)));
         }
         let clock_one_based = !clock.iter().any(|c| c.color == "g0") && clock.iter().any(|c| c.color == "g4");
         let mut ring = crate::led_midi::Strip::discover("fb0", "ring");
@@ -3431,6 +3493,7 @@ impl Inner {
                 st.restore_midi();
             }
             st.midi.tick = None;
+            flush_ring();
         } else {
             st.frame();
         }

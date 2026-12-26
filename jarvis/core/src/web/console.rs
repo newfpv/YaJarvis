@@ -23,6 +23,16 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+// В libc для Android этих запросов нет; значения те же, что у Linux/arm64.
+#[cfg(target_os = "android")]
+const TIOCSPTLCK: u32 = 0x4004_5431;
+#[cfg(target_os = "android")]
+const TIOCGPTN: u32 = 0x8004_5430;
+#[cfg(not(target_os = "android"))]
+const TIOCSPTLCK: libc::c_ulong = libc::TIOCSPTLCK;
+#[cfg(not(target_os = "android"))]
+const TIOCGPTN: libc::c_ulong = libc::TIOCGPTN;
+
 #[cfg(unix)]
 const MAX_SESSIONS: usize = 4;
 const MAX_INPUT_BYTES: usize = 64 * 1024;
@@ -439,14 +449,14 @@ fn spawn_pty_session(
     let master = PtyFd::new(master_raw);
 
     let mut unlock: libc::c_int = 0;
-    if unsafe { libc::ioctl(master_raw, libc::TIOCSPTLCK, &mut unlock) } != 0 {
+    if unsafe { libc::ioctl(master_raw, TIOCSPTLCK as _, &mut unlock) } != 0 {
         return Err(format!(
             "TIOCSPTLCK: {}",
             std::io::Error::last_os_error()
         ));
     }
     let mut ptn: libc::c_uint = 0;
-    if unsafe { libc::ioctl(master_raw, libc::TIOCGPTN, &mut ptn) } != 0 {
+    if unsafe { libc::ioctl(master_raw, TIOCGPTN as _, &mut ptn) } != 0 {
         return Err(format!(
             "TIOCGPTN: {}",
             std::io::Error::last_os_error()

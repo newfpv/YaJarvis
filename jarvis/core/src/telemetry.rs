@@ -130,14 +130,36 @@ fn memory(text:&str)->(u64,u64){
 fn wireless(text:&str)->i32{
     text.lines().find_map(|line|{let f:Vec<_>=line.split_whitespace().collect();if f.len()<4 || !f[0].ends_with(':'){return None;}
         let mut dbm=f[3].trim_end_matches('.').parse::<i32>().ok()?;if (129..=255).contains(&dbm){dbm-=256;}
-        (-120..0).contains(&dbm).then_some(dbm)
+        (-110..=-10).contains(&dbm).then_some(dbm)
     }).unwrap_or(0)
 }
 fn rssi(text:&str)->i32{text.lines().find_map(|line|{let n=line.trim().strip_prefix("RSSI=")?.parse::<i32>().ok()?;(-119..0).contains(&n).then_some(n)}).unwrap_or(0)}
+// Станция 1 на Android: драйвер врёт в /proc/net/wireless и iw link (-2 dBm), а в кэше сканирования сигнал настоящий.
+fn iw_signal(text:&str)->i32{
+    let mut associated=false;
+    for line in text.lines(){
+        if line.starts_with("BSS "){associated=line.contains("-- associated");continue;}
+        if !associated{continue;}
+        if let Some(n)=line.trim().strip_prefix("signal:").and_then(|v|v.split_whitespace().next()).and_then(|v|v.parse::<f64>().ok()).map(|v|v.round() as i32){
+            return (-110..=-10).contains(&n).then_some(n).unwrap_or(0);
+        }
+    }
+    0
+}
+fn thermal_c(raw:&str)->f64{
+    let n=raw.trim().parse::<f64>().ok().filter(|n|n.is_finite()&&*n>0.0).unwrap_or(0.0);
+    // Часть прошивок отдаёт градусы (43), часть — десятые (430) или тысячные (43000).
+    let c=if n>=1000.0{n/1000.0}else if n>200.0{n/10.0}else{n};
+    (1.0..=150.0).contains(&c).then_some(c).unwrap_or(0.0)
+}
 async fn wifi_fallback()->i32{
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Ok(Ok(out))=tokio::time::timeout(Duration::from_secs(2),tokio::process::Command::new("wpa_cli").args(["-i","wlan0","signal_poll"]).kill_on_drop(true).output()).await {
-        if out.status.success(){return rssi(&String::from_utf8_lossy(&out.stdout));}
+        if out.status.success(){let v=rssi(&String::from_utf8_lossy(&out.stdout));if v!=0{return v;}}
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Ok(Ok(out))=tokio::time::timeout(Duration::from_secs(2),tokio::process::Command::new("iw").args(["dev","wlan0","scan","dump"]).kill_on_drop(true).output()).await {
+        if out.status.success(){return iw_signal(&String::from_utf8_lossy(&out.stdout));}
     }
     0
 }
@@ -145,7 +167,7 @@ fn read(data:&Path)->(System,Option<Cpu>){
     let file=|path:&str|std::fs::read_to_string(path).unwrap_or_default();
     let (total,available)=memory(&file("/proc/meminfo"));let (free,disk)=disk(data);
     let first=|text:String|text.split_whitespace().next().and_then(|v|v.parse::<f64>().ok()).filter(|n|n.is_finite()&&*n>=0.0).unwrap_or(0.0);
-    let temperature=file("/sys/class/thermal/thermal_zone0/temp").trim().parse::<f64>().ok().filter(|n|n.is_finite()&&*n>0.0).unwrap_or(0.0)/1000.0;
+    let temperature=thermal_c(&file("/sys/class/thermal/thermal_zone0/temp"));
     let sys=System{temp_c:temperature,mem_total_mb:total,mem_avail_mb:available,load1:first(file("/proc/loadavg")),wifi_dbm:wireless(&file("/proc/net/wireless")),uptime_s:first(file("/proc/uptime")) as u64,disk_free_mb:free,disk_total_mb:disk};
     let mut cpu=cpu_times(&file("/proc/stat"),&file("/proc/self/stat"));
     if let Some(sample)=cpu.as_mut() {
@@ -168,6 +190,9 @@ fn disk(path:&Path)->(u64,u64){
         assert_eq!(memory("MemTotal: 262144 kB\nMemAvailable: 32768 kB\nMemFree: 100 kB\n"),(256,32));
         assert_eq!(memory("MemTotal: 262144 kB\nMemFree: 16384 kB\nBuffers: 1024 kB\nCached: 16384 kB\nSReclaimable: 2048 kB\nShmem: 3072 kB\n"),(256,32));
         assert_eq!(wireless("wlan0: 0000 60. -50. -256\n"),-50);assert_eq!(wireless("wlan0: 0000 60. 207. -256\n"),-49);assert_eq!(rssi("FAIL\nRSSI=-61\n"),-61);assert_eq!(rssi("RSSI=-999"),0);
+        assert_eq!(wireless("wlan0: 0000 70. -2. -256\n"),0);assert_eq!(thermal_c("43"),43.0);assert_eq!(thermal_c("430"),43.0);assert_eq!(thermal_c("43000"),43.0);assert_eq!(thermal_c("0"),0.0);assert_eq!(thermal_c("-2000"),0.0);
+        let iw="BSS d4:da:21:8d:20:60(on wlan0) -- associated\n\tsignal: \t-52.00 dBm\n\tSSID: AfiNo4ka\nBSS 00:11:22:33:44:55(on wlan0)\n\tsignal: \t-80.00 dBm\n";
+        assert_eq!(iw_signal(iw),-52);assert_eq!(iw_signal("BSS aa:bb:cc:dd:ee:ff(on wlan0) -- associated\n\tsignal: \t-2.00 dBm\n"),0);
         let own="1 (odd ) worker) R 0 0 0 0 0 0 0 0 0 0 12 8";
         let first=cpu_times("cpu 20 2 3 70 5 0 0 0 9 1\n",own).unwrap();assert_eq!((first.busy,first.total,first.own),(25,100,20));
         assert_eq!(cpu_delta(Cpu{busy:75,total:200,own:30,..Default::default()},first),(50.0,10.0));assert_eq!(cpu_delta(Cpu{busy:0,total:1,own:0,..Default::default()},first),(0.0,0.0));

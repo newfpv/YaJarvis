@@ -73,6 +73,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "double_tap_scene",
         "alarm_prep",
         "local_domain",
+        "dns_servers",
         "dev_mode",
         "language",
         "led",
@@ -112,7 +113,12 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         if v.is_null() {
             return Err(invalid(format!("Пустое значение: {k}")));
         }
-        if k == "radio" {
+        if k == "dns_servers" {
+            let text = v
+                .as_str()
+                .ok_or_else(|| invalid("DNS-серверы должны быть строкой"))?;
+            out[k] = json!(crate::dns::normalize_text(text).map_err(invalid)?);
+        } else if k == "radio" {
             out["radio_off"] = (!v
                 .as_bool()
                 .ok_or_else(|| invalid("radio должен быть true/false"))?)
@@ -325,6 +331,15 @@ pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response 
     }
     if v.get("local_domain").is_some() {
         app.mdns.notify_config_change();
+    }
+    if v.get("dns_servers").is_some() {
+        let dir = app.data_dir.clone();
+        let list = crate::dns::servers(&s.dns_servers);
+        match tokio::task::spawn_blocking(move || crate::dns::apply(&dir, &list)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log::warn!("DNS: настройка сохранена, но пока не применена: {e}"),
+            Err(e) => log::warn!("DNS: ошибка применения: {e}"),
+        }
     }
     if v.get("night").is_some() {
         let store = app.store.clone();

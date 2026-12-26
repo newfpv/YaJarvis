@@ -131,12 +131,16 @@
 
   let modes = $derived(settings.modes || {});
   let vqe = $state.raw(null);
+  let micsChecking = $state(false);
+  let nativeWake = $derived(Boolean(state.standalone?.quiet_no_alice && (state.standalone?.alice_wake_available || state.standalone?.yandex_wake_available)));
   function patchMode(key,value) {
     return save("modes",()=>({modes:{...state.settings.modes,[key]:value}}),"Настройки сохранены");
   }
   async function checkMics() {
+    micsChecking = true;
     try { vqe = await api("GET","/api/hw/vqe",undefined,{signal}); }
-    catch { vqe = null; }
+    catch { if (!signal.aborted) vqe = null; }
+    finally { if (!signal.aborted) micsChecking = false; }
   }
   let night = $derived({ ...nightDefaults, ...settings.night });
   let tapScenes = $state.raw([]);
@@ -223,16 +227,22 @@
     }
   }
   function saveNoAlice(value) {
-    if (value && !confirm("Выключить Алису? Таймеры, громкость и умный дом будут работать напрямую через Джарвис. Джарвис перезапустится, это займёт около 20 секунд.")) {
-      return;
+    const delayed = Boolean(state.standalone?.requires_reboot);
+    if (value) {
+      const question = delayed
+        ? "Включить режим без Алисы? Он применится после перезагрузки колонки."
+        : "Выключить Алису? Таймеры, громкость и умный дом будут работать напрямую через Джарвис. Джарвис перезапустится, это займёт около 20 секунд.";
+      if (!confirm(question)) return;
     }
     void enqueue("standalone_no_alice", async () => {
       const res = await api("POST", "/api/standalone/no-alice", { enabled: value });
       state = { ...state, settings: { ...settings, standalone_no_alice: value } };
       if (res?.reboot_required) {
         void refresh();
-        if (!signal.aborted) toast("Флаг переключён — перезагрузите колонку кнопкой ниже");
-      } else if (!signal.aborted) {
+        if (!signal.aborted) toast(delayed
+          ? (value ? "Режим без Алисы включится после перезагрузки" : "Алиса вернётся после перезагрузки")
+          : "Флаг переключён — перезагрузите колонку кнопкой ниже");
+      } else if (!signal.aborted && !delayed) {
         toast(value ? "Выключаю Алису — Джарвис перезапустится" : "Возвращаю Алису — Джарвис перезапустится");
       }
     });
@@ -262,7 +272,9 @@
       ? "Город сохранён"
       : key === "local_domain"
         ? (value ? `Локальный домен сохранён: http://${value.replace(/\.local\.?$/i, "").toLowerCase()}.local` : "Локальный домен по умолчанию: http://yajarvis.local")
-        : value ? `Колонка стоит: ${value}` : "Комната колонки не задана";
+        : key === "dns_servers"
+          ? (value ? `DNS сохранён: ${value}` : "DNS снова берётся от роутера")
+          : value ? `Колонка стоит: ${value}` : "Комната колонки не задана";
     void save(key, () => ({ [key]: value }), message);
   }
 
@@ -295,10 +307,10 @@
   </section>
 {/snippet}
 
-{#snippet toggle(label, key, checked, onChange, hint = "")}
+{#snippet toggle(label, key, checked, onChange, hint = "", disabled = false)}
   <div class="f">
     <label for={"speaker-" + key}>{label}</label>
-    <SettingSelect id={"speaker-" + key} {label} value={checked} disabled={pending.has(key)} onchange={onChange} />
+    <SettingSelect id={"speaker-" + key} {label} value={checked} disabled={disabled || pending.has(key)} onchange={onChange} />
     {#if hint}<small>{hint}</small>{/if}
   </div>
 {/snippet}
@@ -361,7 +373,12 @@
 {#snippet standaloneFields()}
   {@render toggle("Режим без Алисы", "standalone_no_alice", !!settings.standalone_no_alice,
     saveNoAlice,
-    "Таймеры, громкость, Bluetooth и умный дом — у Джарвиса. Переключается сразу; если микрофоны или часы не подхватятся, перезагрузите колонку.")}
+    state.standalone?.requires_reboot
+      ? "На этой колонке режим применяется после перезагрузки: Алиса перестанет отвечать, а слова активации будет слушать Джарвис. При сбое загрузка сама вернётся в обычный режим."
+      : "Таймеры, громкость, Bluetooth и умный дом — у Джарвиса. Переключается сразу; если микрофоны или часы не подхватятся, перезагрузите колонку.")}
+  {#if state.standalone?.quiet_failed}
+    <p class="muted">Прошлая попытка включить режим без Алисы не удалась — Алиса работает как обычно. {state.standalone.quiet_failed}</p>
+  {/if}
   {#if state.standalone?.reboot_required}
     <div class="f">
       <label for="speaker-reboot">{settings.standalone_no_alice ? "Алиса ещё работает" : "Алиса ещё не вернулась"}</label>
@@ -404,6 +421,12 @@
     <input id="s-local-domain" type="text" value={settings.local_domain || ""} disabled={pending.has("local_domain")}
       placeholder="yajarvis" autocomplete="off" spellcheck="false" onchange={(event) => saveText(event, "local_domain")}>
     <small>Адрес панели: http://{state.speaker?.local_domain || "yajarvis.local"}{state.speaker?.panel_port && state.speaker.panel_port !== 80 ? `:${state.speaker.panel_port}` : ""}</small>
+  </div>
+  <div class="f">
+    <label for="s-dns-servers">DNS-серверы</label>
+    <input id="s-dns-servers" type="text" value={settings.dns_servers || ""} disabled={pending.has("dns_servers")}
+      placeholder="Автоматически (от роутера)" autocomplete="off" spellcheck="false" onchange={(event) => saveText(event, "dns_servers")}>
+    <small>Через запятую или пробел, например 1.1.1.1, 8.8.8.8. Пусто — DNS от роутера. До трёх адресов.</small>
   </div>
   <div class="f">
     <label for="wifi-ap">Другая сеть Wi-Fi</label>
@@ -509,13 +532,20 @@
 {#snippet diagnosticsFields()}
   {@render toggle("Защита от ложных срабатываний", "counteractivation_enabled", !!settings.counteractivation_enabled,
     (value) => saveToggle("counteractivation_enabled", value, "Защита от ложных срабатываний включена", "Защита от ложных срабатываний выключена"),
-    "Отличает живой голос от телевизора. Нужен модуль jarvis-bio.")}
+    state.standalone?.bio_available ? "Отличает живой голос от телевизора. Нужен модуль jarvis-bio." : "Модуль jarvis-bio не установлен на этой колонке.",
+    !state.standalone?.bio_available)}
   <div class="f">
     <label for="mic-check">Микрофоны</label>
-    <button id="mic-check" type="button" class="btn" onclick={checkMics}>Проверить</button>
+    <button id="mic-check" type="button" class="btn" disabled={micsChecking} onclick={checkMics}>{micsChecking ? "Проверяю…" : "Проверить"}</button>
     <small>
       {#if vqe?.mic_health?.length}
         {#each vqe.mic_health as value,i}<span class:err={value<0.5}>{i ? " · " : ""}№{i+1} {Math.round(value*100)}%</span>{/each}{#if vqe.degraded || vqe.mic_health.some(v=>v<0.5)}<span class="err"> · низкая оценка, повторите проверку во время речи</span>{/if}
+      {:else if vqe?.live_mic}
+        {#if vqe.live_mic.muted}Микрофон выключен.
+        {:else if !vqe.live_mic.frames}Микрофон не передаёт звук — проверьте подключение и перезагрузите колонку.
+        {:else if vqe.live_mic.heard}Звук с микрофона есть: {vqe.live_mic.level_dbfs} дБ.
+        {:else}Микрофон на связи, но сигнал тихий{vqe.live_mic.level_dbfs != null ? ` (${vqe.live_mic.level_dbfs} дБ)` : ""}. Скажите что-нибудь громче и проверьте ещё раз.{/if}
+      {:else if micsChecking}Слушаю микрофон…
       {:else}Штатная оценка микрофонов сейчас недоступна.{/if}
       {#if state.speaker?.mics?.levels?.length}
         {@const mics = state.speaker.mics}
@@ -523,7 +553,7 @@
       {/if}
     </small>
   </div>
-  {#if !state.speaker.wake_model}
+  {#if !state.speaker.wake_model && !nativeWake}
     <p class="note">Модель слова ещё не установлена — пока Джарвиса можно позвать только кнопкой «Поговорить» на главной.</p>
   {/if}
 {/snippet}

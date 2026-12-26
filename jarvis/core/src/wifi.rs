@@ -449,6 +449,10 @@ fn run_wpa(args: &[&str]) -> Result<String, String> {
     if !cfg!(unix) {
         return Err("Wi-Fi настраивается только на колонке".into());
     }
+    if cfg!(target_os = "android") {
+        // wpa_cli save_config из панели мог бы испортить конфиг Android: сетью управляет сама система
+        return Err("Wi-Fi Станции 1 настраивается в приложении Яндекс, из панели недоступно".into());
+    }
     let bin = if std::path::Path::new("/usr/sbin/wpa_cli").exists() {
         "/usr/sbin/wpa_cli"
     } else {

@@ -14,6 +14,7 @@
 | Поддерживаемые Станции и особенности моделей | [docs.neewfpv.com/yajarvis/start/speakers/](https://docs.neewfpv.com/yajarvis/start/speakers/) |
 | AI-провайдеры, бесплатный старт и ключи | [docs.neewfpv.com/yajarvis/setup/ai-providers/](https://docs.neewfpv.com/yajarvis/setup/ai-providers/) |
 | Встроенный точечный VPN (VLESS / REALITY) | [docs.neewfpv.com/yajarvis/setup/vpn-proxy/](https://docs.neewfpv.com/yajarvis/setup/vpn-proxy/) |
+| Яндекс Станция 1 (Android): установка, откат, ограничения | [docs/android-station1.md](https://github.com/newfpv/YaJarvis/blob/main/docs/android-station1.md) |
 | Автономный режим без Алисы и Wi-Fi | [docs.neewfpv.com/yajarvis/features/standalone-wifi/](https://docs.neewfpv.com/yajarvis/features/standalone-wifi/) |
 | Умный дом (Home Assistant, Smart Life, Xiaomi) | [docs.neewfpv.com/yajarvis/features/smart-home/](https://docs.neewfpv.com/yajarvis/features/smart-home/) |
 | Мост HA → Джарвис и быстрые фразы Vosk | [docs.neewfpv.com/yajarvis/features/ha-bridge-vosk/](https://docs.neewfpv.com/yajarvis/features/ha-bridge-vosk/) |

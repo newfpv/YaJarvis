@@ -1839,7 +1839,7 @@ impl Engine {
                         s.has_profile_wake("yandex"),
                     ));
                     let enabled = e.store.wake_enabled() && !e.recording_word.load(Ordering::Acquire);
-                    let want_local = enabled && crate::vqe_ctl::is_standalone_vqe();
+                    let want_local = enabled && crate::vqe_ctl::standalone_active();
                     if let Some(a) = e.alice_wake.get() {
                         if want_local && want_alice_spotter {
                             a.feed_multi(&raw, multi.as_deref());
@@ -2176,7 +2176,7 @@ impl Engine {
         if self.alarm_blocks_voice() || !self.store.wake_enabled() || self.recording_word.load(Ordering::Acquire) {
             return;
         }
-        if !crate::vqe_ctl::is_standalone_vqe() {
+        if !crate::vqe_ctl::standalone_active() {
             return;
         }
         let (allowed, target_profile_id, active_id) = self.store.with(|s| {

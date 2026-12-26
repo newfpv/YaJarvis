@@ -285,6 +285,7 @@ impl Host {
                 (self.hooks.say)(clip(params["text"].as_str().unwrap_or(""), 600));
                 Ok(Value::Null)
             }
+            "display.show" if has("display") => (self.hooks.display)(&m.id, params).map(|_| json!(true)),
             "dialog.close" if has("dialog") => {
                 Ok(json!((self.hooks.dialog_close)(&m.id, params["now"].as_bool().unwrap_or(false))))
             }

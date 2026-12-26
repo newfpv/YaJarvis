@@ -612,6 +612,20 @@ pub fn install(
     if m.permissions.iter().any(|p| p == "plugins") {
         install_plugins(lua, api, m, &host, &stopped, &runtime, &cpu, &wall, mailbox, callbacks)?;
     }
+    if m.permissions.iter().any(|p| p == "display") {
+        let table = lua.create_table()?;
+        let (h, id) = (host.clone(), m.id.clone());
+        table.set(
+            "show",
+            lua.create_function(move |lua, options: Table| {
+                let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                let params: Value = lua.from_value(mlua::Value::Table(options))?;
+                (host.hooks.display)(&id, params).map_err(fail)?;
+                Ok(true)
+            })?,
+        )?;
+        api.set("display", table)?;
+    }
     let audio = if m.provides("music") && m.permissions.iter().any(|p| p == "network") {
         let host_arc = host.upgrade().ok_or_else(|| fail("хост завершился"))?;
         let player = Arc::new(crate::mp3_stream::Mp3StreamPlayer::new(

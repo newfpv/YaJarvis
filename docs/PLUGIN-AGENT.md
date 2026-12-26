@@ -108,7 +108,7 @@
   - `puzzle`, `shield`, `cloud`, `wifi`, `home`, `bolt`, `music`, `radio`, `mic`, `speaker`, `voice`, `moon`, `heart`, `search`, `tune`, `link`, `list`, `refresh`, `play`, `done`.
   - **Своя иконка (`0.11.2+`):** `"icon": "icon.svg"` — файл в корне ZIP, имя `[a-z0-9_-]{1,32}.svg`, до **16 КБ**. Панель рисует её одним цветом (цвет текста карточки) через CSS-маску, поэтому важна только форма: `viewBox="0 0 24 24"`, контур без заливки, `stroke="#000"`, `stroke-width="1.5"`, `stroke-linecap="round"`, `stroke-linejoin="round"`, поля ~2 px, как у встроенных иконок. Запрещены `<script>`, атрибуты `on*=`, `javascript:`, `<foreignObject>`, `<iframe>`, `<!ENTITY>`/`<!DOCTYPE>` и внешние ссылки (`href="http…"`, `url(http…)`): такой пакет не установится. В каталоге до установки показывается `puzzle`.
 - `provides`: массив из `tools`, `commands`, `events`, `llm`, `stt`, `local_stt`, `tts`, `music`, `realtime` (`realtime` — только Rust с `api: 2`, `0.11.2+`). (`local_stt` — только для локального/LAN STT-распознавателя; НЕ указывай `vpn`, `youtube`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome`.)
-- `permissions` (для Lua): массив из `tools`, `commands`, `events`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`, а с `0.11.2+` ещё `plugins`, `spectrum`, `udp`, с `0.11.6+` ещё `dialog`. Для Rust `api: 2` в `permissions` указывают `plugins`, `spectrum`, `say`, `dialog` — права обратных вызовов.
+- `permissions` (для Lua): массив из `tools`, `commands`, `events`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`, а с `0.11.2+` ещё `plugins`, `spectrum`, `udp`, с `0.11.6+` ещё `dialog`, `display`. Для Rust `api: 2` в `permissions` указывают `plugins`, `spectrum`, `say`, `dialog`, `display` — права обратных вызовов.
 - `network_allow` (для Lua с `network`): массив правил, допустимы 4 формы:
   - точный хост: `api.example.com`, `[::1]` (регистр не важен);
   - origin: `https://api.example.com:8443` (схема + хост + порт, без пути);
@@ -190,6 +190,7 @@
     - `"dialog.speaking_end"` (`interrupted`: boolean)
     - `"dialog.ended"` (`reason`: `"stop"|"idle"|"alice"|"false_wake"|"command"|"error"`)
   - `"say"`: `jarvis.say(text)` (до 600 символов).
+  - `"display"`: `jarvis.display.show({ text = "8", led = "#fbbf24", duration_ms = 5000 })` — показать число из 1–4 цифр на дисплее часов (Plum / Mini 2) на 1–30 секунд; `led` (необязательно, `#RRGGBB`) подсвечивает кольцо цветом-индикатором. Возвращает `true` или ошибку Lua, если дисплея нет; оборачивай в `pcall`, если плагин должен работать и на ядре без этой возможности.
   - Уборка перед удалением (`0.11.6+`): если в возвращённой таблице есть `on_uninstall = function() ... end`, ядро вызовет её, когда пользователь удаляет плагин (до 5 с). Здесь можно отозвать токен на сервере. Всё, что лежит в `jarvis.store`, и папку плагина ядро сотрёт само. Обновление, переустановка из файла и выключение плагина эту функцию не вызывают, данные остаются. Rust-плагин с `api: 2` получает запрос `uninstall`.
   - `"dialog"` (`0.11.6+`): закончить разговор с ассистентом, например когда плагин включил книгу или радио и микрофон больше не нужен.
     - `jarvis.dialog.close()` -> `true|false`: ассистент договорит текущий ответ, и разговор закроется. `false` — разговора сейчас нет.
@@ -350,6 +351,7 @@ strip = true
   - `host.plugins().await` -> список, `host.call_plugin("id", "tool", json!({...}), 15000).await` -> `{ ok, result | error+code, request_id, ms }` (право `plugins`);
   - `host.spectrum().await` -> то же, что `jarvis.music.spectrum()` (право `spectrum`);
   - `host.call("say", json!({"text": "..."}), dur)` (право `say`);
+  - `host.call("display.show", json!({"text": "8", "led": "#fbbf24", "duration_ms": 5000}), dur)` — то же, что `jarvis.display.show` (право `display`);
   - `host.call("dialog.close", json!({"now": false}), dur)` и `host.call("dialog.active", json!({}), dur)` -> `true|false` (право `dialog`, `0.11.6+`);
   - без права ядро отвечает ошибкой `Метод «…» недоступен плагину`.
 - **Realtime-провайдер (`provides: ["realtime"]`, только `api: 2`, `0.11.2+`):** плагин подключает свою speech-to-speech модель (Qwen Realtime и т.п.), а микрофон, плеер, перебивания, журнал и инструменты Джарвиса остаются у ядра. Плагин появляется в профиле ассистента в списке «Голосовой режим» (движок профиля = `id` плагина). `id` не может совпадать с движками ядра (`openai`, `gemini`, `grok`, `chatgpt`, `elevenlabs`, `eleven_realtime`, `live`, `classic`).

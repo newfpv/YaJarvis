@@ -141,6 +141,13 @@ struct VolumeFlash {
     fade: (Duration, Duration),
 }
 
+#[derive(Clone, Copy)]
+struct BadgeFlash {
+    value: u32,
+    color: Option<[f64; 3]>,
+    until: Instant,
+}
+
 impl VolumeFlash {
     fn new(level: f64, previous: Option<Self>, now: Instant) -> Self {
         let to = level.clamp(0.0, 10.0);
@@ -200,6 +207,8 @@ struct St {
     doa: Option<(f64, Instant)>,
     muted: bool,
     vol_flash: Option<VolumeFlash>,
+    /// Короткая цифра/число от плагина на дисплее часов; необязательный цвет кольца.
+    badge: Option<BadgeFlash>,
     /// Куда шагнула громкость: +1 — число справа, −1 — слева (как у Алисы), 0 — по центру справа.
     vol_dir: i64,
     clock_fn: Option<ClockSource>,
@@ -753,6 +762,14 @@ fn clock_seg_lit(seg: &str, one_based: bool, mask: &[[bool; 7]; 4]) -> Option<bo
         (d <= 3).then_some(d)?
     };
     Some(mask[pos][idx])
+}
+
+/// Сегменты часов Plum: `a0..g3` (четыре разряда с нуля).
+fn plum_segment_index(seg: &str) -> Option<usize> {
+    match seg.as_bytes() {
+        [part @ b'a'..=b'g', digit @ b'0'..=b'3'] => Some(usize::from(digit - b'0') * 7 + usize::from(part - b'a')),
+        _ => None,
+    }
 }
 
 /// Mini 2 exposes the IS31FL3236's logical segment names directly. The
@@ -1956,6 +1973,56 @@ impl St {
         })
     }
 
+    fn segment_clock_display(&self) -> bool {
+        !self.clock_one_based && self.clock.iter().filter(|c| plum_segment_index(&c.color).is_some()).count() >= 7
+    }
+
+    fn draw_badge_digits(&mut self, value: u32) {
+        let frame = crate::led_midi::number_frame_wide(value, true, 100);
+        let pct = self.read_clock().map_or(85, |reading| reading.brightness.max(75));
+        self.frames += 1;
+        let rewrite = self.frames % 60 == 0;
+        for c in &mut self.clock {
+            let idx = if self.clock_one_based {
+                mini2_index(&c.color)
+            } else {
+                plum_segment_index(&c.color)
+            };
+            let v = match idx {
+                Some(i) if frame[i] > 0 => {
+                    ((f64::from(pct) / 100.0 * c.max as f64 * self.dim).round() as i64).clamp(1, c.max)
+                }
+                _ => 0,
+            };
+            c.write_segment(v, rewrite);
+        }
+    }
+
+    fn paint_badge_ring(&mut self, rgb: [f64; 3]) {
+        let dim = self.dim;
+        if let Some(mini1) = &mut self.mini1 {
+            let pixel = [
+                gamma_brightness(rgb[0] * dim, 255) as u8,
+                gamma_brightness(rgb[1] * dim, 255) as u8,
+                gamma_brightness(rgb[2] * dim, 255) as u8,
+            ];
+            mini1.paint([pixel; crate::mini1::PIXELS]);
+        }
+        for c in &mut self.chans {
+            let chan = match c.color_idx {
+                0 => rgb[0],
+                1 => rgb[1],
+                2 => rgb[2],
+                _ => rgb[0].min(rgb[1]).min(rgb[2]),
+            };
+            let v = gamma_brightness(chan * dim, c.max);
+            if v != c.last {
+                write(&c.path, v);
+                c.last = v;
+            }
+        }
+    }
+
     fn draw_mini2_frame(&mut self, frame: &crate::led_midi::Frame) {
         self.frames += 1;
         for c in &mut self.clock {
@@ -2054,7 +2121,7 @@ impl St {
 
     /// Кольцо что-то сообщает: разговор, громкость, будильник.
     fn active(&self) -> bool {
-        self.mode != Mode::Off || self.vol_flash.is_some()
+        self.mode != Mode::Off || self.vol_flash.is_some() || self.badge.is_some()
     }
 
     fn ambient_dim(&mut self, now: Instant) -> f64 {
@@ -2085,6 +2152,11 @@ impl St {
             return;
         }
         let now = Instant::now();
+        if self.badge.is_some_and(|badge| now >= badge.until) {
+            self.badge = None;
+            for c in &mut self.clock { c.last = -1; }
+            for c in &mut self.chans { c.last = -1; }
+        }
         if self.alice_owns_ring(now) {
             self.yield_midi_lights();
             if let Some(mini1) = &mut self.mini1 {
@@ -2172,6 +2244,14 @@ impl St {
                 c.last = -1;
             }
         }
+        if let Some(badge) = self.badge {
+            self.draw_badge_digits(badge.value);
+            if let Some(rgb) = badge.color {
+                self.paint_badge_ring(rgb);
+                self.paint_backlight();
+                return;
+            }
+        }
         if self.mode == Mode::Off {
             if let Some(panel) = &mut self.station2 {
                 if self.muted {
@@ -2206,7 +2286,7 @@ impl St {
                     self.midi_music_frame(sound);
                 }
             }
-            if !display_playing && !self.clock.is_empty() { self.draw_clock_time(); }
+            if !display_playing && !self.clock.is_empty() && self.badge.is_none() { self.draw_clock_time(); }
             return;
         }
         self.level = self.level * 0.6 + self.target * 0.4;
@@ -2226,7 +2306,7 @@ impl St {
             return;
         }
         // Волна идёт и поверх часов Алисы: после разговора сегменты возвращаются как были (#149).
-        if !display_playing && !self.clock.is_empty() {
+        if !display_playing && !self.clock.is_empty() && self.badge.is_none() {
             self.draw_clock_mode(t, minute_edge(unix_now()));
         }
         let style = self.effective_style().to_string();
@@ -2438,6 +2518,7 @@ impl Leds {
                 doa: None,
                 muted: false,
                 vol_flash: None,
+                badge: None,
                 vol_dir: 0,
                 clock_fn: None,
                 eyes: initial.eyes,
@@ -2495,7 +2576,7 @@ impl Leds {
                             break;
                         }
                         if st.mode == Mode::Off {
-                            if st.vol_flash.is_some() {
+                            if st.vol_flash.is_some() || st.badge.is_some() {
                                 st.frame();
                                 let wait = if st.station3.as_ref().is_some_and(|s| s.animating()) {
                                     st.next_frame_wait(Duration::from_millis(10))
@@ -2798,6 +2879,11 @@ impl Leds {
         }
         st.frame();
         self.inner.wake.notify_one();
+    }
+
+    /// Короткое число от плагина на дисплее часов и необязательный цвет кольца.
+    pub fn show_badge(&self, value: u32, led: Option<&str>, duration: Duration) -> bool {
+        self.inner.show_badge(value, led, duration)
     }
 
     pub fn flash_volume(&self, lvl: i64) {
@@ -3185,6 +3271,45 @@ pub fn ring_swipe(forward: bool) {
 }
 
 /// Ответ про погоду (текст плагина погоды): анимация погоды на кольце и температура на дисплее.
+/// Показать плагину короткое число на дисплее часов (до 4 цифр) и необязательный LED-цвет кольца.
+/// Параметры: `text` (число/строка из 1–4 цифр), `led` (`#RRGGBB`, необязательно), `duration_ms` (1000–30000).
+pub fn show_plugin_badge(plugin: &str, params: &serde_json::Value) -> Result<(), String> {
+    let text = match params.get("text") {
+        Some(serde_json::Value::String(s)) => s.trim().to_string(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => return Err("Нужен параметр text — число от 0 до 9999 (до 4 цифр)".into()),
+    };
+    if text.is_empty() || text.len() > 4 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("text: только цифры, до 4 знаков".into());
+    }
+    let value: u32 = text.parse().map_err(|_| "text: число от 0 до 9999".to_string())?;
+    let led = match params.get("led") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) if s.trim().is_empty() => None,
+        Some(serde_json::Value::String(s)) => {
+            let raw = s.trim();
+            let hex = raw.trim_start_matches('#');
+            if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("led: цвет в формате #RRGGBB".into());
+            }
+            Some(raw.to_string())
+        }
+        _ => return Err("led: цвет в формате #RRGGBB".into()),
+    };
+    let duration = Duration::from_millis(
+        params.get("duration_ms").and_then(serde_json::Value::as_u64).unwrap_or(5000).clamp(1000, 30_000),
+    );
+    let inner = GLOBAL.get().and_then(std::sync::Weak::upgrade).ok_or("подсветка недоступна")?;
+    if !inner.show_badge(value, led.as_deref(), duration) {
+        return Err("на этой колонке нет дисплея часов".into());
+    }
+    log::info!(
+        "дисплей: плагин {plugin} показывает «{text}»{}",
+        led.as_deref().map(|c| format!(", LED {c}")).unwrap_or_default()
+    );
+    Ok(())
+}
+
 pub fn show_weather_text(text: &str) {
     let Some((weather, temp)) = crate::led_scene::weather_from_text(text) else { return };
     let Some(inner) = GLOBAL.get().and_then(std::sync::Weak::upgrade) else { return };
@@ -3251,6 +3376,28 @@ pub fn moods_available() -> bool {
 }
 
 impl Inner {
+    /// Показать число на часах Plum/Mini 2 и, если задан цвет, подсветить кольцо.
+    fn show_badge(&self, value: u32, led: Option<&str>, duration: Duration) -> bool {
+        let brightness = (self.source)().brightness.clamp(0, 100).max(65) as f64 / 100.0;
+        let mut st = self.st.lock().unwrap();
+        if st.firmware || !(st.mini2_display() || st.segment_clock_display()) {
+            return false;
+        }
+        let color = led.and_then(|hex| {
+            let hex = hex.trim().trim_start_matches('#');
+            if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+            let (r, g, b) = parse_hex(hex);
+            let (r, g, b) = st.matrix.apply(r, g, b);
+            Some([r * brightness, g * brightness, b * brightness])
+        });
+        st.badge = Some(BadgeFlash { value, color, until: Instant::now() + duration });
+        for c in &mut st.clock { c.last = -1; }
+        for c in &mut st.chans { c.last = -1; }
+        st.frame();
+        self.wake.notify_one();
+        true
+    }
+
     fn lamp_voice(&self, command: &str) -> Option<String> {
         let wanted = crate::led_scene::lamp_command(command)?;
         // Без кольца показывать нечего: «ночник» здесь может быть лампой умного дома (#230).
@@ -3789,6 +3936,7 @@ mod tests {
                 doa: None,
                 muted: false,
                 vol_flash: None,
+                badge: None,
                 vol_dir: 0,
                 clock_fn: None,
                 eyes: true,
@@ -3885,6 +4033,7 @@ mod tests {
                     doa: None,
                     muted: false,
                     vol_flash: None,
+                    badge: None,
                     vol_dir: 0,
                     clock_fn: None,
                     eyes: true,
@@ -4000,6 +4149,7 @@ mod tests {
             doa: None,
             muted: false,
             vol_flash: None,
+            badge: None,
             vol_dir: 0,
             clock_fn: None,
             eyes: true,
@@ -4106,6 +4256,7 @@ mod tests {
                     doa: None,
                     muted: true,
                     vol_flash: None,
+                    badge: None,
                     vol_dir: 0,
                     clock_fn: None,
                     eyes: true,
@@ -4207,6 +4358,7 @@ mod tests {
                     doa: None,
                     muted: false,
                     vol_flash: None,
+                    badge: None,
                     vol_dir: 0,
                     clock_fn: None,
                     eyes: true,
@@ -4401,6 +4553,7 @@ mod tests {
             doa: None,
             muted: false,
             vol_flash: None,
+            badge: None,
             vol_dir: 0,
             clock_fn: None,
             eyes: true,
@@ -4539,6 +4692,46 @@ mod tests {
             mini2_segment("mini2:white:clock-plus1", "plus1"),
         ]);
         assert!(st.mini2_display());
+    }
+
+    #[test]
+    fn plugin_badge_shows_number_on_plum_clock_and_colors_ring() {
+        let dir = std::env::temp_dir().join(format!("plum-badge-{}", crate::settings::rand_hex(6)));
+        let mut clock = vec![];
+        for digit in 0..4 {
+            for part in "abcdefgh".chars() {
+                let folder = dir.join(format!("clock_{part}{digit}"));
+                std::fs::create_dir_all(&folder).unwrap();
+                let path = folder.join("brightness");
+                std::fs::write(&path, "0").unwrap();
+                clock.push(Chan { path, color: format!("{part}{digit}"), color_idx: 3, max: 255, group: 0, last: -1, trig: String::new() });
+            }
+        }
+        let mut st = state_with_clock(clock);
+        st.clock_one_based = false;
+        for (i, color) in ["red", "green", "blue"].iter().enumerate() {
+            let folder = dir.join(format!("ring_{color}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("brightness");
+            std::fs::write(&path, "0").unwrap();
+            st.chans.push(Chan { path, color: (*color).into(), color_idx: i, max: 255, group: 0, last: -1, trig: String::new() });
+        }
+        let leds = Leds { inner: Arc::new(Inner { st: Mutex::new(st), wake: Condvar::new(), source: Box::new(crate::settings::default_led) }) };
+        assert!(leds.show_badge(8, Some("#ff0000"), Duration::from_secs(5)));
+        let lit = |name: &str| read_int(&dir.join(format!("clock_{name}/brightness"))) > 0;
+        assert!(lit("a3") && lit("g3"), "8 должна гореть всеми сегментами");
+        assert!(!lit("a0") && !lit("a1") && !lit("a2"), "число выровнено вправо");
+        assert!(read_int(&dir.join("ring_red/brightness")) > 0);
+        assert_eq!(read_int(&dir.join("ring_green/brightness")), 0);
+        assert_eq!(read_int(&dir.join("ring_blue/brightness")), 0);
+        // После окончания показа бейдж снимается.
+        {
+            let mut st = leds.inner.st.lock().unwrap();
+            st.badge = Some(BadgeFlash { value: 8, color: None, until: Instant::now() - Duration::from_millis(1) });
+            st.frame();
+            assert!(st.badge.is_none());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

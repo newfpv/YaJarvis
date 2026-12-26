@@ -614,8 +614,13 @@ fn track_title_scrolls_without_lighting_clock_or_alarm_indicators() {
 
 /// Число на дисплее (громкость в процентах): справа или слева, яркость 0..100.
 pub fn number_frame(value: u32, right: bool, level: u8) -> Frame {
+    number_frame_wide(value.min(100), right, level)
+}
+
+/// Число до 9999 на четырёхразрядном дисплее: справа или слева, яркость 0..100.
+pub fn number_frame_wide(value: u32, right: bool, level: u8) -> Frame {
     let mut frame = [0u8; SEGMENTS.len()];
-    let text = value.min(100).to_string();
+    let text = value.min(9999).to_string();
     let start = if right { 4 - text.len() } else { 0 };
     for (i, ch) in text.chars().enumerate() {
         let digit = ch.to_digit(10).unwrap_or(0) as usize;

@@ -919,6 +919,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
+    async fn display_show_calls_hook_only_with_permission() {
+        let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let log = seen.clone();
+        let hooks = Hooks {
+            display: Box::new(move |id, params| {
+                log.lock().unwrap().push((id.to_string(), params));
+                Ok(())
+            }),
+            ..Default::default()
+        };
+        let src = r#"return {tools={{name='show',description='x',parameters={type='object'},handler=function()
+            if jarvis.display then jarvis.display.show({text='8', led='#fbbf24', duration_ms=5000}) end
+            return jarvis.display ~= nil
+        end}}}"#;
+        let (host, dir) = fixture_hooks(src, vec!["tools", "display"], hooks).await;
+        assert_eq!(host.call_tool("show", "{}").await.as_deref(), Some("true"));
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].0, "demo");
+            assert_eq!(seen[0].1["text"], "8");
+            assert_eq!(seen[0].1["led"], "#fbbf24");
+            assert_eq!(seen[0].1["duration_ms"], 5000);
+        }
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+        let (host, dir) = fixture(src, vec!["tools"]).await;
+        assert_eq!(host.call_tool("show", "{}").await.as_deref(), Some("false"));
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn spectrum_and_udp_need_permissions() {
         let (host, dir) = fixture(r#"return {tools={{name='probe',description='x',parameters={type='object'},handler=function()
             return {music = jarvis.music ~= nil, udp = jarvis.udp ~= nil, plugins = jarvis.plugins ~= nil}

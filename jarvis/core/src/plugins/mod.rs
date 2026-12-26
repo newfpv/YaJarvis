@@ -735,6 +735,8 @@ pub struct Hooks {
     /// Событие плагина; "exit" — процесс завершился.
     pub event: Box<dyn Fn(&Manifest, &str, Value) + Send + Sync>,
     pub say: Box<dyn Fn(String) + Send + Sync>,
+    /// Показать короткое число/бейдж на дисплее часов плагина: (id плагина, параметры).
+    pub display: Box<dyn Fn(&str, Value) -> Result<(), String> + Send + Sync>,
     /// Закончить текущий разговор с ассистентом (`true`: сразу). false, если разговора нет.
     pub dialog_close: Box<dyn Fn(&str, bool) -> bool + Send + Sync>,
     /// Идёт ли сейчас разговор с ассистентом.
@@ -752,6 +754,7 @@ impl Default for Hooks {
             request: Box::new(|_, _, _| Box::pin(async { Err("метод ядра недоступен".to_string()) })),
             event: Box::new(|_, _, _| {}),
             say: Box::new(|_| {}),
+            display: Box::new(|_, _| Err("дисплей недоступен".into())),
             dialog_close: Box::new(|_, _| false),
             dialog_active: Box::new(|| false),
             alice: Box::new(|_, _| Box::pin(async { false })),

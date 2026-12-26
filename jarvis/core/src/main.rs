@@ -435,6 +435,7 @@ async fn run(f: Flags, store: settings::Store) {
                     }
                 })
             },
+            display: Box::new(|plugin, params| crate::led::show_plugin_badge(plugin, &params)),
             dialog_close: {
                 let cell = engine_cell.clone();
                 Box::new(move |plugin, now| {

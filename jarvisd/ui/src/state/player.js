@@ -185,20 +185,6 @@ export function musicAct(a, b, { disableControl = true } = {}) {
     return music({ action: "related" }, control)
       .then((ok) => ok && toast("Включаю похожие треки"));
   }
-  if (a === "prev" && (!M.source || M.source === "youtube")) {
-    const ytHistory = (M.history || []).filter((t) => !t?.source || t.source === "youtube");
-    const previous = ytHistory.find((t) => t?.ID && t.ID !== M.track?.ID) || ytHistory[1];
-    if (previous) {
-      return music({
-        action: "id",
-        source: "youtube",
-        query: previous.ID,
-        title: previous.Title || "",
-        author: previous.Author || "",
-      }, control);
-    }
-    return;
-  }
   return music({ action: a === "toggle" ? (M.paused ? "resume" : "pause") : a }, control);
 }
 

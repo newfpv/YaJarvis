@@ -224,13 +224,13 @@
       <div class={styles.controls}>
         <button class="cbtn" id="pl-stop" type="button" disabled={!active || pending} data-tip="Выключить" aria-label="Выключить"
           onclick={(event) => control(event, "stop")}>{@html icon("stop", "solid")}</button>
-        <button class="cbtn" id="pl-prev" type="button" disabled={!active || pending || (!yandex && isYoutube && (state?.history?.length || 0) < 2)}
+        <button class="cbtn" id="pl-prev" type="button" disabled={!active || pending || state?.can_prev === false}
           aria-label="Предыдущий" onclick={(event) => control(event, "prev")}>{@html icon("prev", "solid")}</button>
         <button class="cbtn big" id="pl-toggle" type="button" disabled={playback === "loading" || pending}
           aria-busy={playback === "loading"}
           aria-label={playback === "playing" ? "Пауза" : state?.paused ? "Продолжить" : "Включить музыку"}
           onclick={(event) => control(event, "toggle")}>{@html icon(playback === "playing" ? "pause" : "play", "solid")}</button>
-        <button class="cbtn" id="pl-next" type="button" disabled={!active || pending || (!yandex && isYoutube ? !state?.next?.length && repeatMode !== "all" : state?.can_next === false)}
+        <button class="cbtn" id="pl-next" type="button" disabled={!active || pending || state?.can_next === false}
           aria-label="Следующий" onclick={(event) => control(event, "next")}>{@html icon("skip", "solid")}</button>
         {#if !yandex && typeof state?.repeat==="boolean"}
         <button class="cbtn" class:on={repeatMode !== "off"} data-repeat={repeatMode} id="pl-repeat" type="button"

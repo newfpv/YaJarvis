@@ -270,6 +270,23 @@ impl Host {
                     .await)
             }
             "music.spectrum" if has("spectrum") => Ok(crate::plugin_feed::snapshot()),
+            "music.providers" if has("music") => Ok(json!(self.music_provider_list())),
+            "music.call" if has("music") => {
+                let id = params["id"].as_str().unwrap_or("").trim().to_string();
+                let op = params["op"].as_str().unwrap_or("").trim().to_string();
+                if id.is_empty() || op.is_empty() {
+                    return Err("Нужны id музыкального плагина и операция".into());
+                }
+                if !crate::music::Music::plugin_op_allowed(&op) {
+                    return Err(format!("Операция «{}» недоступна плагинам", clip(&op, 40)));
+                }
+                let args = params.get("args").cloned().unwrap_or(json!({}));
+                if !args.is_object() && !args.is_null() {
+                    return Err("Аргументы операции: объект".into());
+                }
+                let timeout_ms = params["timeout_ms"].as_u64().unwrap_or(30_000).clamp(1_000, 70_000);
+                (self.hooks.music_call)(id, op, args, timeout_ms).await
+            }
             "music.pcm" if m.provides("music") && has("music.pcm") => {
                 let slot = output_stream.ok_or("Канал music.pcm не инициализирован")?;
                 let mut stream = slot.lock().await;
@@ -356,6 +373,51 @@ mod tests {
         assert_eq!(host.plugin_rpc(&allowed, "dialog.close", Value::Null).await, Ok(json!(true)));
         assert_eq!(host.plugin_rpc(&allowed, "dialog.close", json!({"now": true})).await, Ok(json!(true)));
         assert_eq!(*calls.lock().unwrap(), vec![("book".to_string(), false), ("book".to_string(), true)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn music_plugin_api_requires_permission_and_filters_operations() {
+        let dir = std::env::temp_dir().join(format!("jarvis-music-api-{}", crate::settings::rand_hex(6)));
+        let calls = Arc::new(Mutex::new(Vec::<(String, String, Value, u64)>::new()));
+        let log = calls.clone();
+        let hooks = super::super::Hooks {
+            music_call: Box::new(move |id, op, args, timeout_ms| {
+                log.lock().unwrap().push((id.clone(), op.clone(), args.clone(), timeout_ms));
+                Box::pin(async move { Ok(json!({"id": id, "op": op, "args": args})) })
+            }),
+            ..Default::default()
+        };
+        let host = Host::new(dir.clone(), hooks);
+        let plugin = |permissions: Vec<String>| Manifest {
+            id: "player".into(),
+            kind: "rust".into(),
+            api: 2,
+            permissions,
+            ..Default::default()
+        };
+        let call = json!({"id": "yandex-music", "op": "search", "args": {"query": "кино"}, "timeout_ms": 5000});
+        assert!(host.plugin_rpc(&plugin(vec![]), "music.providers", Value::Null).await.is_err());
+        assert!(host.plugin_rpc(&plugin(vec![]), "music.call", call.clone()).await.is_err());
+        let allowed = plugin(vec!["music".into()]);
+        assert_eq!(host.plugin_rpc(&allowed, "music.providers", Value::Null).await, Ok(json!([])));
+        let out = host.plugin_rpc(&allowed, "music.call", call).await.unwrap();
+        assert_eq!(out, json!({"id": "yandex-music", "op": "search", "args": {"query": "кино"}}));
+        let denied = host
+            .plugin_rpc(&allowed, "music.call", json!({"id": "yandex-music", "op": "account_add"}))
+            .await;
+        assert!(denied.unwrap_err().contains("недоступна"));
+        let bad_args = host
+            .plugin_rpc(&allowed, "music.call", json!({"id": "yandex-music", "op": "search", "args": "кино"}))
+            .await;
+        assert!(bad_args.unwrap_err().contains("объект"));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "yandex-music");
+        assert_eq!(calls[0].1, "search");
+        assert_eq!(calls[0].2["query"], "кино");
+        assert_eq!(calls[0].3, 5000);
+        drop(calls);
         let _ = std::fs::remove_dir_all(dir);
     }
 

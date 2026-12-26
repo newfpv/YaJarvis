@@ -1234,6 +1234,65 @@ impl Music {
         self.call_resolved(host, target, op, args, switch_active).await
     }
 
+    /// Операция музыкального плагина, разрешённая сторонним плагинам (без входа в аккаунты,
+    /// токенов, cookies и смены настроек источника).
+    pub(crate) fn plugin_op_allowed(op: &str) -> bool {
+        matches!(
+            op.trim(),
+            "state"
+                | "snapshot"
+                | "search"
+                | "library"
+                | "playlist_items"
+                | "play"
+                | "play_id"
+                | "play_liked"
+                | "play_playlist"
+                | "play_album"
+                | "enqueue"
+                | "queue_play"
+                | "queue_move"
+                | "unqueue"
+                | "queue_remove"
+                | "pause"
+                | "resume"
+                | "stop"
+                | "next"
+                | "prev"
+                | "related"
+                | "seek"
+                | "repeat"
+                | "radio"
+                | "like"
+                | "dislike"
+        )
+    }
+
+    /// Вызов музыкального плагина из другого плагина через общую очередь и состояние ядра.
+    pub async fn plugin_call_provider(
+        &self,
+        host: &Host,
+        provider_id: &str,
+        op: &str,
+        args: Value,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        let op = op.trim();
+        if op.is_empty() {
+            return Err("Не указана операция музыкального плагина".into());
+        }
+        if !Self::plugin_op_allowed(op) {
+            return Err(format!("Операция музыкального плагина «{}» недоступна плагинам", crate::plugins::clip(op, 40)));
+        }
+        let timeout_ms = timeout_ms.clamp(1000, 70_000);
+        tokio::time::timeout(
+            Duration::from_millis(timeout_ms),
+            self.call_provider(host, provider_id, op, args),
+        )
+        .await
+        .map_err(|_| "Музыкальный плагин не ответил вовремя".to_string())?
+    }
+
     pub async fn call(&self, host: &Host, op: &str, args: Value) -> Result<Value, String> {
         let target = self.resolve_provider(host, None)?;
         let switch_active = matches!(

@@ -456,6 +456,26 @@ async fn run(f: Flags, store: settings::Store) {
                     })
                 })
             },
+            music_preferred: {
+                let st = store.clone();
+                Box::new(move || st.with(|s| {
+                    if s.music_source == "alice" && s.standalone_no_alice {
+                        String::new()
+                    } else {
+                        s.music_source.clone()
+                    }
+                }))
+            },
+            music_call: {
+                let (music, cell) = (music.clone(), host_cell.clone());
+                Box::new(move |provider_id, op, args, timeout_ms| {
+                    let (music, cell) = (music.clone(), cell.clone());
+                    Box::pin(async move {
+                        let host = cell.get().and_then(std::sync::Weak::upgrade).ok_or("Хост ещё запускается")?;
+                        music.plugin_call_provider(&host, &provider_id, &op, args, timeout_ms).await
+                    })
+                })
+            },
             transcribe: {
                 let cell = engine_cell.clone();
                 Box::new(move |audio_b64, format, language| {

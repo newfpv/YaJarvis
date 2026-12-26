@@ -743,6 +743,10 @@ pub struct Hooks {
     pub info: Box<dyn Fn() -> Value + Send + Sync>,
     pub ask: Box<dyn Fn(String, String, bool) -> BoxFut<Result<String, String>> + Send + Sync>,
     pub transcribe: Box<dyn Fn(String, String, Option<String>) -> BoxFut<Result<String, String>> + Send + Sync>,
+    /// Основной музыкальный источник из настроек (или пусто, если не выбран).
+    pub music_preferred: Box<dyn Fn() -> String + Send + Sync>,
+    /// Вызов операции музыкального плагина через ядро: (id, op, args, timeout_ms) → value.
+    pub music_call: Box<dyn Fn(String, String, Value, u64) -> BoxFut<Result<Value, String>> + Send + Sync>,
 }
 
 impl Default for Hooks {
@@ -758,6 +762,8 @@ impl Default for Hooks {
             info: Box::new(|| json!({})),
             ask: Box::new(|_, _, _| Box::pin(async { Err("Запросы к ассистенту недоступны".to_string()) })),
             transcribe: Box::new(|_, _, _| Box::pin(async { Err("Распознавание речи недоступно".to_string()) })),
+            music_preferred: Box::new(String::new),
+            music_call: Box::new(|_, _, _, _| Box::pin(async { Err("Музыкальные плагины недоступны".to_string()) })),
         }
     }
 }
@@ -1713,6 +1719,22 @@ impl Host {
 
     pub fn music_provider(&self, id: &str) -> Option<MusicProvider> {
         self.music_providers().into_iter().find(|p| p.id == id)
+    }
+
+    /// Список музыкальных плагинов для плагинов-потребителей: id, имя, готовность и основной источник.
+    pub fn music_provider_list(&self) -> Vec<Value> {
+        let preferred = (self.hooks.music_preferred)();
+        self.music_providers()
+            .into_iter()
+            .map(|p| {
+                json!({
+                    "id": p.id,
+                    "name": p.name,
+                    "ready": p.ready,
+                    "preferred": !preferred.is_empty() && p.id == preferred,
+                })
+            })
+            .collect()
     }
 
     pub async fn plugin_chat(&self, id: &str, request: Value) -> Result<Value, String> {

@@ -939,6 +939,98 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
+    async fn music_api_lists_providers_and_calls_them_with_permission() {
+        let dir = std::env::temp_dir().join(format!("jarvis-lua-music-{}", crate::settings::rand_hex(6)));
+        let demo = dir.join("plugins/demo");
+        let provider = dir.join("plugins/test-music");
+        std::fs::create_dir_all(&demo).unwrap();
+        std::fs::create_dir_all(&provider).unwrap();
+        std::fs::write(
+            demo.join("plugin.json"),
+            json!({"id":"demo","name":"Lua demo","version":"1","kind":"lua","category":"fun","main":"main.lua","permissions":["tools","music"]}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            demo.join("main.lua"),
+            r#"
+            return { tools = {{
+                name = 'probe', description = 'p', parameters = {type = 'object'},
+                handler = function()
+                    local providers = jarvis.music.providers()
+                    local ok = jarvis.music.call('test-music', 'search', {query='кино'}, {timeout_ms=5000})
+                    local denied = jarvis.music.call('test-music', 'account_add', {token='secret'})
+                    local bad_args = jarvis.music.call('test-music', 'search', 'кино')
+                    return { providers = providers, ok = ok, denied = denied, bad_args = bad_args, spectrum = jarvis.music.spectrum == nil }
+                end
+            }} }
+        "#,
+        )
+        .unwrap();
+        std::fs::write(
+            provider.join("plugin.json"),
+            json!({"id":"test-music","name":"Тестовая музыка","version":"1","kind":"lua","category":"media","main":"main.lua","provides":["music"]}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            provider.join("main.lua"),
+            "return { music = function(req) return { value = { ID = '1', Title = 'Группа крови', Author = 'Кино' }, state = { playing = true } } end }",
+        )
+        .unwrap();
+        let calls = Arc::new(Mutex::new(Vec::<(String, String, Value, u64)>::new()));
+        let log = calls.clone();
+        let hooks = Hooks {
+            music_preferred: Box::new(|| "test-music".into()),
+            music_call: Box::new(move |id, op, args, timeout_ms| {
+                log.lock().unwrap().push((id.clone(), op.clone(), args.clone(), timeout_ms));
+                Box::pin(async move {
+                    Ok(json!({"items": [{"ID": "1", "Title": "Группа крови", "Author": "Кино"}]}))
+                })
+            }),
+            ..Default::default()
+        };
+        let host = Host::new(dir.clone(), hooks);
+        host.load().await;
+        let out: Value = serde_json::from_str(&host.call_tool("probe", "{}").await.unwrap()).unwrap();
+        assert_eq!(
+            out["providers"],
+            json!([{"id":"test-music","name":"Тестовая музыка","ready":true,"preferred":true}])
+        );
+        assert_eq!(
+            out["ok"],
+            json!({"ok": true, "value": {"items": [{"ID": "1", "Title": "Группа крови", "Author": "Кино"}]}})
+        );
+        assert_eq!(out["denied"]["ok"], false);
+        assert!(out["denied"]["error"].as_str().unwrap().contains("недоступна"));
+        assert_eq!(out["bad_args"]["ok"], false);
+        assert_eq!(out["spectrum"], true);
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "test-music");
+        assert_eq!(calls[0].1, "search");
+        assert_eq!(calls[0].2["query"], "кино");
+        assert_eq!(calls[0].3, 5000);
+        drop(calls);
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn music_api_without_permission_is_absent() {
+        let (host, dir) = fixture(
+            r#"return { tools = {{
+                name = 'probe', description = 'p', parameters = {type = 'object'},
+                handler = function() return { music = jarvis.music ~= nil } end
+            }} }"#,
+            vec!["tools"],
+        )
+        .await;
+        let probe: Value = serde_json::from_str(&host.call_tool("probe", "{}").await.unwrap()).unwrap();
+        assert_eq!(probe, json!({"music": false}));
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn panel_pairing_uses_only_declared_actions_and_ephemeral_input() {
         let dir = std::env::temp_dir().join(format!("jarvis-panel-{}", crate::settings::rand_hex(6)));
         let plugin = dir.join("plugins/remote");

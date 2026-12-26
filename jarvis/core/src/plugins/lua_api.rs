@@ -565,12 +565,107 @@ pub fn install(
             })?,
         )?;
     }
-    if m.permissions.iter().any(|p| p == "spectrum") {
+    let has_spectrum = m.permissions.iter().any(|p| p == "spectrum");
+    let has_music = m.permissions.iter().any(|p| p == "music");
+    if has_spectrum || has_music {
         let table = lua.create_table()?;
-        table.set(
-            "spectrum",
-            lua.create_function(|lua, ()| lua.to_value(&crate::plugin_feed::snapshot()))?,
-        )?;
+        if has_spectrum {
+            table.set(
+                "spectrum",
+                lua.create_function(|lua, ()| lua.to_value(&crate::plugin_feed::snapshot()))?,
+            )?;
+        }
+        if has_music {
+            let h = host.clone();
+            table.set(
+                "providers",
+                lua.create_function(move |lua, ()| {
+                    let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                    lua.to_value(&host.music_provider_list())
+                })?,
+            )?;
+            let (h, rt, cpu, wall, stop) = (
+                host.clone(),
+                runtime.clone(),
+                cpu.clone(),
+                wall.clone(),
+                stopped.clone(),
+            );
+            table.set(
+                "call",
+                lua.create_function(
+                    move |lua,
+                          (source, op, args, opts): (
+                        String,
+                        String,
+                        Option<mlua::Value>,
+                        Option<Table>,
+                    )| {
+                        if stop.load(Ordering::Relaxed) {
+                            return Err(fail("плагин остановлен"));
+                        }
+                        let source = source.trim().to_string();
+                        let op = op.trim().to_string();
+                        if source.is_empty() || op.is_empty() {
+                            return lua.to_value(&json!({
+                                "ok": false,
+                                "error": "Нужны id музыкального плагина и операция"
+                            }));
+                        }
+                        if !crate::music::Music::plugin_op_allowed(&op) {
+                            return lua.to_value(&json!({
+                                "ok": false,
+                                "error": format!(
+                                    "Операция «{}» недоступна плагинам",
+                                    crate::plugins::clip(&op, 40)
+                                )
+                            }));
+                        }
+                        let args = match args {
+                            None | Some(mlua::Value::Nil) => json!({}),
+                            Some(v) => lua.from_value::<Value>(v)?,
+                        };
+                        if !args.is_object() && !args.is_null() {
+                            return lua.to_value(&json!({
+                                "ok": false,
+                                "error": "Аргументы операции: объект"
+                            }));
+                        }
+                        let opts = opts
+                            .map(|t| lua.from_value::<Value>(mlua::Value::Table(t)))
+                            .transpose()?
+                            .unwrap_or(json!({}));
+                        let timeout_ms = opts["timeout_ms"]
+                            .as_u64()
+                            .unwrap_or(30_000)
+                            .clamp(1_000, 70_000);
+                        let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                        let started = Instant::now();
+                        let res = rt.block_on(async {
+                            let wait_stop = async {
+                                while !stop.load(Ordering::Relaxed) {
+                                    tokio::time::sleep(Duration::from_millis(25)).await;
+                                }
+                            };
+                            tokio::select! {
+                                out = (host.hooks.music_call)(source, op, args, timeout_ms) => out,
+                                _ = wait_stop => Err("плагин остановлен".to_string()),
+                            }
+                        });
+                        let elapsed = started.elapsed();
+                        *cpu.lock().unwrap() += elapsed;
+                        *wall.lock().unwrap() += elapsed;
+                        match res {
+                            Ok(value) => lua.to_value(&json!({"ok": true, "value": value})),
+                            Err(error) => lua.to_value(&json!({
+                                "ok": false,
+                                "error": crate::plugins::clip(&error, 300)
+                            })),
+                        }
+                    },
+                )?,
+            )?;
+        }
         api.set("music", table)?;
     }
     if m.permissions.iter().any(|p| p == "dialog") {

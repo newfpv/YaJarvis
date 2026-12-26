@@ -565,6 +565,19 @@ pub fn install(
             })?,
         )?;
     }
+    if m.permissions.iter().any(|p| p == "station_diagnostics") {
+        let host = host.clone();
+        api.set(
+            "station_diagnostics",
+            lua.create_function(move |lua, (section, source, limit): (String, Option<String>, Option<u32>)| {
+                let host = host.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                match (host.hooks.station_diagnostics)(&section, source.as_deref(), limit) {
+                    Ok(value) => lua.to_value(&value),
+                    Err(error) => lua.to_value(&json!({"error": error})),
+                }
+            })?,
+        )?;
+    }
     if m.permissions.iter().any(|p| p == "spectrum") {
         let table = lua.create_table()?;
         table.set(

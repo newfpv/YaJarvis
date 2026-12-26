@@ -727,8 +727,13 @@ fn parse_command_value(value: Value) -> CommandOutcome {
     }
 }
 
+#[cfg(feature = "lua")]
+type StationDiagnostics = dyn Fn(&str, Option<&str>, Option<u32>) -> Result<Value, &'static str> + Send + Sync;
+
 /// Что ядро даёт плагинам.
 pub struct Hooks {
+    #[cfg(feature = "lua")]
+    pub station_diagnostics: Box<StationDiagnostics>,
     pub network: Box<dyn Fn() -> Value + Send + Sync>,
     /// Сервисы ядра для плагина: (id, method, params) → ответ.
     pub request: Box<dyn Fn(String, String, Value) -> BoxFut<Result<Value, String>> + Send + Sync>,
@@ -748,6 +753,8 @@ pub struct Hooks {
 impl Default for Hooks {
     fn default() -> Self {
         Hooks {
+            #[cfg(feature = "lua")]
+            station_diagnostics: Box::new(|_, _, _| Err("Диагностика станции недоступна")),
             network: Box::new(|| json!({})),
             request: Box::new(|_, _, _| Box::pin(async { Err("метод ядра недоступен".to_string()) })),
             event: Box::new(|_, _, _| {}),

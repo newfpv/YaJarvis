@@ -147,7 +147,7 @@ pub async fn logs(State(app): State<App>, Query(query): Query<HashMap<String, St
     }
 }
 
-fn tail(path: &Path, n: usize, filter: &str) -> std::io::Result<Vec<String>> {
+pub(crate) fn tail(path: &Path, n: usize, filter: &str) -> std::io::Result<Vec<String>> {
     let mut file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
     let window = if filter.is_empty() {

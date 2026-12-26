@@ -141,6 +141,11 @@ async fn wifi_fallback()->i32{
     }
     0
 }
+#[cfg(feature = "lua")]
+pub fn snapshot(data: &Path) -> System {
+    read(data).0
+}
+
 fn read(data:&Path)->(System,Option<Cpu>){
     let file=|path:&str|std::fs::read_to_string(path).unwrap_or_default();
     let (total,available)=memory(&file("/proc/meminfo"));let (free,disk)=disk(data);

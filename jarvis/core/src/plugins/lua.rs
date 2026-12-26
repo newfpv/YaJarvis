@@ -919,6 +919,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
     #[tokio::test]
+    async fn station_diagnostics_requires_permission_and_returns_structured_data() {
+        let source = r#"return {tools={{name='probe',description='x',parameters={type='object'},handler=function()
+            if not jarvis.station_diagnostics then return {available = false} end
+            return jarvis.station_diagnostics('logs', 'media', 5)
+        end}}}"#;
+        for allowed in [false, true] {
+            let permissions = if allowed { vec!["tools", "station_diagnostics"] } else { vec!["tools"] };
+            let hooks = Hooks {
+                station_diagnostics: Box::new(|section, source, limit| {
+                    Ok(json!({"section": section, "source": source, "limit": limit}))
+                }),
+                ..Hooks::default()
+            };
+            let (host, dir) = fixture_hooks(source, permissions, hooks).await;
+            let response = host.call_tool("probe", "{}").await.unwrap();
+            let expected = if allowed {
+                json!({"section": "logs", "source": "media", "limit": 5})
+            } else {
+                json!({"available": false})
+            };
+            assert_eq!(serde_json::from_str::<Value>(&response).unwrap(), expected);
+            host.stop_all().await;
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn spectrum_and_udp_need_permissions() {
         let (host, dir) = fixture(r#"return {tools={{name='probe',description='x',parameters={type='object'},handler=function()
             return {music = jarvis.music ~= nil, udp = jarvis.udp ~= nil, plugins = jarvis.plugins ~= nil}

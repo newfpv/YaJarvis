@@ -58,6 +58,8 @@ mod heard;
 mod gemini_pool;
 mod ha_scene;
 mod voice_error;
+#[cfg(feature = "lua")]
+mod station_diagnostics;
 mod cloud_voice;
 mod classic_voice;
 mod net;
@@ -454,6 +456,15 @@ async fn run(f: Flags, store: settings::Store) {
                         let e = cell.get().and_then(std::sync::Weak::upgrade).ok_or("Движок ещё запускается")?;
                         e.text_turn_reply(text, speak, Some(plugin_id)).await
                     })
+                })
+            },
+            #[cfg(feature = "lua")]
+            station_diagnostics: {
+                let cell = engine_cell.clone();
+                Box::new(move |section, source, limit| {
+                    let engine = cell.get().and_then(std::sync::Weak::upgrade)
+                        .ok_or("Движок ещё запускается")?;
+                    station_diagnostics::inspect(&engine, section, source, limit)
                 })
             },
             transcribe: {

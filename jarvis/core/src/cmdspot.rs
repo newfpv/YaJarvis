@@ -403,6 +403,17 @@ fn prepare_spotcmd(path: &Path) -> Result<(), &'static str> {
         _ => return Err("архитектура штатной библиотеки команд не поддерживается"),
     };
     if !Path::new(loader).is_file() {
+        // Android tulip ships Bionic. Keep the separately installed NDK helper
+        // instead of overwriting it with the bundled glibc executable.
+        if arch == (2, 183) && Path::new("/system/bin/linker64").is_file()
+            && elf_arch(path) == Some(arch)
+            && std::fs::read(path).is_ok_and(|bin| {
+                let interp = b"/system/bin/linker64\0";
+                bin.windows(interp.len()).any(|w| w == interp)
+            })
+        {
+            return Ok(());
+        }
         return Err("на прошивке нет загрузчика для распознавателя");
     }
     // Both builds ship with the core: an update fixes the helper without a full reinstall

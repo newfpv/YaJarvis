@@ -305,6 +305,28 @@ fn dhcp_dns(base: &[&str], cloud: &std::collections::BTreeSet<String>) -> Vec<St
     out
 }
 
+fn parse_saved_dhcp(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Ok(ip) = line.trim().parse::<IpAddr>() else {
+            continue;
+        };
+        let ip = ip.to_string();
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+fn dhcp_dns_file(list: &[String]) -> Option<String> {
+    if list.is_empty() {
+        None
+    } else {
+        Some(format!("{}\n", list.join("\n")))
+    }
+}
+
 fn search_domains(resolv: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in resolv.lines() {
@@ -404,9 +426,27 @@ fn render_unbound(
     entries: &[Entry],
     ca: Option<&str>,
 ) -> Result<String, String> {
+    render_unbound_with(base, head, resolv, mode, entries, ca, None)
+}
+
+fn render_unbound_with(
+    base: &str,
+    head: &str,
+    resolv: &str,
+    mode: Mode,
+    entries: &[Entry],
+    ca: Option<&str>,
+    dhcp_override: Option<&[String]>,
+) -> Result<String, String> {
     let base_lines: Vec<&str> = base.lines().filter(|l| l.trim() != MARKER).collect();
     let head_lines: Vec<&str> = head.lines().collect();
     let cloud = cloud_addrs(&head_lines);
+    // /data/unbound.conf.head на Миди перезаписывается облачным сервисом при загрузке.
+    // Для уже сохранённого stock используем DHCP-DNS, снятый при его сохранении.
+    let dhcp = match dhcp_override {
+        Some(list) => list.to_vec(),
+        None => dhcp_dns(&base_lines, &cloud),
+    };
     let root = root_forward_block(&base_lines);
     let mut indent = "    ".to_string();
     if let Some((s, e)) = root {
@@ -442,11 +482,10 @@ fn render_unbound(
             (forwarder_lines(entries, &indent), extra)
         }
         Mode::Dhcp => {
-            let dns = dhcp_dns(&base_lines, &cloud);
-            if dns.is_empty() {
+            if dhcp.is_empty() {
                 return Err("DNS из DHCP не найден в настройках Unbound".into());
             }
-            let lines = dns.iter().map(|ip| format!("{indent}forward-addr: {ip}")).collect::<Vec<_>>();
+            let lines = dhcp.iter().map(|ip| format!("{indent}forward-addr: {ip}")).collect::<Vec<_>>();
             (lines, Vec::new())
         }
         Mode::Auto => return Ok(base.to_string()),
@@ -492,7 +531,6 @@ fn render_unbound(
     out.append(&mut extra_lines);
 
     if mode == Mode::Custom {
-        let dhcp = dhcp_dns(&base_lines, &cloud);
         let domains = if dhcp.is_empty() { Vec::new() } else { search_domains(resolv) };
         let mut existing = existing_zone_names(&out.iter().map(String::as_str).collect::<Vec<_>>());
         for domain in domains {
@@ -514,6 +552,7 @@ fn render_unbound(
 #[derive(Debug, Default, PartialEq)]
 struct SyncPlan {
     save_stock: Option<String>,
+    save_dhcp: Option<String>,
     write_conf: Option<String>,
 }
 
@@ -526,6 +565,19 @@ fn plan_unbound(
     entries: &[Entry],
     ca: Option<&str>,
 ) -> Result<SyncPlan, String> {
+    plan_unbound_with_dhcp(current, stock, head, resolv, mode, entries, ca, None)
+}
+
+fn plan_unbound_with_dhcp(
+    current: &str,
+    stock: Option<&str>,
+    head: &str,
+    resolv: &str,
+    mode: Mode,
+    entries: &[Entry],
+    ca: Option<&str>,
+    saved_dhcp: Option<&str>,
+) -> Result<SyncPlan, String> {
     let managed = has_marker(current);
     match mode {
         Mode::Auto => {
@@ -536,20 +588,25 @@ fn plan_unbound(
             if stock == current {
                 return Ok(SyncPlan::default());
             }
-            Ok(SyncPlan { save_stock: None, write_conf: Some(stock.to_string()) })
+            Ok(SyncPlan { save_stock: None, save_dhcp: None, write_conf: Some(stock.to_string()) })
         }
         Mode::Custom | Mode::Dhcp => {
-            let (base, save_stock) = if managed {
+            let (base, save_stock, dhcp_override, save_dhcp) = if managed {
                 let stock = stock.ok_or_else(|| "Не найден сохранённый исходный конфиг Unbound".to_string())?;
-                (stock.to_string(), None)
+                let saved = saved_dhcp.map(parse_saved_dhcp).filter(|list| !list.is_empty());
+                (stock.to_string(), None, saved, None)
             } else {
-                (current.to_string(), Some(current.to_string()))
+                let base_lines: Vec<&str> = current.lines().filter(|l| l.trim() != MARKER).collect();
+                let head_lines: Vec<&str> = head.lines().collect();
+                let dhcp = dhcp_dns(&base_lines, &cloud_addrs(&head_lines));
+                let file = dhcp_dns_file(&dhcp);
+                (current.to_string(), Some(current.to_string()), Some(dhcp), file)
             };
-            let next = render_unbound(&base, head, resolv, mode, entries, ca)?;
+            let next = render_unbound_with(&base, head, resolv, mode, entries, ca, dhcp_override.as_deref())?;
             if managed && next == current {
                 return Ok(SyncPlan::default());
             }
-            Ok(SyncPlan { save_stock, write_conf: Some(next) })
+            Ok(SyncPlan { save_stock, save_dhcp, write_conf: Some(next) })
         }
     }
 }
@@ -757,6 +814,8 @@ fn sync_unbound(data_dir: &std::path::Path, mode: Mode, entries: &[Entry]) -> Re
     let current = std::fs::read_to_string(conf_path).map_err(|e| format!("не удалось прочитать {}: {e}", conf_path.display()))?;
     let stock_path = data_dir.join("dns").join("unbound.conf.stock");
     let stock = std::fs::read_to_string(&stock_path).ok();
+    let dhcp_path = data_dir.join("dns").join("unbound.dhcp");
+    let saved_dhcp = std::fs::read_to_string(&dhcp_path).ok();
     let head = std::fs::read_to_string(UNBOUND_HEAD)
         .or_else(|_| std::fs::read_to_string(UNBOUND_HEAD_BACKUP))
         .unwrap_or_default();
@@ -766,7 +825,7 @@ fn sync_unbound(data_dir: &std::path::Path, mode: Mode, entries: &[Entry]) -> Re
     }
     let ca = ca_bundle();
     let ca = ca.as_deref().and_then(|p| p.to_str());
-    let plan = plan_unbound(&current, stock.as_deref(), &head, &resolv, mode, entries, ca)?;
+    let plan = plan_unbound_with_dhcp(&current, stock.as_deref(), &head, &resolv, mode, entries, ca, saved_dhcp.as_deref())?;
     if let Some(candidate) = plan.write_conf.as_deref() {
         validate_unbound(candidate, data_dir)?;
         let previous_stock = stock.clone();
@@ -780,6 +839,17 @@ fn sync_unbound(data_dir: &std::path::Path, mode: Mode, entries: &[Entry]) -> Re
                 return Err(e);
             }
         }
+        if let Some(saved) = plan.save_dhcp.as_deref() {
+            if let Err(e) = write_system_file(&dhcp_path, saved.as_bytes(), 0o600) {
+                let _ = write_system_file(conf_path, previous_conf.as_bytes(), 0o644);
+                if let Some(prev) = previous_stock.as_deref() {
+                    let _ = write_system_file(&stock_path, prev.as_bytes(), 0o600);
+                } else {
+                    let _ = std::fs::remove_file(&stock_path);
+                }
+                return Err(e);
+            }
+        }
         if let Err(e) = reload_unbound() {
             let _ = write_system_file(conf_path, previous_conf.as_bytes(), 0o644);
             match previous_stock.as_deref() {
@@ -788,6 +858,14 @@ fn sync_unbound(data_dir: &std::path::Path, mode: Mode, entries: &[Entry]) -> Re
                 }
                 None => {
                     let _ = std::fs::remove_file(&stock_path);
+                }
+            }
+            match saved_dhcp.as_deref() {
+                Some(s) => {
+                    let _ = write_system_file(&dhcp_path, s.as_bytes(), 0o600);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&dhcp_path);
                 }
             }
             let _ = reload_unbound();
@@ -1220,6 +1298,51 @@ forward-zone:
         // Без изменений конфиг не перезаписывается.
         let plan = plan_unbound(&managed, Some(STOCK), HEAD, "", Mode::Custom, &list, None).unwrap();
         assert_eq!(plan, SyncPlan::default());
+    }
+
+    #[test]
+    fn plan_dhcp_survives_head_rewrite_and_reuses_saved_dhcp() {
+        let first = plan_unbound(STOCK, None, HEAD, "", Mode::Dhcp, &[], None).unwrap();
+        assert_eq!(first.save_stock.as_deref(), Some(STOCK));
+        assert_eq!(first.save_dhcp.as_deref(), Some("192.168.1.1\n"));
+        let managed = first.write_conf.unwrap();
+        assert!(managed.contains("forward-addr: 192.168.1.1"));
+        assert!(!managed.contains("forward-addr: 77.88.8.1"));
+
+        // Миди: облачный сервис перезаписал /data/unbound.conf.head без 77.88.8.* (или с другим списком).
+        // Сохранённый DHCP-DNS не зависит от текущего head и не возвращает облачные серверы.
+        let head_after_boot = "server:\nforward-zone:\n    name: \".\"\n    forward-addr: 192.168.1.1\n";
+        let again = plan_unbound_with_dhcp(
+            &managed,
+            Some(STOCK),
+            head_after_boot,
+            "",
+            Mode::Dhcp,
+            &[],
+            None,
+            Some("192.168.1.1\n"),
+        )
+        .unwrap();
+        assert_eq!(again, SyncPlan::default());
+
+        // После смены DHCP штатный хук пересобрал конфиг (без маркера) — обновляем stock и DHCP-DNS.
+        let new_stock = STOCK.replace("192.168.1.1", "192.168.1.53");
+        let plan = plan_unbound_with_dhcp(
+            &new_stock,
+            Some(STOCK),
+            HEAD,
+            "",
+            Mode::Dhcp,
+            &[],
+            None,
+            Some("192.168.1.1\n"),
+        )
+        .unwrap();
+        assert_eq!(plan.save_stock.as_deref(), Some(new_stock.as_str()));
+        assert_eq!(plan.save_dhcp.as_deref(), Some("192.168.1.53\n"));
+        let rendered = plan.write_conf.unwrap();
+        assert!(rendered.contains("forward-addr: 192.168.1.53"));
+        assert!(!rendered.contains("forward-addr: 77.88.8.1"));
     }
 
     #[test]

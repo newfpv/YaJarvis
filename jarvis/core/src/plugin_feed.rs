@@ -93,9 +93,13 @@ fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
+fn spectrum_model_supported(linux: bool, model: &str) -> bool {
+    linux && matches!(model, "midi" | "lite2")
+}
+
 /// Спектр есть только там, где ядро умеет читать микс колонки.
 pub fn available() -> bool {
-    cfg!(target_os = "linux") && crate::hardware::station_model().id == "midi"
+    spectrum_model_supported(cfg!(target_os = "linux"), crate::hardware::station_model().id)
 }
 
 /// Снимок для `jarvis.music.spectrum()` и `music.spectrum` у Rust-плагинов.
@@ -151,6 +155,17 @@ pub fn snapshot() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spectrum_is_enabled_for_midi_and_lite2_only_on_linux() {
+        for model in ["midi", "lite2"] {
+            assert!(spectrum_model_supported(true, model));
+            assert!(!spectrum_model_supported(false, model));
+        }
+        for model in ["mini3pro", "station3", "lite", "unknown"] {
+            assert!(!spectrum_model_supported(true, model));
+        }
+    }
 
     #[test]
     fn snapshot_has_stable_shape_and_marks_interest() {

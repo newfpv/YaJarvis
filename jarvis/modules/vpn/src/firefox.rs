@@ -4,8 +4,9 @@ use reality_tls::Error;
 
 pub(crate) fn hello(original: &[u8]) -> Result<Vec<u8>, Error> {
     let mut hello = Hello::parse(original)?;
-    let mut take = |id| hello.extensions.remove(&id).ok_or_else(invalid);
-    let shares = take(51)?;
+    let sni = hello.extensions.remove(&0);
+    let shares = hello.extensions.remove(&51).ok_or_else(invalid)?;
+    let alpn = hello.extensions.remove(&16).ok_or_else(invalid)?;
     // Real hybrid (X25519MLKEM768) and classical (X25519) key shares; never advertise fake shares.
     if shares.len() != 2 + 4 + 1216 + 4 + 32 {
         return Err(invalid());
@@ -18,13 +19,16 @@ pub(crate) fn hello(original: &[u8]) -> Result<Vec<u8>, Error> {
     ech.extend(vector(&random[2..34]));
     ech.extend(vector(&random[34..]));
 
-    let extensions = vec![
-        (0, take(0)?),
+    let mut extensions = Vec::with_capacity(15);
+    if let Some(sni) = sni {
+        extensions.push((0, sni));
+    }
+    extensions.extend(vec![
         (23, vec![]),
         (65281, vec![0]),
         (10, vector(&u16s(&[4588, 29, 23, 24, 25, 256, 257]))),
         (11, vec![1, 0]),
-        (16, take(16)?),
+        (16, alpn),
         (5, vec![1, 0, 0, 0, 0]),
         (34, vector(&u16s(&[0x0403, 0x0503, 0x0603, 0x0203]))),
         (18, vec![]),
@@ -40,7 +44,7 @@ pub(crate) fn hello(original: &[u8]) -> Result<Vec<u8>, Error> {
         (28, vec![0x40, 0x01]),
         (27, vec![2, 0, 2]), // genuine Brotli decoder via reality-tls brotli-decode
         (65037, ech),
-    ];
+    ]);
     let suites = [
         0x1301, 0x1303, 0x1302, 0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030, 0xc00a, 0xc009,
         0xc013, 0xc014, 0x009c, 0x009d, 0x002f, 0x0035,

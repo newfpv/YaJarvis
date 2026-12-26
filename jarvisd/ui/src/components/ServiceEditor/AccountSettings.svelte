@@ -1,4 +1,5 @@
 <script>
+  import { androidPanel } from "#helpers/platform.js";
   import { icon, tip } from "#helpers/core.js";
   import VpnSwitch from "./VpnSwitch.svelte";
   import ChatGptAccount from "./ChatGptAccount.svelte";
@@ -119,7 +120,7 @@
           <option value="false">Выключено</option>
         </select>
       </div>
-      <p class="note">Когда колонка уверенно узнает голос, она автоматически включит волну и лайки нужного аккаунта. Записать и проверить слепки можно в разделе <a href="/speaker">Колонка → Узнавание по голосу</a>.</p>
+      {#if !androidPanel}<p class="note">Когда колонка уверенно узнает голос, она автоматически включит волну и лайки нужного аккаунта. Записать и проверить слепки можно в разделе <a href="/speaker">Колонка → Узнавание по голосу</a>.</p>{/if}
     </section>
     <section class="pref-group">
       <h3 class="pref-title">Качество звука</h3>

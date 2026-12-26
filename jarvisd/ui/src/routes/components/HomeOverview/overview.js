@@ -1,3 +1,4 @@
+import { androidPanel } from "#helpers/platform.js";
 function formatUptime(seconds) {
   const days = Math.floor(seconds / 86400);
   const hours = Math.floor(seconds % 86400 / 3600);
@@ -25,7 +26,7 @@ function setupSteps({ keys, chatgpt, profiles, active, text_plugins, settings })
 
 export function readOverview(state) {
   const { speaker, sys = {} } = state;
-  const title = speaker.model || "Яндекс Станция";
+  const title = androidPanel ? "Android" : speaker.model || "Яндекс Станция";
   const uptime = sys.uptime_s ? ` · в работе ${formatUptime(sys.uptime_s)}` : "";
   return {
     summary: title + uptime,

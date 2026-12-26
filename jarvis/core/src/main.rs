@@ -138,6 +138,14 @@ fn flags() -> Flags {
 }
 
 fn main() {
+    #[cfg(target_os = "android")]
+    unsafe {
+        // The helper must never outlive the app that owns the microphone.
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+        if libc::getppid() == 1 {
+            std::process::exit(1);
+        }
+    }
     if std::env::args().nth(1).as_deref() == Some("module-manifest") {
         let id = std::env::args().nth(2).unwrap_or_default();
         if let Some(m) = plugins::modules::manifests().into_iter().find(|m| m.id == id) {
@@ -319,6 +327,8 @@ fn main() {
         log::error!("Ошибка восстановления резервной копии: {e}");
         std::process::exit(1);
     }
+    #[cfg(target_os = "android")]
+    let android_init = !f.data.join("settings.json").exists();
     let store = match settings::Store::open(f.data.join("settings.json")) {
         Ok(s) => s,
         Err(e) => {
@@ -326,6 +336,19 @@ fn main() {
             std::process::exit(1);
         }
     };
+    #[cfg(target_os = "android")]
+    if android_init {
+        store
+            .update::<std::io::Error>(|s| {
+                s.standalone_no_alice = true;
+                s.update_auto = false;
+                s.update_check = false;
+                s.auto_once = 1;
+                s.timezone = std::env::var("TZ").unwrap_or_else(|_| "UTC".into());
+                Ok(())
+            })
+            .expect("Android profile");
+    }
     jlog::set_timezone(&store.with(|s| s.timezone.clone()));
     logkeep::start(&f.data);
     log::info!("--- запуск {} ---", version());
@@ -1225,6 +1248,7 @@ async fn run(f: Flags, store: settings::Store) {
             }
         });
     }
+    #[cfg(not(target_os = "android"))]
     tokio::spawn(counter::run(store.clone(), f.data.clone()));
     if let Err(e) = web::serve(app, &f.listen, f.listen_explicit).await {
         log::info!("веб-настройки: {e}");

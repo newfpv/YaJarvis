@@ -89,8 +89,20 @@ fn with_cookie(mut r: Response, c: HeaderValue) -> Response {
     r
 }
 
+#[cfg(target_os = "android")]
+fn embedded_webview(req: &Request) -> bool {
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .is_some_and(|peer| peer.0.ip().is_loopback())
+        && cookie_value(req.headers(), "yj_embedded") == Some(super::android::WEBVIEW.as_str())
+}
+
 /// Только для вошедших. Пароля ещё нет — 428 и предложение задать.
 pub async fn require(State(app): State<App>, req: Request, next: Next) -> Response {
+    #[cfg(target_os = "android")]
+    if embedded_webview(&req) {
+        return next.run(req).await;
+    }
     if app.store.with(|s| s.password_hash.is_empty()) {
         return reply(StatusCode::PRECONDITION_REQUIRED, json!({"setup": true, "error": "Задайте пароль для настроек"}));
     }
@@ -128,6 +140,10 @@ pub fn valid_bearer(app: &App, headers: &HeaderMap) -> bool {
 }
 
 pub async fn require_ha_bridge(State(app): State<App>, req: Request, next: Next) -> Response {
+    #[cfg(target_os = "android")]
+    if embedded_webview(&req) {
+        return next.run(req).await;
+    }
     if valid_bearer(&app, req.headers()) {
         return next.run(req).await;
     }

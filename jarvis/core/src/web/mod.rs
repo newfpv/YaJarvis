@@ -13,7 +13,10 @@ pub(crate) mod backup;
 pub(crate) mod sale_prep;
 mod chatgpt;
 mod config;
+#[cfg(not(target_os = "android"))]
 mod console;
+#[cfg(target_os = "android")]
+mod android;
 pub(crate) mod diagnostics;
 mod device;
 mod wake_profiles;
@@ -181,12 +184,15 @@ pub fn router(app: App) -> Router {
         .route("/api/stats", get(diagnostics::stats))
         .route("/api/logs", get(diagnostics::logs))
         .route("/api/logs/hardware", get(diagnostics::hardware))
-        .route("/api/logs/report", get(diagnostics::report))
+        .route("/api/logs/report", get(diagnostics::report));
+    #[cfg(not(target_os = "android"))]
+    let api = api
         .route("/api/console/session", post(console::create))
         .route("/api/console/stream", get(console::stream))
         .route("/api/console/input", post(console::input))
         .route("/api/console/resize", post(console::resize))
-        .route("/api/console/close", post(console::close))
+        .route("/api/console/close", post(console::close));
+    let api = api
         .route("/api/leds/preview", post(device::leds))
         .route("/api/leds/mood", post(device::leds_mood))
         .route("/api/leds/lamp", get(device::leds_lamp_get).post(device::leds_lamp))
@@ -400,7 +406,7 @@ pub(crate) fn local_ip(ip: IpAddr) -> bool {
 
 /// Общие правила для всех запросов.
 async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
-    if app.store.with(|s| s.lan_only) && !local_ip(peer.ip()) {
+    if (cfg!(target_os = "android") || app.store.with(|s| s.lan_only)) && !local_ip(peer.ip()) {
         return (StatusCode::FORBIDDEN, "Доступ только из домашней сети").into_response();
     }
     let has_bearer = req.uri().path().starts_with("/api/ha/") && auth::valid_bearer(&app, req.headers());
@@ -863,7 +869,16 @@ pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> 
     } else {
         log::info!("веб-настройки: http://<ip колонки>:{port} и http://{domain}");
     }
-    axum::serve(listener, router(app).into_make_service_with_connect_info::<SocketAddr>()).await
+    #[cfg(target_os = "android")]
+    tokio::spawn(android::control(app.clone()));
+    let routes = router(app);
+    #[cfg(target_os = "android")]
+    tokio::spawn(android::serve_lan(routes.clone()));
+    axum::serve(
+        listener,
+        routes.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
 }
 
 pub fn empty(code: StatusCode) -> Response {

@@ -1,4 +1,5 @@
 <script>
+  import { androidPanel } from "#helpers/platform.js";
   import { onMount } from "svelte";
   import { icon } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
@@ -270,7 +271,7 @@
       {/each}
     </ul>
   {/if}
-  {#if playing && yandex}
+  {#if playing && yandex && !androidPanel}
     <p class="empty">Очередью Яндекс Музыки управляет Алиса: «Алиса, следующий трек», «Алиса, включи похожее».</p>
   {:else if !next.length}
     <p class="empty">{state ? "Очередь пуста. Добавляйте треки из поиска или медиатеки." : "Загружаю очередь…"}</p>

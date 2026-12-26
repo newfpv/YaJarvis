@@ -358,6 +358,11 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "repo": crate::DEFAULT_REPO,
         "security": super::remote_access::checks(&app.data_dir).await,
     });
+    #[cfg(target_os = "android")]
+    {
+        out["settings"]["android_commands"] = s.android_commands.into();
+        out["standalone"]["offline_commands_available"] = true.into();
+    }
     let o = out.as_object_mut().unwrap();
     for (k, v) in catalog() {
         o.insert(k.clone(), v.clone());

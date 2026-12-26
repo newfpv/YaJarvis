@@ -444,6 +444,8 @@ const LOCAL_PHRASE_SILENCE: Duration = Duration::from_millis(700);
 struct EchoWindow {
     queued_until: Option<Instant>,
     mute_until: Option<Instant>,
+    /// На сколько ответ слышен позже, чем отдан плееру (`Player::delay`).
+    delay: Duration,
 }
 
 impl EchoWindow {
@@ -453,7 +455,8 @@ impl EchoWindow {
 
     fn played_with_tail(&mut self, now: Instant, pcm: &[i16], rate: usize, tail: Duration) {
         if rate == 0 || pcm.is_empty() { return; }
-        let start = self.queued_until.map_or(now, |end| end.max(now));
+        let heard = now + self.delay;
+        let start = self.queued_until.map_or(heard, |end| end.max(heard));
         let end = start + Duration::from_secs_f64(pcm.len() as f64 / rate as f64);
         self.queued_until = Some(end);
         if peak(pcm) > 100.0 {
@@ -472,7 +475,7 @@ impl EchoWindow {
     fn stopped_with_tail(&mut self, now: Instant, tail: Duration) {
         self.queued_until = None;
         if self.muted(now) {
-            self.mute_until = Some(now + tail);
+            self.mute_until = Some(now + self.delay + tail);
         }
     }
 }
@@ -4384,8 +4387,10 @@ impl Engine {
                 Ok(pcm) => {
                     if !x.dialog().muted() {
                         let is_loud = loud(&pcm);
-                        if !self.player.playing() && is_loud {
-                            let _ = self.start_voice(&*x); // после перебивания плеер был остановлен
+                        // После перебивания плеер остановлен. А если посреди разговора сменили колонку,
+                        // новая реплика идёт уже на неё: в отключённую ушло бы начало ответа.
+                        if is_loud && (!self.player.playing() || !speaking && self.player.moved()) {
+                            let _ = self.start_voice(&*x);
                         }
                         // Only the subscription RTC clock emits silence while idle.
                         // Other providers can deliver a whole sentence in a burst.
@@ -4404,7 +4409,9 @@ impl Engine {
                         if wrote {
                             output_error = false;
                             let now = Instant::now();
+                            let delay = self.player.delay();
                             let mut st = self.st.lock().unwrap();
+                            st.echo.delay = delay;
                             st.echo.played(now, &pcm, x.rate());
                             if is_loud {
                                 if !speaking || st.playback_started_at.is_none() {
@@ -7478,6 +7485,22 @@ mod tests {
         window.stopped_with_tail(now + ms(100), super::INTERRUPT_ECHO_TAIL);
         assert!(window.muted(now + ms(219)));
         assert!(!window.muted(now + ms(221)));
+    }
+
+    /// Bluetooth-колонка звучит позже: микрофон, открытый раньше времени, отдавал модели хвост её же ответа.
+    #[test]
+    fn microphone_waits_for_a_speaker_that_sounds_later() {
+        let now = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let mut window = super::EchoWindow { delay: ms(700), ..Default::default() };
+        window.played(now, &vec![1500; 12_000], 24_000);
+        window.played(now + ms(100), &vec![1500; 12_000], 24_000);
+        assert_eq!(window.queued_until, Some(now + ms(1700)), "задержка прибавляется один раз");
+        assert!(window.muted(now + ms(1940)));
+        assert!(!window.muted(now + ms(1951)));
+        window.stopped_with_tail(now + ms(300), super::INTERRUPT_ECHO_TAIL);
+        assert!(window.muted(now + ms(1119)), "отданное колонке ещё звучит");
+        assert!(!window.muted(now + ms(1121)));
     }
 
     #[tokio::test]

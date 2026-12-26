@@ -822,12 +822,34 @@ impl Lead {
 
 /// One synchronized PCM stream per official YouTube process. Keep the final
 /// ALSA writer in the plugin so cancellation and old cores still work locally.
+/// Bluetooth has a single client, so there the core plays the stream itself.
 pub(crate) struct PluginOutput {
     lead: Option<Lead>,
     eq: MusicEq,
+    speaker: Option<Speaker>,
+}
+
+struct Speaker {
+    device: String,
+    /// None: the stream has ended and the speaker plays out the rest.
+    pipe: Option<crate::mp3_stream::Pipe>,
+    output: crate::mp3_stream::Output,
 }
 
 impl PluginOutput {
+    /// Play on the Bluetooth speaker together with the voice. The pipe paces the plugin.
+    async fn play(&mut self, device: &str, pcm: &[u8]) -> Result<(), String> {
+        if self.speaker.as_ref().is_none_or(|s| s.device != device || s.pipe.is_none()) {
+            self.speaker = None;
+            let (pipe, output) = crate::mp3_stream::Output::open(None, Some(device))?;
+            self.speaker = Some(Speaker { device: device.into(), pipe: Some(pipe), output });
+        }
+        let Some(pipe) = self.speaker.as_mut().and_then(|s| s.pipe.as_mut()) else { return Ok(()) };
+        let result = crate::mp3_stream::write_audio(pipe, pcm).await;
+        if result.is_err() { self.speaker = None; }
+        result.map_err(|e| format!("Bluetooth: {e}"))
+    }
+
     pub(crate) async fn route(slot: &mut Option<Self>, request: Value) -> Result<Value, String> {
         use base64::{Engine, engine::general_purpose::STANDARD as B64};
         let raw = request["pcm"].as_str().filter(|s| s.len() <= 30720).ok_or("PCM")?;
@@ -836,16 +858,31 @@ impl PluginOutput {
         }
         let mut local = Vec::new();
         let bt_device = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
+        let mixer = bt_device.clone().filter(|pcm| crate::bluetooth::mix::mixes(pcm));
+        if mixer.is_none() && let Some(output) = slot {
+            output.speaker = None;
+        }
         if raw.is_empty() {
             if let Some(output) = slot {
+                let mut drained = true;
                 if let Some(lead) = output.lead.as_mut() {
                     lead.output(&mut local).await.map_err(|e| e.to_string())?;
-                    if lead.queue.is_empty() {
-                        *slot = None;
-                    }
-                } else {
-                    *slot = None;
+                    drained = lead.queue.is_empty();
                 }
+                if let Some(device) = &mixer && output.speaker.is_some() {
+                    if !local.is_empty() {
+                        output.play(device, &std::mem::take(&mut local)).await?;
+                    }
+                    if drained && let Some(speaker) = output.speaker.as_mut() {
+                        speaker.pipe = None;
+                        drained = speaker.output.ended();
+                        if !drained { sleep(Duration::from_millis(20)).await; }
+                    }
+                }
+                if drained { *slot = None; }
+            }
+            if mixer.is_some() {
+                return Ok(json!({"active": slot.is_some(), "paced": true, "pcm": ""}));
             }
             let mut resp = json!({"active": slot.is_some(), "paced": true, "pcm": B64.encode(local)});
             if let Some(dev) = bt_device {
@@ -862,9 +899,9 @@ impl PluginOutput {
         }
         if slot.is_none() {
             if let Some(lead) = lead_now {
-                *slot = Some(Self { lead: Some(lead), eq: MusicEq::new() });
-            } else if crate::mp3_stream::eq_active() {
-                *slot = Some(Self { lead: None, eq: MusicEq::new() });
+                *slot = Some(Self { lead: Some(lead), eq: MusicEq::new(), speaker: None });
+            } else if mixer.is_some() || crate::mp3_stream::eq_active() {
+                *slot = Some(Self { lead: None, eq: MusicEq::new(), speaker: None });
             }
         }
         let Some(output) = slot else {
@@ -882,6 +919,10 @@ impl PluginOutput {
             local = bytes;
             false
         };
+        if let Some(device) = &mixer {
+            if !local.is_empty() { output.play(device, &local).await?; }
+            return Ok(json!({"active": true, "paced": true, "pcm": ""}));
+        }
         let mut resp = json!({"active": slot.is_some(), "paced": paced, "pcm": B64.encode(local)});
         if let Some(dev) = bt_device {
             resp["device"] = dev.into();

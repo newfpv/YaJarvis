@@ -380,8 +380,60 @@ pub(crate) const PLAY_GAIN: f64 = 4.5;
 
 static APLAY_LOW_LATENCY_OK: AtomicBool = AtomicBool::new(true);
 
+/// Куда играет плеер: свой процесс вывода или общий микшер Bluetooth-колонки.
+enum Sink {
+    Process(Child),
+    Mixer(crate::bluetooth::mix::Input),
+}
+
+impl Sink {
+    fn running(&mut self) -> bool {
+        match self {
+            Sink::Process(child) => matches!(child.try_wait(), Ok(None)),
+            Sink::Mixer(input) => input.ended().is_none(),
+        }
+    }
+
+    fn interrupt(&self) {
+        match self {
+            Sink::Process(child) => interrupt(child),
+            Sink::Mixer(input) => input.cancel(),
+        }
+    }
+
+    fn reap(&mut self) {
+        if let Sink::Process(child) = self { reap_interrupted(child); }
+    }
+
+    /// Дождаться конца. Код завершения есть только у процесса.
+    fn wait(&mut self, timeout: Duration, cancelled: impl Fn() -> bool) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let input = match self {
+            Sink::Process(child) => return wait_child(child, timeout, cancelled).map(Some),
+            Sink::Mixer(input) => input,
+        };
+        // Колонка доигрывает дольше динамика Станции.
+        let timeout = timeout.max(crate::bluetooth::mix::DELAY * 2);
+        let start = Instant::now();
+        loop {
+            if let Some(result) = input.ended() { return result.map(|()| None); }
+            let error = if cancelled() {
+                std::io::ErrorKind::Interrupted
+            } else if start.elapsed() > timeout {
+                std::io::ErrorKind::TimedOut
+            } else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            input.cancel();
+            return Err(error.into());
+        }
+    }
+}
+
 struct Playing {
-    child: Child,
+    sink: Sink,
+    /// Bluetooth-выход, на котором открыт плеер. None — динамик Станции.
+    bt_pcm: Option<String>,
     queue: Option<SyncSender<Vec<u8>>>,
     pump: Option<thread::JoinHandle<std::io::Result<()>>>,
     exited: Arc<AtomicBool>,
@@ -415,9 +467,9 @@ impl Drop for Playing {
     fn drop(&mut self) {
         self.exited.store(true, Ordering::Release);
         self.queue.take();
-        if matches!(self.child.try_wait(), Ok(None)) {
-            interrupt(&self.child);
-            let _ = wait_child_after_interrupt(&mut self.child);
+        if self.sink.running() {
+            self.sink.interrupt();
+            self.sink.reap();
         }
     }
 }
@@ -474,6 +526,20 @@ impl Player {
             .unwrap()
             .as_ref()
             .is_some_and(|p| !p.exited.load(Ordering::Acquire))
+    }
+
+    /// На сколько звук слышен позже, чем отдан плееру. Динамик Станции — почти сразу.
+    pub fn delay(&self) -> Duration {
+        match self.cur.lock().unwrap().as_ref().map(|p| &p.sink) {
+            Some(Sink::Mixer(_)) => crate::bluetooth::mix::DELAY,
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// Bluetooth-колонку подключили или отключили уже после того, как плеер открылся.
+    pub fn moved(&self) -> bool {
+        let Some(pcm) = self.cur.lock().unwrap().as_ref().map(|p| p.bt_pcm.clone()) else { return false };
+        crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Voice) != pcm
     }
 
     /// Последовательный поток референса (16 кГц моно), отданного в вывод с прошлого вызова.
@@ -568,9 +634,18 @@ impl Player {
                 Ok(())
             });
         }
-        let mut child = cmd.spawn()?;
-        let stdin = child.stdin.take().unwrap();
-        shrink_pipe(&stdin);
+        let (mut sink, stdin): (Sink, Box<dyn std::io::Write + Send>) = match &bt_pcm {
+            Some(pcm) if out == OUT_RATE && crate::bluetooth::mix::mixes(pcm) => {
+                let (pipe, input) = crate::bluetooth::mix::open(pcm, 1, 8192)?;
+                (Sink::Mixer(input), Box::new(pipe))
+            }
+            _ => {
+                let mut child = cmd.spawn()?;
+                let stdin = child.stdin.take().unwrap();
+                shrink_pipe(&stdin);
+                (Sink::Process(child), Box::new(stdin))
+            }
+        };
         let (tx, rx) = sync_channel::<Vec<u8>>(PLAY_QUEUE_CHUNKS);
         let queued = Arc::new(AtomicUsize::new(0));
         let exited = Arc::new(AtomicBool::new(false));
@@ -590,16 +665,17 @@ impl Player {
                 let (lock, _) = &*self.closing;
                 *lock.lock().unwrap() += 1;
             }
-            interrupt(&child);
+            sink.interrupt();
             let closing = self.closing.clone();
             thread::spawn(move || {
                 let _g = ClosingGuard(closing);
-                reap_interrupted(&mut child);
+                sink.reap();
             });
             return Err(std::io::ErrorKind::Interrupted.into());
         }
         *current = Some(Playing {
-            child,
+            sink,
+            bt_pcm,
             queue: Some(tx),
             pump: Some(pump),
             exited,
@@ -762,8 +838,8 @@ impl Player {
         while !cancelled() && !pump.is_finished() && start.elapsed() < timeout {
             thread::sleep(Duration::from_millis(10));
         }
-        let status = wait_child(&mut p.child, timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(200)), cancelled)?;
-        if !status.success() {
+        let status = p.sink.wait(timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(200)), cancelled)?;
+        if let Some(status) = status.filter(|s| !s.success()) {
             if status.code().is_some() && p.low_latency && APLAY_LOW_LATENCY_OK.swap(false, Ordering::Relaxed) {
                 log::warn!("динамик (aplay): параметры -B/-F не приняты, возвращаюсь к стандартному буферу");
             }
@@ -789,11 +865,11 @@ impl Player {
             }
             p.exited.store(true, Ordering::Release);
             p.queue.take();
-            interrupt(&p.child);
+            p.sink.interrupt();
             let closing = self.closing.clone();
             thread::spawn(move || {
                 let _g = ClosingGuard(closing);
-                reap_interrupted(&mut p.child);
+                p.sink.reap();
             });
         }
     }
@@ -814,11 +890,11 @@ impl Player {
                 *lock.lock().unwrap() += 1;
             }
             let _g = ClosingGuard(self.closing.clone());
-            interrupt(&p.child);
-            reap_interrupted(&mut p.child);
+            p.sink.interrupt();
+            p.sink.reap();
             return;
         }
-        let _ = wait_child(&mut p.child, Duration::from_secs(2), || false);
+        let _ = p.sink.wait(Duration::from_secs(2), || false);
     }
 }
 
@@ -934,7 +1010,7 @@ impl PlaybackReference {
 }
 
 fn pump(
-    mut stdin: ChildStdin,
+    mut stdin: impl std::io::Write,
     rx: Receiver<Vec<u8>>,
     queued: Arc<AtomicUsize>,
     exited: Arc<AtomicBool>,
@@ -950,7 +1026,6 @@ fn pump(
         }
     }
     let _exit_guard = ExitFlag(exited);
-    use std::io::Write;
     let mut chunks_written = 0usize;
     // Limit the distance between the VQE reference and the AEC3 reference
     // even when an engine sends an entire sentence in a single write.
@@ -991,12 +1066,17 @@ fn quiet_chunk(pcm: &[i16]) -> bool {
 /// догоняется. Ужимаем до одной страницы (обычно 4 КБ), остальное ждёт в нашей очереди, где мы его видим.
 fn shrink_pipe(stdin: &ChildStdin) {
     #[cfg(target_os = "linux")]
-    unsafe {
-        use std::os::unix::io::AsRawFd;
-        libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 4096);
-    }
+    pipe_size(std::os::unix::io::AsRawFd::as_raw_fd(stdin), 4096);
     #[cfg(not(target_os = "linux"))]
     let _ = stdin;
+}
+
+#[cfg(unix)]
+pub(crate) fn pipe_size(fd: i32, bytes: i32) {
+    #[cfg(target_os = "linux")]
+    unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, bytes); }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (fd, bytes);
 }
 
 fn log_aplay_exit(child: &mut Child, status: std::process::ExitStatus) {
@@ -1018,7 +1098,7 @@ fn log_aplay_exit(child: &mut Child, status: std::process::ExitStatus) {
     }
 }
 
-fn interrupt(child: &Child) {
+pub(crate) fn interrupt(child: &Child) {
     #[cfg(unix)]
     unsafe {
         libc::kill(child.id() as i32, libc::SIGINT);
@@ -1071,7 +1151,7 @@ fn output_state(status: &str) -> String {
 
 /// Дождаться aplay после нашего же SIGINT. Его «write error: Interrupted system call» и underrun
 /// в этот момент ожидаемы, поэтому в журнал их не пишем.
-fn reap_interrupted(child: &mut Child) {
+pub(crate) fn reap_interrupted(child: &mut Child) {
     for _ in 0..40 {
         if !matches!(child.try_wait(), Ok(None)) { return; }
         thread::sleep(Duration::from_millis(10));

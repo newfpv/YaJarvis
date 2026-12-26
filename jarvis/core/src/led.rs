@@ -755,6 +755,16 @@ fn clock_seg_lit(seg: &str, one_based: bool, mask: &[[bool; 7]; 4]) -> Option<bo
     Some(mask[pos][idx])
 }
 
+/// Сегменты часов Plum: `a0..g3` (четыре разряда с нуля), как в 4-разрядном номере.
+fn plum_segment_index(seg: &str) -> Option<usize> {
+    match seg.as_bytes() {
+        [part @ b'a'..=b'g', digit @ b'0'..=b'3'] => {
+            Some(usize::from(digit - b'0') * 7 + usize::from(part - b'a'))
+        }
+        _ => None,
+    }
+}
+
 /// Mini 2 exposes the IS31FL3236's logical segment names directly. The
 /// observed Mini 2 PLUS3/4 positions are unknown, so do not repurpose them.
 fn mini2_index(seg: &str) -> Option<usize> {
@@ -1956,6 +1966,30 @@ impl St {
         })
     }
 
+    /// Часы Plum с нумерованными сегментами a0..g3: на них можно показать число громкости.
+    fn segment_clock_display(&self) -> bool {
+        !self.clock_one_based && self.clock.iter().filter(|c| plum_segment_index(&c.color).is_some()).count() >= 7
+    }
+
+    fn draw_segment_clock_frame(&mut self, frame: &crate::led_midi::Frame) {
+        self.frames += 1;
+        let rewrite = self.frames % 60 == 0;
+        for c in &mut self.clock {
+            let v = match plum_segment_index(&c.color) {
+                Some(i) => {
+                    let pct = frame[i];
+                    if pct == 0 {
+                        0
+                    } else {
+                        ((f64::from(pct) / 100.0 * c.max as f64 * self.dim).round() as i64).clamp(1, c.max)
+                    }
+                }
+                None => 0,
+            };
+            c.write_segment(v, rewrite);
+        }
+    }
+
     fn draw_mini2_frame(&mut self, frame: &crate::led_midi::Frame) {
         self.frames += 1;
         for c in &mut self.clock {
@@ -2109,6 +2143,11 @@ impl St {
                     let pct = (f64::from(reading.brightness.max(60)) * opacity).round().clamp(0.0, 100.0) as u8;
                     let frame = crate::led_midi::number_frame((flash.to * 10.0).round() as u32, self.vol_dir >= 0, pct);
                     self.draw_mini2_frame(&frame);
+                } else if self.segment_clock_display() {
+                    let brightness = self.read_clock().map_or(60, |reading| reading.brightness.max(60));
+                    let pct = (f64::from(brightness) * opacity).round().clamp(0.0, 100.0) as u8;
+                    let frame = crate::led_midi::number_frame((flash.to * 10.0).round() as u32, self.vol_dir >= 0, pct);
+                    self.draw_segment_clock_frame(&frame);
                 }
                 let groups = self.groups.max(1);
                 let pattern = (self.effective_style() != "builtin")
@@ -4539,6 +4578,52 @@ mod tests {
             mini2_segment("mini2:white:clock-plus1", "plus1"),
         ]);
         assert!(st.mini2_display());
+    }
+
+    #[test]
+    fn plum_shows_volume_number_on_segment_clock() {
+        let dir = std::env::temp_dir().join(format!("plum-volume-{}", crate::settings::rand_hex(6)));
+        let mut clock = vec![];
+        for digit in 0..4 {
+            for part in "abcdefgh".chars() {
+                let folder = dir.join(format!("plum_white_clock_{part}{digit}"));
+                std::fs::create_dir_all(&folder).unwrap();
+                let path = folder.join("brightness");
+                std::fs::write(&path, "0").unwrap();
+                clock.push(Chan {
+                    path, color: format!("{part}{digit}"), color_idx: 3, max: 255, group: 0, last: -1, trig: String::new(),
+                });
+            }
+        }
+        let mut st = state_with_clock(clock);
+        st.clock_one_based = false;
+        st.clock_fn = Some(Box::new(|| Some(ClockReading {
+            hh: 12, mm: 34, brightness: 100, dot: None, timer: false, preview: false, auto_ceiling: 100, timer_elapsed: None,
+        })));
+        let leds = Leds {
+            inner: Arc::new(Inner { st: Mutex::new(st), wake: Condvar::new(), source: Box::new(crate::settings::default_led) }),
+        };
+        let lit = |name: &str| read_int(&dir.join(format!("plum_white_clock_{name}/brightness"))) > 0;
+        leds.flash_volume_step(7.0, 1);
+        // 70% при шаге вверх справа: разряды 2 и 3; «7» — a,b,c, «0» — a..f.
+        assert!(leds.inner.st.lock().unwrap().segment_clock_display());
+        assert!(lit("a2") && lit("b2") && lit("c2") && !lit("d2") && !lit("g2"));
+        assert!(lit("a3") && lit("f3") && !lit("g3"));
+        assert!(!lit("a0") && !lit("a1"));
+        // 40% при шаге вниз слева: разряды 0 и 1; «4» — b,c,f,g, «0» — a..f.
+        {
+            let mut st = leds.inner.st.lock().unwrap();
+            st.vol_flash = Some(VolumeFlash {
+                from: 4.0, to: 4.0, started: Instant::now() - VOLUME_TRANSITION,
+                fade: (VOLUME_FADE_START, VOLUME_END),
+            });
+            st.vol_dir = -1;
+            st.frame();
+        }
+        assert!(lit("b0") && lit("c0") && lit("f0") && lit("g0") && !lit("a0"));
+        assert!(lit("a1") && lit("f1") && !lit("g1"));
+        assert!(!lit("a2") && !lit("a3"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

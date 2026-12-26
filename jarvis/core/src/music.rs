@@ -617,6 +617,7 @@ impl Music {
         let target = host.music_provider(&provider_id)?;
         // Independent processes may hold the PCM device. In-process streams use
         // the normal mixer and ducking, so never pause them for a conversation.
+        // On Bluetooth the mixer is ours (bluetooth::mix).
         if provider_id == "youtube" || !matches!(&target.runtime, crate::plugins::Runtime::Process(_)) {
             return None;
         }

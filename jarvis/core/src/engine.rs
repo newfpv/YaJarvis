@@ -4384,8 +4384,10 @@ impl Engine {
                 Ok(pcm) => {
                     if !x.dialog().muted() {
                         let is_loud = loud(&pcm);
-                        if !self.player.playing() && is_loud {
-                            let _ = self.start_voice(&*x); // после перебивания плеер был остановлен
+                        // После перебивания плеер остановлен. А если посреди разговора сменили колонку,
+                        // новая реплика идёт уже на неё: в отключённую ушло бы начало ответа.
+                        if is_loud && (!self.player.playing() || !speaking && self.player.moved()) {
+                            let _ = self.start_voice(&*x);
                         }
                         // Only the subscription RTC clock emits silence while idle.
                         // Other providers can deliver a whole sentence in a burst.

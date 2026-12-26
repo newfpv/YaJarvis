@@ -84,7 +84,7 @@ pub fn categories_json() -> Value {
 pub const CORE_TOOLS: &[&str] = &[
     "smart_home", "play_music", "music_control", "alice_command", "recall_conversation", "edit_memory",
     // Старое имя остаётся зарезервированным для запросов из уже открытых сессий.
-    "switch_profile", "review_current_wake",
+    "switch_profile", "review_current_wake", "not_for_me",
     "home_assistant", "xiaomi_home", "smart_life",
 ];
 

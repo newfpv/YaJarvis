@@ -323,7 +323,7 @@ pub fn home_command_local(text: &str) -> Option<String> {
 // Проверочная расшифровка часто слышит «Джарвис» иначе: «Джарис», «Чарлис», «Жарови», «Дарвис».
 
 /// Куски, которые бывают только в самом имени: ищем их в любом месте фразы.
-const NAME_SURE: &[&str] = &["арвис", "арвес", "джарв", "жарв", "чарв", "дарв", "ярвис", "джерв", "jarv"];
+pub(crate) const NAME_SURE: &[&str] = &["арвис", "арвес", "джарв", "жарв", "чарв", "дарв", "ярвис", "джерв", "jarv"];
 
 pub fn edit_distance(a: &str, b: &str) -> usize {
     let (ra, rb): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());

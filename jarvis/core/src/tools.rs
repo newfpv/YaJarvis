@@ -52,6 +52,8 @@ pub struct VoiceSessionContext {
     /// Занять команду расписания за моделью; false — её уже выполняет колонка или она повторная.
     pub claim_schedule: Arc<dyn Fn(String) -> bool + Send + Sync>,
     pub verify_stop_intent: Option<StopIntentVerifier>,
+    /// Имя прозвучало, но звали не нас: закончить молча. `false` — по тексту видно, что звали.
+    pub not_called: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub wake: Option<ActiveWake>,
     pub speaker: Option<crate::bio::SpeakerSlot>,
 }
@@ -977,6 +979,9 @@ impl Tools {
         if self.has_voice_session() {
             defs.push(def("end_conversation"));
         }
+        if self.session_ctx.lock().unwrap().as_ref().is_some_and(|c| c.not_called.is_some()) {
+            defs.push(def("not_for_me"));
+        }
         if self.store.with(|s| s.led.enabled && s.led.moods) && crate::led::moods_available() {
             defs.push(def("show_mood"));
         }
@@ -1276,6 +1281,18 @@ impl Tools {
                 let words: Vec<String> = a.get("words").and_then(Value::as_array).map(|w| w.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
                 return m.edit(&field("forget"), &field("remember"), &words);
             }
+        }
+        if name == "not_for_me" {
+            let ctx = self.session_ctx.lock().unwrap().clone();
+            let Some((not_called, user_turn)) = ctx.and_then(|c| Some((c.not_called?, c.user_turn))) else {
+                return "Сейчас это недоступно: ответь человеку.".into();
+            };
+            // Модель решает по звуку и может опередить расшифровку.
+            for _ in 0..7 {
+                if !user_turn().text.is_empty() { break; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            return if not_called() { "Разговор закрыт. Молчи." } else { "Отказ: обращаются к тебе. Ответь на эту фразу." }.into();
         }
         if name == "end_conversation" {
             let ctx = self.session_ctx.lock().unwrap().clone();
@@ -1857,9 +1874,33 @@ mod tests {
             }),
             claim_schedule: Arc::new(|_| true),
             verify_stop_intent: None,
+            not_called: None,
             wake,
             speaker: None,
         }
+    }
+
+    #[tokio::test]
+    async fn model_may_keep_quiet_only_when_it_was_not_called() {
+        let dir = std::env::temp_dir().join(format!("jarvis-quiet-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let tools = Tools::new(Host::new(dir.clone(), crate::plugins::Hooks::default()), store);
+        let offered = |defs: Vec<Value>| defs.iter().any(|d| d["name"] == "not_for_me");
+        assert!(tools.call("not_for_me", "{}").await.contains("ответь"));
+        {
+            // Разговор открыли кнопкой: имени в первой фразе нет.
+            let _guard = tools.enter_voice_session(test_voice_ctx(Arc::new(|| {}), None));
+            assert!(!offered(tools.definitions().await));
+        }
+        for (allowed, answer) in [(true, "Молчи"), (false, "Отказ")] {
+            let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+            ctx.not_called = Some(Arc::new(move || allowed));
+            let _guard = tools.enter_voice_session(ctx);
+            assert!(offered(tools.definitions().await));
+            assert!(tools.call("not_for_me", "{}").await.contains(answer));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -1895,7 +1936,7 @@ mod tests {
 
     #[test]
     fn defs_load() {
-        for n in ["get_battery_status", "home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "review_current_wake", "end_conversation", "schedule", "bluetooth", "show_mood", "set_lamp", "delayed_action"] {
+        for n in ["get_battery_status", "home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "review_current_wake", "not_for_me", "end_conversation", "schedule", "bluetooth", "show_mood", "set_lamp", "delayed_action"] {
             assert_eq!(super::def(n)["name"], n, "{n}");
         }
     }
@@ -2131,6 +2172,7 @@ mod tests {
                     })
                 })
             }),
+            not_called: None,
             wake: None,
             speaker: None,
         });
@@ -2401,6 +2443,7 @@ mod tests {
             }),
             claim_schedule: Arc::new(|_| true),
             verify_stop_intent: None,
+            not_called: None,
             wake: None,
             speaker: Some(slot),
         });

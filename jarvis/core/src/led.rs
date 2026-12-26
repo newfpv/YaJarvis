@@ -280,6 +280,9 @@ struct Midi {
     hidden_since: std::cell::Cell<Option<Instant>>,
     /// Последний кадр кольца и кнопки музыки — чтобы при остановке они гасли плавно.
     music_last: Option<([crate::led_midi::Rgb; crate::led_midi::RING], [crate::led_midi::Rgb; crate::led_midi::LOGO])>,
+    /// A validated Plum sysfs overlay only; no ownership of clocks or mute LEDs.
+    plum_owned: bool,
+    plum_retry_at: Option<Instant>,
     /// Штатный звонок будильника и таймера на кольце (загружается при первом звонке).
     logo_pattern: Option<Arc<crate::led_pattern::LedPattern>>,
     ringing: Option<Option<Arc<crate::led_pattern::LedPattern>>>,
@@ -647,6 +650,28 @@ fn pro_light_nodes_skip_sync_and_mute() {
     assert!(is_pro_light("mini3pro:clock-a1"));
     assert!(!is_pro_light("pickle:sync:clock-0"));
     assert!(!is_pro_light("pickle:red:mute"));
+}
+
+// The Lite 2 has exactly three separately controllable RGB groups. Do not
+// generalize the prefix to clocks, mute LEDs or unknown board revisions.
+fn plum_channel(name: &str) -> Option<(usize, usize)> {
+    let (color, ring) = name.strip_prefix("plum:")?.split_once(':')?;
+    let channel = match color { "red"=>0, "green"=>1, "blue"=>2, _=>return None };
+    let group = match ring { "ring1"=>0, "ring2"=>1, "ring3"=>2, _=>return None };
+    Some((group, channel))
+}
+
+// Keep accents on *every* virtual pixel (24 Midi positions -> 3 Plum zones).
+// A peak/RMS blend keeps a single kick visible while smooth sustained tones
+// retain their brightness. The original music engine still determines colour.
+fn plum_project(pixels: &[crate::led_midi::Rgb; crate::led_midi::RING]) -> [crate::led_midi::Rgb; 3] {
+    const WIDTH: usize = crate::led_midi::RING / 3;
+    std::array::from_fn(|group| std::array::from_fn(|color| {
+        let zone = &pixels[group*WIDTH..(group+1)*WIDTH];
+        let peak = zone.iter().map(|p| p[color]).fold(0., f64::max);
+        let rms = (zone.iter().map(|p| p[color].powi(2)).sum::<f64>() / WIDTH as f64).sqrt();
+        (0.62*peak + 0.38*rms).clamp(0., 1.)
+    }))
 }
 
 fn ring_factor(dim: f64, lamp: bool) -> f64 {
@@ -1215,6 +1240,7 @@ impl St {
     }
 
     fn finish_idle_overlay(&mut self) {
+        self.midi.plum_owned = false;
         if let Some(saved) = self.idle_overlay.take() {
             for (c, value) in self.chans.iter_mut().zip(saved) {
                 let val = if c.trig.is_empty() && !STANDALONE_RING.load(std::sync::atomic::Ordering::Acquire) {
@@ -1242,13 +1268,65 @@ impl St {
         self.mode == Mode::Off && self.alice_active_until.is_some_and(|until| now < until)
     }
 
+    fn plum_ring(&self) -> bool {
+        if self.groups != 3 || self.chans.len() != 9 { return false; }
+        let mut seen = [[false;3];3];
+        for c in &self.chans {
+            let Some((group, color)) = c.path.parent().and_then(Path::file_name)
+                .and_then(|n| n.to_str()).and_then(plum_channel) else { return false; };
+            if c.group != group || c.color_idx != color || seen[group][color] { return false; }
+            seen[group][color] = true;
+        }
+        seen.into_iter().flatten().all(|v|v)
+    }
+
+    /// Acquire only the complete known Lite 2 ring and only its documented
+    /// `led_ring_fb`/`none` triggers. Fail before painting if any channel is
+    /// missing, unreadable, invalid, or refuses handoff. No new sysfs nodes.
+    fn begin_plum_overlay(&mut self) -> bool {
+        if self.mode != Mode::Off || !self.plum_ring() { return false; }
+        if self.midi.plum_owned && self.idle_overlay.is_some() { return true; }
+        let now=Instant::now();
+        if self.midi.plum_retry_at.is_some_and(|at| now < at) { return false; }
+        // Back off a rejected hardware handoff instead of repeatedly writing.
+        self.midi.plum_retry_at=Some(now+Duration::from_secs(2));
+        // A temporary volume/mute overlay may still own the ring. Finish it
+        // before taking the independently validated music/lamp snapshot.
+        self.finish_idle_overlay();
+        let mut saved=Vec::with_capacity(9);
+        let mut trigger=Vec::with_capacity(9);
+        for c in &self.chans {
+            let max=read_int(&c.path.with_file_name("max_brightness"));
+            let value=read_int(&c.path);
+            let Ok(raw)=std::fs::read_to_string(c.path.with_file_name("trigger")) else { return false; };
+            let name=current_trigger(&raw);
+            if max<=0 || max!=c.max || !(0..=max).contains(&value) || !matches!(name,"none"|"led_ring_fb") {
+                return false;
+            }
+            saved.push(value);
+            trigger.push(name.to_owned());
+        }
+        for (c, name) in self.chans.iter_mut().zip(trigger) {
+            if name=="none" { continue; }
+            if std::fs::write(c.path.with_file_name("trigger"),"none").is_err() {
+                self.restore_triggers();
+                return false;
+            }
+            c.trig=name;
+        }
+        self.idle_overlay=Some(saved);
+        self.midi.plum_owned=true;
+        self.midi.plum_retry_at=None;
+        true
+    }
+
     // Mini 3 Pro firmwares expose separate RGB brightness nodes instead
     // of a Midi framebuffer. Use only a complete, labelled RGB array.
     fn sysfs_ring(&self) -> bool {
-        !self.chans.is_empty() && self.groups > 0
+        self.plum_ring() || (!self.chans.is_empty() && self.groups > 0
             && self.chans.iter().any(|c| c.path.parent().and_then(Path::file_name)
                 .is_some_and(|s| is_pro_light(&s.to_string_lossy())))
-            && (0..3).all(|idx| self.chans.iter().any(|c| c.color_idx == idx))
+            && (0..3).all(|idx| self.chans.iter().any(|c| c.color_idx == idx)))
     }
 
     fn supports_ring(&self) -> bool {
@@ -1256,12 +1334,27 @@ impl St {
     }
 
     fn paint_sysfs_ring(&mut self, pixels: &[crate::led_midi::Rgb; crate::led_midi::RING], brightness: f64) {
-        self.begin_idle_overlay();
+        let plum = self.plum_ring();
+        let projected = if plum {
+            if !self.begin_plum_overlay() { return; }
+            Some(plum_project(pixels))
+        } else {
+            self.begin_idle_overlay();
+            None
+        };
+        let dim=if plum {ring_factor(self.dim,self.lamp.is_some())} else {self.dim};
+        let mut failed=false;
         for c in &mut self.chans {
             if c.color_idx >= 3 { continue; }
-            let pixel = pixels[c.group * pixels.len() / self.groups.max(1) % pixels.len()];
-            let v = gamma_brightness(pixel[c.color_idx] * brightness * self.dim, c.max);
+            let pixel = if let Some(zones)=projected { zones[c.group] }
+                else { pixels[c.group * pixels.len() / self.groups.max(1) % pixels.len()] };
+            let v = gamma_brightness(pixel[c.color_idx] * brightness * dim, c.max);
             c.write_segment(v, false);
+            failed |= c.last==Chan::FAILED;
+        }
+        if plum && failed {
+            self.finish_idle_overlay();
+            self.midi.plum_retry_at=Some(Instant::now()+Duration::from_secs(2));
         }
     }
 
@@ -1281,8 +1374,11 @@ impl St {
         // появляется и гаснет плавно — без вспышки на старте и без обрыва на паузе
         let tau = if target > self.midi.brightness { 0.4 } else { 0.35 };
         self.midi.brightness += (target - self.midi.brightness) * (1.0 - (-dt / tau).exp());
-        if look.is_none() && self.midi.brightness <= 0.004 {
+        if (look.is_none() || (self.plum_ring() && target == 0.0)) && self.midi.brightness <= 0.004 {
             self.midi.restore_lights();
+            // No next animation tick may occur after a completed fade. Return
+            // the physical ring here, not on some later unrelated wakeup.
+            if self.plum_ring() { self.finish_idle_overlay(); }
             return;
         }
         let matrix = self.matrix;
@@ -1337,7 +1433,14 @@ impl St {
         }
         self.midi.music_last = Some((pixels, logo_pixels));
         if self.midi.ring.is_none() && self.sysfs_ring() {
-            self.paint_sysfs_ring(&pixels, brightness);
+            // No signal (including a missing/invalid dmix buffer): do not
+            // seize the Lite 2 ring just to paint black. Return it after the
+            // real audio tail has faded; resume only when signal resumes.
+            if self.plum_ring() && silent && pixels.iter().flatten().all(|&v| v < 0.004) {
+                self.finish_idle_overlay();
+            } else {
+                self.paint_sysfs_ring(&pixels, brightness);
+            }
         }
         if let Some(ring) = &mut self.midi.ring {
             if cover.is_some() { ring.cut(); }
@@ -2085,7 +2188,8 @@ impl St {
             return;
         }
         let now = Instant::now();
-        if self.alice_owns_ring(now) {
+        if self.alice_owns_ring(now) || (self.plum_ring() && self.mode == Mode::Off && self.firmware_music) {
+            if self.plum_ring() { self.finish_idle_overlay(); }
             self.yield_midi_lights();
             if let Some(mini1) = &mut self.mini1 {
                 mini1.release();
@@ -2487,6 +2591,7 @@ impl Leds {
                     let mut st = inner.st.lock().unwrap();
                     loop {
                         if st.stopped {
+                            if st.plum_ring() { st.finish_idle_overlay(); }
                             st.restore_midi();
                             if let Some(mini1) = &mut st.mini1 { mini1.release(); }
                             if let Some(panel) = &mut st.station2 { panel.release(); }
@@ -2513,7 +2618,8 @@ impl Leds {
                             let station2_exit = st.station2.as_ref().is_some_and(|p| p.exiting());
                             if station2_exit || clock_animation || st.dialogue_face().is_some() || scene || st.mood.is_some() || (!st.muted && st.midi.music_active()) || st.midi.fading() {
                                 st.frame();
-                                let wait = st.next_frame_wait(crate::music_meter::FRAME);
+                                // Sysfs writes are per-channel, not a framebuffer commit.
+                                let wait = st.next_frame_wait(if st.plum_ring() { Duration::from_millis(32) } else { crate::music_meter::FRAME });
                                 let (guard, _) = inner.wake.wait_timeout(st, wait).unwrap();
                                 st = guard;
                                 continue;
@@ -2587,6 +2693,7 @@ impl Leds {
             "clock_one_based": st.clock_one_based,
             "mini2_display": st.mini2_display(),
             "midi_ring": st.midi.ring.is_some(),
+            "plum_rgb_segments": if st.plum_ring() {3} else {0},
             "music_cover_rgb": cover_rgb,
             "midi_display": st.midi.display.is_some(),
             "eyes_enabled": st.eyes,
@@ -3069,6 +3176,10 @@ impl Leds {
         }
         st.firmware = draws;
         st.firmware_music = draws && alice_music;
+        if st.plum_ring() && st.mode == Mode::Off && st.firmware_music {
+            st.finish_idle_overlay();
+            st.yield_midi_lights();
+        }
         self.inner.wake.notify_one();
     }
 
@@ -3077,6 +3188,7 @@ impl Leds {
         let mut st = self.inner.st.lock().unwrap();
         st.alice_active_until = until;
         if st.mode == Mode::Off && until.is_some_and(|u| Instant::now() < u) {
+            if st.plum_ring() { st.finish_idle_overlay(); }
             st.yield_midi_lights();
         }
         self.inner.wake.notify_one();
@@ -4421,6 +4533,159 @@ mod tests {
             alice_active_until: None,
             midi: Midi::default(),
         }
+    }
+
+    #[cfg(unix)]
+    fn plum_fixture() -> (PathBuf, Arc<Leds>) {
+        let dir = std::env::temp_dir().join(format!("plum-led-{}", crate::settings::rand_hex(8)));
+        std::fs::create_dir(&dir).unwrap();
+        for group in 1..=3 {
+            for color in ["red","green","blue"] {
+                let node=dir.join(format!("plum:{color}:ring{group}"));
+                std::fs::create_dir(&node).unwrap();
+                std::fs::write(node.join("max_brightness"),"255").unwrap();
+                std::fs::write(node.join("brightness"),if color=="red" {"23"} else {"0"}).unwrap();
+                std::fs::write(node.join("trigger"),if color=="red" {"[none] led_ring_fb"} else {"none [led_ring_fb]"}).unwrap();
+            }
+        }
+        for name in ["plum:red:mute","plum:white:clock-a1","plum:sync:clock-0"] {
+            let node=dir.join(name);std::fs::create_dir(&node).unwrap();
+            std::fs::write(node.join("brightness"),"77").unwrap();
+            std::fs::write(node.join("max_brightness"),"255").unwrap();
+            std::fs::write(node.join("trigger"),"[none]").unwrap();
+        }
+        let leds=Leds::new_at(Box::new(|| LedSettings { auto_brightness:false,..crate::settings::default_led() }),&dir);
+        (dir,leds)
+    }
+
+    #[test]
+    fn plum_layout_and_all_virtual_pixels_project_to_only_three_zones() {
+        assert_eq!(plum_channel("plum:blue:ring3"),Some((2,2)));
+        for name in ["plum:red:ring0","plum:red:ring4","plum:white:ring1","plum:red:ring1-extra","plum:red:mute","plum:white:clock-a1","other:red:ring1"] {
+            assert_eq!(plum_channel(name),None);
+        }
+        for i in 0..crate::led_midi::RING {
+            let mut px=[[0.;3];crate::led_midi::RING];px[i]=[1.,0.4,0.];
+            let result=plum_project(&px);
+            let group=i/(crate::led_midi::RING/3);
+            for (g,rgb) in result.iter().enumerate() {
+                if group==g { assert!(rgb[0]>0.6 && rgb[1]>0.24 && rgb[1]<rgb[0] && rgb[2]==0.); }
+                else { assert_eq!(*rgb,[0.;3]); }
+            }
+        }
+        let uniform=plum_project(&[[0.8,0.3,0.6];crate::led_midi::RING]);
+        assert!(uniform.iter().all(|rgb|rgb.iter().zip([0.8,0.3,0.6]).all(|(&x,y)|(x-y).abs()<1e-10)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plum_capability_is_exact_and_unknown_trigger_fails_closed() {
+        let (dir,leds)=plum_fixture();
+        assert!(leds.music_available());
+        assert_eq!(leds.hardware_status()["plum_rgb_segments"],3);
+        let mut st=leds.inner.st.lock().unwrap();
+        assert!(st.plum_ring());
+        let missing=st.chans.pop().unwrap();
+        assert!(!st.plum_ring() && !st.supports_ring());
+        st.chans.push(missing);
+        let node=dir.join("plum:blue:ring3");
+        std::fs::write(node.join("trigger"),"none [timer]").unwrap();
+        st.paint_sysfs_ring(&[[1.,0.,0.];crate::led_midi::RING],1.);
+        assert!(st.idle_overlay.is_none());
+        for c in &st.chans {
+            assert!(c.trig.is_empty());
+            assert_eq!(read_int(&c.path),if c.color_idx==0 {23} else {0});
+        }
+        assert_eq!(std::fs::read_to_string(node.join("trigger")).unwrap(),"none [timer]");
+        drop(st);drop(leds);std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plum_real_synthetic_pcm_beat_and_cover_colours_then_fade_restore() {
+        let (dir,leds)=plum_fixture();
+        let mut st=leds.inner.st.lock().unwrap();
+        let look=crate::led_midi::MusicLook {
+            colors:[[1.,0.,0.],[0.,0.15,1.],[0.,0.15,1.]], count:2, brightness:100, ring_enabled:true,
+            mode:MusicLedMode::CoverTwo,display:crate::settings::MusicDisplayStyle::Off,
+            alice_preset:Default::default(),
+        };
+        st.midi.music=Some(look);
+        let tone=|hz:f64,amp:f64| -> Vec<f32> {(0..2048).map(|i|(amp*(std::f64::consts::TAU*hz*i as f64/48000.).sin()) as f32).collect()};
+        let kick=crate::music_meter::lite2_fixture_power(&tone(70.,0.6));
+        let soft=crate::music_meter::lite2_fixture_power(&tone(70.,0.03));
+        let high=crate::music_meter::lite2_fixture_power(&tone(7000.,0.4));
+        let quiet=crate::music_meter::lite2_fixture_power(&tone(7000.,0.003));
+        let mut beats=0;
+        let mut peak_red=0;
+        let mut peak_blue=0;
+        let mut min_total=i64::MAX;
+        let mut max_total=0;
+        for i in 0..240 {
+            // 120ish BPM, plus periodic highs. The test traverses the actual
+            // interleaved dmix window fixture -> FFT -> Meter -> Lights -> sysfs.
+            let signal=if i<160 {if i%16<2 {kick} else {soft}} else if i%16<3 {high} else {quiet};
+            let sound=st.midi.meter.step(Some(signal),0.032);
+            if sound.beat { beats+=1; }
+            st.midi_music_frame(&sound);
+            if st.midi.plum_owned {
+                let total: i64=st.chans.iter().map(|c|read_int(&c.path)).sum();
+                if i>40 { min_total=min_total.min(total);max_total=max_total.max(total); }
+                if i<160 { peak_red=peak_red.max(st.chans.iter().filter(|c|c.color_idx==0).map(|c|read_int(&c.path)).max().unwrap()); }
+                else { peak_blue=peak_blue.max(st.chans.iter().filter(|c|c.color_idx==2).map(|c|read_int(&c.path)).max().unwrap()); }
+            }
+        }
+        assert!(beats>=6,"only {beats} bass beats detected");
+        assert!(peak_red>=20 && peak_blue>=10,"red {peak_red}, blue {peak_blue}");
+        assert!(max_total>min_total+25,"brightness never changed {min_total}..{max_total}");
+        st.midi.music=None;
+        for _ in 0..150 { let sound=st.midi.meter.step(None,0.032);st.midi_music_frame(&sound); }
+        assert!(st.idle_overlay.is_none() && !st.midi.plum_owned);
+        for c in &st.chans {
+            assert_eq!(read_int(&c.path),if c.color_idx==0 {23} else {0});
+            assert_eq!(std::fs::read_to_string(c.path.with_file_name("trigger")).unwrap(),if c.color_idx==0 {"[none] led_ring_fb"} else {"led_ring_fb"});
+        }
+        for name in ["plum:red:mute","plum:white:clock-a1","plum:sync:clock-0"] {assert_eq!(read_int(&dir.join(name).join("brightness")),77);}
+        eprintln!("Lite2 synthetic PCM: {beats} beats; red max {peak_red}, blue max {peak_blue}; intensity total {min_total}..{max_total}");
+        drop(st);drop(leds);std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plum_alice_handoff_mute_alarm_lamp_and_silence_return_ring() {
+        let (dir,leds)=plum_fixture();
+        // A hardware fixture is a regular file, so simulate the brackets that
+        // Linux sysfs automatically supplies after a trigger write.
+        let reset_triggers=||for group in 1..=3 {for color in ["green","blue"] {
+            std::fs::write(dir.join(format!("plum:{color}:ring{group}/trigger")),"none [led_ring_fb]").unwrap();
+        }};
+        let paint=|st:&mut St| st.paint_sysfs_ring(&[[0.1,0.8,1.0];crate::led_midi::RING],1.);
+        {let mut st=leds.inner.st.lock().unwrap();paint(&mut st);assert!(st.midi.plum_owned);}
+        leds.set_alice_active(Some(Instant::now()+Duration::from_secs(5)));
+        {let mut st=leds.inner.st.lock().unwrap();assert!(st.idle_overlay.is_none());st.frame();assert!(!st.midi.plum_owned);}
+        leds.set_alice_active(None);reset_triggers();
+        {let mut st=leds.inner.st.lock().unwrap();paint(&mut st);assert!(st.midi.plum_owned);}
+        leds.set_firmware(true,true);
+        {let mut st=leds.inner.st.lock().unwrap();assert!(st.idle_overlay.is_none());st.frame();assert!(!st.midi.plum_owned);}
+        leds.set_firmware(false,false);reset_triggers();
+        {let mut st=leds.inner.st.lock().unwrap();paint(&mut st);}
+        leds.set_muted(true);
+        {let st=leds.inner.st.lock().unwrap();assert!(st.muted);assert!(st.chans.iter().filter(|c| c.color_idx!=0).all(|c|read_int(&c.path)==0));}
+        leds.set_muted(false);reset_triggers();
+        assert!(leds.set_lamp(Some(crate::led_scene::Lamp::Night)));
+        {let mut st=leds.inner.st.lock().unwrap();st.frame();assert!(st.midi.plum_owned && st.lamp.is_some());}
+        assert!(leds.set_lamp(None));reset_triggers();
+        {let mut st=leds.inner.st.lock().unwrap();paint(&mut st);}
+        leds.set(Mode::Alarm);
+        {let st=leds.inner.st.lock().unwrap();assert_eq!(st.mode,Mode::Alarm);assert!(!st.midi.plum_owned);}
+        leds.set(Mode::Off);reset_triggers();
+        {let mut st=leds.inner.st.lock().unwrap();
+            st.midi.music=Some(crate::led_midi::MusicLook{colors:[[1.,0.,0.];3],count:1,brightness:100,ring_enabled:true,mode:MusicLedMode::CoverOne,display:crate::settings::MusicDisplayStyle::Off,alice_preset:Default::default()});
+            for _ in 0..100 { let sound=st.midi.meter.step(None,0.032);st.midi_music_frame(&sound); }
+            assert!(st.idle_overlay.is_none() && !st.midi.plum_owned,"silence must not capture RGB triggers");
+        }
+        for name in ["plum:red:mute","plum:white:clock-a1","plum:sync:clock-0"] {assert_eq!(read_int(&dir.join(name).join("brightness")),77);}
+        drop(leds);std::fs::remove_dir_all(dir).unwrap();
     }
 
     pub(super) fn station2_fixture() -> (PathBuf, PathBuf) {

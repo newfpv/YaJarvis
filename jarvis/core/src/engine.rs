@@ -297,14 +297,33 @@ impl InitialAudioDiag {
 /// Фразу с упоминанием договорили: расшифровка приходит кусками, и конец может всё изменить.
 const ABOUT_SETTLED: Duration = Duration::from_millis(700);
 /// Имя прозвучало внутри фразы, а модель столько молчит: она поняла, что говорят не с ней.
-const UNANSWERED_MENTION: Duration = Duration::from_secs(6);
+const UNANSWERED_MENTION: Duration = Duration::from_secs(5);
+/// Люди говорят между собой дольше этого, и ни просьбы, ни вопроса к нам так и не было.
+const LONG_TALK: Duration = Duration::from_secs(10);
 
-/// Пора закончить разговор молча: звали не нас. `since` — сколько назад договорили.
-fn talk_is_over(said: Said, finished: bool, since: Duration, in_phrase: bool, acting: bool) -> bool {
-    match said {
+/// Первая фраза разговора, пока модель на неё не ответила.
+struct FirstPhrase {
+    said: Said,
+    /// Расшифровка закончена.
+    finished: bool,
+    /// Сколько назад договорили и сколько говорят всего.
+    since: Duration,
+    lasts: Duration,
+    /// Имя прозвучало внутри фразы, а не после паузы.
+    in_phrase: bool,
+    /// Модель пропустила фразу молча, а люди говорят дальше.
+    moved_on: bool,
+    /// Модель отвечает или работает инструмент.
+    acting: bool,
+}
+
+/// Пора закончить разговор молча: звали не нас.
+fn talk_is_over(p: &FirstPhrase) -> bool {
+    match p.said {
         Said::Called => false,
-        Said::About => finished || since >= ABOUT_SETTLED,
-        Said::Unclear => in_phrase && !acting && since >= UNANSWERED_MENTION,
+        Said::About => p.finished || p.moved_on || p.since >= ABOUT_SETTLED,
+        Said::Unclear => p.in_phrase && !p.acting
+            && (p.moved_on || p.since >= UNANSWERED_MENTION || p.lasts >= LONG_TALK),
     }
 }
 
@@ -4117,6 +4136,8 @@ impl Engine {
         let mut was_working = false;
         let mut answered = false;
         let mut user_spoke = !by_word;
+        let mut first_heard: Option<Instant> = None;
+        let mut first_said = Said::Unclear;
         let mut checked = 0i64;
         let mut checked_text = String::new();
         let mut pre_checked = 0i64;
@@ -4429,7 +4450,7 @@ impl Engine {
                 Err(RecvTimeoutError::Timeout) => {}
                 Ok(pcm) => {
                     // Модель собралась отвечать, а по тексту видно, что говорили о ней.
-                    if by_word && !answered && checked == 0 && loud(&pcm) && talked_about(x.dialog(), &wake_phrase) {
+                    if by_word && !answered && loud(&pcm) && talked_about(x.dialog(), &wake_phrase) {
                         x.dialog().mute();
                         not_called_flag.store(true, Ordering::SeqCst);
                     }
@@ -4466,6 +4487,9 @@ impl Engine {
                         }
                         if is_loud {
                             if !answered {
+                                if in_phrase {
+                                    log::info!("Джарвис: имя прозвучало внутри фразы, модель отвечает (по тексту: {first_said:?})");
+                                }
                                 self.pauses.answered(&p.id);
                                 let mut st = self.st.lock().unwrap();
                                 st.keep_replay = false;
@@ -4528,7 +4552,7 @@ impl Engine {
                 events.listening("interrupt", None);
             }
             if not_called_flag.load(Ordering::SeqCst) {
-                log::info!("Джарвис: говорили о нём, а не с ним — молчу");
+                log::info!("Джарвис: говорили о нём, а не с ним — молчу (внутри фразы: {in_phrase}, по тексту: {first_said:?})");
                 self.player.stop(true);
                 self.player.wait_released(Duration::from_millis(1500));
                 events.ended("false_wake");
@@ -4661,16 +4685,26 @@ impl Engine {
                 return None;
             }
             let (id, text, since) = x.dialog().utterance();
-            if by_word && checked == 0 && !answered {
-                let about = talked_about(x.dialog(), &wake_phrase);
+            if by_word && !answered && !text.is_empty() {
                 let turn = x.dialog().user_turn_snapshot();
-                let acting = speaking || text.is_empty() || x.dialog().acted() || x.dialog().delegations() > 0;
-                let who = if about { Said::About } else if said(&text, &wake_phrase) == Said::Called { Said::Called } else { Said::Unclear };
-                if talk_is_over(who, turn.user_finalized || turn.turn_complete, since, in_phrase, acting) {
+                let began = *first_heard.get_or_insert_with(Instant::now);
+                if turn.user_turns <= 1 {
+                    first_said = said(&text, &wake_phrase);
+                }
+                let phrase = FirstPhrase {
+                    said: first_said,
+                    finished: turn.user_finalized || turn.turn_complete,
+                    since,
+                    lasts: began.elapsed(),
+                    in_phrase,
+                    moved_on: turn.user_turns > 1,
+                    acting: speaking || x.dialog().acted() || x.dialog().delegations() > 0,
+                };
+                if talk_is_over(&phrase) {
                     not_called_flag.store(true, Ordering::SeqCst);
                     continue;
                 }
-                if about {
+                if first_said == Said::About {
                     continue; // «я сказал Джарвису включить свет» — не команда
                 }
             }
@@ -7086,18 +7120,26 @@ mod tests {
 
     #[test]
     fn conversation_ends_silently_only_when_they_talk_about_him() {
-        use super::{Said, talk_is_over};
+        use super::{FirstPhrase, Said, talk_is_over};
         let ms = std::time::Duration::from_millis;
-        assert!(!talk_is_over(Said::Called, true, ms(20_000), true, false));
+        let phrase = |said, since, in_phrase| FirstPhrase {
+            said, finished: false, since: ms(since), lasts: ms(since + 1500), in_phrase, moved_on: false, acting: false,
+        };
+        let called = FirstPhrase { finished: true, moved_on: true, lasts: ms(60_000), ..phrase(Said::Called, 20_000, true) };
+        assert!(!talk_is_over(&called));
         // Расшифровка ещё идёт: «про Джарвиса…» может кончиться просьбой.
-        assert!(!talk_is_over(Said::About, false, ms(300), true, false));
-        assert!(talk_is_over(Said::About, false, ms(700), false, true));
-        assert!(talk_is_over(Said::About, true, ms(0), false, false));
+        assert!(!talk_is_over(&phrase(Said::About, 300, true)));
+        assert!(talk_is_over(&phrase(Said::About, 700, false)));
+        assert!(talk_is_over(&FirstPhrase { finished: true, ..phrase(Said::About, 0, false) }));
         // По тексту неясно: ждём ответа модели, а её молчание — тоже ответ.
-        assert!(!talk_is_over(Said::Unclear, true, ms(3000), true, false));
-        assert!(talk_is_over(Said::Unclear, true, ms(6000), true, false));
-        assert!(!talk_is_over(Said::Unclear, true, ms(6000), true, true), "ответ или инструмент в работе");
-        assert!(!talk_is_over(Said::Unclear, true, ms(6000), false, false), "после паузы звали: ждём просьбу");
+        assert!(!talk_is_over(&FirstPhrase { finished: true, ..phrase(Said::Unclear, 3000, true) }));
+        assert!(talk_is_over(&phrase(Said::Unclear, 5000, true)));
+        assert!(!talk_is_over(&FirstPhrase { acting: true, ..phrase(Said::Unclear, 5000, true) }), "ответ или инструмент в работе");
+        // Модель промолчала, а люди говорят дальше, или говорят без остановки: не встреваем в конце.
+        assert!(talk_is_over(&FirstPhrase { moved_on: true, ..phrase(Said::Unclear, 0, true) }));
+        assert!(talk_is_over(&FirstPhrase { lasts: ms(10_000), ..phrase(Said::Unclear, 200, true) }));
+        // После паузы звали: человек думает над вопросом, и длинный вопрос не обрываем.
+        assert!(!talk_is_over(&FirstPhrase { moved_on: true, lasts: ms(30_000), ..phrase(Said::Unclear, 9000, false) }));
     }
 
     #[test]

@@ -30,6 +30,7 @@ mod fastcmd;
 mod hardware;
 #[cfg(target_os = "linux")]
 mod cradle;
+mod dns;
 mod mini1;
 mod home;
 mod jlog;
@@ -165,6 +166,14 @@ fn main() {
     }
     if std::env::args().nth(1).as_deref() == Some("modules") {
         println!("{}", serde_json::to_string(&plugins::compiled_modules()).expect("список модулей"));
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("dns-sync") {
+        let dir = std::env::args().nth(2).map(PathBuf::from).unwrap_or_else(|| "/data/opt/jarvisd".into());
+        if let Err(e) = dns::cli_sync(&dir) {
+            eprintln!("DNS: {e}");
+            std::process::exit(1);
+        }
         return;
     }
     if matches!(std::env::args().nth(1).as_deref(), Some("version" | "--version" | "-v" | "-V")) {
@@ -1024,6 +1033,7 @@ async fn run(f: Flags, store: settings::Store) {
     log::info!("запуск: включаю распознавание");
     engine.run(det);
     mic_stats::spawn_watch();
+    dns::spawn_watch(store.clone(), f.data.clone());
     mp3_stream::set_eq(store.with(|s| s.music_eq));
     mp3_stream::set_room(store.with(|s|s.room_eq));
     log::info!("запуск: готовлю веб-панель");

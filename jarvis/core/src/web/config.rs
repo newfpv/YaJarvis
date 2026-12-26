@@ -73,6 +73,8 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "double_tap_scene",
         "alarm_prep",
         "local_domain",
+        "dns_servers",
+        "dns_mode",
         "dev_mode",
         "language",
         "led",
@@ -112,7 +114,18 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         if v.is_null() {
             return Err(invalid(format!("Пустое значение: {k}")));
         }
-        if k == "radio" {
+        if k == "dns_servers" {
+            let text = v
+                .as_str()
+                .ok_or_else(|| invalid("DNS-серверы должны быть строкой"))?;
+            out[k] = json!(crate::dns::normalize_text(text).map_err(invalid)?);
+        } else if k == "dns_mode" {
+            let mode = v.as_str().ok_or_else(|| invalid("Режим DNS должен быть строкой"))?.trim().to_ascii_lowercase();
+            if !["", "auto", "dhcp", "custom"].contains(&mode.as_str()) {
+                return Err(invalid("Неизвестный режим DNS"));
+            }
+            out[k] = json!(mode);
+        } else if k == "radio" {
             out["radio_off"] = (!v
                 .as_bool()
                 .ok_or_else(|| invalid("radio должен быть true/false"))?)
@@ -229,7 +242,23 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
             out[k] = v.clone();
         }
     }
+    // Старый клиент шлёт только dns_servers: непустые серверы включают режим custom.
+    if input.contains_key("dns_servers") && !input.contains_key("dns_mode") {
+        let custom = out["dns_servers"].as_str().is_some_and(|s| !s.trim().is_empty());
+        out["dns_mode"] = json!(if custom { "custom" } else { "auto" });
+    }
     let mut next: Settings = serde_json::from_value(out)?;
+    next.dns_servers = crate::dns::normalize_text(&next.dns_servers).map_err(invalid)?;
+    next.dns_mode = next.dns_mode.trim().to_ascii_lowercase();
+    if !["", "auto", "dhcp", "custom"].contains(&next.dns_mode.as_str()) {
+        return Err(invalid("Неизвестный режим DNS"));
+    }
+    if next.dns_mode.is_empty() {
+        next.dns_mode = if next.dns_servers.is_empty() { "auto".into() } else { "custom".into() };
+    }
+    if next.dns_mode == "custom" && next.dns_servers.is_empty() {
+        return Err(invalid("Укажите хотя бы один DNS-сервер"));
+    }
     timezone(&next.timezone)?;
     if !["", "ru", "en", "uk"].contains(&next.language.as_str()) {
         return Err(invalid("Неизвестный язык"));
@@ -311,7 +340,17 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     Ok(())
 }
 pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response {
-    if let Err(e) = app.store.update(|s| patch_settings(s, &v)) {
+    let dns_touched = v.get("dns_servers").is_some() || v.get("dns_mode").is_some();
+    let data_dir = app.data_dir.clone();
+    if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
+        patch_settings(s, &v)?;
+        if dns_touched {
+            let mode = crate::dns::Mode::effective(&s.dns_mode, &s.dns_servers);
+            let entries = crate::dns::servers(&s.dns_servers);
+            crate::dns::apply(&data_dir, mode, &entries).map_err(invalid)?;
+        }
+        Ok(())
+    }) {
         return bad(e.to_string());
     }
     let s = app.store.get();

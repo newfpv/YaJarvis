@@ -872,6 +872,7 @@ async fn run(f: Flags, store: settings::Store) {
                 room: Arc::new(move || st_room.with(|s| s.speaker_room.trim().to_string())),
             },
             store.with(|s| s.standalone_no_alice),
+            store.with(|s| s.zigbee_enabled),
         );
     }
     {

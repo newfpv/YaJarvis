@@ -133,6 +133,22 @@ impl HostLink {
             .await?;
         Ok(reply["result"].as_str().unwrap_or_default().to_owned())
     }
+    /// Открыть UNIX-сокет аудиомоста (`provides: ["audio_bridge"]`, `permissions: ["audio.bridge"]`).
+    pub async fn audio_bridge_open(&self) -> Result<String, String> {
+        let reply = self
+            .call("audio.bridge.open", Value::Null, std::time::Duration::from_secs(5))
+            .await?;
+        reply["socket"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "Ядро не вернуло путь сокета аудиомоста".into())
+    }
+    /// Закрыть сессию аудиомоста и вернуть вывод звука на локальный динамик колонки.
+    pub async fn audio_bridge_close(&self) -> Result<(), String> {
+        self.call("audio.bridge.close", Value::Null, std::time::Duration::from_secs(5))
+            .await
+            .map(|_| ())
+    }
 }
 
 /// Как [`serve`], но по протоколу 2 (`"api": 2` в plugin.json). `start` получает [`HostLink`]

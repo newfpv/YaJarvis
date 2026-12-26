@@ -635,6 +635,9 @@ impl Manifest {
         {
             return Err("Realtime-провайдер — Rust-плагин с api: 2 и собственным id".into());
         }
+        if self.provides("audio_bridge") && (self.kind != "rust" || self.api != 2) {
+            return Err("Аудиомост — Rust-плагин с api: 2".into());
+        }
         if self.kind == "module" && (self.id != self.main || self.provides != [self.main.clone()]) {
             return Err("Манифест встроенного модуля должен указывать его собственные id, main и provides".into());
         }
@@ -743,6 +746,8 @@ pub struct Hooks {
     pub info: Box<dyn Fn() -> Value + Send + Sync>,
     pub ask: Box<dyn Fn(String, String, bool) -> BoxFut<Result<String, String>> + Send + Sync>,
     pub transcribe: Box<dyn Fn(String, String, Option<String>) -> BoxFut<Result<String, String>> + Send + Sync>,
+    pub feed_mic: Arc<dyn Fn(Vec<i16>) + Send + Sync>,
+    pub bridge_action: Arc<dyn Fn(crate::audio_bridge::ControlAction) + Send + Sync>,
 }
 
 impl Default for Hooks {
@@ -758,6 +763,8 @@ impl Default for Hooks {
             info: Box::new(|| json!({})),
             ask: Box::new(|_, _, _| Box::pin(async { Err("Запросы к ассистенту недоступны".to_string()) })),
             transcribe: Box::new(|_, _, _| Box::pin(async { Err("Распознавание речи недоступно".to_string()) })),
+            feed_mic: Arc::new(|_| {}),
+            bridge_action: Arc::new(|_| {}),
         }
     }
 }
@@ -1832,6 +1839,22 @@ impl Host {
             }
         }
         None
+    }
+
+    pub async fn audio_bridge_request(&self, method: &str, params: Value) -> Option<Result<Value, String>> {
+        let proc = {
+            let g = self.inner.lock().unwrap();
+            g.plugins.values().find_map(|p| {
+                if !p.manifest.provides("audio_bridge") {
+                    return None;
+                }
+                match p.rt.as_ref() {
+                    Some(Runtime::Process(proc)) if proc.running() => Some(proc.clone()),
+                    _ => None,
+                }
+            })
+        }?;
+        Some(proc.request(method, params, Duration::from_secs(3)).await)
     }
 
     /// Быстрые команды плагинов: Some(ответ) — фраза разобрана без модели.

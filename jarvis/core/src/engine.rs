@@ -834,6 +834,7 @@ impl<'a> DialogEvents<'a> {
             return;
         }
         self.started = true;
+        crate::audio_bridge::on_dialog_start(source);
         let mut extra = serde_json::Map::new();
         extra.insert("source".into(), serde_json::json!(source));
         if let Some(p) = prob {
@@ -846,6 +847,7 @@ impl<'a> DialogEvents<'a> {
         if self.ended {
             return;
         }
+        crate::audio_bridge::on_dialog_state("thinking");
         let extra = match text.map(str::trim).filter(|t| !t.is_empty()) {
             Some(t) => serde_json::json!({"text": t}),
             None => serde_json::json!({}),
@@ -859,6 +861,7 @@ impl<'a> DialogEvents<'a> {
         }
         self.started = true;
         self.speaking = true;
+        crate::audio_bridge::on_dialog_state("speaking");
         emit_dialog_event_for(self.host, "dialog.speaking_start", self.profile, serde_json::json!({}));
     }
 
@@ -883,6 +886,7 @@ impl<'a> DialogEvents<'a> {
             self.speaking_end(reason != "idle" && reason != "command");
         }
         self.ended = true;
+        crate::audio_bridge::on_dialog_end();
         if self.started {
             emit_dialog_event_for(
                 self.host,

@@ -224,14 +224,15 @@ async fn launch_rpc(
     let output = child.stdout.take().ok_or("Нет stdout плагина")?;
     let m = manifest.clone();
     let output_stream = Arc::new(tokio::sync::Mutex::new(None));
+    let bridge_session = Arc::new(tokio::sync::Mutex::new(None));
     let peer = Peer::open(
         output,
         input,
         Box::new(move |_, method, params| {
-            let (host, m, output_stream) = (host.clone(), m.clone(), output_stream.clone());
+            let (host, m, output_stream, bridge_session) = (host.clone(), m.clone(), output_stream.clone(), bridge_session.clone());
             Box::pin(async move {
                 let host = host.upgrade().ok_or("Ядро завершилось")?;
-                host.plugin_rpc_with_pcm(&m, Some(&output_stream), &method, params).await
+                host.plugin_rpc_with_streams(&m, Some(&output_stream), Some(&bridge_session), &method, params).await
             })
         }),
     );

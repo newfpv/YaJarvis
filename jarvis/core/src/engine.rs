@@ -64,6 +64,38 @@ enum LocalTurn {
     Cut,
 }
 
+/// Профиль разговора выбирается по голосу только до его начала. После `start()`
+/// переключение невозможно: ответ уже строится для выбранного ассистента.
+struct ConversationProfile {
+    current: Profile,
+    started: bool,
+}
+
+impl ConversationProfile {
+    fn new(profile: Profile) -> Self {
+        Self { current: profile, started: false }
+    }
+
+    fn switch_by_voice(&mut self, s: &Settings, matched: Option<&crate::bio::SpeakerMatch>) -> bool {
+        if self.started {
+            return false;
+        }
+        let Some(next) = crate::bio::voice_profile_target(s, &self.current.id, matched) else {
+            return false;
+        };
+        if next.id == self.current.id {
+            return false;
+        }
+        self.current = next.clone();
+        true
+    }
+
+    fn start(&mut self) -> Profile {
+        self.started = true;
+        self.current.clone()
+    }
+}
+
 #[derive(Default)]
 struct St {
     live: Option<Arc<dyn Session>>,
@@ -2848,6 +2880,7 @@ impl Engine {
         target_profile_id: Option<String>,
         target: Option<crate::plugins::wake_access::Target>,
     ) {
+        let allow_voice_switch = target_profile_id.is_none();
         if self.mic.is_muted() {
             return;
         }
@@ -3034,6 +3067,7 @@ impl Engine {
                         wake_id,
                         wake_phrase.clone(),
                         Some(profile.to_owned()),
+                        allow_voice_switch,
                     );
                     match ask(&resolved_profile_id, false, preroll.clone(), wake_id) {
                         None => None,
@@ -3996,12 +4030,14 @@ impl Engine {
         wake_id: Option<String>,
         wake_phrase: String,
         target_profile_id: Option<String>,
+        allow_voice_switch: bool,
     ) -> Option<crate::voice_error::VoiceFailure> {
         let s = self.store.get();
-        let p = target_profile_id
+        let initial_profile = target_profile_id
             .as_deref()
             .and_then(|id| s.profiles.iter().find(|p| p.id == id).cloned())
             .unwrap_or_else(|| s.active_profile());
+        let mut profile = ConversationProfile::new(initial_profile);
         if by_word
             && s.counteractivation_enabled
             && self.bio.available()
@@ -4019,7 +4055,7 @@ impl Engine {
             let slot_tx = slot.clone();
             let bio = self.bio.clone();
             let bio_clip = clip.clone();
-            let threshold = crate::bio::profile_threshold(&s, &p.id);
+            let threshold = crate::bio::profile_threshold(&s, &profile.current.id);
             let (tx, rx) = tokio::sync::watch::channel(crate::bio::Heard::Pending);
             if bio.has_prints() {
                 speaker = Some(rx);
@@ -4040,6 +4076,20 @@ impl Engine {
         } else {
             crate::bio::SpeakerSlot::ready(None)
         };
+        // Голос выбирает ассистента один раз, до открытия разговора. Если голос не уверен
+        // или не успел, остаётся исходный профиль.
+        if allow_voice_switch && s.bio_auto_profile && s.bio_enabled {
+            let matched = self.rt.block_on(speaker_slot.wait(crate::bio::NAME_WAIT));
+            if profile.switch_by_voice(&s, matched.as_ref()) {
+                let next = profile.current.clone();
+                log::info!("биометрия: по голосу выбран ассистент «{}»", next.name);
+                self.store.set_dialog_profile(Some(next.id.clone()));
+                self.st.lock().unwrap().dialog_profile_id = Some(next.id.clone());
+                *self.last_profile.lock().unwrap() = Some(next.id.clone());
+                self.leds.configure(&self.store.led_for());
+            }
+        }
+        let p = profile.start();
         let provider_id = if p.is_classic() {
             "classic"
         } else {
@@ -6653,6 +6703,39 @@ mod tests {
         assert!(!command_settled(Ready, false, pause(750), pause(100)));
         assert!(command_settled(Ready, false, pause(800), pause(650)));
         assert!(command_settled(Pending, false, pause(2300), pause(800)));
+    }
+
+    #[test]
+    fn voice_profile_switch_is_off_by_default_uncertain_and_only_at_start() {
+        use super::{ConversationProfile, Profile, Settings};
+        let mut s = Settings::default();
+        s.profiles = vec![
+            Profile { id: "main".into(), name: "Гость".into(), ..Default::default() },
+            Profile { id: "p1".into(), name: "Иван".into(), ..Default::default() },
+            Profile { id: "p2".into(), name: "Анна".into(), ..Default::default() },
+        ];
+        let main = s.profiles[0].clone();
+        let matched = crate::bio::SpeakerMatch {
+            id: "vp1".into(), name: "Иван".into(), profile_id: "p1".into(), score: 0.95, confident: true,
+        };
+        // Выключено по умолчанию: профиль не меняется даже при уверенном совпадении.
+        let mut dialog = ConversationProfile::new(main.clone());
+        assert!(!dialog.switch_by_voice(&s, Some(&matched)));
+        assert_eq!(dialog.start().id, "main");
+        // Неуверенное совпадение не переключает.
+        s.bio_auto_profile = true;
+        let unsure = crate::bio::SpeakerMatch { confident: false, ..matched.clone() };
+        let mut dialog = ConversationProfile::new(main.clone());
+        assert!(!dialog.switch_by_voice(&s, Some(&unsure)));
+        // В начале разговора уверенный голос выбирает своего ассистента.
+        let mut dialog = ConversationProfile::new(main.clone());
+        assert!(dialog.switch_by_voice(&s, Some(&matched)));
+        let started = dialog.start();
+        assert_eq!(started.id, "p1");
+        // После начала разговора, в том числе посреди ответа, профиль уже не меняется.
+        let anna = crate::bio::SpeakerMatch { name: "Анна".into(), profile_id: "p2".into(), ..matched };
+        assert!(!dialog.switch_by_voice(&s, Some(&anna)));
+        assert_eq!(dialog.current.id, "p1");
     }
 
     #[test]

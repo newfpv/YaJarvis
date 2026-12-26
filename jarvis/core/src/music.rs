@@ -601,6 +601,23 @@ impl Music {
         None
     }
 
+    /// Что прозвучит дальше. Очередь знает только сам плагин, и Spotify отдаёт её не с первого раза.
+    async fn upcoming(&self, host: &Host) -> String {
+        for _ in 0..4 {
+            let shown = match self.call(host, "snapshot", Value::Null).await {
+                Ok(shown) => shown,
+                Err(e) => return format!("Не получилось: {e}"),
+            };
+            let next: Vec<String> = shown["next"].as_array().into_iter().flatten()
+                .map(track_title).filter(|t| !t.is_empty()).take(5).collect();
+            if !next.is_empty() {
+                return format!("Дальше: {}.", next.join("; "));
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        "Дальше ничего не стоит: очередь пуста.".into()
+    }
+
     pub fn cancel_voice_resume(&self) {
         self.bump_transport_seq();
     }
@@ -871,7 +888,7 @@ impl Music {
         if self.phone.selected() {
             match op {
                 "status" => return Some(Ok(if self.phone.playing() { "Играет по Bluetooth." } else { "Bluetooth на паузе." })),
-                "like" | "dislike" | "repeat" | "seek" => return Some(Err("Эта команда недоступна по Bluetooth.".into())),
+                "like" | "dislike" | "repeat" | "seek" | "upcoming" => return Some(Err("Эта команда недоступна по Bluetooth.".into())),
                 _ => {}
             }
         }
@@ -1933,6 +1950,7 @@ impl Music {
         }
         if self.use_alice() && let Some((op, args, answer)) = &command {
             if *op == "status" { return Some(self.alice.lock().unwrap().description()); }
+            if *op == "upcoming" { return Some("Очередь Алисы мне не видна.".into()); }
             return Some(match self.alice_control(op, args).await {
                 Ok(()) if *op == "related" => "Переключаю трек.".into(),
                 Ok(()) => (*answer).into(),
@@ -1954,6 +1972,9 @@ impl Music {
         let (op, args, answer) = command?;
         if op == "status" {
             return Some(self.state().status);
+        }
+        if op == "upcoming" {
+            return Some(self.upcoming(host).await);
         }
         Some(match self.call(host, op, args).await {
             Err(ref e) if op == "dislike" && is_unsupported_op(e) => {
@@ -2335,6 +2356,13 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
         .to_string();
     let starts = |s: &[&str]| s.iter().any(|p| t.starts_with(p));
     let simple = |op, answer| Some((op, Value::Null, answer));
+    if matches!(t.as_str(), "очередь" | "какая очередь" | "покажи очередь" | "что у тебя в очереди"
+        | "что играет дальше" | "что дальше играет" | "что будет играть дальше" | "что дальше по очереди"
+        | "какие треки дальше" | "какие песни дальше" | "какой следующий трек" | "какая следующая песня")
+        || starts(&["что в очереди", "что сейчас в очереди", "что там в очереди"])
+    {
+        return simple("upcoming", "");
+    }
     if starts(&[
         "что играет",
         "что сейчас играет",
@@ -4012,6 +4040,50 @@ mod tests {
         assert_eq!(music.state().cur["Title"], "Моя подборка");
         music.transport(&host, "stop", Value::Null).await.unwrap();
         assert_eq!(music.start_default(&host).await.unwrap_err(), "Нет доступа");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn asking_about_the_queue_is_not_a_track_change() {
+        for text in ["Что в очереди?", "Джарвис, что играет дальше?", "Какой следующий трек", "покажи очередь"] {
+            assert_eq!(command(text).unwrap().0, "upcoming", "{text}");
+        }
+        assert_eq!(command("что играет").unwrap().0, "status");
+        assert_ne!(command("следующий трек").unwrap().0, "upcoming");
+        // Обычный разговор под музыку очередью не считаем.
+        assert!(command("что дальше").is_none() && command("что будет дальше в этой истории").is_none());
+    }
+
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn queue_is_read_out_even_if_the_plugin_loads_it_late() {
+        let dir = std::env::temp_dir().join(format!("jarvis-queue-{}", crate::settings::rand_hex(6)));
+        let pdir = dir.join("plugins/spotify");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("plugin.json"), json!({"id":"spotify","name":"Spotify","version":"0.1.0","kind":"lua",
+            "category":"media","main":"main.lua","provides":["music"]}).to_string()).unwrap();
+        std::fs::write(pdir.join("main.lua"), r#"
+            local asked, full = 0, true
+            return { music = function(req)
+                if req.op == "play" then full = req.args.query == "Кино" asked = 0 end
+                if req.op ~= "snapshot" then return {state={active=true, playing=true, cur={ID="a"}}} end
+                asked = asked + 1
+                if asked < 2 or not full then return {value={next={}}} end
+                return {value={next={{Title="Спокойная ночь", Author="Kino"}, {Title=""}, {Title="Кукушка", Author="Kino"}}}}
+            end }
+        "#).unwrap();
+        std::fs::write(dir.join("plugins.json"), r#"{"spotify":{"enabled":true}}"#).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        let music = Music::default();
+        assert!(music.control(&host, "что в очереди").await.is_none(), "музыка не играет");
+        music.call(&host, "play", json!({"query": "Кино"})).await.unwrap();
+        let answer = music.control(&host, "Джарвис, что в очереди?").await.unwrap();
+        assert!(answer.starts_with("Дальше: ") && answer.contains("Спокойная ночь") && answer.contains("; ") && answer.contains("Кукушка"), "{answer}");
+        assert!(music.playing());
+        music.call(&host, "play", json!({"query": "один трек"})).await.unwrap();
+        assert_eq!(music.control(&host, "что в очереди").await.unwrap(), "Дальше ничего не стоит: очередь пуста.");
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }

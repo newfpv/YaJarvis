@@ -188,11 +188,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
     let mut music_turn = crate::music::MusicTurnTracker::default();
     for _ in 0..5 {
         let mut body=match id {
-            "gemini"=>{
-                let declarations=crate::gemini::declarations(&defs);
-                let mut body=json!({"contents":contents,"systemInstruction":{"parts":[{"text":instructions}]}});
-                let mut tools=vec![];if !declarations.is_empty(){tools.push(json!({"functionDeclarations":declarations}));}if p.web_search{tools.push(json!({"googleSearch":{}}));}if !tools.is_empty(){body["tools"]=tools.into();}body
-            },
+            "gemini" => crate::gemini::text_body(&contents, instructions, &defs, p.web_search),
             "grok"=>{let tools:Vec<_>=defs.iter().filter(|d|d["type"]=="function").map(|d|json!({"type":"function","function":{"name":d["name"],"description":d["description"],"parameters":d["parameters"]}})).collect();let mut body=json!({"model":model,"messages":messages,"stream":false});if !tools.is_empty(){body["tools"]=tools.into();}body},
             _=>{let mut tools=defs.clone();if p.web_search{tools.push(json!({"type":"web_search"}));}json!({"model":model,"instructions":instructions,"input":input,"tools":tools,"reasoning":{"effort":crate::chatgpt::effort(model,&p.effort)},"store":false,"stream":false})},
         };

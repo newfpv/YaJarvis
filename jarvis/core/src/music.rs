@@ -1162,6 +1162,14 @@ impl Music {
         }
     }
 
+    /// Источник `from` молчит, а музыку держит другой. Пауза (`active` без `playing`) тоже покой:
+    /// Spotify отвечает так и после «стоп», и по этому ответу ядро забывало о том, кто играет,
+    /// и уже не могло его остановить.
+    fn idle_report(&self, active: Option<&str>, from: &str, st: &Remote) -> bool {
+        let cur = self.state.lock().unwrap();
+        active.is_some_and(|id| id != from) && !st.playing && (cur.playing || (cur.active && !st.active))
+    }
+
     pub fn event(&self, name: &str, data: Value) {
         self.event_from("youtube", name, data);
     }
@@ -1171,12 +1179,7 @@ impl Music {
             "music.state" => {
                 if let Ok(st) = serde_json::from_value::<Remote>(data) {
                     let mut active = self.active_provider.lock().unwrap();
-                    let cur_active = self.state.lock().unwrap().active;
-                    if active.as_deref().is_some_and(|id| id != provider_id)
-                        && cur_active
-                        && !st.playing
-                        && !st.active
-                    {
+                    if self.idle_report(active.as_deref(), provider_id, &st) {
                         return;
                     }
                     if st.active || st.playing {
@@ -1339,11 +1342,9 @@ impl Music {
             .filter(|e| !e.is_empty())
             .map(str::to_owned);
         if let Some(st) = parse_music_response_state(&out)? {
-            let plays_now = self.state.lock().unwrap().active;
             let mut active = self.active_provider.lock().unwrap();
             // Ответ неактивного источника на library/search: его покой не затирает играющий плагин (#65).
-            let other_plays = plays_now && active.as_deref().is_some_and(|id| id != target.id);
-            if !(other_plays && !st.active && !st.playing) {
+            if !self.idle_report(active.as_deref(), &target.id, &st) {
                 if st.active || st.playing {
                     *active = Some(target.id.clone());
                 } else if active.as_deref() == Some(target.id.as_str()) {
@@ -3894,6 +3895,69 @@ mod tests {
         m.event_from("youtube", "exit", Value::Null);
         assert!(!m.state().active);
         assert_eq!(m.active_provider_id(), None);
+    }
+
+    #[test]
+    fn paused_source_does_not_replace_the_playing_one() {
+        let m = Music::default();
+        m.event_from("yandex-music", "music.state", json!({"active":true,"playing":true}));
+        m.event_from("spotify", "music.state", json!({"active":true,"playing":false,"paused":true}));
+        assert_eq!(m.active_provider_id().as_deref(), Some("yandex-music"));
+        assert!(m.playing());
+        // Заиграл сам — теперь главный он.
+        m.event_from("spotify", "music.state", json!({"active":true,"playing":true}));
+        assert_eq!(m.active_provider_id().as_deref(), Some("spotify"));
+        // Прежний на паузе уступает и паузе другого источника.
+        m.event_from("spotify", "music.state", json!({"active":true,"playing":false,"paused":true}));
+        m.event_from("yandex-music", "music.state", json!({"active":true,"playing":false,"paused":true}));
+        assert_eq!(m.active_provider_id().as_deref(), Some("yandex-music"));
+    }
+
+    /// Плейлист Spotify включили из его библиотеки, пока играла Яндекс Музыка: звучали обе.
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn browsing_a_paused_source_does_not_hide_the_playing_one() {
+        let dir = std::env::temp_dir().join(format!("jarvis-switch-{}", crate::settings::rand_hex(6)));
+        let mut installed = json!({});
+        for id in ["spotify", "yandex-music"] {
+            let pdir = dir.join("plugins").join(id);
+            std::fs::create_dir_all(&pdir).unwrap();
+            installed[id] = json!({"enabled":true});
+            std::fs::write(
+                pdir.join("plugin.json"),
+                json!({"id":id,"name":id,"version":"0.1.0","kind":"lua","category":"media",
+                    "main":"main.lua","provides":["music"]}).to_string(),
+            ).unwrap();
+            // Как Spotify: после «стоп» источник остаётся активным, но на паузе.
+            std::fs::write(pdir.join("main.lua"), format!(r#"
+                local s = {{active=false}}
+                return {{ music = function(req)
+                    if req.op:find("^play") then s = {{active=true, playing=true, cur={{ID="{id}"}}}}
+                    elseif req.op == "stop" then s = {{active=true, playing=false, paused=true, cur={{ID="{id}"}}}} end
+                    return {{state=s}}
+                end }}
+            "#)).unwrap();
+        }
+        std::fs::write(dir.join("plugins.json"), installed.to_string()).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        let music = Music::default();
+        let playing = async |id: &str| {
+            let reply = host.music_provider(id).unwrap().runtime
+                .request("music", json!({"op":"state","args":null}), Duration::from_secs(3)).await.unwrap();
+            reply["state"]["playing"] == true
+        };
+        music.call_provider(&host, "spotify", "play_playlist", Value::Null).await.unwrap();
+        music.call_provider(&host, "spotify", "stop", Value::Null).await.unwrap();
+        music.call_provider(&host, "yandex-music", "play", Value::Null).await.unwrap();
+        music.call_provider(&host, "spotify", "library", Value::Null).await.unwrap();
+        assert_eq!(music.active_provider_id().as_deref(), Some("yandex-music"));
+        assert!(music.playing());
+        music.call_provider(&host, "spotify", "play_playlist", Value::Null).await.unwrap();
+        assert!(playing("spotify").await);
+        assert!(!playing("yandex-music").await, "прежний источник продолжает играть");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

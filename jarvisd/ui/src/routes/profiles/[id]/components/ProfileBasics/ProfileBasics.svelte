@@ -1,4 +1,5 @@
 <script>
+  import { androidPanel } from "#helpers/platform.js";
   import { untrack, getContext } from "svelte";
   const choose = getContext("openAssistantPicker");
   import { api, tip } from "#helpers/core.js";
@@ -39,7 +40,7 @@
 
   function chooseColor(index, hex) {
     edit("color", index);
-    chooseRing(hex, true);
+    if (!androidPanel) chooseRing(hex, true);
   }
   let draft = $state({
     ...untrack(() => initial),
@@ -106,7 +107,7 @@
         });
       }
     }
-    return options.map((opt) => {
+    return options.filter(opt => !androidPanel || (opt.value !== "alice" && opt.value !== "yandex")).map((opt) => {
       const checked = selected.has(opt.value);
       const owner = wakeOwner(opt.value);
       const disabled = Boolean(owner) || (!checked && !opt.available);
@@ -129,7 +130,7 @@
   <span id="pav" class="ringbox">{@html avatar(draft, true)}</span>
   <div>
     <h1>{isNew ? "Новый ассистент" : savedName}</h1>
-    <p class="sub">{isNew ? "Свой голос, модель и характер" : "Отзывается на свои слова активации"}</p>
+    <p class="sub">{isNew || androidPanel ? "Свой голос, модель и характер" : "Отзывается на свои слова активации"}</p>
   </div>
 </header>
 
@@ -146,18 +147,20 @@
         oninput={(event) => edit("name", event.currentTarget.value)}>
     </div>
     <div class="f">
-      <label for="p-color">Цвет {@html tip("Цвет значка в списке и кольца колонки, когда этот ассистент слушает и отвечает. Нажмите цвет — колонка покажет его на 3 секунды.")}</label>
+      <label for="p-color">Цвет {@html tip(androidPanel ? "Цвет значка в списке." : "Цвет значка в списке и кольца колонки, когда этот ассистент слушает и отвечает. Нажмите цвет — колонка покажет его на 3 секунды.")}</label>
       <div class="ctl colors" id="p-color" role="group" aria-label="Цвет ассистента">
         {#each colors as [color, hex] (color)}
-          <button class={"av c" + color} class:on={draft.color === color && (!ringColor || ringColor === hex)} data-c={color} type="button"
+          <button class={"av c" + color} class:on={draft.color === color && (androidPanel || !ringColor || ringColor === hex)} data-c={color} type="button"
             aria-label={"Цвет " + color} aria-pressed={draft.color === color} onclick={() => chooseColor(color, hex)}></button>
         {/each}
+        {#if !androidPanel}
         <label class="swatch custom" class:on={!!ringColor && !colors.some(([, hex]) => hex === ringColor)} style:--c={ringColor || "#ffffff"}
           title="Свой цвет кольца">
           <input type="color" aria-label="Свой цвет кольца" value={ringColor || "#ffffff"}
             oninput={(event) => chooseRing(event.currentTarget.value, false)}
             onchange={(event) => chooseRing(event.currentTarget.value, true)}>
         </label>
+        {/if}
       </div>
     </div>
     <div class="f">

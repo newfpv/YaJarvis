@@ -105,6 +105,7 @@ pub struct VoiceProcessor {
     dry_history: [f32; AEC_DELAY],
     render_block: Block,
     capture_block: Block,
+    linear: Option<Block>,
     out_sub: Vec<Vec<Vec<f32>>>,
     hp_last: f32,
     hp_y: f32,
@@ -141,6 +142,7 @@ impl VoiceProcessor {
             dry_history: [0.0; AEC_DELAY],
             render_block: Block::new(1, 1),
             capture_block: Block::new(1, 1),
+            linear: None,
             out_sub: vec![vec![vec![0.0f32; SUB_FRAME]]],
             hp_last: 0.0,
             hp_y: 0.0,
@@ -149,6 +151,28 @@ impl VoiceProcessor {
             aec_running: false,
             echo_tail_frames: 0,
             echo_frames: 0,
+        }
+    }
+
+    /// Android may already run a vendor suppressor. Use the linear AEC3
+    /// residual to avoid applying a second spectral speech mask over music.
+    pub fn for_music() -> Self {
+        Self {
+            linear: Some(Block::new(1, 1)),
+            ..Self::new()
+        }
+    }
+
+    fn filter_block(&mut self, saturated: bool) {
+        if let Some(linear) = &mut self.linear {
+            linear
+                .view_mut(0, 0)
+                .copy_from_slice(self.capture_block.view(0, 0));
+        }
+        self.aec3
+            .process_capture(false, saturated, self.linear.as_mut(), &mut self.capture_block);
+        if let Some(linear) = &mut self.linear {
+            self.capture_block.swap(linear);
         }
     }
 
@@ -320,15 +344,13 @@ impl VoiceProcessor {
         {
             self.capture_blocker
                 .insert_sub_frame_and_extract_block(&[vec![sub]], &mut self.capture_block);
-            self.aec3
-                .process_capture(false, saturated, None, &mut self.capture_block);
+            self.filter_block(saturated);
             self.capture_framer
                 .insert_block_and_extract_sub_frame(&self.capture_block, &mut self.out_sub);
             dst.copy_from_slice(&self.out_sub[0][0]);
             if self.capture_blocker.is_block_available() {
                 self.capture_blocker.extract_block(&mut self.capture_block);
-                self.aec3
-                    .process_capture(false, saturated, None, &mut self.capture_block);
+                self.filter_block(saturated);
                 self.capture_framer.insert_block(&self.capture_block);
             }
         }

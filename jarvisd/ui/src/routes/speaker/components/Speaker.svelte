@@ -1,4 +1,5 @@
 <script module>
+  import { androidPanel } from "#helpers/platform.js";
   const timezones = [
     ["Europe/Kaliningrad", "Калининград (UTC+2)"],
     ["Europe/Moscow", "Москва (UTC+3)"],
@@ -21,14 +22,18 @@
   ];
 
   const languages = [["ru", "Русский"], ["en", "English"], ["uk", "Українська"], ["", "Определять самому"]];
-  const services = [
+  const stationServices = [
     ["alice", "Алиса", "Команды умного дома Яндекса выполняет Алиса", () => true],
     ["yandexmusic", "Яндекс Музыка", "Музыку включает Алиса. Выключено — YouTube", () => true],
     ["smartlife", "Smart Life", "Напрямую по домашней сети — быстрее всего", (state) => state.smartlife?.signed_in],
     ["xiaomi", "Xiaomi Home", "Через облако Xiaomi: пылесос, увлажнитель, лампы Mi Home", (state) => state.xiaomi?.signed_in],
-    ["yandex", "Яндекс Умный дом", "Сам Джарвис через API Яндекса, без Алисы — нужен токен", (state) => !!state.keys?.yandex],
+    ["yandex", "Яндекс Умный дом", androidPanel ? "Через API Яндекса — нужен токен" : "Сам Джарвис через API Яндекса, без Алисы — нужен токен", (state) => !!state.keys?.yandex],
     ["homeassistant", "Home Assistant", "Ваш сервер Home Assistant", (state) => state.home_assistant?.configured],
   ];
+
+  const services = androidPanel
+    ? stationServices.filter(([id]) => id !== "alice" && id !== "yandexmusic")
+    : stationServices;
 
   const ranges = [
     {
@@ -102,8 +107,8 @@
   let timezone = $derived(settings.timezone || "UTC");
   let language = $derived(settings.language ?? "ru");
   let current = $derived(settingFor(page.url));
-  let section = $derived(current?.[2].split("#")[1] || "audio");
-  let supportsBattery = $derived(state.speaker?.model_id === "mini3pro");
+  let section = $derived(current?.[2].split("#")[1] || (androidPanel ? "system" : "audio"));
+  let supportsBattery = $derived(!androidPanel && state.speaker?.model_id === "mini3pro");
   let battery = $state.raw(null);
   let readingBattery = $state(false);
   async function readBattery() {
@@ -414,6 +419,15 @@
   </div>
 {/snippet}
 
+{#snippet offlineFields()}
+  {@render toggle("Таймеры, музыка и громкость", "android_commands", !!settings.android_commands,
+    v => saveToggle("android_commands", v, "Офлайн-команды включены", "Офлайн-команды выключены"),
+    "Скажите «Таймер на пять минут», «Отмени таймер» или «Стоп», когда звучит сигнал. Для плеера Джарвиса доступны «Пауза», «Продолжи» и «Следующий трек».")}
+  {@render toggle("Голосовая активация", "wake_enabled", !!settings.wake_enabled,
+    v => saveToggle("wake_enabled", v, "Активация включена", "Активация выключена"),
+    "При отключении перестанут работать и локальные команды, и вызов Джарвиса.")}
+{/snippet}
+
 {#snippet locationFields()}
   <div class="f">
     <label for="s-room">Комната</label>
@@ -444,10 +458,12 @@
 
   {@render toggle("Откликаться на слово активации", "wake_enabled", !!settings.wake_enabled,
     (value) => saveToggle("wake_enabled", value, "Джарвис снова слушает", "Джарвис больше не откликается на слово"),
-    "Выключите, если Джарвис нужен только по кнопке «Поговорить». Алиса работает в любом случае.")}
+    androidPanel ? "Выключите, чтобы начинать разговор только кнопкой «Поговорить»." : "Выключите, если Джарвис нужен только по кнопке «Поговорить». Алиса работает в любом случае.")}
+  {#if !androidPanel}
   {@render toggle("Перебивать ответ словом активации", "wake_interrupt", settings.wake_interrupt !== false,
     (value) => saveToggle("wake_interrupt", value, "Слово активации перебивает ответ", "Слово активации не перебивает ответ"),
     "Отключите, если колонка обрывает свой ответ на первом слове. «Стоп» работает всегда.")}
+  {/if}
   {@render toggle("Перебивать голосом", "voice_barge_in", settings.voice_barge_in !== false,
     (value) => saveToggle("voice_barge_in", value, "Джарвиса можно перебить голосом", "Перебивание голосом выключено"),
     "Начните говорить во время ответа — Джарвис замолчит и выслушает. Выключите, если Gemini обрывает сам себя.")}
@@ -464,17 +480,21 @@
         options={[["voice", "Голосом («угу»)"], ["alice", "Системным звуком"]]} disabled={pending.has("wake_reply_sound")}
         onchange={(id) => save("wake_reply_sound", () => ({ wake_reply_sound: id }), id === "alice" ? "Отклик системным звуком" : "Отклик голосом")} />
     </div>
+    {#if !androidPanel}
     {@render toggle("Мгновенный отклик", "wake_reply_instant", !!settings.wake_reply_instant,
       (value) => saveToggle("wake_reply_instant", value, "Отклик сразу вместе с кольцом", "Отклик после короткой паузы"),
       "Звук сразу, вместе с кольцом. Выключено — ждёт 0,15 с и не перебивает слитную фразу.")}
   {/if}
+  {/if}
+  {#if !androidPanel}
   {@render toggle("Озвучивать ошибки Алисой", "voice_error_alice", settings.voice_error_alice !== false,
     (value) => saveToggle("voice_error_alice", value, "Алиса сообщит, если голосовой ИИ не ответит", "Голосовые уведомления об ошибках выключены"),
     "Если голосовой движок недоступен, Алиса коротко назовёт причину. Ночью молчит.")}
   {@render toggle("Проверять имя перед ответом", "wake_check", !!settings.wake_check,
     (value) => saveToggle("wake_check", value, "Сначала проверяю имя, потом отвечаю", "Отклик сразу, как у Алисы"),
     "Меньше ложных срабатываний, но отклик на полсекунды позже.")}
-  {#each ranges as range (range.key)}
+  {/if}
+  {#each ranges.filter(range => !androidPanel || range.key !== "wake_sensitivity") as range (range.key)}
     <div class="f">
       <label for={"speaker-" + range.key}>{range.label}</label>
       <SettingRange id={"speaker-" + range.key} label={range.label} min={range.min} max={range.max} step={range.step}
@@ -554,6 +574,7 @@
       onchange={(value) => saveRange(musicVolumeRange, value)} />
     {#if musicVolumeRange.hint}<small>{musicVolumeRange.hint}</small>{/if}
   </div>
+  {#if !androidPanel}
   {@render toggle("Приглушать музыку Алисы при разговоре", "alice_duck", settings.alice_duck !== false,
     (value) => saveToggle("alice_duck", value, "Музыка Алисы будет приглушаться при разговоре", "Музыка Алисы больше не приглушается"),
     "Когда играет музыка Алисы и вы зовёте Джарвиса, громкость колонки на время разговора уменьшается. Голос Джарвиса остаётся прежним.")}
@@ -563,20 +584,21 @@
       value={settings[aliceDuckRange.key] ?? 14} format={aliceDuckRange.format} disabled={settings.alice_duck === false || pending.has(aliceDuckRange.key)}
       onchange={(value) => saveRange(aliceDuckRange, value)} />
   </div>
+  {/if}
   <div class="f">
     <label for="volume-mode">Автогромкость</label>
     <select id="volume-mode" value={settings.smart_speaker_volume ? "speaker" : settings.smart_volume ? "voice" : "off"}
       onchange={e=>{const v=e.currentTarget.value; void save("auto_volume",()=>({smart_volume:v==="voice",smart_speaker_volume:v==="speaker"}),"Автогромкость сохранена")}}>
-      <option value="off">Выключена</option><option value="voice">Только голос</option><option value="speaker">Вся колонка</option>
+      <option value="off">Выключена</option><option value="voice">Только голос</option>{#if !androidPanel}<option value="speaker">Вся колонка</option>{/if}
     </select>
   </div>
-  {#if (state.music_providers || []).length + (!settings.standalone_no_alice ? 1 : 0) > 1 || settings.music_source === "alice"}
+  {#if (state.music_providers || []).length + (!androidPanel && !settings.standalone_no_alice ? 1 : 0) > 1 || settings.music_source === "alice"}
   <div class="f">
     <label for="music-source">Основной источник музыки</label>
-    <select id="music-source" value={settings.standalone_no_alice && settings.music_source === "alice" ? "" : (settings.music_source || "")} disabled={pending.has("music_source")}
+    <select id="music-source" value={(androidPanel || settings.standalone_no_alice) && settings.music_source === "alice" ? "" : (settings.music_source || "")} disabled={pending.has("music_source")}
       onchange={e=>{const v=e.currentTarget.value; void save("music_source",()=>({music_source:v}),"Источник музыки сохранён").then(()=>musicData())}}>
       <option value="">Автоматически</option>
-      {#if !settings.standalone_no_alice}<option value="alice">Алиса (Яндекс Музыка)</option>{/if}
+      {#if !androidPanel && !settings.standalone_no_alice}<option value="alice">Алиса (Яндекс Музыка)</option>{/if}
       {#each state.music_providers as p (p.id)}<option value={p.id}>{p.name}{p.ready ? "" : " (не подключено)"}</option>{/each}
     </select>
   </div>
@@ -607,6 +629,7 @@
 {/snippet}
 
 {#snippet modeFields()}
+  {#if !androidPanel}
   {@render modeSwitch("lock_buttons","Блокировка кнопок","Кнопка микрофона и остановка сигнала остаются доступны.")}
   {#if tapScenes.length || settings.double_tap_scene}
     <div class="f">
@@ -619,6 +642,7 @@
       </select>
     </div>
   {/if}
+  {/if}
   {@render modeSwitch("dnd","Не беспокоить","Напоминания и объявления молчат, их можно спросить: «что я пропустил». Таймеры и будильники прозвучат.")}
   {#if modes.dnd}
     <div class="f">
@@ -630,7 +654,7 @@
       </span>
       <small>{modes.from===modes.to ? "Круглосуточно" : settings.dnd_now ? "Сейчас включён" : "Сейчас выключен"}</small>
     </div>
-    {@render modeSwitch("clock_in_dnd","Часы в режиме «Не беспокоить»","")}
+    {#if !androidPanel}{@render modeSwitch("clock_in_dnd","Часы в режиме «Не беспокоить»","")}{/if}
   {/if}
 {/snippet}
 
@@ -651,7 +675,9 @@
   "",
   hearingFields)}
   {@render settingSection("Эквалайзер", "", equalizerFields)}
-  <Rooms {settings} {pending} {save}/>
+  {#if !androidPanel}
+    <Rooms {settings} {pending} {save}/>
+  {/if}
 
 {:else if section==="sounds"}
   <SystemSounds {settings} {pending} {save} />
@@ -665,7 +691,7 @@
 {#if state.standalone?.bio_available}
   {@render settingSection("Голоса", "Колонка узнаёт, кто говорит, и ассистент обращается по имени", voiceIdFields)}
 {/if}
-{@render settingSection("Диагностика", "Состояние микрофонов и защита от ложных срабатываний", diagnosticsFields)}
+{#if !androidPanel}{@render settingSection("Диагностика", "Состояние микрофонов и защита от ложных срабатываний", diagnosticsFields)}{/if}
 
 {#if state.plugin_wakes?.owners?.length || state.plugin_wakes?.commands?.length}
   {@render settingSection("Голосовой доступ плагинов",
@@ -676,19 +702,21 @@
   <Lighting {clockFields} clockOn={modes.clock} brightness={rangesInEdit.clock ?? modes.brightness ?? 100} />
 
 {:else if section==="modes"}
-  {@render settingSection("Кнопки и уведомления","Ограничения и расписание",modeFields)}
-<NightMode {night} now={settings.night_now} leds={state.speaker.leds} {pending} save={saveNight} />
+  {@render settingSection(androidPanel ? "Уведомления" : "Кнопки и уведомления","Ограничения и расписание",modeFields)}
+<NightMode {night} now={settings.night_now} leds={!androidPanel && state.speaker.leds} {pending} save={saveNight} />
 
 {:else if section==="alice"}
   {@render settingSection("Кто выполняет команды","Выберите, какие задачи Джарвис выполняет на колонке.",standaloneFields)}
+{:else if section==="offline" && androidPanel}
+  {@render settingSection("Офлайн-команды","Говорите без «Джарвис», когда нет активного разговора. Речь распознаётся на телефоне.",offlineFields)}
 {:else if section==="system"}
   {#if supportsBattery && battery?.present}
     {@render settingSection("Аккумулятор", "", batteryFields)}
   {/if}
-  {@render settingSection("Местоположение","Для часов, погоды и умного дома",locationFields)}
+  {@render settingSection("Местоположение", androidPanel ? "Для погоды и расписания" : "Для часов, погоды и умного дома", locationFields)}
   {@render settingSection("Язык","Распознавание и ответы",languageFields)}
   {@render settingSection("Умный дом и музыка", "", homeFields)}
-  {@render settingSection("Обслуживание", "", maintenanceFields)}
+  {#if !androidPanel}{@render settingSection("Обслуживание", "", maintenanceFields)}{/if}
 {/if}
 
 </div>

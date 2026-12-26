@@ -836,6 +836,9 @@ pub struct Settings {
     pub music_source: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub alarm_stream_url: String,
+    #[cfg(target_os = "android")]
+    #[serde(default = "default_true")]
+    pub android_commands: bool,
     pub offline_home_commands: bool,
     pub bio_enabled: bool,
     /// Порог узнавания голоса по ассистентам, проценты. Нет записи — 81,5.
@@ -984,6 +987,8 @@ impl Default for Settings {
             watchdog: false,
             music_source: String::new(),
             alarm_stream_url: String::new(),
+            #[cfg(target_os = "android")]
+            android_commands: true,
             offline_home_commands: false,
             bio_enabled: false,
             bio_thresholds: Default::default(),

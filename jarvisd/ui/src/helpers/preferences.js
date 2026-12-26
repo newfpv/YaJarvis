@@ -1,7 +1,8 @@
+import { androidPanel } from "./platform.js";
 import { writable } from "svelte/store";
 
 // Group, label, deep link, icon and additional search terms. Keep pinned URLs stable.
-export const destinations = [
+const stationDestinations = [
   ["Колонка", "Алиса и Джарвис", "/speaker#alice", "mic", "алиса алисы алису алисой alice без отключить выключить включить режим штатная заменить автономная работа локальные таймеры офлайн голос распознавание"],
   ["Колонка", "Звук", "/speaker#audio", "speaker", "громкость эквалайзер бас автогромкость плеер акустика комната калибровка коррекция частоты"],
   ["Колонка", "Системные звуки", "/speaker#sounds", "speaker", "мелодии заменить сигнал отмена активация отклик mp3 wav таймер уведомления bluetooth громкость"],
@@ -24,6 +25,17 @@ export const destinations = [
   ["Обслуживание", "Консоль", "/console", "terminal", "консоль ssh терминал shell bash ash sh root командная строка отладка"],
 ];
 
+export const destinations = androidPanel
+  ? [
+      ["Ассистент", "Офлайн-команды", "/speaker#offline", "mic", "локальное распознавание таймер музыка громкость Vosk"],
+      ["Ассистент", "Язык и регион", "/speaker#system", "tune", "город язык часовой пояс местоположение время"],
+      ...stationDestinations.filter(([, , url]) =>
+        ["/speaker#audio", "/speaker#sounds", "/speaker#house", "/speaker#modes", "/speaker#wake"].includes(url)),
+      ...stationDestinations.filter(([group, , url]) =>
+        group !== "Колонка" && !["/security#updates", "/security#reset", "/console"].includes(url)),
+    ]
+  : stationDestinations;
+
 // Вкладка каждого установленного плагина — в группе «Плагины», сразу под каталогом.
 export const pluginNav = writable([]);
 let pluginEntries = [];
@@ -37,6 +49,10 @@ export function settingFor(url) {
     return pluginEntries.find(d => d[2] === "/plugins/" + encodeURIComponent(id)) ?? ["Плагины", id, "/plugins/" + encodeURIComponent(id), "puzzle", ""];
   }
   if (path === "/connections" && url.hash === "#plugins") return destinations.find(d => d[2] === "/plugins");
+  if (androidPanel && (path === "/speaker" || path === "/security")) {
+    if (path === "/speaker" && !url.hash) return destinations.find(d => d[2] === "/speaker#system");
+    return destinations.find(d => d[2] === path + (url.hash === "#rooms" ? "#audio" : url.hash));
+  }
   const hash = url.hash === "#reminders" ? "#alarms" : url.hash === "#rooms" ? "#audio" : url.hash;
   if (path === "/speaker" && !hash) return destinations.find(d => d[2] === "/speaker#audio");
   return destinations.find(d => d[2] === path + hash)

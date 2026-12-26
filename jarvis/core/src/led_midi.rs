@@ -1,6 +1,7 @@
 use crate::led::rgb_pwm;
+use crate::music::PluginDisplayMode;
 use crate::music_meter::{BANDS, Sound};
-use crate::settings::{AliceSpectrum, MusicDisplayStyle, MusicLedMode};
+use crate::settings::{AliceSpectrum, MusicLedMode};
 use serde::Deserialize;
 use std::{
     fs::{self, File, OpenOptions},
@@ -32,7 +33,7 @@ pub struct MusicLook {
     /// Подсветка кольца и логотипа во время музыки (отдельно от дисплея).
     pub ring_enabled: bool,
     pub mode: MusicLedMode,
-    pub display: MusicDisplayStyle,
+    pub display: PluginDisplayMode,
     /// Режим «Как у Алисы»: пресет её анимации спектра вместо капель.
     pub alice_preset: AliceSpectrum,
 }
@@ -420,9 +421,9 @@ const GRAVITY: f64 = 4.5;
 const PEAK_GRAVITY: f64 = 2.2;
 
 impl Equalizer {
-    pub fn frame(&mut self, style: MusicDisplayStyle, sound: &Sound) -> Frame {
+    pub fn frame(&mut self, style: PluginDisplayMode, sound: &Sound) -> Frame {
         let mut frame = [0u8; SEGMENTS.len()];
-        if style != MusicDisplayStyle::Bars {
+        if style != PluginDisplayMode::Bars {
             return frame;
         }
         let dt = sound.dt.clamp(0.001, 0.1);
@@ -633,6 +634,36 @@ pub enum ClockView {
     Time(u8, u8),
     /// Номер главы и общее число глав (`2-16` на 7-сегм. дисплее, `2/16` на матрице Станции 3).
     Chapter { current: u32, total: u32 },
+    /// Произвольный короткий текст от плагина (до 4 знакомест; длиннее — бегущей строкой на Миди/Мини 3).
+    Text([[bool; 7]; 4]),
+}
+
+/// 7-сегментная маска произвольного короткого текста (до 4 знакомест) для экрана часов.
+pub fn text_digits_mask(text: &str) -> Option<[[bool; 7]; 4]> {
+    let mut glyphs = Vec::new();
+    for c in text.trim().chars().take(16).flat_map(char::to_lowercase) {
+        for &g in title_glyph(c) {
+            if !g.is_empty() || glyphs.last().is_some_and(|s| *s != "") {
+                glyphs.push(g);
+            }
+        }
+        if glyphs.len() >= 4 {
+            break;
+        }
+    }
+    if glyphs.last() == Some(&"") {
+        glyphs.pop();
+    }
+    if glyphs.is_empty() {
+        return None;
+    }
+    let mut mask = [[false; 7]; 4];
+    for (digit, g) in glyphs.into_iter().take(4).enumerate() {
+        for b in g.bytes() {
+            mask[digit][(b - b'a') as usize] = true;
+        }
+    }
+    Some(mask)
 }
 
 /// Прошедшее время на 4-разрядном дисплее: до часа — `ММ:СС`, от часа — `ЧЧ:ММ`.
@@ -660,7 +691,7 @@ const PROGRESS_CYCLE_MS: u128 = 8_000;
 const PROGRESS_TIME_MS: u128 = 5_500;
 
 pub fn progress_view(
-    style: MusicDisplayStyle,
+    style: PluginDisplayMode,
     p: &crate::music::PlaybackProgress,
     show_chapter: bool,
     since_cycle_start: Duration,
@@ -668,17 +699,17 @@ pub fn progress_view(
     if !style.is_progress() {
         return None;
     }
-    let use_total = matches!(style, MusicDisplayStyle::TotalElapsed | MusicDisplayStyle::TotalRemaining);
+    let use_total = matches!(style, PluginDisplayMode::TotalElapsed | PluginDisplayMode::TotalRemaining);
     let (pos, dur) = match (use_total, p.total_pos, p.total_dur) {
         (true, Some(tp), Some(td)) if td > 0.0 => (tp, td),
         _ => (p.pos, p.dur),
     };
     let time = match style {
-        MusicDisplayStyle::Elapsed | MusicDisplayStyle::TotalElapsed => {
+        PluginDisplayMode::Elapsed | PluginDisplayMode::TotalElapsed => {
             let clamped = if dur > 0.0 { pos.min(dur) } else { pos };
             elapsed_digits(clamped)
         }
-        MusicDisplayStyle::Remaining | MusicDisplayStyle::TotalRemaining => {
+        PluginDisplayMode::Remaining | PluginDisplayMode::TotalRemaining => {
             if dur <= 0.0 {
                 return None;
             }
@@ -793,6 +824,21 @@ pub fn progress_frame(
             }
             if let Some(d) = dot { frame[d] = level; }
         }
+        ClockView::Text(mask) => {
+            if let Some((title, now)) = scroll {
+                let mut f = title.frame(now, level);
+                if let Some(d) = dot { f[d] = level; }
+                return f;
+            }
+            for (digit, segs) in mask.iter().enumerate() {
+                for (i, &lit) in segs.iter().enumerate() {
+                    if lit {
+                        frame[digit * 7 + i] = level;
+                    }
+                }
+            }
+            if let Some(d) = dot { frame[d] = level; }
+        }
     }
     frame
 }
@@ -813,47 +859,48 @@ fn progress_digits_and_chapter_alternation_work_for_books_and_tracks() {
         total_dur: Some(36000.0),
         chapter: Some(2),
         chapters: Some(16),
+        ..Default::default()
     };
     // Первые 5,5 с — время, дальше 2,5 с — номер главы.
     assert_eq!(
-        progress_view(MusicDisplayStyle::Elapsed, &book, true, Duration::from_secs(2)),
+        progress_view(PluginDisplayMode::Elapsed, &book, true, Duration::from_secs(2)),
         Some(ClockView::Time(1, 15)),
     );
     assert_eq!(
-        progress_view(MusicDisplayStyle::Remaining, &book, true, Duration::from_secs(2)),
+        progress_view(PluginDisplayMode::Remaining, &book, true, Duration::from_secs(2)),
         Some(ClockView::Time(3, 45)),
     );
     assert_eq!(
-        progress_view(MusicDisplayStyle::TotalElapsed, &book, true, Duration::from_secs(2)),
+        progress_view(PluginDisplayMode::TotalElapsed, &book, true, Duration::from_secs(2)),
         Some(ClockView::Time(1, 1)),
     );
     assert_eq!(
-        progress_view(MusicDisplayStyle::TotalRemaining, &book, true, Duration::from_secs(2)),
+        progress_view(PluginDisplayMode::TotalRemaining, &book, true, Duration::from_secs(2)),
         Some(ClockView::Time(8, 59)),
     );
     assert_eq!(
-        progress_view(MusicDisplayStyle::Remaining, &book, true, Duration::from_secs(6)),
+        progress_view(PluginDisplayMode::Remaining, &book, true, Duration::from_secs(6)),
         Some(ClockView::Chapter { current: 2, total: 16 }),
     );
     assert_eq!(
-        progress_view(MusicDisplayStyle::Remaining, &book, false, Duration::from_secs(6)),
+        progress_view(PluginDisplayMode::Remaining, &book, false, Duration::from_secs(6)),
         Some(ClockView::Time(3, 45)),
     );
 
     // Обычный трек без total_pos/total_dur в режиме TotalRemaining откатывается на остаток трека.
     let track = crate::music::PlaybackProgress {
-        pos: 30.0, dur: 180.0, total_pos: None, total_dur: None, chapter: None, chapters: None,
+        pos: 30.0, dur: 180.0, ..Default::default()
     };
     assert_eq!(
-        progress_view(MusicDisplayStyle::TotalRemaining, &track, true, Duration::from_secs(6)),
+        progress_view(PluginDisplayMode::TotalRemaining, &track, true, Duration::from_secs(6)),
         Some(ClockView::Time(2, 30)),
     );
     // Прямой эфир без длительности: для Remaining возвращаем None (остаются часы).
     let stream = crate::music::PlaybackProgress {
-        pos: 42.0, dur: 0.0, total_pos: None, total_dur: None, chapter: None, chapters: None,
+        pos: 42.0, dur: 0.0, ..Default::default()
     };
-    assert_eq!(progress_view(MusicDisplayStyle::Remaining, &stream, true, Duration::ZERO), None);
-    assert_eq!(progress_view(MusicDisplayStyle::Elapsed, &stream, true, Duration::ZERO), Some(ClockView::Time(0, 42)));
+    assert_eq!(progress_view(PluginDisplayMode::Remaining, &stream, true, Duration::ZERO), None);
+    assert_eq!(progress_view(PluginDisplayMode::Elapsed, &stream, true, Duration::ZERO), Some(ClockView::Time(0, 42)));
 
     // Кадр главы 2/16 на Миди/Мини 3: первый разряд пустой, двоеточие выключено, горит среднее тире m1/m2.
     let ch_frame = progress_frame(ClockView::Chapter { current: 2, total: 16 }, 50, None, true, None);
@@ -875,6 +922,15 @@ fn progress_digits_and_chapter_alternation_work_for_books_and_tracks() {
     assert!(!sep);
     assert_eq!(mini2_small[0], [false; 7]);
     assert_eq!(mini2_small[2], [false, false, false, false, false, false, true]);
+
+    // Произвольный текст от плагина (`2-16` / `ch 5`): двоеточие выключено.
+    let custom_mask = text_digits_mask("ch 5").unwrap();
+    assert_eq!(custom_mask[0], [true, false, false, true, true, true, false]); // 'c'
+    assert_eq!(custom_mask[2], [false; 7]); // пробел
+    let custom_frame = progress_frame(ClockView::Text(custom_mask), 60, None, false, None);
+    assert_eq!(custom_frame[36], 0);
+    assert_eq!(custom_frame[41], 0);
+    assert!(custom_frame[21..28].iter().any(|&v| v == 60));
 }
 
 /// Соседние столбики не бывают одинаковыми: если два рядом почти равны, тот, что тише,
@@ -1612,7 +1668,7 @@ mod tests {
         let mut look = MusicLook {
             colors: [[1.0, 0.3, 0.1], [1.0, 0.4, 0.1], [0.2, 0.1, 1.0]],
             count: 3, brightness: 100, ring_enabled: true, mode: MusicLedMode::CoverThree,
-            display: MusicDisplayStyle::Off, alice_preset: AliceSpectrum::Ball,
+            display: PluginDisplayMode::Off, alice_preset: AliceSpectrum::Ball,
         };
         for count in 1..=3 {
             look.count = count;
@@ -1663,7 +1719,7 @@ mod tests {
         assert!(big.frames[FPS as usize][7..21].iter().all(|&v| v == 0));
     }
 
-    fn settle(style: MusicDisplayStyle, sound: &Sound) -> Frame {
+    fn settle(style: PluginDisplayMode, sound: &Sound) -> Frame {
         let mut eq = Equalizer::default();
         let mut frame = [0; SEGMENTS.len()];
         for _ in 0..30 {
@@ -1675,7 +1731,7 @@ mod tests {
     #[test]
     fn equalizer_uses_only_horizontal_lines_and_degree_for_bass() {
         let horizontal: Vec<usize> = (0..4).flat_map(|d| [d * 7, d * 7 + 3, d * 7 + 6]).chain(28..34).collect();
-        for style in [MusicDisplayStyle::Bars] {
+        for style in [PluginDisplayMode::Bars] {
             let mut sound = bass_only();
             sound.bands = [1.0; BANDS];
             sound.hats = 1.0;
@@ -1690,21 +1746,21 @@ mod tests {
             sound.kick = 0.0;
             assert_eq!(settle(style, &sound)[DEGREE], 0, "градус — только бас");
         }
-        let frame = settle(MusicDisplayStyle::Bars, &bass_only());
+        let frame = settle(PluginDisplayMode::Bars, &bass_only());
         assert!([0, 3, 6].iter().all(|&s| frame[s] > 0), "первая цифра — бас, полный столбик");
         assert!([21, 24, 27].iter().all(|&s| frame[s] == 0), "верхов нет — там темно");
         let mut treble = Sound { dt: 1.0 / 60.0, ..Sound::default() };
         treble.bands[10] = 1.0;
         treble.bands[11] = 0.8;
-        let frame = settle(MusicDisplayStyle::Bars, &treble);
+        let frame = settle(PluginDisplayMode::Bars, &treble);
         assert!([21, 24, 27].iter().all(|&s| frame[s] > 0), "правая цифра — верха, тоже полный столбик");
         let mut low = bass_only();
         low.kick = 0.0;
         low.bands[0] = 0.3;
         low.bands[1] = 0.3;
-        let frame = settle(MusicDisplayStyle::Bars, &low);
+        let frame = settle(PluginDisplayMode::Bars, &low);
         assert!(frame[3] > 0 && frame[0] == 0, "низкий столбик: нижняя полоса есть, верхней нет");
-        assert!(settle(MusicDisplayStyle::Off, &bass_only()).iter().all(|&v| v == 0));
+        assert!(settle(PluginDisplayMode::Off, &bass_only()).iter().all(|&v| v == 0));
     }
 
     #[test]
@@ -1726,7 +1782,7 @@ mod tests {
         let mut sound = Sound { dt: 1.0 / 60.0, ..Sound::default() };
         sound.bands = [0.6; BANDS];
         for _ in 0..30 {
-            let frame = eq.frame(MusicDisplayStyle::Bars, &sound);
+            let frame = eq.frame(PluginDisplayMode::Bars, &sound);
             let columns: Vec<[u8; 3]> = [0usize, 1, 2, 3, 4, 5].iter().map(|&k| {
                 let rows = match k {
                     0 => [3, 6, 0],
@@ -1745,7 +1801,7 @@ mod tests {
         // в тишине все тёмные — это можно
         let silent = Sound { dt: 1.0 / 60.0, ..Sound::default() };
         let mut eq = Equalizer::default();
-        assert!(eq.frame(MusicDisplayStyle::Bars, &silent).iter().all(|&v| v == 0));
+        assert!(eq.frame(PluginDisplayMode::Bars, &silent).iter().all(|&v| v == 0));
     }
 
     #[test]
@@ -1755,13 +1811,13 @@ mod tests {
         loud.kick = 0.0;
         loud.bands = [1.0; BANDS];
         for _ in 0..30 {
-            eq.frame(MusicDisplayStyle::Bars, &loud);
+            eq.frame(PluginDisplayMode::Bars, &loud);
         }
         let silent = Sound { dt: 1.0 / 60.0, ..Sound::default() };
         let mut heights = vec![];
         let mut capped = false;
         for _ in 0..90 {
-            let frame = eq.frame(MusicDisplayStyle::Bars, &silent);
+            let frame = eq.frame(PluginDisplayMode::Bars, &silent);
             heights.push(eq.height[2]);
             capped |= frame[14] > 0 && frame[14 + 3] == 0;
         }

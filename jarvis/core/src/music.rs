@@ -17,6 +17,63 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Режим экрана часов во время воспроизведения (глобальный или запрошенный плагином).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginDisplayMode {
+    #[default]
+    Bars,
+    Title,
+    Eyes,
+    /// Прошло от начала трека или главы (`ММ:СС`, от часа — `Ч:ММ`).
+    Elapsed,
+    /// Осталось до конца трека или главы (`ММ:СС`, от часа — `Ч:ММ`).
+    Remaining,
+    /// Прошло с начала книги (если переданы `total_pos`/`total_dur`, иначе как `Elapsed`).
+    TotalElapsed,
+    /// Осталось до конца книги (если переданы `total_pos`/`total_dur`, иначе как `Remaining`).
+    TotalRemaining,
+    /// Показать обычные часы.
+    Off,
+}
+
+impl PluginDisplayMode {
+    pub fn is_progress(self) -> bool {
+        matches!(self, Self::Elapsed | Self::Remaining | Self::TotalElapsed | Self::TotalRemaining)
+    }
+}
+
+impl From<crate::settings::MusicDisplayStyle> for PluginDisplayMode {
+    fn from(style: crate::settings::MusicDisplayStyle) -> Self {
+        match style {
+            crate::settings::MusicDisplayStyle::Bars => Self::Bars,
+            crate::settings::MusicDisplayStyle::Title => Self::Title,
+            crate::settings::MusicDisplayStyle::Eyes => Self::Eyes,
+            crate::settings::MusicDisplayStyle::Elapsed => Self::Elapsed,
+            crate::settings::MusicDisplayStyle::Remaining => Self::Remaining,
+            crate::settings::MusicDisplayStyle::Off => Self::Off,
+        }
+    }
+}
+
+/// Пожелание музыкального плагина, что показывать на экране часов во время его воспроизведения.
+/// Если не задано (`None`), используется общая настройка колонки (`led.music_display`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteDisplay {
+    /// Переопределение режима экрана (`elapsed`, `remaining`, `total_elapsed`, `total_remaining`,
+    /// `bars`, `eyes`, `title`, `off`). `None` — использовать настройку колонки.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<PluginDisplayMode>,
+    /// Чередовать время с номером главы (`chapter` / `chapters`), если они переданы.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapter: Option<bool>,
+    /// Произвольный короткий текст (напр. `"104.7"`, `"CH 5"`, `"2-16"` или бегущая строка),
+    /// который плагин хочет вывести на экран часов вместо времени/эквалайзера.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Remote {
@@ -40,10 +97,12 @@ pub struct Remote {
     pub chapter: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chapters: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display: Option<RemoteDisplay>,
     pub status: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct PlaybackProgress {
     pub pos: f64,
     pub dur: f64,
@@ -51,6 +110,9 @@ pub struct PlaybackProgress {
     pub total_dur: Option<f64>,
     pub chapter: Option<u32>,
     pub chapters: Option<u32>,
+    pub style_override: Option<PluginDisplayMode>,
+    pub show_chapter: Option<bool>,
+    pub text: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -536,6 +598,14 @@ impl Music {
         }
     }
 
+    pub(crate) fn playing_display(&self) -> Option<RemoteDisplay> {
+        let state = self.state.lock().unwrap();
+        if state.playing {
+            return state.display.clone();
+        }
+        None
+    }
+
     pub(crate) fn playing_progress(&self) -> Option<PlaybackProgress> {
         let state = self.state.lock().unwrap();
         if state.playing {
@@ -576,6 +646,7 @@ impl Music {
                     let raw = p + dt;
                     total_dur.map_or(raw, |td| raw.min(td))
                 });
+            let display = state.display.as_ref();
             return Some(PlaybackProgress {
                 pos,
                 dur,
@@ -583,6 +654,13 @@ impl Music {
                 total_dur,
                 chapter: state.chapter.filter(|&c| c > 0),
                 chapters: state.chapters.filter(|&c| c > 0),
+                style_override: display.and_then(|d| d.mode),
+                show_chapter: display.and_then(|d| d.chapter),
+                text: display
+                    .and_then(|d| d.text.as_deref())
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned),
             });
         }
         drop(state);
@@ -592,10 +670,7 @@ impl Music {
             return Some(PlaybackProgress {
                 pos,
                 dur,
-                total_pos: None,
-                total_dur: None,
-                chapter: None,
-                chapters: None,
+                ..Default::default()
             });
         }
         None
@@ -4563,7 +4638,7 @@ mod tests {
         assert_eq!(p.dur, 210.0);
         assert!(p.total_pos.is_none() && p.total_dur.is_none() && p.chapter.is_none() && p.chapters.is_none());
 
-        // Плагин аудиокниг передаёт общий прогресс и номер главы.
+        // Плагин аудиокниг передаёт общий прогресс, номер главы и своё переопределение экрана.
         m.event_from("knigavuhe", "music.state", json!({
             "playing": true,
             "active": true,
@@ -4573,7 +4648,11 @@ mod tests {
             "total_pos": 3660.0,
             "total_dur": 36000.0,
             "chapter": 2,
-            "chapters": 16
+            "chapters": 16,
+            "display": {
+                "mode": "total_remaining",
+                "chapter": false
+            }
         }));
         let b = m.playing_progress().unwrap();
         assert_eq!(b.dur, 300.0);
@@ -4581,5 +4660,8 @@ mod tests {
         assert_eq!(b.total_dur, Some(36000.0));
         assert_eq!(b.chapter, Some(2));
         assert_eq!(b.chapters, Some(16));
+        assert_eq!(b.style_override, Some(PluginDisplayMode::TotalRemaining));
+        assert_eq!(b.show_chapter, Some(false));
+        assert_eq!(m.playing_display().and_then(|d| d.mode), Some(PluginDisplayMode::TotalRemaining));
     }
 }

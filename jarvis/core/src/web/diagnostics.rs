@@ -113,7 +113,7 @@ pub async fn hardware(State(app): State<App>) -> Response {
             "talking":eng.talking(), "playing":eng.music.playing(), "paused":eng.music.paused_recently(),
             "lights":{"brightness":s.led.brightness, "auto":s.led.auto_brightness,
                       "clock":s.modes.clock, "clock_brightness":s.modes.brightness,
-                      "music_mode":s.led.music_mode, "music_display":s.led.music_display, "music_display_chapter":s.led.music_display_chapter, "music_brightness":s.led.music_brightness,
+                      "music_mode":s.led.music_mode, "music_display":s.led.music_display, "music_brightness":s.led.music_brightness,
                       "night":s.is_night(),"quiet":s.dnd(), "hardware":eng.leds.hardware_status(),
                       "sysfs_leds":sysfs_led_names(), "framebuffers":sysfs_framebuffers()},
             "volume":crate::speakervol::hardware_status()

@@ -24,6 +24,9 @@ pub struct Remote {
     pub active: bool,
     pub paused: bool,
     pub proposal: bool,
+    /// Плагин отдаёт звук ядру (`music.pcm`) и приглушается по `volume`: пауза под голос не нужна.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mixed: bool,
     pub personal_search: bool,
     pub repeat: bool,
     pub cur: Value,
@@ -618,7 +621,9 @@ impl Music {
         // Independent processes may hold the PCM device. In-process streams use
         // the normal mixer and ducking, so never pause them for a conversation.
         // On Bluetooth the mixer is ours (bluetooth::mix).
-        if provider_id == "youtube" || !matches!(&target.runtime, crate::plugins::Runtime::Process(_)) {
+        if provider_id == "youtube" || !matches!(&target.runtime, crate::plugins::Runtime::Process(_))
+            || self.state.lock().unwrap().mixed
+        {
             return None;
         }
         let track = {

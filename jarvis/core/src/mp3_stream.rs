@@ -306,16 +306,16 @@ pub fn permitted_url(raw: &str, allowed: &[String]) -> Result<reqwest::Url, Stri
     Ok(url)
 }
 
-type Pipe = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
+pub(crate) type Pipe = Box<dyn tokio::io::AsyncWrite + Unpin + Send>;
 
 /// Открытый вывод музыки. Если его бросить, звук прервётся.
-enum Output {
+pub(crate) enum Output {
     Process(Aplay),
     Mixer(mix::Input),
 }
 
 impl Output {
-    fn open(helper: Option<&Path>, bt_pcm: Option<&str>) -> Result<(Pipe, Self), String> {
+    pub(crate) fn open(helper: Option<&Path>, bt_pcm: Option<&str>) -> Result<(Pipe, Self), String> {
         if let Some(pcm) = bt_pcm.filter(|pcm| mix::mixes(pcm)) {
             let (pipe, input) = mix::open(pcm, CHANNELS, 64 * 1024).map_err(|e| format!("Bluetooth: {e}"))?;
             #[cfg(unix)]
@@ -333,6 +333,11 @@ impl Output {
             .map_err(|e| format!("Не удалось запустить aplay: {e}"))?;
         let pipe = child.stdin.take().ok_or("Нет входа aplay")?;
         Ok((Box::new(pipe), Self::Process(Aplay(Some(child)))))
+    }
+
+    /// Доиграл ли закрытый канал. Про процесс отвечает `finish`.
+    pub(crate) fn ended(&self) -> bool {
+        matches!(self, Self::Mixer(input) if input.ended().is_some())
     }
 
     /// Дать доиграть. Канал к этому моменту уже закрыт.
@@ -444,7 +449,7 @@ fn output_for_device(helper: Option<&Path>, bt_pcm: Option<&str>) -> tokio::proc
     }
 }
 
-async fn write_audio(stdin: &mut Pipe, data: &[u8]) -> io::Result<()> {
+pub(crate) async fn write_audio(stdin: &mut Pipe, data: &[u8]) -> io::Result<()> {
     tokio::time::timeout(Duration::from_secs(3), stdin.write_all(data))
         .await
         .map_err(|_| io::Error::other("ALSA не принимает звук"))?
@@ -1071,18 +1076,21 @@ async fn stream_mp3(
 mod tests {
     use super::*;
 
-    /// Ответ поверх музыки на Bluetooth-колонке. Поддельные `aplay` и `dbus-send` ведут себя как BlueALSA:
-    /// второй поток получает отказ, а колонка освобождается не сразу. Маршрут, PATH и микшер общие
-    /// на весь процесс, поэтому проверка идёт в отдельном.
+    /// Bluetooth-колонка для теста. Поддельные `aplay` и `dbus-send` ведут себя как BlueALSA: второй поток
+    /// получает отказ, а колонка освобождается не сразу. Маршрут, PATH и микшер общие на весь процесс,
+    /// поэтому `play` выполняется в отдельном. Возвращает, что прозвучало: отсчёты слева и справа.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn answer_sounds_over_music_on_a_bluetooth_speaker() {
+    fn on_bluetooth_speaker(play: impl Fn(&Path)) -> Option<Vec<(i16, i16)>> {
         use std::{fs, os::unix::fs::PermissionsExt, process::Command};
         const DIR: &str = "JARVIS_TEST_BLUETOOTH_DIR";
-        if Path::new("/usr/bin/aplay").exists() { return; } // настоящий звук тесту не нужен
+        if Path::new("/usr/bin/aplay").exists() { return None; } // настоящий звук тесту не нужен
         if let Some(dir) = std::env::var_os(DIR) {
-            bluetooth_answer(Path::new(&dir));
-            return;
+            use crate::bluetooth::{AudioRole, output_pcm_for, sync_settings};
+            sync_settings(&crate::settings::Settings { bt_mode: "source".into(), ..Default::default() });
+            assert!(output_pcm_for(AudioRole::Voice).is_some(), "колонка не найдена");
+            play(Path::new(&dir));
+            speaker_busy(Path::new(&dir), false);
+            return None;
         }
         let dir = std::env::temp_dir().join(format!("jarvis-bt-{}", crate::settings::rand_hex(6)));
         fs::create_dir(&dir).unwrap();
@@ -1107,53 +1115,85 @@ rmdir busy
             .env(DIR, &dir).env("PATH", format!("{}:{path}", dir.display())).output().unwrap();
         assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
         assert_eq!(fs::read_to_string(dir.join("log")).unwrap(), "opened\nclosed\n", "звук должен идти одним потоком");
-
-        // Голос — ровно 1000 в обоих каналах, музыка — ноты то слева, то справа.
-        let near = |v: i16, level: i32| (i32::from(v) - level).abs() <= 8;
-        let frames: Vec<(i16, i16)> = fs::read(dir.join("pcm")).unwrap().chunks_exact(4)
+        let frames = fs::read(dir.join("pcm")).unwrap().chunks_exact(4)
             .map(|f| (i16::from_le_bytes([f[0], f[1]]), i16::from_le_bytes([f[2], f[3]]))).collect();
+        fs::remove_dir_all(dir).unwrap();
+        Some(frames)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn speaker_busy(dir: &Path, wanted: bool) {
+        let since = Instant::now();
+        while dir.join("busy").exists() != wanted {
+            assert!(since.elapsed() < Duration::from_secs(8), "колонка занята: {}", !wanted);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// 0,2 с голоса: ровно 1000 в обоих каналах.
+    #[cfg(target_os = "linux")]
+    fn answer(dir: &Path) -> Arc<crate::audio::Player> {
+        let player = crate::audio::Player::new(dir, Box::new(|| 50), Box::new(|| 1.0));
+        player.start(48_000).unwrap();
+        player.set_direct(true);
+        for _ in 0..10 { player.write(&[1000; 960]).unwrap(); }
+        assert!(!player.moved());
+        assert_eq!(player.delay(), crate::bluetooth::mix::DELAY);
+        player.finish_checked(Duration::from_secs(3)).unwrap();
+        player
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn answer_sounds_over_music_on_a_bluetooth_speaker() {
+        let Some(frames) = on_bluetooth_speaker(|dir| {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            let data = dir.to_owned();
+            let music = rt.spawn(async move { check_channels(&data).await });
+            speaker_busy(dir, true);
+            std::thread::sleep(Duration::from_millis(500));
+            let player = answer(dir);
+            rt.block_on(music).unwrap().unwrap();
+            // Колонку отключили посреди разговора: следующая реплика должна открыть другой выход.
+            player.start(48_000).unwrap();
+            std::fs::write(dir.join("gone"), "").unwrap();
+            assert!(player.moved());
+            player.stop(true);
+        }) else { return };
+        // Музыка — ноты то слева, то справа.
+        let near = |v: i16, level: i32| (i32::from(v) - level).abs() <= 8;
         let voice: Vec<usize> = (0..frames.len()).filter(|&i| near(frames[i].0, 1000) || near(frames[i].1, 1000)).collect();
         assert!((9_000..11_000).contains(&voice.len()), "голоса {} отсчётов из 9600", voice.len());
         let mixed = voice.iter().filter(|&&i| !near(frames[i].0, 1000) || !near(frames[i].1, 1000)).count();
         assert!(mixed > 4_000, "музыка под голосом молчит: {mixed}");
         let after = frames[voice[voice.len() - 1]..].iter().filter(|f| !near(f.0, 0) || !near(f.1, 0)).count();
         assert!(after > 10_000, "музыка не продолжилась: {after}");
-        fs::remove_dir_all(dir).unwrap();
     }
 
+    /// То же для плагина со своим процессом: Spotify, YouTube.
     #[cfg(target_os = "linux")]
-    fn bluetooth_answer(dir: &Path) {
-        use crate::bluetooth::{AudioRole, output_pcm_for, sync_settings};
-        let busy = |wanted: bool| {
-            let since = Instant::now();
-            while dir.join("busy").exists() != wanted {
-                assert!(since.elapsed() < Duration::from_secs(8), "колонка занята: {}", !wanted);
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-        sync_settings(&crate::settings::Settings { bt_mode: "source".into(), ..Default::default() });
-        assert!(output_pcm_for(AudioRole::Voice).is_some(), "колонка не найдена");
-        let player = crate::audio::Player::new(dir, Box::new(|| 50), Box::new(|| 1.0));
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        let data = dir.to_owned();
-        let music = rt.spawn(async move { check_channels(&data).await });
-        busy(true);
-        std::thread::sleep(Duration::from_millis(500));
-        player.start(48_000).unwrap();
-        player.set_direct(true);
-        for _ in 0..10 {
-            player.write(&[1000; 960]).unwrap();
-        }
-        assert!(!player.moved());
-        player.finish_checked(Duration::from_secs(3)).unwrap();
-        rt.block_on(music).unwrap().unwrap();
-
-        // Колонку отключили посреди разговора: следующая реплика должна открыть другой выход.
-        player.start(48_000).unwrap();
-        std::fs::write(dir.join("gone"), "").unwrap();
-        assert!(player.moved());
-        player.stop(true);
-        busy(false);
+    #[test]
+    fn answer_sounds_over_a_plugin_stream_on_a_bluetooth_speaker() {
+        use base64::{Engine, engine::general_purpose::STANDARD as B64};
+        let Some(frames) = on_bluetooth_speaker(|dir| {
+            let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            let music = rt.spawn(async {
+                let block = B64.encode([300i16.to_le_bytes(), 500i16.to_le_bytes()].concat().repeat(960));
+                let mut slot = None;
+                for i in 0..75 {
+                    let reply = crate::multiroom::PluginOutput::route(&mut slot, json!({"first": i == 0, "pcm": block})).await.unwrap();
+                    assert_eq!(reply, json!({"active": true, "paced": true, "pcm": ""}));
+                }
+                while crate::multiroom::PluginOutput::route(&mut slot, json!({"first": false, "pcm": ""})).await.unwrap()["active"] == true {}
+            });
+            speaker_busy(dir, true);
+            std::thread::sleep(Duration::from_millis(400));
+            answer(dir);
+            rt.block_on(music).unwrap();
+        }) else { return };
+        let count = |frame| frames.iter().filter(|&&f| f == frame).count();
+        assert_eq!(count((1300, 1500)), 9_600, "голос поверх музыки");
+        assert_eq!(count((300, 500)), 75 * 960 - 9_600, "музыка без голоса");
     }
 
     #[test]

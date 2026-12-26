@@ -47,7 +47,9 @@
 #define DEFAULT_CTL_SOCK "/tmp/jarvisd/vqe.ctl"
 #define DEFAULT_MULTI_SOCK "/tmp/jarvisd/multi.sock"
 #define DEFAULT_REF_SOCK "/tmp/jarvisd/ref.sock"
-#define REF_RING_CAP 65536u
+/* Музыка, голос и сигнал поверх них: каждый процесс присылает свой звук. */
+#define REF_SOURCES 4u
+#define REF_RING_CAP 32768u
 #define REF_RING_MASK (REF_RING_CAP - 1u)
 #define REF_MAX_BACKLOG 24000u
 #define PRESET_OVERRIDE_FILE "/data/opt/jarvisd/vqe-preset"
@@ -473,6 +475,8 @@ static int open_ref_socket(const char *path) {
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strcpy(addr.sun_path, path);
+    int passcred = 1; /* Linux подпишет пакеты номером процесса-отправителя */
+    setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &passcred, sizeof(passcred));
     socklen_t len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(path) + 1);
     if (bind(fd, (struct sockaddr *)&addr, len) != 0) {
         fprintf(stderr, "jarvis-vqe: bind ref %s: %s\n", path, strerror(errno));
@@ -483,10 +487,20 @@ static int open_ref_socket(const char *path) {
     return fd;
 }
 
+/* Очередь одного отправителя. */
 typedef struct {
     float ring[REF_RING_CAP];
     size_t rd;
     size_t count;
+    pid_t pid;
+    uint64_t last_rx_ms;
+} ref_source_t;
+
+/* Звуки, которые колонка играет одновременно, складываются. В общей очереди они встали бы друг
+ * за другом: после щелчка поверх музыки опорный звук отставал от эха до полусекунды, и до конца
+ * трека вычитать его было бесполезно. */
+typedef struct {
+    ref_source_t src[REF_SOURCES];
     double frac;
     float prev;
     uint64_t packets;
@@ -495,45 +509,87 @@ typedef struct {
 
 static uint64_t monotonic_ms(void);
 
+static ssize_t recv_ref(int fd, int16_t *buf, size_t size, pid_t *pid) {
+    union {
+        struct cmsghdr align;
+        char data[CMSG_SPACE(sizeof(struct ucred))];
+    } control;
+    struct iovec iov = {buf, size};
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = &control;
+    msg.msg_controllen = sizeof(control);
+    ssize_t n = recvmsg(fd, &msg, MSG_DONTWAIT);
+    *pid = 0;
+    if (n <= 0) return n;
+    const struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS) {
+        struct ucred cred;
+        memcpy(&cred, CMSG_DATA(c), sizeof(cred));
+        *pid = cred.pid;
+    }
+    return n;
+}
+
+/* Очередь этого процесса, иначе свободная, иначе та, что молчит дольше всех. */
+static ref_source_t *ref_source(ref_ring_t *r, pid_t pid) {
+    ref_source_t *best = NULL;
+    for (size_t i = 0; i < REF_SOURCES; i++) {
+        ref_source_t *s = &r->src[i];
+        if (s->last_rx_ms && s->pid == pid) return s;
+        if (!best || (best->count && (!s->count || s->last_rx_ms < best->last_rx_ms))) best = s;
+    }
+    best->pid = pid;
+    best->rd = 0;
+    best->count = 0;
+    return best;
+}
+
 static void drain_ref_sock(int fd, ref_ring_t *r) {
     if (fd < 0 || !r) return;
     int16_t buf[2048];
     const float inv16 = 1.0f / 32768.0f;
     for (int iter = 0; iter < 64; iter++) {
-        ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+        pid_t pid;
+        ssize_t n = recv_ref(fd, buf, sizeof(buf), &pid);
         if (n <= 0) break;
         size_t samples = (size_t)n / sizeof(int16_t);
         if (samples > sizeof(buf) / sizeof(buf[0])) samples = sizeof(buf) / sizeof(buf[0]);
         if (samples == 0) continue;
+        ref_source_t *s = ref_source(r, pid);
         r->packets++;
-        r->last_rx_ms = monotonic_ms();
-        if (samples >= REF_MAX_BACKLOG) {
-            size_t skip = samples - REF_MAX_BACKLOG;
-            r->rd = 0;
-            r->count = 0;
-            for (size_t i = skip; i < samples; i++) {
-                size_t wr = (r->rd + r->count) & REF_RING_MASK;
-                r->ring[wr] = (float)buf[i] * inv16;
-                r->count++;
-            }
-            continue;
-        }
-        if (r->count + samples > REF_MAX_BACKLOG) {
-            size_t drop = (r->count + samples) - REF_MAX_BACKLOG;
-            if (drop >= r->count) {
-                r->rd = 0;
-                r->count = 0;
-            } else {
-                r->rd = (r->rd + drop) & REF_RING_MASK;
-                r->count -= drop;
-            }
+        r->last_rx_ms = s->last_rx_ms = monotonic_ms();
+        if (s->count + samples > REF_MAX_BACKLOG) {
+            size_t drop = (s->count + samples) - REF_MAX_BACKLOG;
+            s->rd = (s->rd + drop) & REF_RING_MASK;
+            s->count -= drop;
         }
         for (size_t i = 0; i < samples; i++) {
-            size_t wr = (r->rd + r->count) & REF_RING_MASK;
-            r->ring[wr] = (float)buf[i] * inv16;
-            r->count++;
+            size_t wr = (s->rd + s->count) & REF_RING_MASK;
+            s->ring[wr] = (float)buf[i] * inv16;
+            s->count++;
         }
     }
+}
+
+/* Следующий отсчёт: сумма всех, кто сейчас звучит. 0 — все очереди пусты. */
+static int ref_next(ref_ring_t *r, float *out, int take) {
+    float sum = 0.0f;
+    int any = 0;
+    for (size_t i = 0; i < REF_SOURCES; i++) {
+        ref_source_t *s = &r->src[i];
+        if (!s->count) continue;
+        sum += s->ring[s->rd];
+        any = 1;
+        if (take) {
+            s->rd = (s->rd + 1u) & REF_RING_MASK;
+            s->count--;
+        }
+    }
+    *out = sum > 1.0f ? 1.0f : (sum < -1.0f ? -1.0f : sum);
+    return any;
 }
 
 static size_t pull_ref_samples(ref_ring_t *r, float *out_mono, uint32_t frames, unsigned int out_rate) {
@@ -541,36 +597,20 @@ static size_t pull_ref_samples(ref_ring_t *r, float *out_mono, uint32_t frames, 
     size_t non_empty = 0;
     if (out_rate == 48000 || out_rate == 0) {
         for (uint32_t i = 0; i < frames; i++) {
-            float v = 0.0f;
-            if (r->count > 0) {
-                v = r->ring[r->rd];
-                r->rd = (r->rd + 1u) & REF_RING_MASK;
-                r->count--;
-                non_empty++;
-            }
-            r->prev = v;
-            out_mono[i] = v;
+            non_empty += (size_t)ref_next(r, &r->prev, 1);
+            out_mono[i] = r->prev;
         }
         r->frac = 0.0;
     } else {
         double step = 48000.0 / (double)out_rate;
         for (uint32_t i = 0; i < frames; i++) {
-            float next = 0.0f;
-            if (r->count > 0) {
-                next = r->ring[r->rd];
-                non_empty++;
-            }
+            float next;
+            non_empty += (size_t)ref_next(r, &next, 0);
             out_mono[i] = r->prev + (next - r->prev) * (float)r->frac;
             r->frac += step;
             while (r->frac >= 1.0) {
                 r->frac -= 1.0;
-                if (r->count > 0) {
-                    r->prev = r->ring[r->rd];
-                    r->rd = (r->rd + 1u) & REF_RING_MASK;
-                    r->count--;
-                } else {
-                    r->prev = 0.0f;
-                }
+                ref_next(r, &r->prev, 1);
             }
         }
     }

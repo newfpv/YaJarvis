@@ -30,6 +30,7 @@ mod fastcmd;
 mod hardware;
 #[cfg(target_os = "linux")]
 mod cradle;
+mod dns;
 mod mini1;
 mod home;
 mod jlog;
@@ -1024,6 +1025,7 @@ async fn run(f: Flags, store: settings::Store) {
     log::info!("запуск: включаю распознавание");
     engine.run(det);
     mic_stats::spawn_watch();
+    dns::spawn_watch(store.clone(), f.data.clone());
     mp3_stream::set_eq(store.with(|s| s.music_eq));
     mp3_stream::set_room(store.with(|s|s.room_eq));
     log::info!("запуск: готовлю веб-панель");

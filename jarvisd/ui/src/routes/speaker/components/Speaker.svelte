@@ -262,7 +262,9 @@
       ? "Город сохранён"
       : key === "local_domain"
         ? (value ? `Локальный домен сохранён: http://${value.replace(/\.local\.?$/i, "").toLowerCase()}.local` : "Локальный домен по умолчанию: http://yajarvis.local")
-        : value ? `Колонка стоит: ${value}` : "Комната колонки не задана";
+        : key === "dns_servers"
+          ? (value ? `DNS сохранён: ${value}` : "DNS снова берётся от роутера")
+          : value ? `Колонка стоит: ${value}` : "Комната колонки не задана";
     void save(key, () => ({ [key]: value }), message);
   }
 
@@ -404,6 +406,12 @@
     <input id="s-local-domain" type="text" value={settings.local_domain || ""} disabled={pending.has("local_domain")}
       placeholder="yajarvis" autocomplete="off" spellcheck="false" onchange={(event) => saveText(event, "local_domain")}>
     <small>Адрес панели: http://{state.speaker?.local_domain || "yajarvis.local"}{state.speaker?.panel_port && state.speaker.panel_port !== 80 ? `:${state.speaker.panel_port}` : ""}</small>
+  </div>
+  <div class="f">
+    <label for="s-dns-servers">DNS-серверы</label>
+    <input id="s-dns-servers" type="text" value={settings.dns_servers || ""} disabled={pending.has("dns_servers")}
+      placeholder="Автоматически (от роутера)" autocomplete="off" spellcheck="false" onchange={(event) => saveText(event, "dns_servers")}>
+    <small>Через запятую или пробел, например 1.1.1.1, 8.8.8.8. Пусто — DNS от роутера. До трёх адресов.</small>
   </div>
   <div class="f">
     <label for="wifi-ap">Другая сеть Wi-Fi</label>

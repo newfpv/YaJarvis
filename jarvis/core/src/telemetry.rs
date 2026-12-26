@@ -135,7 +135,7 @@ fn wireless(text:&str)->i32{
 }
 fn rssi(text:&str)->i32{text.lines().find_map(|line|{let n=line.trim().strip_prefix("RSSI=")?.parse::<i32>().ok()?;(-119..0).contains(&n).then_some(n)}).unwrap_or(0)}
 async fn wifi_fallback()->i32{
-    #[cfg(target_os="linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Ok(Ok(out))=tokio::time::timeout(Duration::from_secs(2),tokio::process::Command::new("wpa_cli").args(["-i","wlan0","signal_poll"]).kill_on_drop(true).output()).await {
         if out.status.success(){return rssi(&String::from_utf8_lossy(&out.stdout));}
     }

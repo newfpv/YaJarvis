@@ -127,7 +127,7 @@ impl Updater {
     pub fn new(data: PathBuf, store: Store, host: Arc<Host>) -> Self {
         Self {
             data,
-            legacy_run: PathBuf::from("/tmp/jarvisd"),
+            legacy_run: PathBuf::from(jarvis_station::run_path!()),
             store,
             host,
             status: Mutex::default(),
@@ -333,7 +333,7 @@ impl Updater {
         log_msg: &str,
     ) {
         let target = self.data.join(target_name);
-        if jarvis_station::sha256(&target).is_ok_and(|cur| cur == expected_digest) {
+        if crate::blocking::block_in_place(|| jarvis_station::sha256(&target)).is_ok_and(|cur| cur == expected_digest) {
             return;
         }
         let Ok(bytes) = net::download(url, max_bytes).await else {
@@ -342,7 +342,7 @@ impl Updater {
         if bytes.len() < 5 || &bytes[..4] != b"\x7fELF" {
             return;
         }
-        if self.write_companion_atomic(&target, &bytes, expected_digest) {
+        if crate::blocking::block_in_place(|| self.write_companion_atomic(&target, &bytes, expected_digest)) {
             log::info!("{log_msg}");
         }
     }
@@ -357,7 +357,7 @@ impl Updater {
         if !target.is_file() {
             return;
         }
-        if jarvis_station::sha256(&target).is_ok_and(|cur| cur == expected_digest) {
+        if crate::blocking::block_in_place(|| jarvis_station::sha256(&target)).is_ok_and(|cur| cur == expected_digest) {
             return;
         }
         let Ok(bytes) = net::download(url, 128 << 10).await else {
@@ -366,7 +366,7 @@ impl Updater {
         if !bytes.starts_with(b"#!/bin/sh") || bytes.contains(&b'\r') {
             return;
         }
-        if self.write_companion_atomic(&target, &bytes, expected_digest) {
+        if crate::blocking::block_in_place(|| self.write_companion_atomic(&target, &bytes, expected_digest)) {
             log::info!("обновление: скрипт {target_name} обновлён");
         }
     }
@@ -534,7 +534,8 @@ impl Updater {
         official: Option<&Candidate>,
         module: Option<&str>,
     ) -> Result<(), String> {
-        let digest = jarvis_station::sha256(path).map_err(|e| e.to_string())?;
+        // ~10 МБ с флеша: sha256 и копия с fsync идут секунды — не на воркере рантайма
+        let digest = crate::blocking::block_in_place(|| jarvis_station::sha256(path)).map_err(|e| e.to_string())?;
         if official.is_some_and(|candidate| candidate.digest != digest) {
             return Err("Контрольная сумма не совпала".into());
         }
@@ -577,14 +578,14 @@ impl Updater {
                     })
                     .map_err(|e| e.to_string())?;
             }
-            let copied = (|| -> std::io::Result<()> {
+            let copied = crate::blocking::block_in_place(|| -> std::io::Result<()> {
                 std::fs::copy(path, &next)?;
                 std::fs::File::open(&next)?.sync_all()?;
                 jarvis_station::atomic(
                     &self.data.join(PENDING),
                     &serde_json::to_vec(&pending).map_err(std::io::Error::other)?,
                 )
-            })();
+            });
             if let Err(error) = copied {
                 if !self.data.join(PENDING).exists() {
                     let _ = std::fs::remove_file(next);
@@ -601,7 +602,7 @@ impl Updater {
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let part = next.with_extension("next.part");
-            let copied = (|| -> std::io::Result<()> {
+            let copied = crate::blocking::block_in_place(|| -> std::io::Result<()> {
                 std::fs::copy(path, &part)?;
                 #[cfg(unix)]
                 {
@@ -610,7 +611,7 @@ impl Updater {
                 }
                 std::fs::File::open(&part)?.sync_all()?;
                 std::fs::rename(&part, &next)
-            })();
+            });
             if let Err(error) = copied {
                 let _ = std::fs::remove_file(&part);
                 return Err(error.to_string());
@@ -794,7 +795,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             updater.legacy_next_path(),
-            Some(PathBuf::from("/tmp/jarvisd/jarvisd.next"))
+            Some(PathBuf::from(jarvis_station::run_path!("jarvisd.next")))
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -2,12 +2,15 @@
 //! Голосовые движки, YouTube и подключения устанавливаются отдельными пакетами.
 #![recursion_limit = "256"]
 
+#[cfg(target_os = "android")]
+mod android_compat;
 mod alice;
 mod alice_music;
 mod phrasespot;
 mod launchpatch;
 mod audio;
 mod bio;
+mod blocking;
 mod bluetooth;
 mod chatgpt;
 mod clock_sync;
@@ -40,6 +43,9 @@ mod led;
 mod led_face;
 mod led_midi;
 mod led_pattern;
+#[cfg(any(target_os = "android", all(test, unix)))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod led_ring;
 mod led_scene;
 mod led_spectrum;
 mod music_art;
@@ -104,7 +110,7 @@ struct Flags {
 fn flags() -> Flags {
     let mut f = Flags {
         data: "/data/opt/jarvisd".into(),
-        mic: "/tmp/jarvisd/mic.sock".into(),
+        mic: jarvis_station::run_path!("mic.sock").into(),
         listen: ":8080".into(),
         listen_explicit: false,
     };

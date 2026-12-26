@@ -36,7 +36,7 @@ struct St {
 const EXIT_MODEL_REJECTED: i32 = 3;
 
 const QUASAR_LIBS: &str = "/system/vendor/quasar/libs";
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 const LIB_DIRS: &[&str] = &[
     "/system/vendor/quasar/libs",
     "/system/vendor/quasar/lib",
@@ -329,7 +329,7 @@ fn spot_frame(pcm: &[i16], multi: Option<&[[i16; 3]]>, ch3: bool) -> Vec<i16> {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 fn elf_arch(path: &Path) -> Option<(u8, u16)> {
     use std::io::Read;
     let mut header = [0; 20];
@@ -338,7 +338,7 @@ fn elf_arch(path: &Path) -> Option<(u8, u16)> {
         .then(|| (header[4], u16::from_le_bytes([header[18], header[19]])))
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(any(target_os = "linux", target_os = "android"), test))]
 fn detect_userland_arch_in(
     paths: &[&Path],
     dirs: &[&Path],
@@ -384,7 +384,7 @@ fn detect_userland_arch_in(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn prepare_spotcmd(path: &Path) -> Result<(), &'static str> {
     let tap = path.with_file_name("vqe_tap.so");
     let dirs: Vec<&Path> = LIB_DIRS.iter().map(Path::new).collect();
@@ -445,7 +445,7 @@ impl CmdSpotter {
     /// None — программы spotcmd рядом нет (не та колонка или старая установка).
     pub fn new(data: &Path, on_hit: OnHit) -> Option<CmdSpotter> {
         let path = data.join("spotcmd");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Err(reason) = prepare_spotcmd(&path) {
             log::info!("команды: распознаватель недоступен: {reason}");
             return None;
@@ -474,7 +474,7 @@ impl CmdSpotter {
             return None;
         }
         let path = data.join("spotcmd");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         if let Err(reason) = prepare_spotcmd(&path) {
             log::info!("{label}: распознаватель недоступен: {reason}");
             return None;

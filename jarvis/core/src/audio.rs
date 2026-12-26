@@ -125,7 +125,7 @@ impl Mic {
         })
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     pub fn received_frames(&self) -> bool {
         self.seen.load(Ordering::Relaxed) != 0
     }
@@ -135,7 +135,7 @@ impl Mic {
         if self.online() {
             return String::new();
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let no_mic = std::path::Path::new("/data/opt/jarvisd/no-mic").exists();
             let no_alice = !no_mic
@@ -151,11 +151,11 @@ impl Mic {
             }
             return why_from_state(no_mic, no_alice, &maps, model_id, has_hifi_dsp);
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         String::new()
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     fn socket_hint(&self) -> Option<&'static str> {
         use std::{io::Read, os::unix::fs::FileTypeExt};
         if !self.path.metadata().is_ok_and(|m| m.file_type().is_socket()) {
@@ -446,7 +446,8 @@ pub struct Player {
     reference: Arc<Mutex<PlaybackReference>>,
     closing: Arc<(Mutex<usize>, Condvar)>,
     generation: AtomicU64,
-    mini1_pcm: Option<PathBuf>,
+    /// Свой проигрыватель вместо aplay (Мини 1, Android), см. [`jarvis_station::PCM_HELPER`].
+    pcm_helper: Option<PathBuf>,
     /// 0..100, читается на каждом куске.
     pub volume: Box<dyn Fn() -> i64 + Send + Sync>,
     /// Поправка к громкости голоса от громкости самой колонки (1 — без поправки).
@@ -455,14 +456,14 @@ pub struct Player {
 
 impl Player {
     pub fn new(data: &Path, volume: Box<dyn Fn() -> i64 + Send + Sync>, trim: Box<dyn Fn() -> f64 + Send + Sync>) -> Arc<Player> {
-        let helper = data.join("mini1-pcm");
-        let mini1_pcm = helper.is_file().then_some(helper);
+        let helper = data.join(jarvis_station::PCM_HELPER);
+        let pcm_helper = helper.is_file().then_some(helper);
         Arc::new(Player {
             cur: Mutex::default(),
             reference: Arc::default(),
             closing: Arc::new((Mutex::new(0), Condvar::new())),
             generation: AtomicU64::new(0),
-            mini1_pcm,
+            pcm_helper,
             volume,
             trim,
         })
@@ -526,7 +527,7 @@ impl Player {
         let generation = self.generation.load(Ordering::Acquire);
         let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
         let bt_pcm = crate::bluetooth::output_pcm_for(role);
-        let bypass = if bt_pcm.is_none() && self.mini1_pcm.is_none() {
+        let bypass = if bt_pcm.is_none() && self.pcm_helper.is_none() {
             if role != crate::bluetooth::AudioRole::Cue { crate::speakervol::duck_before_voice(); }
             crate::speakervol::duck_gain().zip(crate::speakervol::bypass_pcm())
         } else {
@@ -537,7 +538,7 @@ impl Player {
             let mut cmd = Command::new(if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" });
             cmd.args(["-q", "-D", bt_dev, "-t", "raw", "-f", "S16_LE", "-r", &out.to_string(), "-c", "1"]);
             cmd
-        } else if let Some(helper) = &self.mini1_pcm {
+        } else if let Some(helper) = &self.pcm_helper {
             let mut cmd = Command::new(helper);
             cmd.env("LD_LIBRARY_PATH", "/system/vendor/quasar/libs").arg(out.to_string());
             cmd
@@ -578,7 +579,7 @@ impl Player {
             .then(|| (self.reference.clone(), generation));
         let pump_queued = queued.clone();
         let pump_exited = exited.clone();
-        let send_ref = bt_pcm.is_none() && (self.mini1_pcm.is_none() || out != OUT_RATE);
+        let send_ref = bt_pcm.is_none() && (self.pcm_helper.is_none() || out != OUT_RATE);
         let pump = thread::Builder::new()
             .name("aplay-pump".into())
             .stack_size(128 * 1024)
@@ -990,12 +991,12 @@ fn quiet_chunk(pcm: &[i16]) -> bool {
 /// Pipe к aplay по умолчанию 64 КБ (~0.7 с при 48 кГц моно): отставание в нём не видно и не
 /// догоняется. Ужимаем до одной страницы (обычно 4 КБ), остальное ждёт в нашей очереди, где мы его видим.
 fn shrink_pipe(stdin: &ChildStdin) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     unsafe {
         use std::os::unix::io::AsRawFd;
         libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 4096);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = stdin;
 }
 
@@ -1107,7 +1108,7 @@ pub fn send_wav(sock: &std::path::Path, wav: &std::path::Path) -> std::io::Resul
 }
 
 /// Причина отсутствия сигнала с микрофона на Linux-колонке по результатам диагностики.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn why_from_state(
     no_mic: bool,
     no_alice: bool,

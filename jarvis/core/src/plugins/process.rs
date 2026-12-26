@@ -254,7 +254,7 @@ async fn launch_rpc(
 
 pub fn check_binary(bytes: &[u8], arch: &str) -> Result<(), String> {
     let elf = match arch {
-        "arm64" => (2, 183),
+        "arm64" | "android-arm64" => (2, 183),
         "armv7" => (1, 40),
         "x86_64" => (2, 62),
         _ => return Err("Архитектура Rust-плагина не поддерживается".into()),
@@ -607,6 +607,19 @@ impl Process {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn android_arm64_plugins_use_the_aarch64_elf_check() {
+        let mut elf = vec![0u8; 64];
+        elf[..4].copy_from_slice(b"\x7fELF");
+        elf[4] = 2;
+        elf[5] = 1;
+        elf[18..20].copy_from_slice(&183u16.to_le_bytes());
+        assert!(check_binary(&elf, "android-arm64").is_ok());
+        assert!(check_binary(&elf, "arm64").is_ok());
+        assert!(check_binary(&elf, "armv7").is_err());
+        assert!(check_binary(&elf, "android-mips").is_err());
+    }
 
     #[tokio::test]
     async fn cancels_blocked_play_and_recovers_after_a_timeout() {

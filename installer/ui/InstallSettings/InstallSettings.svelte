@@ -57,7 +57,7 @@
       : baseTimeZones;
 
   let { api, upload, selectedSpeaker, onBack, onStarted } = $props();
-  let adbAddress = $derived($selectedSpeaker?.adb_address ?? $selectedSpeaker?.ip);
+  let address = $derived($selectedSpeaker?.address ?? $selectedSpeaker?.ip);
   let updating = $derived(Boolean($selectedSpeaker?.installed));
   let password = $state("");
   let confirmation = $state("");
@@ -85,7 +85,7 @@
   let utcTime = $derived(formatZoneTime("UTC", nowTick));
 
   $effect(() => {
-    if (!adbAddress) return;
+    if (!address) return;
 
     password = "";
     confirmation = "";
@@ -149,7 +149,7 @@
 
   async function install(event) {
     event.preventDefault();
-    if (submitting || checkingBackup || !adbAddress) return;
+    if (submitting || checkingBackup || !address) return;
 
     error = "";
     tzAttention = false;
@@ -181,7 +181,7 @@
     submitting = true;
     try {
       await api("POST", "/api/install", {
-        ip: adbAddress,
+        ip: address,
         password,
         timezone,
         backup_id: backup?.id ?? "",

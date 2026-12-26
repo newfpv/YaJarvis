@@ -505,7 +505,7 @@ pub(crate) async fn execute_sale_prep(
             for err in &report.errors {
                 log::warn!("подготовка к продаже (ошибка очистки): {err}");
             }
-            let _ = fs::write("/tmp/jarvisd/jarvisd.log", b"");
+            let _ = fs::write(jarvis_station::run_path!("jarvisd.log"), b"");
             let _ = tokio::process::Command::new("sync").status().await;
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             let _ = tokio::process::Command::new("/sbin/reboot").status().await;

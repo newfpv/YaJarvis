@@ -156,8 +156,14 @@ static int open_dgram(const char *path, struct sockaddr_un *out_dest, socklen_t 
 }
 
 static void *alsa_sym(const char *name, const char *ver) {
+#ifdef __ANDROID__
+    /* bionic не имеет dlvsym: версионирования символов там нет, достаточно dlsym */
+    (void)ver;
+    return dlsym(RTLD_NEXT, name);
+#else
     void *p = ver ? dlvsym(RTLD_NEXT, name, ver) : NULL;
     return p ? p : dlsym(RTLD_NEXT, name);
+#endif
 }
 
 static void resolve_alsa_syms(void) {

@@ -26,10 +26,18 @@ zig cc -target aarch64-linux-musl -static -Os -s -I../tinyalsa/include \
 Проверьте карту звука по /proc/asound/pcm. На tulip-d1 карта 2 —
 SUNXI-TDM0, карта 1 — SUNXI-TDM1 tas5751m. При другой разводке не запускайте.
 
+Для обучения слова установите плагин «Обучение слова» и скопируйте
+models/oww.bin и models/wake_oww.bin из той же версии в каталог ядра.
+На Android может отсутствовать /tmp. Задайте TMPDIR перед запуском,
+иначе передача примеров в плагин завершится ошибкой ENOENT.
+
 В первом терминале в этом каталоге запустите ядро. Настройте панель через
 туннель на localhost, прежде чем открывать доступ из сети.
 
 ~~~sh
+umask 077
+mkdir -p "$PWD/tmp" || exit 1
+export TMPDIR="$PWD/tmp"
 ./jarvisd -data "$PWD" -mic "$PWD/mic.sock" -listen 127.0.0.1:8080
 ~~~
 

@@ -4,6 +4,7 @@
 pub mod catalog;
 mod notes;
 pub mod card;
+pub mod realtime;
 pub mod wake_access;
 pub mod coresvc;
 pub mod install;
@@ -109,10 +110,15 @@ pub struct Setting {
     pub kind: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub hint: String,
+    /// Optional per-model descriptions for a shared Realtime profile field.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_hints: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub section: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub option_ids: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub columns: Vec<SettingColumn>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -137,6 +143,40 @@ pub struct Setting {
     pub unit: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub required: bool,
+    #[serde(skip_serializing_if="Vec::is_empty")]
+    pub visible_if: Vec<Condition>,
+    #[serde(skip_serializing_if="Vec::is_empty")]
+    pub required_if: Vec<Condition>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Condition {
+    pub key: String,
+    pub one_of: Vec<String>,
+}
+
+fn matches_all(rules: &[Condition], values: &Map<String, Value>) -> bool {
+    rules.iter().all(|rule| values.get(&rule.key).and_then(Value::as_str)
+        .is_some_and(|s| rule.one_of.iter().any(|v| v == s)))
+}
+
+fn validate_candidate(fields: &[Setting], values: &Map<String, Value>) -> Result<(), String> {
+    for s in fields {
+        // Keep legacy required fields as readiness hints, including explicit key removal.
+        let required = (s.required && !s.visible_if.is_empty())
+            || (!s.required_if.is_empty() && matches_all(&s.required_if, values));
+        if required && matches_all(&s.visible_if, values)
+            && values.get(&s.key).is_none_or(|v| match v {
+                Value::Null => true,
+                Value::String(text) => text.trim().is_empty(),
+                Value::Array(rows) => rows.is_empty(),
+                _ => false,
+            }) {
+            return Err(format!("Заполните поле «{}»", setting_title(s)));
+        }
+    }
+    Ok(())
 }
 
 const MAX_SETTING_DEPTH: usize = 3;
@@ -162,9 +202,26 @@ fn validate_settings(fields: &[Setting], depth: usize) -> Result<(), String> {
         ));
     }
     let mut seen = std::collections::HashSet::new();
-    for s in fields {
+    for (index, s) in fields.iter().enumerate() {
         if !valid_setting_key(&s.key) {
             return Err(format!("settings: некорректный ключ поля «{}»", s.key));
+        }
+        if depth != 0 && !s.model_hints.is_empty() {
+            return Err("model_hints доступен только для полей профиля Realtime".into());
+        }
+        for rules in [&s.visible_if, &s.required_if] {
+            if rules.len()>3 { return Err("Слишком много условий".into()); }
+            for (i,rule) in rules.iter().enumerate() {
+                let controller = fields[..index].iter().find(|f| f.key == rule.key && f.kind == "select");
+                if depth!=0 || rules[..i].iter().any(|r| r.key==rule.key)
+                    || !(1..=16).contains(&rule.one_of.len())
+                    || !controller.is_some_and(|f| {
+                        f.default.as_ref().and_then(Value::as_str).is_some_and(|d| f.options.iter().any(|o| o == d))
+                            && rule.one_of.iter().all(|v| f.options.contains(v))
+                    }) {
+                    return Err("Условие должно ссылаться на варианты предыдущего поля select с default".into());
+                }
+            }
         }
         if !seen.insert(s.key.as_str()) {
             return Err(format!("settings: повторяющийся ключ «{}»", s.key));
@@ -381,6 +438,8 @@ pub struct Manifest {
     pub provides: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<Setting>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realtime: Option<realtime::Catalogue>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<card::CardAction>,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -578,6 +637,7 @@ impl Manifest {
         }
         card::validate(&self.actions)?;
         validate_settings(&self.settings, 0)?;
+        self.validate_realtime()?;
         if self.name.trim().is_empty() {
             return Err("у плагина нет name".into());
         }
@@ -1422,6 +1482,7 @@ impl Host {
             let settings = g.settings_of(id);
             (m, dir, settings)
         };
+        let mut initial = None;
         let res: Result<Runtime, String> = match m.kind.as_str() {
             "rust" if modules::built_in(&m.id) => {
                 if self.official(id) {
@@ -1430,7 +1491,12 @@ impl Host {
                     Err("Это имя зарезервировано для официального плагина".into())
                 }
             }
-            "rust" => process::Process::start(&m, &dir, Arc::downgrade(self), (self.hooks.info)(), settings).await.map(Runtime::Process),
+            "rust" => {
+                if m.api == process::RPC_API as i64 {
+                    initial = Some(settings.clone());
+                }
+                process::Process::start(&m, &dir, Arc::downgrade(self), (self.hooks.info)(), settings).await.map(Runtime::Process)
+            }
             "module" => {
                 #[cfg(feature = "native-plugins")]
                 let custom = native_addon::entries().find(|(manifest, _)| manifest.id == id).map(|(_, entry)| entry);
@@ -1454,6 +1520,16 @@ impl Host {
             k => Err(format!("неизвестный вид плагина {k}")),
         };
         let mut g = self.inner.lock().unwrap();
+        // Settings can change during init, including a start deferred until the
+        // network is ready. Queue configure before publishing the RPC peer.
+        if let (Ok(Runtime::Process(process)), Some(initial)) = (&res, initial)
+            && g.plugins.contains_key(id)
+        {
+            let current = g.settings_of(id);
+            if current != initial {
+                process.configure(current);
+            }
+        }
         let Some(p) = g.plugins.get_mut(id) else { return };
         match res {
             Ok(rt) => {
@@ -1649,6 +1725,7 @@ impl Host {
                 "id": plugin.manifest.id,
                 "name": plugin.manifest.name,
                 "running": plugin.rt.as_ref().is_some_and(Runtime::running),
+                "catalogue": installed.state.get(&plugin.manifest.id).and_then(|st| plugin.manifest.catalogue(&st.settings)),
             }))
             .collect()
     }
@@ -1982,10 +2059,18 @@ impl Host {
             let mut g = self.inner.lock().unwrap();
             let Some(p) = g.plugins.get(id) else { return Err("нет такого плагина".into()) };
             let defs = p.manifest.settings.clone();
+            let catalogue = p.manifest.realtime.clone();
+            if catalogue.as_ref().is_some_and(|c| input.keys().any(|key| c.owns(key))) {
+                return Err("Настройки разговора находятся в профиле ассистента".into());
+            }
+            let conditional = defs.iter().any(|s| !s.visible_if.is_empty() || !s.required_if.is_empty());
             let mut updates = Vec::new();
             for s in &defs {
                 let Some(v) = input.get(&s.key) else { continue };
                 if s.kind == "password" {
+                    if conditional && !v.is_null() && v.as_str().is_none_or(|x| x.len()>MAX_TEXT_SETTING_BYTES) {
+                        return Err("Неверный тип или размер пароля".into());
+                    }
                     if v.is_null() {
                         updates.push((s.key.clone(), None));
                         continue;
@@ -1998,7 +2083,7 @@ impl Host {
                     }
                     continue;
                 }
-                if is_collection_kind(&s.kind) {
+                if conditional || is_collection_kind(&s.kind) {
                     updates.push((s.key.clone(), Some(validate_setting_value(s, v, 0)?)));
                     continue;
                 }
@@ -2011,6 +2096,24 @@ impl Host {
                 }
                 updates.push((s.key.clone(), Some(v.clone())));
             }
+            if conditional {
+                let mut candidate = g.settings_of(id);
+                for (k, val) in &updates {
+                    if let Some(v)=val { candidate.insert(k.clone(), v.clone()); }
+                    else { candidate.remove(k); }
+                }
+                for s in &defs {
+                    if input.contains_key(&s.key) && !matches_all(&s.visible_if, &candidate) {
+                        return Err(format!("Поле «{}» сейчас скрыто", setting_title(s)));
+                    }
+                }
+                // The connection must not require fields owned by the profile.
+                for field in &defs {
+                    if !catalogue.as_ref().is_some_and(|c| c.owns(&field.key)) {
+                        validate_candidate(std::slice::from_ref(field), &candidate)?;
+                    }
+                }
+            }
             let st = g.state_mut(id);
             for (k, val) in updates {
                 match val {
@@ -2020,7 +2123,14 @@ impl Host {
             }
             self.save(&g);
             let rt = g.plugins.get(id).and_then(|p| p.rt.clone());
-            (g.settings_of(id), rt)
+            let settings = g.settings_of(id);
+            // Enqueue in the same order as the writes. Process::configure
+            // never waits for the peer while holding the registry lock.
+            if let Some(Runtime::Process(process)) = &rt {
+                process.configure(settings);
+                return Ok(());
+            }
+            (settings, rt)
         };
         if let Some(rt) = rt {
             rt.configure(settings);
@@ -2167,7 +2277,12 @@ impl Host {
                         vals.insert(s.key.clone(), format!("•••{tail}").into());
                     }
                 }
-                rows.push((p.manifest.clone(), st, p.rt.clone(), p.err.clone(), p.dir.clone(), vals));
+                let mut manifest = p.manifest.clone();
+                if let Some(c) = manifest.realtime.take() {
+                    manifest.settings.retain(|f| !c.owns(&f.key));
+                    vals.retain(|k,_| !c.owns(k));
+                }
+                rows.push((manifest, st, p.rt.clone(), p.err.clone(), p.dir.clone(), vals));
             }
         }
         let mut out: Vec<Value> = rows
@@ -2628,4 +2743,61 @@ mod tests {
         reloaded.stop_all().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn conditional_settings_are_bounded_and_typed() {
+    let val=json!([{"key":"model","type":"select","options":["A","B"],"default":"A"},
+        {"key":"workspace","type":"text","required_if":[{"key":"model","one_of":["B"]}]}]);
+    let fields: Vec<Setting>=serde_json::from_value(val.clone()).unwrap();
+    validate_settings(&fields,0).unwrap();
+    for (m,ok) in [("A",true),("B",false)] {
+        assert_eq!(validate_candidate(&fields,json!({"model":m}).as_object().unwrap()).is_ok(),ok);
+    }
+    assert!(validate_candidate(&fields,json!({"model":"B","workspace":"x"}).as_object().unwrap()).is_ok());
+    for r in [json!({"key":"unknown","one_of":["A"]}), json!({"key":"model","one_of":["X"]}),
+        json!({"key":"model","one_of":[]}), json!({"key":"workspace","one_of":["A"]})] {
+        let mut v=val.clone();
+        v[1]["visible_if"]=json!([r]);
+        let fields:Vec<Setting>=serde_json::from_value(v).unwrap();
+        assert!(validate_settings(&fields,0).is_err());
+    }
+    assert!(serde_json::from_value::<Condition>(json!({"key":"model","one_of":["A"],"eval":"x"})).is_err());
+    assert!(validate_setting_value(&fields[1], &json!({}),0).is_err());
+}
+
+#[tokio::test]
+async fn conditional_section_is_atomic_and_retains_password_and_collection() {
+    let dir = std::env::temp_dir().join(format!("jarvis-section-{}", crate::settings::rand_hex(6)));
+    let path = dir.join("plugins/fixture");
+    std::fs::create_dir_all(&path).unwrap();
+    let m = json!({"id":"fixture","name":"Demo","version":"1.0.0","kind":"lua","main":"main.lua",
+        "category":"home","settings":[
+        {"key":"mode","type":"select","default":"A","options":["A","B"]},
+        {"key":"secret","type":"password","section":"Advanced",
+            "visible_if":[{"key":"mode","one_of":["B"]}],"required_if":[{"key":"mode","one_of":["B"]}]},
+        {"key":"items","type":"repeater","section":"Advanced","required":true,
+            "visible_if":[{"key":"mode","one_of":["B"]}],"fields":[{"key":"title","type":"text","section":"Text"}]}
+    ]});
+    std::fs::write(path.join("plugin.json"),m.to_string()).unwrap();
+    std::fs::write(path.join("main.lua"),"return {}").unwrap();
+    let h = Host::new(dir.clone(), Hooks::default());
+    h.load().await;
+    let save = |v: Value| h.set_settings("fixture", v.as_object().unwrap());
+    assert!(save(json!({"mode":"B","items":[]})).is_err());
+    assert_eq!(h.settings("fixture")["mode"],"A");
+    save(json!({"mode":"B","items":[{"title":"one"}],"secret":"synthetic-only"})).unwrap();
+    assert!(!json!(h.list()).to_string().contains("synthetic-only"));
+    save(json!({"secret":""})).unwrap();
+    assert!(save(json!({"secret":null})).is_err());
+    assert!(save(json!({"items":[]})).is_err());
+    save(json!({"mode":"A"})).unwrap();
+    assert!(save(json!({"items":[]})).is_err());
+    assert!(save(json!({"secret":null})).is_err());
+    save(json!({"mode":"B"})).unwrap();
+    let saved = h.settings("fixture");
+    assert_eq!(saved["items"][0]["title"],"one");
+    assert_eq!(saved["secret"],"synthetic-only");
+    h.stop_all().await;
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -120,6 +120,9 @@ impl Previews {
                     duration
                 );
             }
+            Err(error) if error == NO_DEMO => {
+                state.phase = "unavailable";
+            }
             Err(error) if error == INTERRUPTED => {
                 state.phase = "cancelled";
                 log::info!(
@@ -199,7 +202,13 @@ pub(crate) struct Request {
     /// Проба из полного каталога голосов: не читать и не писать кеш образцов.
     #[serde(default)]
     no_cache: bool,
+    #[serde(default)]
+    sample: Option<SampleAction>,
 }
+
+#[derive(Clone, Copy, Deserialize, serde::Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum SampleAction { Free, Generate }
 
 impl Request {
     fn profile(self) -> Result<Profile, String> {
@@ -350,13 +359,25 @@ impl Engine {
     /// Returns true when the sample was played from disk.
     pub(crate) async fn preview(self: Arc<Self>, request: Request) -> Result<bool, String> {
         let use_cache = !request.no_cache;
-        let profile = request.profile()?;
+        let action = request.sample;
+        let profile = if action.is_some() {
+            if !use_cache || !request.tts_engine.is_empty() || request.mode == "classic"
+                || crate::plugin_voice::RESERVED.contains(&request.engine.as_str()) {
+                return Err("Для пробы выберите Realtime-провайдера".into());
+            }
+            self.host.sample_version(&request.engine,&request.live_model,&request.voice)?;
+            if self.panel_busy() { return Err("Динамик занят".into()); }
+            Profile { engine: request.engine, voice: request.voice, live_model: request.live_model,
+                mode: "live".into(), ..Default::default() }
+        } else {
+            request.profile()?
+        };
         let seq = self.previews.generation.fetch_add(1, Ordering::SeqCst) + 1;
         self.previews.begin(seq, &profile.engine, &profile.voice);
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         let engine = self.clone();
         let result =
-            tokio::task::spawn_blocking(move || engine.preview_blocking(profile, seq, epoch, use_cache))
+            tokio::task::spawn_blocking(move || engine.preview_blocking(profile, seq, epoch, use_cache, action))
                 .await
                 .map_err(|_| "Проверка голоса прервана".to_string())?;
         self.previews.finish(seq, &result);
@@ -371,11 +392,13 @@ impl Engine {
         self.previews.cancel();
     }
 
-    fn preview_blocking(&self, profile: Profile, seq: u64, epoch: u64, use_cache: bool) -> Result<bool, String> {
+    fn preview_blocking(&self, profile: Profile, seq: u64, epoch: u64, use_cache: bool, action: Option<SampleAction>) -> Result<bool, String> {
         let _serial = self.previews.player.lock().unwrap();
+        let external = action.is_some();
         let cancelled = || {
             self.previews.generation.load(Ordering::SeqCst) != seq
                 || self.speech_epoch.load(Ordering::SeqCst) != epoch
+                || (external && self.panel_conflict())
         };
         if cancelled() {
             return Err(INTERRUPTED.into());
@@ -401,6 +424,9 @@ impl Engine {
 
         self.previews.phase(seq, "checking_cache", false);
         let directory = self.data.join("voice-samples");
+        if let Some(action) = action {
+            return self.provider_sample(&profile, action, &directory, seq, &cancelled);
+        }
         let path = directory.join(cache_name(&profile));
         let cached = if use_cache { Sample::read(&path) } else { None };
         let from_cache = cached.is_some();
@@ -754,6 +780,183 @@ pub(super) fn prune_keeping(
 
 pub(super) fn prune(directory: &Path, newest: &Path, budget: u64) {
     prune_keeping(directory, newest, &std::collections::HashSet::new(), budget);
+}
+
+// Canonical 44-byte PCM WAV only. No path, URL, codec or untrusted gain.
+fn provider_wav(bytes: &[u8]) -> Option<Sample> {
+    if bytes.len() < 46
+        || bytes.len() > 44 + 2 * 24000 * 6
+        || !bytes.len().is_multiple_of(2)
+        || &bytes[..4] != b"RIFF"
+        || &bytes[8..16] != b"WAVEfmt "
+        || &bytes[36..40] != b"data"
+    {
+        return None;
+    }
+    let le = |p: usize| u32::from_le_bytes(bytes[p..p + 4].try_into().unwrap()) as usize;
+    let rate = le(24);
+    if le(4) != bytes.len() - 8
+        || le(16) != 16
+        || bytes[20..24] != [1, 0, 1, 0]
+        || !matches!(rate, 16000 | 24000)
+        || le(28) != rate * 2
+        || bytes[32..36] != [2, 0, 16, 0]
+        || le(40) != bytes.len() - 44
+        || le(40) > rate * 12
+    {
+        return None;
+    }
+    Some(Sample {
+        rate,
+        boost: 1.0,
+        pcm: bytes[44..]
+            .chunks_exact(2)
+            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+            .collect(),
+    })
+}
+
+pub(crate) const NO_DEMO: &str = "Нет бесплатного демо и сохранённой пробы";
+
+impl Engine {
+    fn panel_conflict(&self) -> bool {
+        self.music.playing()
+            || self.timers.is_ringing()
+            || self.is_alarm_streaming()
+            || self.is_alarm_previewing()
+            || self.store.with(|s| s.dnd())
+            || crate::multiroom::house::on_call()
+            || self
+                .alice_interaction
+                .lock()
+                .unwrap()
+                .active(Instant::now())
+    }
+
+    // Avoid starting a billable request while another activity owns the speaker.
+    // Recheck ownership before every write through the preview cancellation hook.
+    fn panel_busy(&self) -> bool {
+        if self.panel_conflict() || self.saying.load(Ordering::SeqCst) || self.player.playing() {
+            return true;
+        }
+        let st = self.st.lock().unwrap();
+        st.busy || st.live.is_some()
+    }
+
+    fn provider_sample(
+        &self,
+        profile: &Profile,
+        action: SampleAction,
+        directory: &Path,
+        seq: u64,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<bool, String> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let version =
+            self.host
+                .sample_version(&profile.engine, &profile.live_model, &profile.voice)?;
+        let provider = self.host.realtime_provider(&profile.engine)?;
+        let path = directory.join(stable_sample_name(
+            profile,
+            &format!("realtime.preview/{version}"),
+        ));
+        let sample = Sample::read(&path).filter(|s| {
+            matches!(s.rate, 16000 | 24000) && s.boost == 1.0 && s.pcm.len() <= s.rate * 6
+        });
+        let cached = sample.is_some();
+        let sample = match sample {
+            Some(sample) => sample,
+            None => {
+                if action == SampleAction::Generate {
+                    self.host.profile_connection(
+                        &profile.engine,
+                        &profile.live_model,
+                        &profile.voice,
+                    )?;
+                }
+                self.previews.phase(seq, "connecting", false);
+                if cancelled() {
+                    return Err(INTERRUPTED.into());
+                }
+                let params = serde_json::json!({"model":profile.live_model, "voice":profile.voice,
+                    "action":action, "sample":version});
+                let result = self
+                    .rt
+                    .block_on(provider.request("realtime.preview", params, Duration::from_secs(20)))
+                    .map_err(|_| "Провайдер не вернул пробу. Автоматического повтора не будет.")?;
+                if cancelled() {
+                    return Err(INTERRUPTED.into());
+                }
+                if action == SampleAction::Free && result["unavailable"] == true {
+                    return Err(NO_DEMO.into());
+                }
+                if result["failure"] == "download" {
+                    return Err("Не удалось загрузить демо".into());
+                }
+                const INVALID_AUDIO: &str = "Не удалось обработать аудио голосовой пробы";
+                let wav = result["wav_b64"]
+                    .as_str()
+                    .filter(|v| v.len() <= 384060)
+                    .ok_or(INVALID_AUDIO)?;
+                let sample = STANDARD
+                    .decode(wav)
+                    .ok()
+                    .and_then(|b| provider_wav(&b))
+                    .ok_or(INVALID_AUDIO)?;
+                // Cache a completed paid sample before playback. Cancelling the speaker
+                // must not require another billable request. A demo never shadows it.
+                if action == SampleAction::Generate {
+                    fs::create_dir_all(directory)
+                        .and_then(|()| {
+                            crate::settings::write_atomic(&path, &sample.encode(), 0o600)
+                        })
+                        .map_err(
+                            |_| "Проба получена, но не сохранена. Повтор может быть платным.",
+                        )?;
+                    prune(directory, &path, CACHE_BUDGET);
+                }
+                sample
+            }
+        };
+        if cancelled() {
+            return Err(INTERRUPTED.into());
+        }
+        self.previews.phase(seq, "playing", cached);
+        self.play_preview(&sample, cancelled).map_err(|error| {
+            if error == INTERRUPTED {
+                error
+            } else {
+                "Не удалось воспроизвести голосовую пробу на колонке".into()
+            }
+        })?;
+        Ok(cached)
+    }
+}
+
+#[test]
+fn wav_bounds() {
+    let mut b = Vec::from(&b"RIFF"[..]);
+    b.extend(38u32.to_le_bytes());
+    b.extend(b"WAVEfmt ");
+    b.extend(16u32.to_le_bytes());
+    b.extend([1, 0, 1, 0]);
+    b.extend(16000u32.to_le_bytes());
+    b.extend(32000u32.to_le_bytes());
+    b.extend([2, 0, 16, 0]);
+    b.extend(b"data");
+    b.extend(2u32.to_le_bytes());
+    b.extend([0, 0]);
+    assert_eq!(provider_wav(&b).unwrap().pcm.len(), 1);
+    for i in [0, 4, 8, 12, 16, 20, 22, 24, 28, 32, 34, 36, 40] {
+        b[i] ^= 1;
+        assert!(provider_wav(&b).is_none());
+        b[i] ^= 1;
+    }
+    assert!(provider_wav(&b[..45]).is_none());
+    b.resize(44 + 192002, 0);
+    b[4..8].copy_from_slice(&192038u32.to_le_bytes());
+    b[40..44].copy_from_slice(&192002u32.to_le_bytes());
+    assert!(provider_wav(&b).is_none());
 }
 
 #[cfg(test)]

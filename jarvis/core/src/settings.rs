@@ -293,6 +293,9 @@ pub struct Profile {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub gemini_agent_id: String,
     pub live_model: String,
+    /// Absent on legacy profiles. An explicit empty map opts in to model and voice selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realtime_options: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nd")]
     pub gemini_models: Vec<String>,
     pub voice: String,

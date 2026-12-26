@@ -11,6 +11,8 @@ pub async fn preview(
 ) -> Response {
     match app.engine.clone().preview(request).await {
         Ok(cached) => reply(StatusCode::OK, json!({"ok": true, "cached": cached})),
+        Err(error) if error == crate::engine::voice_preview::NO_DEMO =>
+            reply(StatusCode::OK, json!({"ok": true, "unavailable": true})),
         Err(error) if error == crate::engine::INTERRUPTED =>
             reply(StatusCode::OK, json!({"ok": true, "interrupted": true})),
         Err(error) => super::bad(error),

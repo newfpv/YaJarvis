@@ -488,6 +488,14 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
     } else {
         p.gemini_agent_id.clear();
     }
+    if let Err(e) = app.plugins.profile_options(&p) {
+        // Allow unrelated edits to an existing profile while its provider is unavailable.
+        let unchanged = app.store.with(|s| s.profiles.iter().any(|old| !p.id.is_empty()
+            && old.id == p.id && old.engine == p.engine && old.mode == p.mode
+            && old.live_model == p.live_model && old.voice == p.voice
+            && old.realtime_options == p.realtime_options && old.web_search == p.web_search));
+        if !unchanged { return bad(e); }
+    }
     let result = app.store.update(|s| save_profile_in_store(s, &app.data_dir, &mut p));
     match result {
         Ok(()) => {

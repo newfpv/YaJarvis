@@ -46,10 +46,14 @@ pub struct Open {
     pub voice: String,
     pub model: String,
     pub language: String,
+    pub options: Result<Option<serde_json::Map<String, Value>>, String>,
+    pub web_search: bool,
     pub speaker: Option<crate::bio::Speaker>,
 }
 
 pub struct PluginVoice {
+    readback: bool,
+    local_home: tokio::sync::Mutex<bool>,
     id: String,
     plugin: String,
     dialog: Dialog,
@@ -76,10 +80,20 @@ fn new_id() -> String {
 
 impl PluginVoice {
     pub fn open(rt: &tokio::runtime::Handle, o: Open) -> Arc<PluginVoice> {
+        Self::start(rt, o, false)
+    }
+
+    pub(crate) fn readback(rt: &tokio::runtime::Handle, o: Open) -> Arc<PluginVoice> {
+        Self::start(rt, o, true)
+    }
+
+    fn start(rt: &tokio::runtime::Handle, o: Open, readback: bool) -> Arc<PluginVoice> {
         let (tx, rx) = sync_channel(400);
         let (stx, srx) = sync_channel(1);
         let name = o.host.inner.lock().unwrap().plugins.get(&o.plugin).map_or_else(|| o.plugin.clone(), |p| p.manifest.name.clone());
         let s = Arc::new(PluginVoice {
+            readback,
+            local_home: tokio::sync::Mutex::new(false),
             id: new_id(),
             plugin: o.plugin.clone(),
             dialog: Dialog::new(o.journal.clone(), &name, if o.model.is_empty() { &name } else { &o.model }),
@@ -115,6 +129,13 @@ impl PluginVoice {
     }
 
     async fn run(self: Arc<Self>, o: Open, started: SyncSender<Result<(), String>>) {
+        let options = match o.options {
+            Ok(options) => options,
+            Err(e) => {
+                let _ = started.send(Err(e));
+                return self.finish();
+            }
+        };
         let n = match o.host.realtime_provider(&self.plugin) {
             Ok(n) => n,
             Err(e) => {
@@ -124,22 +145,30 @@ impl PluginVoice {
         };
         *self.provider.lock().unwrap() = Some(n.clone());
         SESSIONS.lock().unwrap().insert(self.id.clone(), Arc::downgrade(&self));
-        let (context, tools) = self.tools.prepare_except(Some(&self.plugin)).await;
-        let mut instructions = if context.is_empty() { o.instructions } else { format!("{}\n{context}", o.instructions) };
-        instructions.push_str(&crate::bio::speaker_note(o.speaker).await);
-        let open = n.request(
-            "realtime.open",
-            json!({
-                "id": self.id,
-                "instructions": instructions,
-                "voice": o.voice,
-                "model": o.model,
-                "language": o.language,
-                "input_rate": 16000,
-                "tools": tools,
-            }),
-            OPEN_TIMEOUT,
-        );
+        let (instructions, tools) = if self.readback {
+            (o.instructions, Vec::new())
+        } else {
+            let (context, tools) = self.tools.prepare_except(Some(&self.plugin)).await;
+            let mut instructions = if context.is_empty() { o.instructions } else { format!("{}\n{context}", o.instructions) };
+            instructions.push_str(&crate::bio::speaker_note(o.speaker).await);
+            (instructions, tools)
+        };
+        let mut params = json!({
+            "id": self.id,
+            "instructions": instructions,
+            "voice": o.voice,
+            "model": o.model,
+            "language": o.language,
+            "input_rate": 16000,
+            "tools": tools,
+        });
+        if let Some(options) = options {
+            params["profile"] = json!({"options":options,"web_search":o.web_search && !self.readback});
+        }
+        if self.readback {
+            params["purpose"] = json!("readback");
+        }
+        let open = n.request("realtime.open", params, OPEN_TIMEOUT);
         let res = tokio::select! {
             r = open => r,
             _ = self.wake.notified() => Err("разговор отменён".into()),
@@ -222,6 +251,9 @@ fn session(plugin: &str, params: &Value) -> Option<Arc<PluginVoice>> {
 pub fn on_event(plugin: &str, p: Value) {
     let Some(s) = session(plugin, &p) else { return };
     let kind = p["kind"].as_str().unwrap_or("");
+    if s.readback && !matches!(kind, "audio" | "error" | "closed") {
+        return;
+    }
     let text = p["value"].as_str().unwrap_or("");
     match kind {
         "speech_started" => {
@@ -277,7 +309,18 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
         "ask_gemini_agent" => 100,
         _ => 15,
     };
-    s.dialog.note_tool_call();
+    if s.readback {
+        return Err("Для чтения готового текста инструменты недоступны".into());
+    }
+    if matches!(name.as_str(), "home_assistant" | "smart_home" | "smart_life" | "xiaomi_home") {
+        let local = s.local_home.lock().await;
+        if *local || s.cancelled.load(Ordering::SeqCst) {
+            return Err("Команду уже приняла колонка".into());
+        }
+        s.dialog.note_tool_call();
+    } else {
+        s.dialog.note_tool_call();
+    }
     s.dialog.working(1);
     let result = match s.tools.taken_by_speaker(&name, &arguments).await {
         Some(reply) => reply,
@@ -292,15 +335,18 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
         },
     };
     s.dialog.working(-1);
-    log::info!("{plugin}: инструмент {name} → {}", crate::plugins::clip(&result, 160));
+    log::info!("{plugin}: вызов инструмента завершён");
     Ok(json!({"result": result}))
 }
 
 impl Session for PluginVoice {
+    fn local_home(&self) -> Option<&tokio::sync::Mutex<bool>> { Some(&self.local_home) }
+    fn retry_silent_say(&self) -> bool { false }
     fn interrupted(&self) -> bool {
         self.interrupted.swap(false, Ordering::AcqRel)
     }
     fn feed(&self, pcm: &[i16]) {
+        if self.readback { return; }
         queue_mic(&mut self.pending.lock().unwrap(), pcm);
     }
     fn take_audio(&self) -> Option<Receiver<Vec<i16>>> {

@@ -1,3 +1,4 @@
+import { realtimeDraft } from "./realtimeDraft.js";
 import { isClassicProfile, profileWakeWords, voiceEnabled } from "#state/panelState.js";
 
 export const builtInLlm = ["", "openai", "chatgpt", "gemini", "grok", "local"];
@@ -41,6 +42,11 @@ export function createProfile(base, state) {
     profile.backend_model = profile.llm_model || state.backend_models[0] || "";
   }
   if (!state.prompts.some(({ id }) => id === profile.prompt)) profile.prompt = state.prompts[0]?.id || "";
+  const plugin = state.realtime_plugins?.find(item => item.id === profile.engine);
+  // Legacy profiles inherit the provider selection, not another engine’s model or voice.
+  if (plugin?.running && plugin.catalogue && !profile.realtime_options) {
+    Object.assign(profile, realtimeDraft(plugin.catalogue));
+  }
   return profile;
 }
 

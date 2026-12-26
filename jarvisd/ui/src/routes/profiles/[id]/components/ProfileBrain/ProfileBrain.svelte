@@ -2,9 +2,23 @@
   import SettingSelect from "#components/SettingSelect.svelte";
   import { untrack } from "svelte";
   import { api, tip } from "#helpers/core.js";
+  import { shownFor, neededFor } from "#helpers/conditions.js";
+  import { realtimeDraft } from "../realtimeDraft.js";
   import { S } from "#state/panelState.js";
   import { spareAssistants, usesOpenAiModel } from "../profileDraft.js";
   import { brainOptions, modelKind } from "./options.js";
+
+  let languages;
+  try { languages = new Intl.DisplayNames(["ru"], { type: "language" }); } catch { /* старый браузер */ }
+
+  function optionLabel(field, value, index) {
+    if (field.key !== model?.language) return value;
+    const code = field.option_ids?.[index] ?? value;
+    if (code === "inherit") return "Как на колонке";
+    if (code === "auto") return "Автоматически";
+    const name = languages?.of(code) || value;
+    return name.charAt(0).toUpperCase() + name.slice(1);
+  }
 
   const effortLabels = { none: "не думать", low: "немного", medium: "средне", high: "долго", xhigh: "очень долго", max: "максимум" };
   const llmPlaceholders = { gemini: "gemini-3.8-flash", grok: "grok-4-1-fast-non-reasoning" };
@@ -21,6 +35,36 @@
   let requestedEffort = $state(original.effort);
   let geminiAgents = $state.raw(defaultAgentPresets);
   let geminiAgentsLoaded = false;
+  const selections = new Map();
+  let provider = $derived(S.realtime_plugins?.find(item => item.id === profile.engine));
+  let catalogue = $derived(provider?.catalogue);
+  let model = $derived(catalogue?.models.find(m => m.id === profile.live_model));
+  let values = $derived({ ...profile.realtime_options, [catalogue?.model_setting]: catalogue?.selector[model?.id] });
+  let fields = $derived((model?.fields || []).map(key => catalogue.fields[key]).filter(f => shownFor(f, values)));
+
+  function selectProvider(engine, modelId) {
+    const { live_model, voice, web_search, realtime_options } = profile;
+    const saved = selections.get(profile.engine) || {};
+    selections.set(profile.engine, { live_model, voice, web_search: model && !model.web_search
+      ? saved.web_search : web_search, realtime_options: { ...saved.realtime_options, ...realtime_options },
+      voices: { ...saved.voices, [model?.voices]: voice } });
+    const prior = selections.get(engine);
+    const next = S.realtime_plugins?.find(item => item.id === engine);
+    if (next?.catalogue && next.running) {
+      const id = modelId ?? prior?.live_model ?? next.catalogue.model;
+      const group = next.catalogue.models.find(m => m.id === id)?.voices;
+      const choices = { ...prior, voice: prior?.voices[group] ?? prior?.voice };
+      onedit({ engine, ...realtimeDraft(next.catalogue, id, choices) });
+    } else {
+      onedit({ engine, live_model: prior?.live_model || "", voice: prior?.voice || "",
+        web_search: prior?.web_search ?? original.web_search, realtime_options: next ? prior?.realtime_options : undefined });
+    }
+  }
+
+  function option(key, value) {
+    onedit({ realtime_options: { ...profile.realtime_options, [key]: value } });
+  }
+
   let classic = $derived(profile.engine === "classic");
   const spares = spareAssistants(S.profiles, original.id);
   let subscription = $derived(profile.engine === "chatgpt" || (classic && profile.llm_engine === "chatgpt"));
@@ -78,7 +122,7 @@
     const geminiModels = draft.geminiModels?.length ? [...draft.geminiModels] : (draft.gemini ? [draft.gemini] : []);
     return {
       backend: draft.backend, stt: draft.stt[sttKind].trim(), tts: draft.tts[ttsKind].trim(), customLlm: draft.customLlm.trim(),
-      live: profile.engine === "gemini" ? (geminiModels[0] || "") : profile.engine === "eleven_realtime" ? draft.realtime : profile.engine === "openai" ? draft.live : "",
+      live: provider || !engineReady ? profile.live_model || "" : profile.engine === "gemini" ? (geminiModels[0] || "") : profile.engine === "eleven_realtime" ? draft.realtime : profile.engine === "openai" ? draft.live : "",
       geminiModels,
       idle: Number(idle), sttSilence: Number(sttSilence), effort,
     };
@@ -124,7 +168,7 @@
       <div class="f">
         <label for="p-engine">Голосовой режим</label>
         <SettingSelect id="p-engine" label="Голосовой режим" value={profile.engine}
-          options={engines.map(item => [item.id, item.name])} onchange={(engine) => onedit({ engine })} />
+          options={engines.map(item => [item.id, item.name])} onchange={(engine) => selectProvider(engine)} />
         <small class="meta">{engines.find(item => item.id === profile.engine)?.description || ""}</small>
       </div>
     {:else}
@@ -137,6 +181,43 @@
           options={[["", "Нет"], ...spares]} onchange={(fallback) => onedit({ fallback })} />
         <small class="meta">Ответит вместо этого, если у него лимит или сервис недоступен. Повторять вопрос не нужно. Когда лимит пройдёт, вернётся основной.</small>
       </div>
+    {/if}
+
+    {#if (provider && !provider.running) || (!engineReady && profile.engine)}
+      <p class="note">Провайдер недоступен. Сохранённый выбор остаётся в профиле.</p>
+    {:else if catalogue}
+      <div class="f">
+        <label for="p-live-model">Разговорная модель</label>
+        <SettingSelect id="p-live-model" label="Разговорная модель" value={profile.live_model}
+          options={[...(model ? [] : [[profile.live_model, "Выберите доступную модель", true]]),
+            ...catalogue.models.map(m => [m.id, m.name])]} onchange={id => selectProvider(profile.engine, id)} />
+        {#if model?.description}<small class="meta">{model.description}</small>{/if}
+        {#if model && catalogue.missing.includes(model.id)}
+          <small class="note">Заполните обязательные поля в подключении провайдера.</small>
+        {/if}
+      </div>
+      {#each fields as field, i (field.key)}
+        {#if field.section && field.section !== fields[i - 1]?.section}<h3>{field.section}</h3>{/if}
+        {@const key = field.key}
+        {@const hint = field.model_hints?.[model.id] ?? field.hint}
+        {@const required = neededFor(field, values)}
+        <div class="f">
+          <label for={"p-live-" + key}>{field.label}{required ? " *" : ""}</label>
+          {#if field.type === "select" || field.type === "bool"}
+            <SettingSelect id={"p-live-" + key} label={field.label} value={values[key] ?? field.default}
+              options={field.type === "select" ? field.options.map((o, i) => [o, optionLabel(field, o, i)]) : undefined}
+              onchange={v => option(key, v)} />
+          {:else if field.type === "number"}
+            <input id={"p-live-" + key} type="number" {required} min={field.min} max={field.max}
+              value={Object.hasOwn(values, key) ? values[key] : field.default}
+              oninput={e => option(key, e.currentTarget.value === "" ? null : e.currentTarget.valueAsNumber)} />
+          {:else}
+            <input id={"p-live-" + key} {required} value={values[key] ?? field.default}
+              oninput={e => option(key, e.currentTarget.value)} />
+          {/if}
+          {#if hint}<small class="meta">{hint}</small>{/if}
+        </div>
+      {/each}
     {/if}
 
     {#if engineReady && profile.engine === "chatgpt"}
@@ -303,9 +384,10 @@
         <small>Голос выбирается на вкладке «Голос» из вашего аккаунта ElevenLabs.</small>
       </div>
     {/if}
-    {#if !(classic && profile.llm_engine === "local")}
+    {#if !(classic && profile.llm_engine === "local") && (!catalogue || (provider.running && model?.web_search))}
+      {@const searchHint = catalogue ? catalogue.fields[model.web_search]?.hint : "Для погоды, новостей, курсов и всего свежего. Без него Джарвис знает только то, чему его научили. На бесплатном тарифе Gemini у поиска отдельный жёсткий лимит — если сразу упирается в квоту, попробуйте выключить."}
       <div class="f">
-        <label for="p-web">Поиск в интернете {@html tip("Для погоды, новостей, курсов и всего свежего. Без него Джарвис знает только то, чему его научили. На бесплатном тарифе Gemini у поиска отдельный жёсткий лимит — если сразу упирается в квоту, попробуйте выключить.")}</label>
+        <label for="p-web">Поиск в интернете {#if searchHint}{@html tip(searchHint)}{/if}</label>
         <SettingSelect label="Поиск в интернете" id="p-web" value={profile.web_search} onchange={(next) => onedit({ web_search: next })} />
       </div>
     {/if}

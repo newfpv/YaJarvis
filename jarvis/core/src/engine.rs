@@ -949,6 +949,12 @@ const HA_PHRASE_CACHE_BUDGET: u64 = 12 << 20;
 const HA_PHRASE_MAX_CHARS: usize = 300;
 const HA_PHRASE_MAX_MS: u128 = 20_000;
 
+const READ_ALOUD: &str = "Ты озвучиваешь готовый текст. На пришедший текст сразу, коротко и дословно произнеси вслух ровно эту фразу, ничего не добавляя и не комментируя, и сразу замолчи.";
+
+fn external_voice(p: &Profile) -> bool {
+    !p.is_classic() && !crate::plugin_voice::RESERVED.contains(&p.engine.as_str())
+}
+
 fn say_cache_key_profile(profile: &Profile) -> Profile {
     let mut key = profile.clone();
     let effective_engine = if profile.is_classic() {
@@ -3127,7 +3133,12 @@ impl Engine {
             text = text.replacen("Ты — Джарвис", &format!("Ты — «{phrase}»"), 1);
         }
         let persona = text.clone();
-        let n = lang_name(&s.language);
+        let language = if p.realtime_options.is_some() {
+            self.host.profile_language(p, &s.language)
+        } else {
+            s.language.clone()
+        };
+        let n = lang_name(&language);
         if !n.is_empty() {
             text += &format!(
                 "\n\nХозяин всегда говорит на {n} языке. Понимай его речь как {n}, даже если она звучит неразборчиво или похоже на другой язык, и отвечай только на {n}."
@@ -3297,7 +3308,9 @@ impl Engine {
                     instructions: self.instructions_with_wake(s, p, phrase),
                     voice: p.voice.clone(),
                     model: p.live_model.clone(),
-                    language: "ru".into(),
+                    options: self.host.profile_options(p),
+                    web_search: p.web_search,
+                    language: self.host.profile_language(p, &s.language),
                     speaker,
                 },
             );
@@ -4755,24 +4768,25 @@ impl Engine {
                                     return None;
                                 }
                                 self.leds.set(Mode::Thinking);
-                                x.dialog().unmute();
-                                let open_res = self.play_said_on_open(&*x, &out, &p, &answer, last_voice, converse_epoch);
-                                close(&sess);
-                                let mut interrupted_say = false;
-                                if let Err(err) = open_res {
-                                    if err == INTERRUPTED {
-                                        log::info!("озвучка: {err}");
-                                        interrupted_say = true;
-                                    } else {
+                                let result = if external_voice(&p) {
+                                    // Never send a local result to an occupied turn. Retire
+                                    // its receiver first, then use the selected voice once.
+                                    self.read_local_reply(&*x, &p, &answer, converse_epoch)
+                                } else {
+                                    x.dialog().unmute();
+                                    let res = self.play_said_on_open(&*x, &out, &p, &answer, last_voice, converse_epoch);
+                                    close(&sess);
+                                    res.or_else(|err| {
+                                        if err == INTERRUPTED { return Err(err); }
                                         log::info!("озвучка в текущей сессии: {err} — открываю отдельную");
-                                        if let Err(e2) = self.say_aloud_with_profile(&answer, Duration::from_secs(18), Some(&p.id), false) {
-                                            log::info!("озвучка: {e2}");
-                                            interrupted_say = e2 == INTERRUPTED;
-                                            if !interrupted_say {
-                                                self.earcon(true);
-                                            }
-                                        }
-                                    }
+                                        self.say_aloud_with_profile(&answer, Duration::from_secs(18), Some(&p.id), false).map(|_| ())
+                                    })
+                                };
+                                let mut interrupted_say = false;
+                                if let Err(err) = result {
+                                    log::info!("озвучка: {err}");
+                                    interrupted_say = err == INTERRUPTED;
+                                    if !interrupted_say { self.earcon(true); }
                                 }
                                 let end_reason = {
                                     let st = self.st.lock().unwrap();
@@ -5133,7 +5147,26 @@ impl Engine {
         }
         let t0 = Instant::now();
         let silent_tts = profile.is_classic() && profile.effective_tts_engine() == "none";
-        if let Some(r) = rt.block_on(self.tools.fast_local_smart_home(&cmd)) {
+        // The plugin can request the very same action between the outer
+        // tool_called_on_turn check and the vendor's reply. Reserve only that window.
+        let local_home = rt.block_on(async {
+            let mut route = if let Some(gate) = x.local_home() {
+                let guard = gate.lock().await;
+                let id = x.dialog().user_turn_snapshot().turn_id;
+                if *guard || x.dialog().tool_called_on_turn(id) {
+                    return None;
+                }
+                Some(guard)
+            } else {
+                None
+            };
+            let answer = self.tools.fast_local_smart_home(&cmd).await;
+            if answer.is_some() && let Some(local) = route.as_mut() {
+                **local = true;
+            }
+            answer
+        });
+        if let Some(r) = local_home {
             quiet();
             log::info!("Джарвис: «{text}» → {} ({:.2} с, {from})", r.route, t0.elapsed().as_secs_f64());
             note(r.route, &r.answer);
@@ -5244,8 +5277,35 @@ impl Engine {
         }
     }
 
+    fn read_local_reply(&self, current: &dyn Session, p: &Profile, text: &str, epoch: u64) -> Result<(), String> {
+        current.close();
+        if self.speech_epoch.load(Ordering::SeqCst) != epoch {
+            return Err(INTERRUPTED.into());
+        }
+        let t0 = Instant::now();
+        let limit = Duration::from_secs(18);
+        let voice = self.open_say_session(&self.store.get(), p, READ_ALOUD);
+        let res = self.play_said_capture(&*voice, text, limit, t0, epoch, limit, 1);
+        voice.close();
+        res.map(|_| ())
+    }
+
     fn open_say_session(&self, s: &Settings, p: &Profile, instructions: &str) -> Arc<dyn Session> {
-        if p.is_classic() {
+        if external_voice(p) {
+            crate::plugin_voice::PluginVoice::readback(&self.rt, crate::plugin_voice::Open {
+                host: self.host.clone(),
+                plugin: p.engine.clone(),
+                tools: self.tools.clone(),
+                journal: Arc::new(Journal::default()),
+                instructions: instructions.into(),
+                voice: p.voice.clone(),
+                model: p.live_model.clone(),
+                options: self.host.profile_options(p),
+                web_search: false,
+                language: self.host.profile_language(p, &s.language),
+                speaker: None,
+            })
+        } else if p.is_classic() {
             crate::classic_voice::Classic::open_with(
                 &self.rt,
                 self.host.clone(),
@@ -5303,10 +5363,19 @@ impl Engine {
             return None;
         }
         let key_profile = say_cache_key_profile(profile);
+        // Keep provider options out of file names and logs. Existing built-in
+        // samples keep their keys. A profile change must not replay old speech.
+        let key = if external_voice(profile) {
+            let options = profile.realtime_options.as_ref()?;
+            let language = self.store.with(|s| s.language.clone());
+            serde_json::to_string(&("ha-phrase/v2", options, language, trimmed)).ok()?
+        } else {
+            format!("ha-phrase/v1/{trimmed}")
+        };
         Some(
             self.data
                 .join("ha-phrases")
-                .join(voice_preview::stable_sample_name(&key_profile, &format!("ha-phrase/v1/{trimmed}"))),
+                .join(voice_preview::stable_sample_name(&key_profile, &key)),
         )
     }
 
@@ -5445,9 +5514,9 @@ impl Engine {
         if !force && self.cached_ha_phrase(profile, trimmed).is_some() {
             return Ok(true);
         }
-        let sample = self.render_phrase(profile, trimmed, limit)?;
         let path = self.ha_phrase_cache_path(profile, trimmed)
-            .ok_or_else(|| "Недопустимая длина фразы для кеша".to_string())?;
+            .ok_or_else(|| "Проверьте длину фразы и выбор голоса в профиле".to_string())?;
+        let sample = self.render_phrase(profile, trimmed, limit)?;
         let dir = path.parent().ok_or_else(|| "Неверный путь кеша".to_string())?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         crate::settings::write_atomic(&path, &sample.encode(), 0o600).map_err(|e| e.to_string())?;
@@ -5465,7 +5534,6 @@ impl Engine {
         if !missing.is_empty() {
             return Err(missing);
         }
-        const READ_ALOUD: &str = "Ты озвучиваешь готовый текст. На пришедший текст сразу, коротко и дословно произнеси вслух ровно эту фразу, ничего не добавляя и не комментируя, и сразу замолчи.";
         let sess = self.open_say_session(&s, profile, READ_ALOUD);
         let ready = sess.ready(Duration::from_secs(12));
         if let Err(err) = ready {
@@ -5559,7 +5627,6 @@ impl Engine {
         if !missing.is_empty() {
             return Err(missing);
         }
-        const READ_ALOUD: &str = "Ты озвучиваешь готовый текст. На пришедший текст сразу, коротко и дословно произнеси вслух ровно эту фразу, ничего не добавляя и не комментируя, и сразу замолчи.";
         let t0 = Instant::now();
         let sess = self.open_say_session(&s, &p, READ_ALOUD);
         if let Err(err) = sess.ready(Duration::from_secs(10)) {
@@ -5623,7 +5690,6 @@ impl Engine {
             return Err(missing);
         }
         let t0 = Instant::now();
-        const READ_ALOUD: &str = "Ты озвучиваешь готовый текст. На пришедший текст сразу, коротко и дословно произнеси вслух ровно эту фразу, ничего не добавляя и не комментируя, и сразу замолчи.";
         let sess = self.open_say_session(&s, &p, READ_ALOUD);
         let max_record_secs = if use_ha_phrase_cache { 21 } else { 5 };
         let res = self.play_said_capture(&*sess, text, limit, t0, epoch, Duration::from_secs(6), max_record_secs);
@@ -5652,6 +5718,8 @@ impl Engine {
     }
 
     fn say_cache_path(&self, profile: &Profile, phrase: &str) -> Option<PathBuf> {
+        // The generic cache key lacks the plugin's current model and voice.
+        if external_voice(profile) { return None; }
         let trimmed = phrase.trim();
         if trimmed.is_empty() || trimmed.chars().count() > SAY_CACHE_MAX_CHARS {
             return None;
@@ -5861,7 +5929,7 @@ impl Engine {
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             }
-            if !heard && !retried && say_at.elapsed() >= opts.retry_after {
+            if !heard && !retried && sess.retry_silent_say() && say_at.elapsed() >= opts.retry_after {
                 let _ = sess.say(prompt);
                 retried = true;
             }
@@ -7834,6 +7902,25 @@ mod tests {
             assert!(!e.mic.is_muted() && !e.talking());
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[tokio::test]
+    async fn external_readback_does_not_reuse_another_profiles_sample() {
+        let dir = std::env::temp_dir().join(format!("jarvis-readback-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        let mut p = crate::settings::Profile {
+            engine: "example-voice".into(), mode: "live".into(), voice: "one".into(),
+            live_model: "duo".into(), ..Default::default()
+        };
+        let text = "22,7 градуса";
+        assert!(engine.say_cache_path(&p, text).is_none());
+        assert!(engine.ha_phrase_cache_path(&p, text).is_none());
+        p.realtime_options = serde_json::json!({"speed":100}).as_object().cloned();
+        let first = engine.ha_phrase_cache_path(&p, text).unwrap();
+        p.realtime_options = serde_json::json!({"speed":120}).as_object().cloned();
+        assert_ne!(first, engine.ha_phrase_cache_path(&p, text).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

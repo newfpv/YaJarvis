@@ -1,6 +1,7 @@
 <script>
   import SettingRange from "#components/SettingRange.svelte";
   import SettingSelect from "#components/SettingSelect.svelte";
+  import { shownFor, neededFor } from "#helpers/conditions.js";
   import YouTubeReplacements from "../../../../plugins/components/YouTubeReplacements.svelte";
   import CardActions from "./CardActions.svelte";
   import PluginCollection from "./PluginCollection.svelte";
@@ -18,11 +19,18 @@
   let item = $derived(installed || plugin);
   let guidedYandex = $derived(installed?.id === "yandex-music" && services.some((service) => service.id === "yandex-music"));
   let fields = $derived(guidedYandex ? [] : installed?.settings || []);
-  let topFields = $derived(fields.filter((field) => !field.section));
+  const COLLECTION_TYPES = new Set(["table", "repeater", "sequence"]);
+  const isCollection = (type) => COLLECTION_TYPES.has(type);
+  const cloneJson = (v) => (v == null ? [] : JSON.parse(JSON.stringify(v)));
+
+  let draft = $state(untrack(() => Object.fromEntries(fields.map((field) => [field.key, initialValue(field)]))));
+  // Filtering controls presentation and submission only. The draft spans every section.
+  let visible = $derived(fields.filter((field) => shownFor(field, draft)));
+  let topFields = $derived(visible.filter((field) => !field.section));
   let sectionGroups = $derived.by(() => {
     const groups = [];
     const byName = new Map();
-    for (const field of fields) {
+    for (const field of visible) {
       if (!field.section) continue;
       let group = byName.get(field.section);
       if (!group) {
@@ -40,11 +48,6 @@
     item.version && `v${item.version}`, PL_KIND[item.kind] || item.kind, item.size && plSize(item.size), item.author,
     !installed && plugin.stars ? `★ ${plugin.stars}` : "",
   ].filter(Boolean));
-  const COLLECTION_TYPES = new Set(["table", "repeater", "sequence"]);
-  const isCollection = (type) => COLLECTION_TYPES.has(type);
-  const cloneJson = (v) => (v == null ? [] : JSON.parse(JSON.stringify(v)));
-
-  let draft = $state(untrack(() => Object.fromEntries(fields.map((field) => [field.key, initialValue(field)]))));
   let shown = $state({});
   let toggling = $state(false);
   let installing = $state(false);
@@ -106,7 +109,7 @@
     return value;
   }
 
-  let changes = $derived(Object.fromEntries(fields.flatMap((field) => {
+  let changes = $derived(Object.fromEntries(visible.flatMap((field) => {
     const { key, type } = field;
     if (!Object.hasOwn(draft, key)) return [];
     const value = settingValue(type, draft[key]);
@@ -186,7 +189,7 @@
 {#snippet inlineField(field)}
   {@const id = "pl-setting-" + field.key}
   <div class="f" class:wide={field.type === "textarea" || isCollection(field.type)}>
-    <label for={id}>{field.label || field.key}</label>
+    <label for={id}>{field.label || field.key}{neededFor(field, draft) ? " *" : ""}</label>
     {#if field.type === "bool"}
       <SettingSelect {id} label={field.label || field.key} value={!!draft[field.key]}
         onchange={(next) => { draft[field.key] = next; }} />
@@ -204,7 +207,7 @@
   {@const value = installed.values?.[field.key]}
   {@const id = "pl-setting-" + field.key}
   {#snippet label()}
-    {field.label || field.key}
+    {field.label || field.key}{neededFor(field, draft) ? " *" : ""}
   {/snippet}
   {#if field.type === "bool"}
     <div class="f">
@@ -253,7 +256,7 @@
 {/snippet}
 
 {#if inline}
-  {#if fields.length}
+  {#if visible.length}
     <section class="sec">
       <div class="sec-h"><h2>Настройки</h2></div>
       <div class="sec-b">
@@ -311,7 +314,7 @@
   </div>
 {:else}
   <p class="cn-about">{training !== undefined ? "Меняет фразу активации или дообучает «Джарвис» по вашим записям." : plugin.description || ""}</p>
-  {#if fields.length}
+  {#if visible.length}
     <div class="cn-body plg-form">
       {#each topFields as field (field.key)}
         {@render dialogField(field)}

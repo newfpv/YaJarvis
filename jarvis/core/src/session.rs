@@ -14,6 +14,10 @@ use std::{
 /// Открытый голосовой разговор с моделью. Микрофон — в feed, голос модели — из канала take_audio.
 pub trait Session: Send + Sync {
     fn handles_commands(&self)->bool{false}
+    /// External callbacks may race the local home command. True means the local
+    /// command won and this session is retiring, including during readback.
+    fn local_home(&self) -> Option<&tokio::sync::Mutex<bool>> { None }
+    fn retry_silent_say(&self) -> bool { true }
     /// Кадр микрофона, 16 кГц.
     fn feed(&self, pcm: &[i16]);
     /// В ближайших `samples` отсчётах может звучать наш отклик или хвост слова активации:

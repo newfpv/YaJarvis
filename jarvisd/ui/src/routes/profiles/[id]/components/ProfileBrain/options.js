@@ -68,10 +68,10 @@ export const modelKind = (provider) => ["elevenlabs", "openai", "gemini"].includ
 export function availableEngines() {
   const builtin = engines.filter(({ id }) => id === "classic" ? classicEnabled() : voiceEnabled(id));
   // Realtime-провайдеры из плагинов (#137): выключенный остаётся в списке, чтобы профиль его не потерял.
-  const plugins = (S?.realtime_plugins || []).map(({ id, name, running }) => ({
+  const plugins = (S?.realtime_plugins || []).map(({ id, name, running, catalogue }) => ({
     id,
     name: running ? `${name} — Realtime-плагин` : `${name} — Realtime-плагин (выключен)`,
-    description: "Разговор через сторонний плагин: модель, голос и ключи настраиваются в карточке плагина",
+    description: catalogue ? "Ключ и регион задаются в подключении, параметры разговора сохраняются у ассистента." : "Разговор через сторонний плагин: модель, голос и ключи настраиваются в карточке плагина",
   }));
   return [...builtin, ...plugins];
 }

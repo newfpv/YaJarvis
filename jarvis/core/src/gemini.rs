@@ -26,18 +26,45 @@ pub(crate) fn is_quota_error(msg: &str) -> bool {
     m.contains("exceeded your current quota") || m.contains("resource_exhausted") || m.contains("check your plan")
 }
 
+pub(crate) fn text_body(contents: &[Value], instructions: &str, defs: &[Value], web_search: bool) -> Value {
+    let mut body = json!({"contents": contents, "systemInstruction": {"parts": [{"text": instructions}]}});
+    let functions = declarations(defs);
+    // generateContent требует этот флаг только при совмещении поиска с вызовами функций.
+    if web_search && !functions.is_empty() {
+        body["toolConfig"] = json!({"includeServerSideToolInvocations": true});
+    }
+    let mut tools = Vec::new();
+    if !functions.is_empty() {
+        tools.push(json!({"functionDeclarations": functions}));
+    }
+    if web_search {
+        tools.push(json!({"googleSearch": {}}));
+    }
+    if !tools.is_empty() {
+        body["tools"] = tools.into();
+    }
+    body
+}
+
 /// Убрать googleSearch из списка инструментов запроса, оставив функции (YouTube, дом и т. д.).
 pub(crate) fn strip_search(body: &mut Value) -> bool {
+    let Some(body) = body.as_object_mut() else { return false };
     let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else { return false };
     let before = tools.len();
     tools.retain(|t| t.get("googleSearch").is_none());
-    let removed = tools.len() != before;
-    if tools.is_empty()
-        && let Some(obj) = body.as_object_mut()
-    {
-        obj.remove("tools");
+    if tools.len() == before {
+        return false;
     }
-    removed
+    if tools.is_empty() {
+        body.remove("tools");
+    }
+    if let Some(config) = body.get_mut("toolConfig").and_then(Value::as_object_mut) {
+        config.remove("includeServerSideToolInvocations");
+        if config.is_empty() {
+            body.remove("toolConfig");
+        }
+    }
+    true
 }
 
 pub(crate) fn declarations(tools: &[Value]) -> Vec<Value> {
@@ -135,6 +162,38 @@ pub(crate) fn live_setup(model: &str, voice: &str, fallback_voice: &str, instruc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_combines_search_and_functions_and_can_retry_without_search() {
+        let defs = [json!({"type": "function", "name": "get_time", "description": "Time"})];
+        let mut body = text_body(&[], "test", &defs, true);
+        assert_eq!(body["tools"][0]["functionDeclarations"][0]["name"], "get_time");
+        assert_eq!(body["tools"][1], json!({"googleSearch": {}}));
+        assert_eq!(body["toolConfig"]["includeServerSideToolInvocations"], true);
+
+        assert!(strip_search(&mut body));
+        assert_eq!(body, text_body(&[], "test", &defs, false));
+        assert!(body.get("toolConfig").is_none());
+        assert!(!strip_search(&mut body));
+    }
+
+    #[test]
+    fn text_omits_tool_config_without_functions() {
+        let mut body = text_body(&[], "test", &[json!({"type": "web_search"})], true);
+        assert_eq!(body["tools"], json!([{"googleSearch": {}}]));
+        assert!(body.get("toolConfig").is_none());
+        assert!(strip_search(&mut body));
+        assert!(body.get("tools").is_none());
+        assert_eq!(body, text_body(&[], "test", &[], false));
+    }
+
+    #[test]
+    fn stripping_search_preserves_function_calling_config() {
+        let mut body = text_body(&[], "test", &[json!({"type": "function", "name": "get_time"})], true);
+        body["toolConfig"]["functionCallingConfig"] = json!({"mode": "AUTO"});
+        assert!(strip_search(&mut body));
+        assert_eq!(body["toolConfig"], json!({"functionCallingConfig": {"mode": "AUTO"}}));
+    }
 
     #[test]
     fn live_setup_keeps_nested_json_schema_constraints() {

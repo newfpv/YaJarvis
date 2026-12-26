@@ -185,16 +185,21 @@ fn private_values(value: &Value, secret: bool, out: &mut Vec<String>) {
 
 /// Секреты и личные слова из настроек. Настройки только читаются.
 fn known_secrets(data_dir: &Path) -> (Vec<String>, Vec<String>) {
-    let json = |path: PathBuf| std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    let settings: crate::settings::Settings = json(data_dir.join("settings.json"))
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+    let settings: crate::settings::Settings =
+        crate::secrets::read_decrypted(data_dir, &data_dir.join("settings.json"))
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
     let mut secrets = collect_secrets(&settings);
-    if let Some(state) = json(data_dir.join("plugins.json")) {
+    if let Some(state) = crate::secrets::read_decrypted(data_dir, &data_dir.join("plugins.json")) {
         private_values(&state, false, &mut secrets);
     }
     for entry in std::fs::read_dir(data_dir.join("plugins")).into_iter().flatten().flatten() {
-        if let Some(data) = json(entry.path().join("data.json")) {
+        if let Some(data) = crate::secrets::read_decrypted(data_dir, &entry.path().join("data.json")) {
+            private_values(&data, false, &mut secrets);
+        }
+    }
+    for entry in std::fs::read_dir(data_dir.join("plugins-data")).into_iter().flatten().flatten() {
+        if let Some(data) = crate::secrets::read_decrypted(data_dir, &entry.path()) {
             private_values(&data, false, &mut secrets);
         }
     }

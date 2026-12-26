@@ -251,10 +251,24 @@ impl Host {
     /// То же, что `plugin_rpc`, но с выделенным слотом `PluginOutput` для права `music.pcm`.
     /// Позволяет сторонним Rust-плагинам (`api: 2`, `provides: ["music"]`, `permissions: ["music.pcm"]`)
     /// выводить 48 кГц стерео PCM через мультирум, стереопару, Room EQ и Bluetooth A2DP.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn plugin_rpc_with_pcm(
         &self,
         m: &Manifest,
         output_stream: Option<&Arc<tokio::sync::Mutex<Option<crate::multiroom::PluginOutput>>>>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
+        self.plugin_rpc_with_streams(m, output_stream, None, method, params).await
+    }
+
+    /// То же, что `plugin_rpc_with_pcm`, плюс выделенная сессия `audio_bridge::Session`
+    /// для права `audio.bridge`.
+    pub(crate) async fn plugin_rpc_with_streams(
+        &self,
+        m: &Manifest,
+        output_stream: Option<&Arc<tokio::sync::Mutex<Option<crate::multiroom::PluginOutput>>>>,
+        bridge_session: Option<&Arc<tokio::sync::Mutex<Option<crate::audio_bridge::Session>>>>,
         method: &str,
         params: Value,
     ) -> Result<Value, String> {
@@ -294,6 +308,26 @@ impl Host {
                 Ok(Value::Null)
             }
             "realtime.tool" if m.provides("realtime") => crate::plugin_voice::on_tool(&m.id, params).await,
+            "audio.bridge.open" if m.provides("audio_bridge") && has("audio.bridge") => {
+                let slot = bridge_session.ok_or("Канал audio.bridge не инициализирован")?;
+                let mut session_guard = slot.lock().await;
+                if let Some(prev) = session_guard.take() {
+                    drop(prev);
+                }
+                let (session, socket) = crate::audio_bridge::open(
+                    &m.id,
+                    self.hooks.feed_mic.clone(),
+                    self.hooks.bridge_action.clone(),
+                )?;
+                *session_guard = Some(session);
+                Ok(json!({"socket": socket}))
+            }
+            "audio.bridge.close" if m.provides("audio_bridge") && has("audio.bridge") => {
+                if let Some(slot) = bridge_session {
+                    *slot.lock().await = None;
+                }
+                Ok(json!({"ok": true}))
+            }
             _ => Err(format!("Метод «{}» недоступен плагину", clip(method, 60))),
         }
     }
@@ -407,6 +441,47 @@ mod tests {
             *events.lock().unwrap(),
             vec![("radio-ok".to_string(), "music.state".to_string())]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn audio_bridge_requires_capability_and_permission() {
+        let _ab_guard = crate::audio_bridge::TEST_LOCK.lock().await;
+        let dir = std::env::temp_dir().join(format!("jarvis-ab-perm-{}", crate::settings::rand_hex(6)));
+        let host = Host::new(dir.clone(), super::super::Hooks::default());
+        let slot = Arc::new(tokio::sync::Mutex::new(None));
+
+        let no_perm = Manifest {
+            id: "ab-noperm".into(),
+            api: 2,
+            provides: vec!["audio_bridge".into()],
+            ..Default::default()
+        };
+        assert!(host.plugin_rpc_with_streams(&no_perm, None, Some(&slot), "audio.bridge.open", json!({})).await.is_err());
+
+        let no_provide = Manifest {
+            id: "ab-noprov".into(),
+            api: 2,
+            permissions: vec!["audio.bridge".into()],
+            ..Default::default()
+        };
+        assert!(host.plugin_rpc_with_streams(&no_provide, None, Some(&slot), "audio.bridge.open", json!({})).await.is_err());
+
+        let allowed = Manifest {
+            id: "ab-ok".into(),
+            api: 2,
+            provides: vec!["audio_bridge".into()],
+            permissions: vec!["audio.bridge".into()],
+            ..Default::default()
+        };
+        let res = host
+            .plugin_rpc_with_streams(&allowed, None, Some(&slot), "audio.bridge.open", json!({}))
+            .await
+            .unwrap();
+        let sock = res["socket"].as_str().unwrap();
+        assert!(std::path::Path::new(sock).exists());
+        assert!(host.plugin_rpc_with_streams(&allowed, None, Some(&slot), "audio.bridge.close", json!({})).await.is_ok());
+        assert!(!std::path::Path::new(sock).exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

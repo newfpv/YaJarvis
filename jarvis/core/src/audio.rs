@@ -201,6 +201,14 @@ impl Mic {
         self.publish_inner(pcm);
     }
 
+    /// Раздать кадр с удалённого сетевого микрофона (включает временный override на 600 мс).
+    pub fn feed_external(&self, pcm: Vec<i16>) {
+        if !self.is_external_override() {
+            self.set_external_override(true);
+        }
+        self.publish_external(pcm);
+    }
+
     fn publish_inner(&self, mut pcm: Vec<i16>) {
         if self.muted.load(Ordering::Acquire) {
             pcm.fill(0);
@@ -381,11 +389,13 @@ pub(crate) const PLAY_GAIN: f64 = 4.5;
 static APLAY_LOW_LATENCY_OK: AtomicBool = AtomicBool::new(true);
 
 struct Playing {
-    child: Child,
+    child: Option<Child>,
     queue: Option<SyncSender<Vec<u8>>>,
     pump: Option<thread::JoinHandle<std::io::Result<()>>>,
     exited: Arc<AtomicBool>,
     low_latency: bool,
+    send_bridge: bool,
+    role: crate::bluetooth::AudioRole,
     lim: Limiter,
     up: Option<Upsampler>,
     boost: f64,
@@ -415,9 +425,14 @@ impl Drop for Playing {
     fn drop(&mut self) {
         self.exited.store(true, Ordering::Release);
         self.queue.take();
-        if matches!(self.child.try_wait(), Ok(None)) {
-            interrupt(&self.child);
-            let _ = wait_child_after_interrupt(&mut self.child);
+        if let Some(child) = self.child.as_mut()
+            && matches!(child.try_wait(), Ok(None))
+        {
+            interrupt(child);
+            let _ = wait_child_after_interrupt(child);
+        }
+        if self.send_bridge {
+            crate::audio_bridge::send_voice_stop(self.role);
         }
     }
 }
@@ -525,6 +540,49 @@ impl Player {
         self.wait_released(Duration::from_millis(1500));
         let generation = self.generation.load(Ordering::Acquire);
         let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
+        let bridge = crate::audio_bridge::resolve_voice_route(role);
+        if bridge.send_bridge {
+            crate::audio_bridge::send_voice_start(role, out);
+        }
+        if !bridge.play_local {
+            let (tx, rx) = sync_channel::<Vec<u8>>(PLAY_QUEUE_CHUNKS);
+            let queued = Arc::new(AtomicUsize::new(0));
+            let exited = Arc::new(AtomicBool::new(false));
+            let pump_queued = queued.clone();
+            let pump_exited = exited.clone();
+            let pump = thread::Builder::new()
+                .name("bridge-pump".into())
+                .stack_size(128 * 1024)
+                .spawn(move || pump_remote(rx, pump_queued, pump_exited, out, role))?;
+            let mut current = self.cur.lock().unwrap();
+            if self.generation.load(Ordering::Acquire) != generation {
+                drop(tx);
+                crate::audio_bridge::send_voice_stop(role);
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            *current = Some(Playing {
+                child: None,
+                queue: Some(tx),
+                pump: Some(pump),
+                exited,
+                low_latency: false,
+                send_bridge: true,
+                role,
+                lim: Limiter::new(rate),
+                up,
+                boost: 1.0,
+                direct: false,
+                bypass_gain: None,
+                shaped: Vec::new(),
+                up_buf: Vec::new(),
+                queued,
+                out_bps: out.max(1) * 2,
+                in_rate: rate.max(1),
+                lag_noted: false,
+                skipped: 0.0,
+            });
+            return Ok(());
+        }
         let bt_pcm = crate::bluetooth::output_pcm_for(role);
         let bypass = if bt_pcm.is_none() && self.mini1_pcm.is_none() {
             if role != crate::bluetooth::AudioRole::Cue { crate::speakervol::duck_before_voice(); }
@@ -579,13 +637,17 @@ impl Player {
         let pump_queued = queued.clone();
         let pump_exited = exited.clone();
         let send_ref = bt_pcm.is_none() && (self.mini1_pcm.is_none() || out != OUT_RATE);
+        let send_bridge = bridge.send_bridge;
         let pump = thread::Builder::new()
             .name("aplay-pump".into())
             .stack_size(128 * 1024)
-            .spawn(move || pump(stdin, rx, pump_queued, pump_exited, send_ref.then_some(out), pump_reference, out, low_latency))?;
+            .spawn(move || pump(stdin, rx, pump_queued, pump_exited, send_ref.then_some(out), pump_reference, out, low_latency, send_bridge, role))?;
         let mut current = self.cur.lock().unwrap();
         if self.generation.load(Ordering::Acquire) != generation {
             drop(tx);
+            if send_bridge {
+                crate::audio_bridge::send_voice_stop(role);
+            }
             {
                 let (lock, _) = &*self.closing;
                 *lock.lock().unwrap() += 1;
@@ -599,11 +661,13 @@ impl Player {
             return Err(std::io::ErrorKind::Interrupted.into());
         }
         *current = Some(Playing {
-            child,
+            child: Some(child),
             queue: Some(tx),
             pump: Some(pump),
             exited,
             low_latency,
+            send_bridge,
+            role,
             lim: Limiter::new(rate),
             up,
             boost: 1.0,
@@ -762,12 +826,14 @@ impl Player {
         while !cancelled() && !pump.is_finished() && start.elapsed() < timeout {
             thread::sleep(Duration::from_millis(10));
         }
-        let status = wait_child(&mut p.child, timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(200)), cancelled)?;
-        if !status.success() {
-            if status.code().is_some() && p.low_latency && APLAY_LOW_LATENCY_OK.swap(false, Ordering::Relaxed) {
-                log::warn!("динамик (aplay): параметры -B/-F не приняты, возвращаюсь к стандартному буферу");
+        if let Some(mut child) = p.child.take() {
+            let status = wait_child(&mut child, timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(200)), cancelled)?;
+            if !status.success() {
+                if status.code().is_some() && p.low_latency && APLAY_LOW_LATENCY_OK.swap(false, Ordering::Relaxed) {
+                    log::warn!("динамик (aplay): параметры -B/-F не приняты, возвращаюсь к стандартному буферу");
+                }
+                return Err(std::io::Error::other(format!("проигрыватель завершился ({status})")));
             }
-            return Err(std::io::Error::other(format!("проигрыватель завершился ({status})")));
         }
         if !pump.is_finished() {
             return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "очередь звука не опустела вовремя"));
@@ -783,18 +849,23 @@ impl Player {
             current.take()
         };
         if let Some(mut p) = playing {
-            {
-                let (lock, _) = &*self.closing;
-                *lock.lock().unwrap() += 1;
-            }
             p.exited.store(true, Ordering::Release);
             p.queue.take();
-            interrupt(&p.child);
-            let closing = self.closing.clone();
-            thread::spawn(move || {
-                let _g = ClosingGuard(closing);
-                reap_interrupted(&mut p.child);
-            });
+            if let Some(mut child) = p.child.take() {
+                {
+                    let (lock, _) = &*self.closing;
+                    *lock.lock().unwrap() += 1;
+                }
+                interrupt(&child);
+                let closing = self.closing.clone();
+                thread::spawn(move || {
+                    let _g = ClosingGuard(closing);
+                    reap_interrupted(&mut child);
+                });
+            }
+            if p.send_bridge {
+                crate::audio_bridge::send_voice_stop(p.role);
+            }
         }
     }
 
@@ -808,17 +879,22 @@ impl Player {
         let Some(mut p) = playing else { return };
         p.exited.store(true, Ordering::Release);
         p.queue.take();
-        if now {
-            {
-                let (lock, _) = &*self.closing;
-                *lock.lock().unwrap() += 1;
+        if let Some(mut child) = p.child.take() {
+            if now {
+                {
+                    let (lock, _) = &*self.closing;
+                    *lock.lock().unwrap() += 1;
+                }
+                let _g = ClosingGuard(self.closing.clone());
+                interrupt(&child);
+                reap_interrupted(&mut child);
+            } else {
+                let _ = wait_child(&mut child, Duration::from_secs(2), || false);
             }
-            let _g = ClosingGuard(self.closing.clone());
-            interrupt(&p.child);
-            reap_interrupted(&mut p.child);
-            return;
         }
-        let _ = wait_child(&mut p.child, Duration::from_secs(2), || false);
+        if p.send_bridge {
+            crate::audio_bridge::send_voice_stop(p.role);
+        }
     }
 }
 
@@ -933,6 +1009,57 @@ impl PlaybackReference {
     }
 }
 
+struct RemoteStopGuard(bool, crate::bluetooth::AudioRole);
+impl Drop for RemoteStopGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            crate::audio_bridge::send_voice_stop(self.1);
+        }
+    }
+}
+
+fn pump_remote(
+    rx: Receiver<Vec<u8>>,
+    queued: Arc<AtomicUsize>,
+    exited: Arc<AtomicBool>,
+    output_rate: usize,
+    role: crate::bluetooth::AudioRole,
+) -> std::io::Result<()> {
+    struct ExitFlag(Arc<AtomicBool>);
+    impl Drop for ExitFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+    let _exit_guard = ExitFlag(exited.clone());
+    let _remote_stop = RemoteStopGuard(true, role);
+    let period_bytes = (output_rate / 50).max(1) * 2;
+    let bps = (output_rate.max(1) * 2) as f64;
+    let mut next_at = Instant::now();
+    for packet in rx {
+        for b in packet.chunks(period_bytes) {
+            if exited.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            crate::audio_bridge::send_voice_pcm(role, output_rate, b);
+            queued.fetch_sub(b.len(), Ordering::Relaxed);
+            next_at += Duration::from_secs_f64(b.len() as f64 / bps);
+            while !exited.load(Ordering::Acquire) {
+                let now = Instant::now();
+                if now >= next_at {
+                    if now.saturating_duration_since(next_at) > Duration::from_millis(250) {
+                        next_at = now;
+                    }
+                    break;
+                }
+                let sleep_for = (next_at - now).min(Duration::from_millis(20));
+                thread::sleep(sleep_for);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn pump(
     mut stdin: ChildStdin,
     rx: Receiver<Vec<u8>>,
@@ -942,6 +1069,8 @@ fn pump(
     reference: Option<(Arc<Mutex<PlaybackReference>>, u64)>,
     output_rate: usize,
     low_latency: bool,
+    send_bridge: bool,
+    role: crate::bluetooth::AudioRole,
 ) -> std::io::Result<()> {
     struct ExitFlag(Arc<AtomicBool>);
     impl Drop for ExitFlag {
@@ -950,6 +1079,7 @@ fn pump(
         }
     }
     let _exit_guard = ExitFlag(exited);
+    let _remote_stop = RemoteStopGuard(send_bridge, role);
     use std::io::Write;
     let mut chunks_written = 0usize;
     // Limit the distance between the VQE reference and the AEC3 reference
@@ -959,6 +1089,9 @@ fn pump(
         for b in packet.chunks(period_bytes) {
             if let Some(rate) = ref_rate {
                 send_vqe_ref_mono(b, rate);
+            }
+            if send_bridge {
+                crate::audio_bridge::send_voice_pcm(role, output_rate, b);
             }
             if let Err(err) = stdin.write_all(b) {
                 if low_latency && chunks_written < 4 && APLAY_LOW_LATENCY_OK.swap(false, Ordering::Relaxed) {

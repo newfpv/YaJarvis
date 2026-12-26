@@ -63,6 +63,7 @@ mod net;
 mod plugins;
 mod quasar_state;
 mod rules;
+mod audio_bridge;
 mod session;
 mod settings;
 mod timers;
@@ -463,6 +464,65 @@ async fn run(f: Flags, store: settings::Store) {
                         let e = cell.get().and_then(std::sync::Weak::upgrade).ok_or("Движок ещё запускается")?;
                         e.transcribe_audio(&audio_b64, &format, language.as_deref()).await
                     })
+                })
+            },
+            feed_mic: {
+                let cell = engine_cell.clone();
+                Arc::new(move |pcm| {
+                    if let Some(e) = cell.get().and_then(std::sync::Weak::upgrade) {
+                        e.mic.feed_external(pcm);
+                    }
+                })
+            },
+            bridge_action: {
+                let cell = engine_cell.clone();
+                let hcell = host_cell.clone();
+                Arc::new(move |action| {
+                    let Some(e) = cell.get().and_then(std::sync::Weak::upgrade) else { return; };
+                    match action {
+                        crate::audio_bridge::ControlAction::Trigger(source) => {
+                            e.trigger(&source, 1.0);
+                        }
+                        crate::audio_bridge::ControlAction::Cancel(reason) => {
+                            e.end_chat(&reason);
+                            crate::audio_bridge::on_dialog_end();
+                        }
+                        crate::audio_bridge::ControlAction::HouseAction { node_id, payload } => {
+                            let hcell = hcell.clone();
+                            e.rt.spawn(async move {
+                                let Some(host) = hcell.get().and_then(std::sync::Weak::upgrade) else { return; };
+                                if let Err(err) = crate::web::apply_bridge_output_command(&host, &payload).await {
+                                    crate::audio_bridge::send_house_error(&node_id, &err);
+                                }
+                            });
+                        }
+                        crate::audio_bridge::ControlAction::Media(op) => {
+                            if op == "play_pause" && e.timers.is_ringing() {
+                                e.dismiss_timer_button("аудиомост");
+                                return;
+                            }
+                            let hcell = hcell.clone();
+                            let e_task = e.clone();
+                            e.rt.spawn(async move {
+                                let Some(host) = hcell.get().and_then(std::sync::Weak::upgrade) else { return; };
+                                if op == "play_pause" {
+                                    if e_task.music.phone_command("toggle").await.is_some() {
+                                        crate::audio_bridge::on_music_state(e_task.music.playing());
+                                        return;
+                                    }
+                                    let cmd = if e_task.music.local_playing() { "pause" } else { "resume" };
+                                    if let Err(err) = e_task.music.transport(&host, cmd, serde_json::Value::Null).await {
+                                        log::info!("аудиомост: {cmd}: {err}");
+                                    }
+                                    crate::audio_bridge::on_music_state(e_task.music.playing());
+                                } else if e_task.music.phone_command(&op).await.is_none()
+                                    && let Err(err) = e_task.music.transport(&host, &op, serde_json::Value::Null).await
+                                {
+                                    log::info!("аудиомост: {op}: {err}");
+                                }
+                            });
+                        }
+                    }
                 })
             },
             event: {
@@ -1011,6 +1071,16 @@ async fn run(f: Flags, store: settings::Store) {
             },
             move || e_scale.upgrade().map_or(1.0, |e| e.alarm_music_gain_scale()),
         );
+        #[cfg(unix)]
+        {
+            let mut bridge_music_rx = music.playback_changes();
+            crate::audio_bridge::on_music_state(*bridge_music_rx.borrow());
+            tokio::spawn(async move {
+                while bridge_music_rx.changed().await.is_ok() {
+                    crate::audio_bridge::on_music_state(*bridge_music_rx.borrow());
+                }
+            });
+        }
         let e = Arc::downgrade(&engine);
         let duck_store = store.clone();
         music::alice_duck_loop(

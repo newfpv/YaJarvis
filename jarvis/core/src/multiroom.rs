@@ -737,7 +737,7 @@ impl Lead {
         if !group.routes_music() {
             return None;
         }
-        let buf = BUFFER;
+        let buf = crate::audio_bridge::lead_sync_buffer_us();
         Some(Self {
             group,
             next: us() + buf,
@@ -752,7 +752,7 @@ impl Lead {
         writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     ) -> io::Result<()> {
         let g = &self.group;
-        let buf = BUFFER;
+        let buf = crate::audio_bridge::lead_sync_buffer_us();
         let at = self.next.max(us() + buf - 60_000);
         self.next = at + (bytes.len() as i64 * 1_000_000) / 192000;
         wait_until(at - buf).await;
@@ -767,6 +767,10 @@ impl Lead {
                     bytes: Arc::from(bytes),
                 })
                 .is_ok();
+        let bridge_music = crate::audio_bridge::resolve_music_route();
+        if bridge_music.send_bridge {
+            crate::audio_bridge::send_music_pcm_at(bytes, at);
+        }
         if sent {
             let now = us() as u64;
             let last = g.last.swap(now, AcqRel);
@@ -776,7 +780,7 @@ impl Lead {
         }
         let side = if sent { local_side } else { Side::Both };
         let deadline = at + g.cfg.delay * 1000;
-        let mute_local = output == Output::Remote;
+        let mute_local = output == Output::Remote || !bridge_music.play_local;
         let send_ref = !mono
             && !mute_local
             && crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music).is_none();
@@ -802,7 +806,8 @@ impl Lead {
         if let Some((at, mut data, send_ref)) = self.queue.pop_front() {
             wait_until(at).await;
             // A transfer can happen while older frames are still buffered.
-            let remote = frame_output(*self.group.output.lock().unwrap()) == Output::Remote;
+            let remote = frame_output(*self.group.output.lock().unwrap()) == Output::Remote
+                || !crate::audio_bridge::resolve_music_route().play_local;
             if remote {
                 data.fill(0);
             } else if send_ref {
@@ -824,6 +829,7 @@ impl Lead {
 /// ALSA writer in the plugin so cancellation and old cores still work locally.
 pub(crate) struct PluginOutput {
     lead: Option<Lead>,
+    sync: Option<crate::audio_bridge::MusicSyncPacer>,
     eq: MusicEq,
 }
 
@@ -836,11 +842,18 @@ impl PluginOutput {
         }
         let mut local = Vec::new();
         let bt_device = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
+        let bridge_music = crate::audio_bridge::resolve_music_route();
         if raw.is_empty() {
+            crate::audio_bridge::send_music_stop();
             if let Some(output) = slot {
                 if let Some(lead) = output.lead.as_mut() {
                     lead.output(&mut local).await.map_err(|e| e.to_string())?;
                     if lead.queue.is_empty() {
+                        *slot = None;
+                    }
+                } else if let Some(sync) = output.sync.as_mut() {
+                    sync.output_one(&mut local).await.map_err(|e| e.to_string())?;
+                    if sync.is_empty() {
                         *slot = None;
                     }
                 } else {
@@ -854,34 +867,62 @@ impl PluginOutput {
             return Ok(resp);
         }
         let lead_now = Lead::connected();
+        let want_sync = lead_now.is_none() && bridge_music.send_bridge && bridge_music.sync_timed;
         if slot.as_ref().is_some_and(|s| {
-            s.lead.as_ref().is_some_and(Lead::stale) || (s.lead.is_none() && lead_now.is_some())
+            s.lead.as_ref().is_some_and(Lead::stale)
+                || (s.lead.is_none() && lead_now.is_some())
+                || (s.lead.is_none() && s.sync.is_some() != want_sync)
         }) {
-            // Buffer belongs to the old pair or transitioning between solo EQ and multiroom.
+            // Buffer belongs to the old pair or transitioning between solo EQ, sync, and multiroom.
             *slot = None;
         }
         if slot.is_none() {
             if let Some(lead) = lead_now {
-                *slot = Some(Self { lead: Some(lead), eq: MusicEq::new() });
-            } else if crate::mp3_stream::eq_active() {
-                *slot = Some(Self { lead: None, eq: MusicEq::new() });
+                *slot = Some(Self { lead: Some(lead), sync: None, eq: MusicEq::new() });
+            } else if want_sync {
+                *slot = Some(Self {
+                    lead: None,
+                    sync: Some(crate::audio_bridge::MusicSyncPacer::new()),
+                    eq: MusicEq::new(),
+                });
+            } else if crate::mp3_stream::eq_active() || bridge_music.send_bridge {
+                *slot = Some(Self { lead: None, sync: None, eq: MusicEq::new() });
             }
         }
         let Some(output) = slot else {
+            if !bridge_music.send_bridge {
+                crate::audio_bridge::send_music_stop();
+            }
             return Ok(bt_device.map_or(Value::Null, |dev| json!({"active": false, "device": dev})));
         };
         let mut bytes = B64.decode(raw).map_err(|_| "PCM")?;
         if bytes.len() < 4 || bytes.len() % 4 != 0 {
             return Err("PCM".into());
         }
+        if !bridge_music.send_bridge {
+            crate::audio_bridge::send_music_stop();
+        }
         let paced = if let Some(lead) = output.lead.as_mut() {
             lead.push(&bytes, &mut output.eq, false, &mut local).await.map_err(|e| e.to_string())?;
             true
+        } else if let Some(sync) = output.sync.as_mut() {
+            if bridge_music.play_local {
+                sync.push(&bytes, &mut output.eq, false, false, &mut local).await.map_err(|e| e.to_string())?;
+            } else {
+                sync.push_remote_only(&bytes).await;
+            }
+            true
         } else {
+            if bridge_music.send_bridge {
+                crate::audio_bridge::send_music_pcm_at(&bytes, 0);
+            }
             output.eq.process_s16le(&mut bytes);
             local = bytes;
             false
         };
+        if !bridge_music.play_local && output.lead.is_none() && output.sync.is_none() {
+            local.fill(0);
+        }
         let mut resp = json!({"active": slot.is_some(), "paced": paced, "pcm": B64.encode(local)});
         if let Some(dev) = bt_device {
             resp["device"] = dev.into();

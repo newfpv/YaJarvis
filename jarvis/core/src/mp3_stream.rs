@@ -814,6 +814,7 @@ async fn stream_mp3(
     };
     let mut first_audio = true;
     let mut group = crate::multiroom::Lead::connected();
+    let mut bridge_sync: Option<crate::audio_bridge::MusicSyncPacer> = None;
 
     loop {
         while !eof && buf.len() < MIN_BUFFER_BYTES {
@@ -949,10 +950,24 @@ async fn stream_mp3(
             }
         }
         if group.is_none(){group=crate::multiroom::Lead::connected();}
+        let bridge_music = crate::audio_bridge::resolve_music_route();
+        if !bridge_music.send_bridge {
+            crate::audio_bridge::send_music_stop();
+        }
+        let want_bridge_sync = group.is_none() && bridge_music.send_bridge && bridge_music.sync_timed;
+        if (group.is_some() || !want_bridge_sync) && bridge_sync.is_some() {
+            if let (Some(mut pacer), Some(pipe)) = (bridge_sync.take(), stdin.as_mut()) {
+                pacer.finish(pipe).await.map_err(|e| e.to_string())?;
+            }
+            bridge_sync = None;
+        } else if want_bridge_sync && bridge_sync.is_none() {
+            bridge_sync = Some(crate::audio_bridge::MusicSyncPacer::new());
+        }
         out_bytes.clear();
         eq.refresh();
+        let defer_eq = group.is_some() || bridge_sync.is_some();
         for &(l, r) in &resampled {
-            let (l, r) = if group.is_some() { (l,r) } else { eq.process(l, r) };
+            let (l, r) = if defer_eq { (l,r) } else { eq.process(l, r) };
             let mut k = gain * fade_in_gain(written, fade_in_total);
             written += 1;
             if let Some((pos, total)) = &mut fading {
@@ -966,6 +981,39 @@ async fn stream_mp3(
         }
 
         // Follow a newly connected headset without restarting the track.
+        if !bridge_music.play_local && group.is_none() {
+            if stdin.is_some() {
+                stdin = None;
+                drop(player_guard.take());
+                device = None;
+            }
+            if let Some(pacer) = bridge_sync.as_mut() {
+                pacer.push_remote_only(&out_bytes).await;
+                next_write = Instant::now();
+            } else {
+                if bridge_music.send_bridge {
+                    crate::audio_bridge::send_music_pcm_at(&out_bytes, 0);
+                }
+                if !first_audio
+                    && let Some(deadline) = next_write.checked_sub(LEAD)
+                {
+                    tokio::time::sleep_until(deadline.into()).await;
+                }
+                next_write = next_write.max(Instant::now())
+                    + Duration::from_secs_f64(out_bytes.len() as f64 / BYTES_PER_SEC);
+            }
+            first_audio = false;
+            let est_dur = if known_dur > 0.0 {
+                known_dur
+            } else {
+                decoded_secs
+            };
+            progress(decoded_secs.min(est_dur.max(decoded_secs)), est_dur);
+            if fading.is_some_and(|(pos, total)| pos >= total) {
+                break;
+            }
+            continue;
+        }
         let route = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
         if route != device {
             stdin = None;
@@ -987,7 +1035,7 @@ async fn stream_mp3(
             next_write = Instant::now();
         }
         let Some(ref mut writer) = stdin else { break };
-        if !first_audio && group.is_none()
+        if !first_audio && group.is_none() && bridge_sync.is_none()
             && let Some(deadline) = next_write.checked_sub(LEAD)
         {
             tokio::time::sleep_until(deadline.into()).await;
@@ -998,12 +1046,21 @@ async fn stream_mp3(
             // Lead already paces these frames. Never carry a local prebuffer
             // deadline across a group change, reconnect or return to solo.
             next_write = Instant::now();
+        } else if let Some(pacer) = bridge_sync.as_mut() {
+            pacer.push(&out_bytes, &mut eq, mono, !mono && device.is_none(), writer).await.map_err(|e| format!("Синхронизация звука: {e}"))?;
+            next_write = Instant::now();
         } else if mono {
+            if bridge_music.send_bridge {
+                crate::audio_bridge::send_music_pcm_at(&out_bytes, 0);
+            }
             downmix(&out_bytes, &mut mono_bytes);
             write_audio(writer, &mono_bytes)
                 .await
                 .map_err(|e| format!("Аудио вывод: {e}"))?;
         } else {
+            if bridge_music.send_bridge {
+                crate::audio_bridge::send_music_pcm_at(&out_bytes, 0);
+            }
             if device.is_none() {
                 crate::audio::send_vqe_ref_stereo_48k(&out_bytes);
             }
@@ -1027,7 +1084,10 @@ async fn stream_mp3(
 
     if let (Some(lead),Some(pipe))=(group.as_mut(),stdin.as_mut()) {
         lead.finish(pipe).await.map_err(|e|e.to_string())?;
+    } else if let (Some(pacer), Some(pipe)) = (bridge_sync.as_mut(), stdin.as_mut()) {
+        pacer.finish(pipe).await.map_err(|e| e.to_string())?;
     }
+    crate::audio_bridge::send_music_stop();
     drop(stdin);
     if let Some(mut guard) = player_guard {
         guard.finish().await;

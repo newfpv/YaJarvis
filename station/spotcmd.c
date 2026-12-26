@@ -39,6 +39,7 @@ static P (*conf_read)(const char *, P *);
 static int (*conf_rate)(P, P *);
 static long (*conf_chans)(P, long, P *);
 static P (*sp_create)(P, int, int, const int *, bool, P *);
+static P (*sp_create_legacy)(P, int, int, const int *, P *, P, bool);
 static void (*sp_submit)(P, const void *, size_t, P *);
 static int (*sp_next)(P, P *);
 static const char *(*sp_phrase)(P, P *);
@@ -47,20 +48,50 @@ static void (*sp_destroy)(P);
 static const char *(*err_msg)(P);
 static void (*err_free)(P);
 
+static const char *err_text(P err) {
+    if (!err) return NULL;
+    if (err_msg) return err_msg(err);
+    const char *s = (const char *)err;
+    return *s ? s : NULL;
+}
+
+static void release_err(P err) {
+    if (!err) return;
+    if (err_free) err_free(err);
+    else if (!err_msg) free(err);
+}
+
+static void print_err_line(const char *what, P err) {
+    const char *m = err_text(err);
+    const char *s = m && *m ? m : "?";
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r')) len--;
+    fprintf(stderr, "spotcmd: %s: %.*s\n", what, (int)len, s);
+}
+
 static int failed(const char *what, P err) {
     if (!err) return 0;
-    const char *m = err_msg ? err_msg(err) : NULL;
-    fprintf(stderr, "spotcmd: %s: %s\n", what, m ? m : "?");
-    if (err_free) err_free(err);
+    print_err_line(what, err);
+    release_err(err);
     return 1;
+}
+
+/* Предупреждение без отказа: старый ABI (без spotter_error_get_message) возвращает
+ * в *err строку с WARN (например, deprecated-ключи flags.txt), даже когда модель открылась. */
+static void warn_err(const char *what, P err) {
+    if (!err) return;
+    print_err_line(what, err);
+    release_err(err);
 }
 
 /* Ошибка открытия модели: путь и имена файлов в папке — по ним видно устройство модели
  * на незнакомой прошивке (обычная flags.txt или составная multiflags.txt из частей). */
-static int failed_model(const char *model, P err) {
-    if (!err) return 0;
-    const char *m = err_msg ? err_msg(err) : NULL;
-    fprintf(stderr, "spotcmd: модель %s: %s; файлы:", model, m && *m ? m : "(библиотека не дала текст ошибки)");
+static void failed_model(const char *model, P err) {
+    const char *m = err_text(err);
+    const char *s = m && *m ? m : "(библиотека не дала текст ошибки)";
+    size_t len = strlen(s);
+    while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r')) len--;
+    fprintf(stderr, "spotcmd: модель %s: %.*s; файлы:", model, (int)len, s);
     DIR *d = opendir(model);
     int shown = 0;
     if (d) {
@@ -73,8 +104,15 @@ static int failed_model(const char *model, P err) {
         closedir(d);
     }
     fprintf(stderr, shown ? "\n" : " (нет)\n");
-    if (err_free) err_free(err);
-    return 1;
+    release_err(err);
+}
+
+/* Новые библиотеки (с spotter_error_get_message) принимают (..., bool, SpotterError **).
+ * Старые (libyandex_evil.so / libyandex_spotter.so без spotter_error_*) — (..., char **err, void *, bool). */
+static P create_spotter(P conf, int n, const int *types, P *err) {
+    *err = NULL;
+    if (err_msg) return sp_create(conf, 16000, n, types, false, err);
+    return sp_create_legacy(conf, 16000, n, types, err, NULL, false);
 }
 
 /* Где прошивки держат библиотеки Quasar. На Мини 3 Про и Станции 3 раскладка другая:
@@ -260,6 +298,7 @@ int main(int argc, char **argv) {
     SYM(conf_rate, "spotter_conf_native_sample_rate");
     SYM(conf_chans, "spotter_conf_get_required_channel_count");
     SYM(sp_create, "spotter_create_multichannel");
+    *(void **)&sp_create_legacy = (void *)sp_create;
     SYM(sp_submit, "spotter_submit_raw_data");
     SYM(sp_next, "spotter_get_next_event");
     SYM(sp_phrase, "spotter_get_current_phrase");
@@ -275,15 +314,23 @@ int main(int argc, char **argv) {
 
     P err = NULL;
     P conf = conf_read(model, &err);
-    int bad = failed_model(model, err) || !conf;
-    if (bad && argc <= 1 && strcmp(model, MODEL) != 0) {
+    if (conf) {
+        warn_err("модель", err);
+    } else {
+        failed_model(model, err);
+    }
+    if (!conf && argc <= 1 && strcmp(model, MODEL) != 0) {
         model = MODEL;
         err = NULL;
         conf = conf_read(model, &err);
-        bad = failed_model(model, err) || !conf;
+        if (conf) {
+            warn_err("модель", err);
+        } else {
+            failed_model(model, err);
+        }
     }
     /* Код 3 — модель не подошла библиотеке: ядро попробует следующую. */
-    if (bad) return 3;
+    if (!conf) return 3;
     err = NULL;
     int rate = conf_rate(conf, &err);
     failed("частота", err);
@@ -306,9 +353,14 @@ int main(int argc, char **argv) {
         src[n] = 0;
         types[n++] = 0;
     }
-    err = NULL;
-    P sp = sp_create(conf, 16000, n, types, false, &err);
-    if (failed("создание", err) || !sp) return 4;
+    P sp = create_spotter(conf, n, types, &err);
+    if (sp) {
+        warn_err("создание", err);
+    } else {
+        if (err) failed("создание", err);
+        else fprintf(stderr, "spotcmd: создание: ?\n");
+        return 4;
+    }
     fprintf(stderr, "spotcmd: готов (%s, %d Гц, каналов %d, на входе %d)\n", model, rate, n, in_ch);
 
     short in[160 * 3], out[160 * MAXCH];
@@ -329,7 +381,7 @@ int main(int argc, char **argv) {
         if (prev_in != 0 && t_now - prev_in > 2000 && sp_reset_timings) {
             err = NULL;
             sp_reset_timings(sp, &err);
-            if (err && err_free) err_free(err);
+            release_err(err);
         }
         prev_in = t_now;
         for (size_t i = 0; i < got; i++)
@@ -368,11 +420,13 @@ int main(int argc, char **argv) {
 
             /* Сначала создаём замену. При ошибке продолжаем на старом
              * детекторе и повторяем через 30 с. Дедупликация фраз сохраняется. */
-            err = NULL;
-            P next = sp_create(conf, 16000, n, types, false, &err);
+            P next = create_spotter(conf, n, types, &err);
             quiet = 0;
-            if (failed("обновление", err) || !next) {
-                if (next) sp_destroy(next);
+            if (next) {
+                warn_err("обновление", err);
+            } else {
+                if (err) failed("обновление", err);
+                else fprintf(stderr, "spotcmd: обновление: ?\n");
                 samples = renew_after - max_wait;
                 continue;
             }

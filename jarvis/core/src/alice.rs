@@ -373,7 +373,7 @@ pub fn follow_logs(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'static
         .expect("поток журнала maind");
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn follow_logs_loop(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'static>)>) {
     use std::ffi::CString;
     use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -435,7 +435,7 @@ fn follow_logs_loop(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'stati
             }
             let Ok(st) = std::fs::metadata(it.path) else {
                 if it.file_wd >= 0 && ifd >= 0 {
-                    unsafe { libc::inotify_rm_watch(ifd, it.file_wd) };
+                    unsafe { libc::inotify_rm_watch(ifd, it.file_wd as _) };
                     it.file_wd = -1;
                 }
                 it.cur = None;
@@ -452,7 +452,7 @@ fn follow_logs_loop(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'stati
                     it.cur = Some((ino, BufReader::with_capacity(8192, f)));
                     if ifd >= 0 {
                         if it.file_wd >= 0 {
-                            unsafe { libc::inotify_rm_watch(ifd, it.file_wd) };
+                            unsafe { libc::inotify_rm_watch(ifd, it.file_wd as _) };
                             it.file_wd = -1;
                         }
                         if let Some(fc) = &it.file_cstr {
@@ -503,7 +503,7 @@ fn follow_logs_loop(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'stati
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn follow_logs_loop(watches: Vec<(&'static str, Box<dyn Fn(&str) + Send + 'static>)>) {
     use std::io::{BufRead, BufReader, Seek, SeekFrom};
     struct Item {
@@ -564,14 +564,20 @@ fn inode(_: &std::fs::Metadata) -> u64 {
 }
 
 const LAUNCH: &str = "/system/vendor/quasar/launch.json";
-const RESTART_MARK: &str = "/tmp/jarvisd/alice-mic-restarted"; // /tmp в памяти: не больше раза за загрузку
+const RESTART_MARK: &str = jarvis_station::run_path!("alice-mic-restarted"); // в памяти: не больше раза за загрузку
 const RUN_SCRIPT: &str = "/system/vendor/quasar/run.sh";
+/// Что подложено под хук: на Linux-станциях профиль запуска, на Android (где launcher нельзя перезапускать,
+/// иначе колонка уходит в перезагрузку) — обёртка поверх самого maind.
+#[cfg(not(target_os = "android"))]
+const HOOK_MOUNT: &str = LAUNCH;
+#[cfg(target_os = "android")]
+const HOOK_MOUNT: &str = "/system/vendor/quasar/maind";
 const RESTART_SHELL: &str = "killall quasar_launcher2; i=0; while pidof maind >/dev/null && [ $i -lt 20 ]; do sleep 0.5; i=$((i+1)); done; \
 killall -9 maind 2>/dev/null; sleep 1; start-stop-daemon -S -b -x /system/vendor/quasar/run.sh";
 
 /// Профиль с vqe_tap.so подложен, Алиса работает, но библиотеки в ней нет — она запустилась раньше нас.
 fn misses_tap(mounts: &str, maps: &[String]) -> bool {
-    mounts.contains(&format!(" {LAUNCH} ")) && !maps.is_empty() && !maps.iter().any(|m| m.contains("vqe_tap"))
+    mounts.contains(&format!(" {HOOK_MOUNT} ")) && !maps.is_empty() && !maps.iter().any(|m| m.contains("vqe_tap"))
 }
 
 fn is_voice_daemon(cmdline: &[u8]) -> bool {
@@ -580,18 +586,15 @@ fn is_voice_daemon(cmdline: &[u8]) -> bool {
         && args.any(jarvis_station::quasar::is_voice_role)
 }
 
-fn voice_daemon_processes() -> impl Iterator<Item = (std::path::PathBuf, bool)> {
-    std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|entry| {
-        let path = entry.path();
-        if !path.file_name().is_some_and(|name| name.to_string_lossy().bytes().all(|c| c.is_ascii_digit())) {
-            return None;
-        }
+/// Голосовые процессы Алисы: pid, каталог в /proc и признак заводской Миди (`--cucumber`).
+fn voice_daemon_processes() -> impl Iterator<Item = (u32, std::path::PathBuf, bool)> {
+    jarvis_station::procfs::processes().filter_map(|(pid, path)| {
         let cmd = std::fs::read(path.join("cmdline")).ok()?;
         if !is_voice_daemon(&cmd) {
             return None;
         }
         let factory_midi = cmd.split(|&byte| byte == 0).skip(1).any(|arg| arg == b"--cucumber");
-        Some((path, factory_midi))
+        Some((pid, path, factory_midi))
     })
 }
 
@@ -601,7 +604,7 @@ pub(crate) fn voice_daemon_running() -> bool {
 
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn is_factory_midi_running() -> bool {
-    voice_daemon_processes().any(|(_, factory)| factory)
+    voice_daemon_processes().any(|(_, _, factory)| factory)
 }
 
 const CLOCK_SETTINGS: &str = "/data/quasar/data/clock_display_settings.dat";
@@ -681,7 +684,7 @@ fn request_clock_off() {
 
 pub(crate) fn voice_daemon_maps() -> Vec<String> {
     voice_daemon_processes()
-        .filter_map(|(path, _)| std::fs::read_to_string(path.join("maps")).ok())
+        .filter_map(|(_, path, _)| std::fs::read_to_string(path.join("maps")).ok())
         .collect()
 }
 
@@ -689,7 +692,7 @@ fn skip_mic_restart(model_id: &str) -> bool {
     model_id == "street"
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn stalled_capture_daemon(mic: &crate::audio::Mic, model_id: &str) -> Option<i32> {
     use std::{fs, path::Path};
     if !matches!(model_id, "lite" | "mini2") || mic.is_muted() || !mic.received_frames() {
@@ -702,7 +705,7 @@ fn stalled_capture_daemon(mic: &crate::audio::Mic, model_id: &str) -> Option<i32
     if fs::read_to_string("/proc/asound/card0/pcm1c/sub0/status").ok()?.trim() != "closed" {
         return None;
     }
-    voice_daemon_processes().find_map(|(path, factory_midi)| {
+    voice_daemon_processes().find_map(|(pid, path, factory_midi)| {
         let cmdline = fs::read(path.join("cmdline")).ok()?;
         if factory_midi || !fs::read_to_string(path.join("maps")).ok()?.lines()
             .any(|line| line.ends_with("/vqe_tap.so"))
@@ -711,12 +714,12 @@ fn stalled_capture_daemon(mic: &crate::audio::Mic, model_id: &str) -> Option<i32
             return None;
         }
         let status = fs::read_to_string(path.join("status")).ok()?;
-        let parent = status.lines().find_map(|line| line.strip_prefix("PPid:"))?.trim();
+        let parent = jarvis_station::procfs::status_field(&status, "PPid")?;
         let launcher = fs::read_link(Path::new("/proc").join(parent).join("exe")).ok()?;
         if !launcher.starts_with("/system") || launcher.file_name()?.to_str()? != "quasar_launcher2" {
             return None;
         }
-        path.file_name()?.to_str()?.parse().ok()
+        i32::try_from(pid).ok()
     })
 }
 
@@ -731,15 +734,15 @@ pub fn watch_mic(mic: std::sync::Arc<crate::audio::Mic>) {
         }
         let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
         let model_id = crate::hardware::station_model().id;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         let stalled = stalled_capture_daemon(&mic, model_id);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         let stalled: Option<i32> = None;
         if stalled.is_none() && !misses_tap(&mounts, &voice_daemon_maps()) {
             return;
         }
         // The restart sequence below is for the current Quasar launcher.
-        if voice_daemon_processes().any(|(_, factory_midi)| factory_midi) {
+        if voice_daemon_processes().any(|(_, _, factory_midi)| factory_midi) {
             log::info!("микрофон: на заводской прошивке Миди подключение завершится после перезагрузки колонки");
             return;
         }
@@ -753,7 +756,7 @@ pub fn watch_mic(mic: std::sync::Arc<crate::audio::Mic>) {
             log::info!("микрофон: Алиса снова без vqe_tap.so — второй раз не перезапускаю, нужна перезагрузка колонки");
             return;
         }
-        if stalled.is_none() && !std::path::Path::new(RUN_SCRIPT).exists() {
+        if stalled.is_none() && !cfg!(target_os = "android") && !std::path::Path::new(RUN_SCRIPT).exists() {
             log::info!("микрофон: Алиса запустилась раньше Джарвиса, а {RUN_SCRIPT} нет — перезапускать не рискую, перезагрузите колонку");
             return;
         }
@@ -761,20 +764,31 @@ pub fn watch_mic(mic: std::sync::Arc<crate::audio::Mic>) {
             return;
         }
         if let Some(pid) = stalled {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             {
                 if mic.online() || mic.is_muted() || stalled_capture_daemon(&mic, model_id) != Some(pid) {
                     return;
                 }
                 log::info!("микрофон: штатный захват закрылся после первых кадров, перезапускаю только platformd");
-                if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
+                let signal = if cfg!(target_os = "android") { libc::SIGKILL } else { libc::SIGTERM };
+                if unsafe { libc::kill(pid, signal) } != 0 {
                     return log::info!("микрофон: platformd не перезапустился: {}", std::io::Error::last_os_error());
                 }
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
             let _ = pid;
         } else {
             log::info!("микрофон: Алиса запустилась раньше Джарвиса (без vqe_tap.so) — перезапускаю Алису");
+            #[cfg(target_os = "android")]
+            {
+                // Только голосовой процесс: его вернёт launcher. Перезапуск всего launcher на Android опасен.
+                for (pid, _, _) in voice_daemon_processes() {
+                    if let Ok(pid) = i32::try_from(pid) {
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                }
+            }
+            #[cfg(not(target_os = "android"))]
             match std::process::Command::new("/bin/sh").args(["-c", RESTART_SHELL]).output() {
                 Ok(o) if o.status.success() => {}
                 Ok(o) => return log::info!("микрофон: перезапуск Алисы не удался: {}", String::from_utf8_lossy(&o.stderr).trim()),

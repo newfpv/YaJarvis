@@ -1130,13 +1130,18 @@ pub async fn room_eq(State(app):State<App>) -> Response {
     }
 }
 
-pub async fn vqe_get() -> Json<Value> {
+pub async fn vqe_get(State(app): State<App>) -> Json<Value> {
     let st = tokio::task::spawn_blocking(crate::vqe_ctl::status)
         .await
         .ok()
         .flatten()
         .unwrap_or_default();
-    Json(json!(st))
+    let mut v = json!(st);
+    let mic = app.engine.mic.clone();
+    if let Ok(probe) = tokio::task::spawn_blocking(move || mic.probe(Duration::from_millis(1200))).await {
+        v["live_mic"] = probe;
+    }
+    Json(v)
 }
 
 pub async fn hw_loopback() -> Response {
@@ -1208,6 +1213,12 @@ pub(crate) async fn set_no_alice(app: &App, enabled: bool) -> Result<(bool, bool
     }) {
         return Err(e.to_string());
     }
+    // На Android Алиса остаётся источником VQE-микрофона, меняется только загрузочный
+    // хук и подавление её активации. Живые перезапуски Алисы запрещены — только перезагрузка.
+    #[cfg(target_os = "android")]
+    {
+        return Ok((false, enabled != crate::vqe_ctl::android_quiet_active()));
+    }
     #[cfg(unix)]
     {
         let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
@@ -1253,6 +1264,15 @@ fn detached_script(data_dir: &std::path::Path, args: &[&str]) -> bool {
 }
 
 pub async fn reboot() -> Response {
+    #[cfg(target_os = "android")]
+    {
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            log::info!("веб-настройки: перезагрузка колонки по запросу из панели");
+            let _ = tokio::process::Command::new("/system/bin/reboot").status().await;
+        });
+        return reply(StatusCode::OK, json!({"ok": true, "rebooting": true}));
+    }
     #[cfg(target_os = "linux")]
     {
         if !std::path::Path::new("/sbin/reboot").exists() {
@@ -1271,6 +1291,6 @@ pub async fn reboot() -> Response {
         });
         return reply(StatusCode::OK, json!({"ok": true, "rebooting": true}));
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     bad("Перезагрузка доступна только на колонке")
 }

@@ -402,7 +402,7 @@ async fn announce_twice(
 }
 
 fn current_lan_ipv4() -> Option<Ipv4Addr> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if let Some(s) = crate::wifi::has_ipv4_on_wlan0()
             && let Ok(ip) = s.parse::<Ipv4Addr>()
@@ -420,7 +420,7 @@ fn current_lan_ipv4() -> Option<Ipv4Addr> {
         }
         None
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         let probe = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
         probe.connect("192.0.2.1:80").ok()?;

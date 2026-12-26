@@ -2,12 +2,15 @@
 //! Голосовые движки, YouTube и подключения устанавливаются отдельными пакетами.
 #![recursion_limit = "256"]
 
+#[cfg(target_os = "android")]
+mod android_compat;
 mod alice;
 mod alice_music;
 mod phrasespot;
 mod launchpatch;
 mod audio;
 mod bio;
+mod blocking;
 mod bluetooth;
 mod chatgpt;
 mod clock_sync;
@@ -30,6 +33,7 @@ mod fastcmd;
 mod hardware;
 #[cfg(target_os = "linux")]
 mod cradle;
+mod dns;
 mod mini1;
 mod home;
 mod jlog;
@@ -41,6 +45,9 @@ mod led;
 mod led_face;
 mod led_midi;
 mod led_pattern;
+#[cfg(any(target_os = "android", all(test, unix)))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod led_ring;
 mod led_scene;
 mod led_spectrum;
 mod music_art;
@@ -105,7 +112,7 @@ struct Flags {
 fn flags() -> Flags {
     let mut f = Flags {
         data: "/data/opt/jarvisd".into(),
-        mic: "/tmp/jarvisd/mic.sock".into(),
+        mic: jarvis_station::run_path!("mic.sock").into(),
         listen: ":8080".into(),
         listen_explicit: false,
     };
@@ -1024,6 +1031,7 @@ async fn run(f: Flags, store: settings::Store) {
     log::info!("запуск: включаю распознавание");
     engine.run(det);
     mic_stats::spawn_watch();
+    dns::spawn_watch(store.clone(), f.data.clone());
     mp3_stream::set_eq(store.with(|s| s.music_eq));
     mp3_stream::set_room(store.with(|s|s.room_eq));
     log::info!("запуск: готовлю веб-панель");

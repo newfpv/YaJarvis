@@ -7,6 +7,7 @@
   let scanning = $state(false);
   let checking = $state(false);
   let address = $state("");
+  let sshKey = $state("");
 
   async function scan() {
     scanning = true;
@@ -31,7 +32,7 @@
 
     checking = true;
     try {
-      const speaker = await api("POST", "/api/check", { ip: address.trim() });
+      const speaker = await api("POST", "/api/check", { ip: address.trim(), ssh_key: sshKey.trim() });
       onSelect(speaker);
     } catch (error) {
       alert(error.message);
@@ -41,7 +42,7 @@
   }
 
   function speakerDetails(speaker) {
-    const details = [speaker.adb_address ?? speaker.ip];
+    const details = [speaker.address ?? speaker.ip];
     if (speaker.free_mb) details.push(`свободно ${speaker.free_mb} МБ`);
     if (speaker.ram_mb) details.push(`${speaker.ram_mb} МБ памяти`);
     return details.join(" · ");
@@ -55,8 +56,8 @@
   <div class={styles.prerequisite}>
     <span class={styles.statusDot}></span>
     <p>
-      Нужна колонка с root-доступом и ADB в той же сети, что и компьютер. Если на компьютере нет ADB,
-      установщик скачает его с сайта Google. Продолжая, вы принимаете
+      Нужна колонка с root-доступом в той же сети, что и компьютер: ADB для Станций на Linux или SSH
+      по ключу для Станции 1 (Android). Если на компьютере нет ADB, установщик скачает его с сайта Google. Продолжая, вы принимаете
       <a href="https://developer.android.com/studio/terms" target="_blank" rel="noopener noreferrer">условия Android SDK</a>
       для этой загрузки.
     </p>
@@ -95,14 +96,22 @@
   </div>
 
   <details class={styles.manual}>
-    <summary>Указать адрес ADB вручную</summary>
+    <summary>Указать адрес колонки вручную</summary>
     <form class={styles.addressForm} onsubmit={checkAddress}>
-      <input type="text" placeholder="192.168.1.50:5556" aria-label="Адрес ADB колонки" bind:value={address}>
+      <input type="text" placeholder="192.168.1.50:5556" aria-label="Адрес колонки" bind:value={address}>
       <button class="btn" type="submit" disabled={checking}>Проверить</button>
     </form>
+    <input
+      class={styles.keyInput}
+      type="text"
+      placeholder="Ключ SSH для Станции 1 (необязательно): ~/.ssh/id_ed25519"
+      aria-label="Путь к закрытому ключу SSH"
+      bind:value={sshKey}
+    >
     <p class="hint">
       IP есть в приложении «Дом с Алисой» → колонка → «Информация об устройстве».
-      Порт указывайте через двоеточие. По умолчанию используется 5555.
+      Порт ADB указывайте через двоеточие, по умолчанию 5555. Станция 1 (Android) подключается по SSH
+      (порт 22, пользователь root): ключ берётся из ~/.ssh, либо укажите путь к нему выше.
     </p>
   </details>
   <a class={styles.helpLink} href="https://hackalice.me/" target="_blank" rel="noopener noreferrer">

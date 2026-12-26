@@ -25,6 +25,14 @@ use std::{
 
 mod adb;
 mod discovery;
+mod platform;
+mod ssh;
+mod transport;
+
+use platform::{
+    ANDROID, AUTOSTART_MANUAL, EXTERNAL_PCM, INSTALL_DIR, LINUX, Platform, TAP_CHANGED,
+};
+use transport::{Device, Transport};
 
 include!(concat!(env!("OUT_DIR"), "/ui_files.rs"));
 
@@ -36,67 +44,15 @@ const VERSION: &str = match option_env!("JARVIS_VERSION") {
     Some(s) => s,
     None => "dev",
 };
-const STAGE: &str = "/tmp/jarvis-setup-stage";
-const AUTOSTART_MANUAL: &str = "jarvis-autostart-manual";
-const TAP_CHANGED: &str = "jarvis-tap-changed";
 const MAX_PAYLOAD: usize = 40 << 20;
 const INSTALL_RESERVE_KIB: u64 = 1024;
 const DEFAULT_ADB_PORT: u16 = 5555;
 const PANEL_PORTS: &[u16] = &[8080, 8088, 8081, 8090];
-const STOP_OLD_JARVIS_SH: &str = r#"if [ -x "$d/jarvisd.sh" ]; then
-    pids=""
-    for pf in /tmp/jarvisd/loop.pid /tmp/jarvisd/jarvisd.pid /tmp/jarvisd/vqe.pid; do
-        if [ -r "$pf" ]; then
-            p=$(cat "$pf" 2>/dev/null || true)
-            if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
-                pids="$pids $p"
-            fi
-        fi
-    done
-    "$d/jarvisd.sh" stop || true
-    if [ -n "$pids" ]; then
-        i=0
-        while [ "$i" -lt 5 ]; do
-            alive=0
-            for p in $pids; do
-                if kill -0 "$p" 2>/dev/null; then
-                    alive=1
-                    break
-                fi
-            done
-            if [ "$alive" = 0 ]; then
-                break
-            fi
-            sleep 1
-            i=$((i + 1))
-        done
-        killed=0
-        for p in $pids; do
-            if kill -0 "$p" 2>/dev/null; then
-                kill -9 "$p" 2>/dev/null || true
-                killed=1
-            fi
-        done
-        if [ "$killed" = 1 ]; then
-            sleep 1
-        fi
-    fi
-fi
-rm -f /tmp/jarvisd/port /tmp/jarvisd/rust.ready"#;
-const INVALID_ADB_ADDRESS: &str =
+/// Алиса возвращает голосовой процесс с паузой в минуту-две: 48 проверок по 5 секунд.
+const VOICE_RESTART_POLLS: usize = 48;
+const INVALID_ADDRESS: &str =
     "Укажите IPv4-адрес колонки. Порт от 1 до 65535 можно добавить через двоеточие, например 192.168.1.50:5556";
 const MODELS: [&str; 3] = ["wake.bin", "oww.bin", "wake_oww.bin"];
-const REQUIRED: &[&str] = &[
-    "jarvisd",
-    "jarvis-supervisor",
-    "jarvisd.sh",
-    "S98jarvisd",
-    "wake.bin",
-    "oww.bin",
-    "wake_oww.bin",
-    "vqe_tap-armhf.so",
-    "vqe_tap-arm64.so",
-];
 type App = Arc<Setup>;
 
 #[derive(Clone)]
@@ -112,6 +68,8 @@ struct Setup {
     skip_panel_check: bool,
     job: Mutex<Job>,
     staged_backup: Mutex<Option<StagedBackup>>,
+    /// SSH-ключи, которые подошли колонкам Android; повторные запросы идут с тем же ключом.
+    ssh_keys: Mutex<BTreeMap<Ipv4Addr, PathBuf>>,
     adb: tokio::sync::OnceCell<PathBuf>,
     scanning: tokio::sync::Mutex<()>,
 }
@@ -127,7 +85,7 @@ struct Job {
     reboot_needed: bool,
     reboot_reason: String,
     reboot_state: String,
-    adb_address: String,
+    address: String,
     #[serde(skip)]
     busy: bool,
     #[serde(skip)]
@@ -137,7 +95,10 @@ struct Job {
 #[derive(Default, Serialize)]
 struct Speaker {
     ip: String,
-    adb_address: String,
+    address: String,
+    /// «adb» или «ssh».
+    transport: &'static str,
+    ssh_key: String,
     model: String,
     arch: String,
     userland: String,
@@ -152,8 +113,9 @@ struct Speaker {
     problems: Vec<String>,
     #[serde(skip)]
     storage: Storage,
+    /// Звук идёт через проигрыватель из пакета (`mini1-pcm`), а не через aplay.
     #[serde(skip)]
-    mini1_pcm: bool,
+    external_pcm: bool,
 }
 
 #[derive(Default)]
@@ -170,13 +132,13 @@ struct Footprint {
 }
 
 impl Footprint {
-    fn from_files(files: &BTreeMap<&str, u64>, userland: &str, present_models: &[bool; MODELS.len()], mini1_pcm: bool) -> Self {
+    fn from_files(files: &BTreeMap<&str, u64>, userland: &str, present_models: &[bool; MODELS.len()], external_pcm: bool) -> Self {
         let tap = format!("vqe_tap-{userland}.so");
         let vqe = format!("jarvis-vqe-{userland}");
         let bio = format!("jarvis-bio-{userland}");
         let mut result = Self { flash_kib: INSTALL_RESERVE_KIB, temp_kib: INSTALL_RESERVE_KIB };
         for (&name, &bytes) in files {
-            if name == "mini1-pcm" && !mini1_pcm {
+            if name == EXTERNAL_PCM && !external_pcm {
                 continue;
             }
             if matches!(name, "jarvis-vqe-armhf" | "jarvis-vqe-arm64") && name != vqe {
@@ -198,11 +160,15 @@ impl Footprint {
 }
 
 impl Speaker {
+    fn platform(&self) -> &'static Platform {
+        if self.android { &ANDROID } else { &LINUX }
+    }
+
     fn check_space(&mut self, files: &BTreeMap<&str, u64>) -> Result<(), String> {
-        if self.mini1_pcm && !files.contains_key("mini1-pcm") {
-            return Err("Для этой Мини 1 нужен пакет с проигрывателем mini1-pcm".into());
+        if self.external_pcm && !files.contains_key(EXTERNAL_PCM) {
+            return Err(format!("Для этой колонки нужен пакет с проигрывателем {EXTERNAL_PCM}"));
         }
-        let needed = Footprint::from_files(files, &self.userland, &self.storage.present_models, self.mini1_pcm);
+        let needed = Footprint::from_files(files, &self.userland, &self.storage.present_models, self.external_pcm);
         self.need_mb = Some(needed.flash_kib.div_ceil(1024));
         let flash_ok = self.storage.flash_kib + self.storage.previous_kib >= needed.flash_kib;
         let temp_ok = self.storage.temp_kib >= needed.temp_kib;
@@ -211,7 +177,11 @@ impl Speaker {
             return Err(format!("На колонке нужно {} МиБ для этого пакета", needed.flash_kib.div_ceil(1024)));
         }
         if !temp_ok {
-            return Err(format!("Для распаковки на колонке нужно {} МиБ в /tmp", needed.temp_kib.div_ceil(1024)));
+            return Err(format!(
+                "Для распаковки на колонке нужно {} МиБ в {}",
+                needed.temp_kib.div_ceil(1024),
+                self.platform().tmp_dir
+            ));
         }
         Ok(())
     }
@@ -219,14 +189,31 @@ impl Speaker {
 
 #[derive(Deserialize)]
 struct Address {
-    #[serde(rename = "ip", deserialize_with = "deserialize_adb_address")]
-    adb_address: SocketAddrV4,
+    #[serde(rename = "ip", deserialize_with = "deserialize_address")]
+    address: SocketAddrV4,
+    /// Закрытый ключ SSH для Станции 1; без него берутся ключи из `~/.ssh`.
+    #[serde(default)]
+    ssh_key: String,
+}
+
+impl Address {
+    fn key(&self) -> Result<Option<PathBuf>, String> {
+        let key = self.ssh_key.trim();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let path = PathBuf::from(key);
+        if !path.is_file() {
+            return Err(format!("Файл ключа SSH не найден: {key}"));
+        }
+        Ok(Some(path))
+    }
 }
 
 #[derive(Deserialize)]
 struct Install {
-    #[serde(rename = "ip", deserialize_with = "deserialize_adb_address")]
-    adb_address: SocketAddrV4,
+    #[serde(rename = "ip", deserialize_with = "deserialize_address")]
+    address: SocketAddrV4,
     #[serde(default)]
     password: String,
     #[serde(default)]
@@ -237,12 +224,13 @@ struct Install {
 
 #[derive(Deserialize)]
 struct Restore {
-    #[serde(rename = "ip", deserialize_with = "deserialize_adb_address")]
-    adb_address: SocketAddrV4,
+    #[serde(rename = "ip", deserialize_with = "deserialize_address")]
+    address: SocketAddrV4,
     backup_id: String,
 }
 
-fn deserialize_adb_address<'de, D: Deserializer<'de>>(
+/// IP колонки, при желании с портом ADB (по умолчанию 5555); у SSH порт всегда 22.
+fn deserialize_address<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<SocketAddrV4, D::Error> {
     let input = String::deserialize(deserializer)?;
@@ -254,7 +242,7 @@ fn deserialize_adb_address<'de, D: Deserializer<'de>>(
         .parse::<SocketAddrV4>()
         .ok()
         .filter(|address| address.port() != 0)
-        .ok_or_else(|| de::Error::custom(INVALID_ADB_ADDRESS))
+        .ok_or_else(|| de::Error::custom(INVALID_ADDRESS))
 }
 
 struct Scratch(PathBuf);
@@ -284,6 +272,7 @@ pub async fn run(skip_panel_check: bool) -> Result<(), Box<dyn std::error::Error
         skip_panel_check,
         job: Mutex::default(),
         staged_backup: Mutex::default(),
+        ssh_keys: Mutex::default(),
         adb: tokio::sync::OnceCell::new(),
         scanning: tokio::sync::Mutex::new(()),
     });
@@ -411,124 +400,83 @@ fn bad(message: impl Into<String>) -> Response {
     reply(StatusCode::BAD_REQUEST, json!({"error":message.into()}))
 }
 
-fn adb_connection_error(text: &str) -> Option<&'static str> {
-    let text = text.to_ascii_lowercase();
-    if text.contains("unauthorized") || text.contains("failed to authenticate") {
-        Some("Колонка ответила по ADB, но не разрешила подключение.")
-    } else if text.contains("device offline") {
-        Some("ADB видит колонку, но она ещё не готова. Повторите подключение.")
-    } else if text.contains("connection refused") || text.contains("10061") {
-        Some("Колонка отклонила подключение к порту ADB. Проверьте ADB в разделе «Безопасность» её панели.")
-    } else if text.contains("timed out") || text.contains("10060") {
-        Some("Порт ADB не ответил вовремя. Проверьте IP колонки и доступ к ней с этого компьютера.")
-    } else if text.contains("unreachable") || text.contains("no route to host") {
-        Some("Компьютер не видит колонку по сети. Проверьте её IP и локальное подключение.")
-    } else if text.contains("failed to connect") || text.contains("cannot connect")
-        || text.contains("can't connect") || text.contains("device") && text.contains("not found")
-    {
-        Some("ADB не подключился. Проверьте адрес колонки и доступ к её порту ADB.")
-    } else if text.contains("service name too long") {
-        Some("Используется слишком старая версия ADB. Обновите Android Platform Tools или уберите старый adb из PATH.")
-    } else if text.contains("error: closed") || text.contains("protocol fault") {
-        Some("Соединение ADB с колонкой оборвалось. Закройте другие ADB-клиенты (например, AliceBridge) и повторите.")
-    } else {
-        None
-    }
-}
-
-fn adb_error_detail(stderr: &str, stdout: &str) -> Option<String> {
-    let line = stderr
-        .lines()
-        .chain(stdout.lines())
-        .map(str::trim)
-        .find(|line| {
-            !line.is_empty()
-                && !line.starts_with("* daemon")
-                && !line.starts_with("adb server version")
-        })?;
-    Some(match line.char_indices().nth(180) {
-        Some((idx, _)) => format!("{}…", &line[..idx]),
-        None => line.to_owned(),
-    })
-}
-
 impl Setup {
+    async fn adb_bin(&self) -> Result<&PathBuf, String> {
+        self.adb.get_or_try_init(adb::prepare).await
+    }
+
     async fn adb(&self, args: &[&str], seconds: u64) -> Result<String, String> {
-        let path = self.adb.get_or_try_init(adb::prepare).await?;
-        let mut cmd = tokio::process::Command::new(path);
-        let result = tokio::time::timeout(
-            Duration::from_secs(seconds),
-            cmd.args(args).kill_on_drop(true).output(),
-        )
-        .await
-        .map_err(|_| "ADB не ответил вовремя")?
-        .map_err(|error| format!("Не удалось запустить ADB: {error}"))?;
-        let stdout = String::from_utf8_lossy(&result.stdout);
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        let connect = args.first() == Some(&"connect");
-        if !result.status.success() || connect {
-            if let Some(detail) = adb_connection_error(&stderr)
-                .or_else(|| if connect { adb_connection_error(&stdout) } else { None })
-            {
-                return Err(detail.into());
-            }
-        }
-        if !result.status.success() {
-            let step = if connect { "подключение" } else { "команда на колонке" };
-            return match adb_error_detail(&stderr, &stdout) {
-                Some(detail) => Err(format!("ADB не выполнил шаг «{step}» ({}): {detail}", result.status)),
-                None => Err(format!("ADB не выполнил шаг «{step}» ({})", result.status)),
-            };
-        }
-        Ok(stdout.trim().to_owned())
+        adb::run(self.adb_bin().await?, args, seconds).await
     }
 
-    async fn shell(&self, target: SocketAddrV4, script: &str) -> Result<String, String> {
-        self.adb(&["-s", &target.to_string(), "shell", script], 40)
-            .await
-    }
-
-    async fn inspect(&self, target: SocketAddrV4) -> Result<Speaker, String> {
-        if !target.ip().is_private() {
+    /// Выбирает способ связи: Станция 1 (Android) ставится по SSH, остальные колонки по ADB.
+    async fn connect(&self, target: SocketAddrV4, key: Option<&Path>) -> Result<Device, String> {
+        let ip = *target.ip();
+        if !ip.is_private() {
             return Err("Нужен IP вашей колонки в домашней сети".into());
         }
-        self.adb(&["connect", &target.to_string()], 10).await?;
-        let info = self.shell(target, r#"PATH="/usr/sbin:/usr/bin:/sbin:/bin:$PATH"; export PATH; id -u; uname -m; head -c 160 /proc/device-tree/model 2>/dev/null | tr -d '\000\n'; printf '\n'; df -k /data 2>/dev/null | awk 'END{print $4}'; awk '/MemTotal/{print $2}' /proc/meminfo; b=$({ dd if=/system/vendor/quasar/maind bs=1 count=20 2>/dev/null | od -An -tu1 2>/dev/null || od -An -tu1 -N20 /system/vendor/quasar/maind 2>/dev/null || hexdump -v -n 20 -e '1/1 "%u "' /system/vendor/quasar/maind 2>/dev/null || dd if=/system/vendor/quasar/maind bs=1 count=20 2>/dev/null | od -t u1 2>/dev/null; } | tr '\n' ' '); if [ -z "$(printf '%s' "$b" | tr -d ' \t')" ] && [ -f /system/vendor/quasar/maind ]; then if [ -r /lib/ld-linux-aarch64.so.1 ] && [ ! -r /lib/ld-linux-armhf.so.3 ]; then b=elf_arm64; elif [ -r /lib/ld-linux-armhf.so.3 ] && [ ! -r /lib/ld-linux-aarch64.so.1 ]; then b=elf_armhf; fi; fi; printf '%s\n' "$b"; m=""; test -d /etc/init.d || m="${m}init.d,"; command -v start-stop-daemon >/dev/null || m="${m}start-stop-daemon,"; if [ -z "$m" ]; then echo ready; else echo "missing:${m%,}"; fi
-d=/data/opt/jarvisd
-if [ -f "$d/jarvisd.prev-rust" ]; then du -k "$d/jarvisd.prev-rust" 2>/dev/null | awk '{print $1}'; else echo 0; fi
-df -k /tmp 2>/dev/null | awk 'END{print $4}'
-for model in wake.bin oww.bin wake_oww.bin; do if [ -e "$d/$model" ]; then echo 1; else echo 0; fi; done
-if command -v aplay >/dev/null; then echo aplay; else echo missing; fi
-if [ -r /lib/ld-linux-armhf.so.3 ] && [ -r /system/vendor/quasar/libs/libasound.so.2 ]; then
-    tr -d '\000' 2>/dev/null </proc/device-tree/amlogic-dt-id || true
-fi"#).await?;
+        let key = key.map(Path::to_path_buf).or_else(|| self.ssh_keys.lock().unwrap().get(&ip).cloned());
+        let probe = ssh::probe(ip, key.as_deref()).await;
+        if let ssh::Probe::Android(key) = probe {
+            self.ssh_keys.lock().unwrap().insert(ip, key.clone());
+            return Ok(Device { target, transport: Transport::Ssh { ip, key }, platform: &ANDROID });
+        }
+        let serial = target.to_string();
+        if let Err(error) = self.adb(&["connect", &serial], 10).await {
+            return Err(match probe {
+                ssh::Probe::Denied(reason) => format!("{error} Если это Станция 1 (Android): {}", ssh_hint(&reason)),
+                _ => error,
+            });
+        }
+        let probe_android = format!("{} && echo android", ssh::ANDROID_PROBE);
+        let android = self
+            .adb(&["-s", &serial, "shell", &probe_android], 10)
+            .await
+            .is_ok_and(|out| out.trim() == "android");
+        if android {
+            return Err(format!(
+                "Это Станция 1 (Android): она устанавливается по SSH. {}",
+                match probe {
+                    ssh::Probe::Denied(reason) => ssh_hint(&reason),
+                    _ => "SSH на колонке недоступен (порт 22).".into(),
+                }
+            ));
+        }
+        Ok(Device { target, transport: Transport::Adb { bin: self.adb_bin().await?.clone(), serial }, platform: &LINUX })
+    }
+
+    async fn open(&self, target: SocketAddrV4, key: Option<&Path>) -> Result<(Device, Speaker), String> {
+        let device = self.connect(target, key).await?;
+        let speaker = self.inspect(&device).await?;
+        Ok((device, speaker))
+    }
+
+    async fn inspect(&self, device: &Device) -> Result<Speaker, String> {
+        let platform = device.platform;
+        let info = device.shell(&platform.inspect_script()).await?;
         let fields: Vec<_> = info.lines().collect();
         let field = |i: usize| fields.get(i).map_or("", |s| s.trim());
         let root = field(0) == "0";
-        let arch = match field(1) {
-            "aarch64" | "arm64" => "arm64",
-            "armv7l" | "armv8l" => "armv7",
-            _ => "",
-        };
+        let arch = platform.arch(field(1));
         let userland = parse_elf_userland(field(5));
-        let installed = self
-            .shell(
-                target,
-                "test ! -x /data/opt/jarvisd/jarvisd || /data/opt/jarvisd/jarvisd version",
-            )
+        let installed = device
+            .shell(&format!("test ! -x {INSTALL_DIR}/jarvisd || {INSTALL_DIR}/jarvisd version"))
             .await
             .unwrap_or_default();
         let free_kb = field(3).parse::<u64>().unwrap_or(0);
         let rollback_kb = field(7).parse::<u64>().unwrap_or(0);
         let mut sp = Speaker {
-            ip: target.ip().to_string(),
-            adb_address: target.to_string(),
+            ip: device.target.ip().to_string(),
+            address: device.address(),
+            transport: device.transport.name(),
+            ssh_key: device.transport.ssh_key().map(|key| key.display().to_string()).unwrap_or_default(),
             model: field(2).into(),
             arch: arch.into(),
             userland: userland.into(),
             installed,
             root,
-            mini1_pcm: userland == "armhf" && field(13) == "axg_s420_v03",
+            external_pcm: platform.bundled_player || (userland == "armhf" && field(13) == "axg_s420_v03"),
+            android: platform.is_android(),
             free_mb: free_kb / 1024,
             staging_mb: (free_kb + rollback_kb) / 1024,
             ram_mb: field(4).parse::<u64>().unwrap_or(0) / 1024,
@@ -542,22 +490,22 @@ fi"#).await?;
         };
         // В дереве устройств у Станции 2 написано «Station Midi»: показываем модель по той же
         // таблице, что и ядро, иначе владелец Станции 2 видит в установщике «Миди».
-        let ids = self
+        // На Android дерева устройств нет: название берём из ro.product.device (tulip-d1).
+        let ids = device
             .shell(
-                target,
-                "tr '\\000' ' ' </proc/device-tree/compatible 2>/dev/null; echo; tr -d '\\000' </proc/device-tree/amlogic-dt-id 2>/dev/null; echo; grep -o '\"deviceType\" *: *\"[^\"]*\"' /system/vendor/quasar/quasar.cfg 2>/dev/null",
+                "tr '\\000' ' ' 2>/dev/null </proc/device-tree/compatible; echo; tr -d '\\000' 2>/dev/null </proc/device-tree/amlogic-dt-id; echo; echo \"$(grep -o '\"deviceType\" *: *\"[^\"]*\"' /system/vendor/quasar/quasar.cfg 2>/dev/null)\"; getprop ro.product.device 2>/dev/null",
             )
             .await
             .unwrap_or_default();
         let ids: Vec<_> = ids.lines().map(str::trim).collect();
         let id = |i: usize| ids.get(i).copied().unwrap_or("");
-        let known = jarvis_station::model::detect(id(0), id(1), id(2), &sp.model);
+        let display = if sp.model.is_empty() { id(3).to_owned() } else { sp.model.clone() };
+        let known = jarvis_station::model::detect(id(0), id(1), id(2), &display);
         if known.id != "unknown" {
             sp.model = known.name.into();
         }
-        let launch_info = self
+        let launch_info = device
             .shell(
-                target,
                 "if [ -f /data/opt/jarvisd/no-alice ] && grep -q ' /system/vendor/quasar/launch.json ' /proc/mounts 2>/dev/null; then echo 1; else echo 0; fi; cat /system/vendor/quasar/launch.json 2>/dev/null",
             )
             .await
@@ -566,17 +514,17 @@ fi"#).await?;
         let no_alice_mounted = no_alice_flag.trim() == "1";
         if !root {
             sp.problems
-                .push("На выбранной колонке нужны разрешённый ADB и root".into());
+                .push(format!("На выбранной колонке нужны {}", device.transport.access_requirement()));
         }
         sp.problems
-            .extend(detect_compat_problems_with(field(1), arch, userland, field(6), profile, no_alice_mounted));
-        if field(12) != "aplay" && !sp.mini1_pcm {
+            .extend(detect_compat_problems_with(platform, field(1), arch, userland, field(6), profile, no_alice_mounted));
+        if field(12) != "aplay" && !sp.external_pcm {
             sp.problems.push("На колонке не найден проигрыватель aplay".into());
         }
         if sp.problems.is_empty()
             && let Some(dir) = payload_dir().0
-            && let Ok(file) = std::fs::File::open(dir.join(format!("station-{}.zip", sp.arch)))
-            && let Ok(files) = package_sizes(file)
+            && let Ok(file) = std::fs::File::open(dir.join(platform.asset_name(&sp.arch)))
+            && let Ok(files) = package_sizes(file, platform)
             && let Err(error) = sp.check_space(&files)
         {
             sp.problems.push(error);
@@ -613,12 +561,17 @@ fi"#).await?;
     fn log(&self, text: &str) {
         self.job.lock().unwrap().lines.push(text.into());
     }
-    async fn push(&self, target: SocketAddrV4, path: &Path, remote_path: &str) -> Result<(), String> {
-        let path = path.to_str().ok_or("Недопустимый путь к файлу")?;
-        self.adb(&["-s", &target.to_string(), "push", path, remote_path], 120)
-            .await?;
-        Ok(())
-    }
+}
+
+fn ssh_hint(reason: &str) -> String {
+    format!(
+        "SSH: {reason}. Положите публичный ключ в авторизованные ключи колонки или укажите свой закрытый ключ (поле «Ключ SSH» или переменная {})",
+        ssh::KEY_ENV
+    )
+}
+
+fn same_host(address: &str, ip: &Ipv4Addr) -> bool {
+    address.strip_prefix(&ip.to_string()).is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
 }
 
 fn adb_device_targets(devices: &str) -> (BTreeSet<Ipv4Addr>, Vec<SocketAddrV4>) {
@@ -663,8 +616,8 @@ async fn scan(State(app): State<App>) -> Response {
     for (target, new) in candidates {
         let app = app.clone();
         probes.spawn(async move {
-            let found = tokio::time::timeout(Duration::from_secs(9), app.inspect(target)).await
-                .ok().and_then(Result::ok).filter(|speaker| !new || !speaker.userland.is_empty());
+            let found = tokio::time::timeout(Duration::from_secs(12), app.open(target, None)).await
+                .ok().and_then(Result::ok).map(|(_, speaker)| speaker).filter(|speaker| !new || !speaker.userland.is_empty());
             if new && found.is_none() {
                 let _ = app.adb(&["disconnect", &target.to_string()], 2).await;
             }
@@ -675,15 +628,19 @@ async fn scan(State(app): State<App>) -> Response {
     while let Some(probe) = probes.join_next().await {
         if let Ok(Some(speaker)) = probe { speakers.push(speaker); }
     }
-    speakers.sort_by(|a, b| a.ip.cmp(&b.ip).then_with(|| a.adb_address.cmp(&b.adb_address)));
+    speakers.sort_by(|a, b| a.ip.cmp(&b.ip).then_with(|| a.address.cmp(&b.address)));
     reply(StatusCode::OK, json!({"speakers":speakers}))
 }
 async fn check(State(app): State<App>, input: Result<Json<Address>, JsonRejection>) -> Response {
     let Ok(Json(input)) = input else {
-        return bad(INVALID_ADB_ADDRESS);
+        return bad(INVALID_ADDRESS);
     };
-    match app.inspect(input.adb_address).await {
-        Ok(s) => reply(StatusCode::OK, json!(s)),
+    let key = match input.key() {
+        Ok(key) => key,
+        Err(error) => return bad(error),
+    };
+    match app.open(input.address, key.as_deref()).await {
+        Ok((_, speaker)) => reply(StatusCode::OK, json!(speaker)),
         Err(e) => bad(e),
     }
 }
@@ -697,32 +654,21 @@ async fn install(State(app): State<App>, Json(input): Json<Install>) -> Response
 async fn uninstall(State(app): State<App>, Json(input): Json<Address>) -> Response {
     let work = app.clone();
     app.start(async move {
-        let speaker = work.inspect(input.adb_address).await?;
+        let key = input.key()?;
+        let (device, speaker) = work.open(input.address, key.as_deref()).await?;
         if !speaker.root || speaker.installed.is_empty() {
             return Err("Джарвис на колонке не найден".into());
         }
-        let before = work.shell(input.adb_address, UNINSTALL_PROBE).await?;
-        work.shell(input.adb_address, UNINSTALL_RUN).await?;
-        // Раньше «удалено» показывалось сразу после запуска, даже если удаление не началось.
-        for _ in 0..25 {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            let _ = work.adb(&["connect", &input.adb_address.to_string()], 5).await;
-            let probe = work.adb(&["-s", &input.adb_address.to_string(), "shell", UNINSTALL_PROBE], 8).await;
-            match uninstall_step(&before, probe.as_deref().ok()) {
-                Uninstall::Wait => {}
-                Uninstall::Done => return Ok(String::new()),
-                Uninstall::Failed => return Err("Колонка перезагрузилась, но Джарвис остался. Попробуйте ещё раз".into()),
-            }
+        work.log("Удаляю Джарвиса…");
+        device.shell(&device.platform.uninstall_command()).await?;
+        if !device.platform.uninstall_reboots {
+            device
+                .shell(&format!("test ! -e {INSTALL_DIR}/jarvisd.sh"))
+                .await
+                .map_err(|_| "Не удалось удалить файлы Джарвиса с колонки")?;
+            work.log("Джарвис удалён. Алиса работает как раньше");
         }
-        // Сетевой ADB после удаления может не подняться: файлы стираются до перезагрузки, поэтому
-        // пропавшая связь — ожидаемый конец, а ответ «всё на месте» — нет.
-        match work.adb(&["-s", &input.adb_address.to_string(), "shell", UNINSTALL_PROBE], 8).await {
-            Ok(_) => Err("Удаление не завершилось: Джарвис всё ещё на колонке. Перезагрузите её и попробуйте ещё раз".into()),
-            Err(_) => {
-                work.log("Колонка ушла в перезагрузку и пока не отвечает по ADB. Проверить удаление не удалось.");
-                Ok(String::new())
-            }
-        }
+        Ok(String::new())
     })
 }
 
@@ -797,14 +743,14 @@ async fn restore(
     input: Result<Json<Restore>, JsonRejection>,
 ) -> Response {
     let Ok(Json(input)) = input else {
-        return bad(INVALID_ADB_ADDRESS);
+        return bad(INVALID_ADDRESS);
     };
     let backup = match get_staged_backup(&app, &input.backup_id) {
         Ok(b) => b,
         Err(error) => return bad(error),
     };
     let work = app.clone();
-    app.start(async move { restore_on(&work, input.adb_address, backup).await })
+    app.start(async move { restore_on(&work, input.address, backup).await })
 }
 
 async fn reboot(
@@ -812,15 +758,16 @@ async fn reboot(
     input: Result<Json<Address>, JsonRejection>,
 ) -> Response {
     let Ok(Json(input)) = input else {
-        return bad(INVALID_ADB_ADDRESS);
+        return bad(INVALID_ADDRESS);
     };
-    let ip = input.adb_address.ip();
-    if !ip.is_private() {
-        return bad("Нужен IP вашей колонки в домашней сети");
-    }
+    let ip = input.address.ip();
+    let key = match input.key() {
+        Ok(key) => key,
+        Err(error) => return bad(error),
+    };
     let (mut old_boot_id, existing_url) = {
         let job = app.job.lock().unwrap();
-        let same_host = job.adb_address.starts_with(&format!("{ip}:"));
+        let same_host = same_host(&job.address, ip);
         (
             (same_host && !job.boot_id.is_empty()).then(|| job.boot_id.clone()),
             (same_host && !job.url.is_empty()).then(|| job.url.clone()),
@@ -840,21 +787,16 @@ async fn reboot(
     {
         old_boot_id = Some(id.to_string());
     }
-    if let Err(error) = app.adb(&["connect", &input.adb_address.to_string()], 10).await {
-        return bad(error);
-    }
-    match app
-        .shell(
-            input.adb_address,
-            "start-stop-daemon -S -b -x /bin/sh -- -c 'sync; sleep 1; reboot'",
-        )
-        .await
-    {
+    let device = match app.connect(input.address, key.as_deref()).await {
+        Ok(device) => device,
+        Err(error) => return bad(error),
+    };
+    match device.shell(&device.platform.reboot_command()).await {
         Ok(_) => {
             if !app.skip_panel_check {
                 let start_watch = {
                     let mut job = app.job.lock().unwrap();
-                    if !job.busy && job.adb_address.starts_with(&format!("{ip}:")) {
+                    if !job.busy && same_host(&job.address, ip) {
                         job.reboot_state = "waiting".into();
                         true
                     } else {
@@ -890,7 +832,7 @@ async fn wait_panel_after_reboot(app: App, ip: Ipv4Addr, old_boot_id: Option<Str
                 probe_panel_port(&client, ip, PANEL_PORTS, old_boot_id.as_deref()).await
             {
                 let mut job = app.job.lock().unwrap();
-                if !job.busy && job.adb_address.starts_with(&format!("{ip}:")) {
+                if !job.busy && same_host(&job.address, &ip) {
                     job.url = format!("http://{ip}:{port}/");
                     job.reboot_needed = false;
                     job.reboot_reason.clear();
@@ -1040,8 +982,8 @@ fn payload_dir() -> (Option<PathBuf>, bool) {
     }
 }
 
-async fn payload(app: &Setup, arch: &str) -> Result<Vec<u8>, String> {
-    let name = format!("station-{arch}.zip");
+async fn payload(app: &Setup, platform: &Platform, arch: &str) -> Result<Vec<u8>, String> {
+    let name = platform.asset_name(arch);
     let (dir, explicit) = payload_dir();
     if let Some(dir) = dir {
         let local_name = name.clone();
@@ -1115,51 +1057,64 @@ mod address_tests {
             let expected = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 50), expected_port);
             let address: Address = serde_json::from_value(json!({"ip": input})).unwrap();
             let install: Install = serde_json::from_value(json!({"ip": input})).unwrap();
-            assert_eq!(address.adb_address, expected);
-            assert_eq!(install.adb_address, expected);
+            assert_eq!(address.address, expected);
+            assert_eq!(install.address, expected);
         }
     }
 
     #[test]
-    fn adb_connection_errors_distinguish_transport_and_authorization() {
-        assert!(super::adb_connection_error("cannot connect: Connection refused").unwrap().contains("отклонила"));
-        assert!(super::adb_connection_error("cannot connect: 10060").unwrap().contains("не ответил"));
-        assert!(super::adb_connection_error("error: device unauthorized.").unwrap().contains("не разрешила"));
-        assert!(super::adb_connection_error("error: device offline").unwrap().contains("не готова"));
-        assert!(super::adb_connection_error("error: service name too long").unwrap().contains("старая версия ADB"));
-        assert!(super::adb_connection_error("adb.exe: error: closed").unwrap().contains("оборвалось"));
-        assert!(super::adb_connection_error("error: protocol fault (couldn't read status)").unwrap().contains("AliceBridge"));
-        assert!(super::adb_connection_error("already connected to 192.168.1.2:5555").is_none());
-        assert!(super::adb_connection_error("exit code: 1").is_none());
+    fn ssh_key_is_optional_and_must_exist() {
+        let none: Address = serde_json::from_value(json!({"ip": "192.168.1.50"})).unwrap();
+        assert_eq!(none.key().unwrap(), None);
+        let missing: Address = serde_json::from_value(json!({"ip": "192.168.1.50", "ssh_key": "/no/such/key"})).unwrap();
+        assert!(missing.key().unwrap_err().contains("/no/such/key"));
+        let scratch = Scratch::new().unwrap();
+        let key = scratch.0.join("id");
+        std::fs::write(&key, b"k").unwrap();
+        let given: Address = serde_json::from_value(json!({"ip": "192.168.1.50", "ssh_key": format!(" {} ", key.display())})).unwrap();
+        assert_eq!(given.key().unwrap(), Some(key));
     }
 
     #[test]
-    fn adb_error_detail_skips_daemon_noise_and_clips_long_lines() {
-        assert_eq!(
-            super::adb_error_detail(
-                "* daemon not running; starting now at tcp:5037\n* daemon started successfully\nadb server version (41) doesn't match\nadb.exe: failed to check server version\nsecond line\n",
-                "ignored stdout"
-            ).as_deref(),
-            Some("adb.exe: failed to check server version")
-        );
-        assert_eq!(
-            super::adb_error_detail("* daemon started successfully\n", "  fallback detail  ").as_deref(),
-            Some("fallback detail")
-        );
-        assert_eq!(super::adb_error_detail("", "   \n* daemon not running\n"), None);
-
-        let long_line = "а".repeat(185);
-        let clipped = super::adb_error_detail(&long_line, "").unwrap();
-        assert_eq!(clipped.chars().count(), 181);
-        assert!(clipped.ends_with('…'));
-        assert_eq!(
-            super::adb_error_detail(&"b".repeat(180), "").as_deref(),
-            Some("b".repeat(180).as_str())
-        );
+    fn job_address_matches_the_host_for_both_transports() {
+        let ip = Ipv4Addr::new(192, 168, 1, 50);
+        assert!(same_host("192.168.1.50", &ip));
+        assert!(same_host("192.168.1.50:5555", &ip));
+        assert!(!same_host("192.168.1.7", &ip));
+        assert!(!same_host("192.168.1.500:5555", &ip));
+        assert!(!same_host("", &ip));
     }
 
     #[test]
-    fn rejects_invalid_adb_addresses() {
+    fn device_address_and_speaker_report_transport_and_platform() {
+        let target = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 50), DEFAULT_ADB_PORT);
+        let ssh = Device {
+            target,
+            transport: Transport::Ssh { ip: *target.ip(), key: PathBuf::from("/k") },
+            platform: &ANDROID,
+        };
+        let adb = Device {
+            target,
+            transport: Transport::Adb { bin: PathBuf::from("adb"), serial: target.to_string() },
+            platform: &LINUX,
+        };
+        assert_eq!(ssh.address(), "192.168.1.50");
+        assert_eq!(adb.address(), "192.168.1.50:5555");
+        assert_eq!((ssh.transport.name(), adb.transport.name()), ("ssh", "adb"));
+        assert_eq!(ssh.transport.ssh_key(), Some(Path::new("/k")));
+        assert!(adb.transport.ssh_key().is_none());
+        assert!(ssh.transport.access_requirement().contains("SSH") && adb.transport.access_requirement().contains("ADB"));
+
+        let speaker = Speaker { android: true, transport: "ssh", ..Default::default() };
+        assert!(std::ptr::eq(speaker.platform(), &ANDROID));
+        let json = json!(speaker);
+        assert_eq!((json["android"].as_bool(), json["transport"].as_str()), (Some(true), Some("ssh")));
+        assert!(json.get("external_pcm").is_none());
+        assert!(std::ptr::eq(Speaker::default().platform(), &LINUX));
+    }
+
+    #[test]
+    fn rejects_invalid_addresses() {
         for input in [
             "",
             "192.168.1.50:",
@@ -1258,7 +1213,7 @@ mod payload_tests {
         assert!(speaker.check_space(&files).unwrap_err().contains("/tmp"));
         speaker.storage.temp_kib = clean.temp_kib;
         assert!(speaker.check_space(&files).is_ok());
-        speaker.mini1_pcm = true;
+        speaker.external_pcm = true;
         assert!(speaker.check_space(&files).unwrap_err().contains("mini1-pcm"));
         files.insert("mini1-pcm", 1024);
         speaker.storage.flash_kib += 4;
@@ -1269,32 +1224,14 @@ mod payload_tests {
 
 fn package_entries<R: Read + Seek>(
     reader: R,
+    platform: &Platform,
     mut visit: impl FnMut(&'static str, zip::read::ZipFile<'_, R>) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut zip = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
-    for name in REQUIRED.iter().copied().chain([
-        "spotcmd",
-        "mini1-pcm",
-        "jarvis-vqe-armhf",
-        "jarvis-vqe-arm64",
-        "jarvis-bio-armhf",
-        "jarvis-bio-arm64",
-    ]) {
+    for (name, required) in platform.package_files() {
         let entry = match zip.by_name(name) {
             Ok(e) => e,
-            Err(zip::result::ZipError::FileNotFound)
-                if matches!(
-                    name,
-                    "spotcmd"
-                        | "mini1-pcm"
-                        | "jarvis-vqe-armhf"
-                        | "jarvis-vqe-arm64"
-                        | "jarvis-bio-armhf"
-                        | "jarvis-bio-arm64"
-                ) =>
-            {
-                continue;
-            }
+            Err(zip::result::ZipError::FileNotFound) if !required => continue,
             Err(_) => return Err(format!("В пакете отсутствует {name}")),
         };
         if !entry.is_file() || entry.is_symlink() || entry.size() > jarvis_station::MAX_BINARY {
@@ -1305,18 +1242,18 @@ fn package_entries<R: Read + Seek>(
     Ok(())
 }
 
-fn package_sizes<R: Read + Seek>(reader: R) -> Result<BTreeMap<&'static str, u64>, String> {
+fn package_sizes<R: Read + Seek>(reader: R, platform: &Platform) -> Result<BTreeMap<&'static str, u64>, String> {
     let mut sizes = BTreeMap::new();
-    package_entries(reader, |name, entry| {
+    package_entries(reader, platform, |name, entry| {
         sizes.insert(name, entry.size());
         Ok(())
     })?;
     Ok(sizes)
 }
 
-fn unpack(bytes: Vec<u8>, dir: &Path) -> Result<BTreeMap<String, String>, String> {
+fn unpack(bytes: Vec<u8>, platform: &Platform, dir: &Path) -> Result<BTreeMap<String, String>, String> {
     let mut sums = BTreeMap::new();
-    package_entries(Cursor::new(bytes), |name, mut entry| {
+    package_entries(Cursor::new(bytes), platform, |name, mut entry| {
         let mut data = Vec::new();
         entry
             .by_ref()
@@ -1335,14 +1272,13 @@ fn unpack(bytes: Vec<u8>, dir: &Path) -> Result<BTreeMap<String, String>, String
 }
 
 async fn install_on(app: &Setup, input: Install) -> Result<String, String> {
-    let target = input.adb_address;
     let backup = if input.backup_id.is_empty() {
         None
     } else {
         Some(get_staged_backup(app, &input.backup_id)?)
     };
     app.log("Подключаюсь к выбранной колонке…");
-    let mut sp = app.inspect(target).await?;
+    let (device, mut sp) = app.open(input.address, None).await?;
     if !sp.problems.is_empty() {
         return Err(sp.problems.join(". "));
     }
@@ -1358,19 +1294,22 @@ async fn install_on(app: &Setup, input: Install) -> Result<String, String> {
     {
         return Err("Пароль панели должен содержать от 6 до 72 байт".into());
     }
-    app.log(&format!("Определена архитектура колонки: {}", sp.arch));
-    let bytes = payload(app, &sp.arch).await?;
-    let files = package_sizes(Cursor::new(&bytes))?;
+    app.log(&format!("Определена архитектура колонки: {} ({})", sp.arch, device.platform.label));
+    if let Some(key) = device.transport.ssh_key() {
+        app.log(&format!("Подключение по SSH, ключ {}", key.display()));
+    }
+    let bytes = payload(app, device.platform, &sp.arch).await?;
+    let files = package_sizes(Cursor::new(&bytes), device.platform)?;
     sp.check_space(&files)?;
     if let Some(need) = sp.need_mb {
         app.log(&format!("Проверено место на колонке. Пакету нужно до {need} МиБ на флеше"));
     }
     let temp = Scratch::new()?;
-    let sums = unpack(bytes, &temp.0)?;
-    let stage = format!("{STAGE}-{}", token()?);
-    app.shell(target, &format!("umask 077; mkdir {stage}")).await?;
-    let result = stage_install(app, input, &sp, &stage, &temp.0, &sums, backup.as_ref()).await;
-    let _ = app.shell(target, &format!("rm -rf {stage}")).await;
+    let sums = unpack(bytes, device.platform, &temp.0)?;
+    let stage = format!("{}-{}", device.platform.stage_prefix(), token()?);
+    device.shell(&format!("umask 077; mkdir {stage}")).await?;
+    let result = stage_install(app, &device, input, &sp, &stage, &temp.0, &sums, backup.as_ref()).await;
+    let _ = device.shell(&format!("rm -rf {stage}")).await;
     result
 }
 
@@ -1382,28 +1321,23 @@ fn normalize_sh_script(script: &str) -> String {
     script.replace("\r\n", "\n")
 }
 
-fn script_exec_command(stage: &str, name: &str) -> String {
-    format!("sh {stage}/{name}")
-}
-
 async fn run_script(
-    app: &Setup,
-    target: SocketAddrV4,
+    device: &Device,
     stage: &str,
     temp: &Path,
     name: &str,
     script: &str,
 ) -> Result<String, String> {
-    let unix = normalize_sh_script(script);
+    let unix = normalize_sh_script(&device.platform.script(script));
     let local = temp.join(name);
     jarvis_station::atomic(&local, unix.as_bytes()).map_err(|e| e.to_string())?;
-    app.push(target, &local, &format!("{stage}/{name}")).await?;
-    app.shell(target, &script_exec_command(stage, name)).await
+    device.push(&local, &format!("{stage}/{name}")).await?;
+    device.exec_script(stage, name).await
 }
 
 async fn stage_backup_files(
     app: &Setup,
-    target: SocketAddrV4,
+    device: &Device,
     stage: &str,
     temp: &Path,
     backup: &StagedBackup,
@@ -1440,10 +1374,10 @@ async fn stage_backup_files(
     for dir in dirs {
         mkdir_script.push_str(&format!("mkdir -p {}\n", sh_quote(&dir)));
     }
-    run_script(app, target, stage, temp, "mkdir.sh", &mkdir_script).await?;
+    run_script(device, stage, temp, "mkdir.sh", &mkdir_script).await?;
 
     for (remote, local) in files_to_push {
-        app.push(target, &local, &remote).await?;
+        device.push(&local, &remote).await?;
     }
     Ok(())
 }
@@ -1454,43 +1388,33 @@ async fn restore_on(
     backup: StagedBackup,
 ) -> Result<String, String> {
     app.log("Подключаюсь к выбранной колонке…");
-    let speaker = app.inspect(target).await?;
+    let (device, speaker) = app.open(target, None).await?;
     if !speaker.root {
-        return Err("На выбранной колонке нужны разрешённый ADB и root".into());
+        return Err(format!("На выбранной колонке нужны {}", device.transport.access_requirement()));
     }
     if speaker.installed.is_empty() {
         return Err("Сначала установите Джарвиса на колонку".into());
     }
     let temp = Scratch::new()?;
-    let stage = format!("{STAGE}-{}", token()?);
-    app.shell(target, &format!("umask 077; mkdir {stage}")).await?;
-    let result = stage_restore(app, target, &stage, &temp.0, &backup).await;
-    let _ = app.shell(target, &format!("rm -rf {stage}")).await;
+    let stage = format!("{}-{}", device.platform.stage_prefix(), token()?);
+    device.shell(&format!("umask 077; mkdir {stage}")).await?;
+    let result = stage_restore(app, &device, &stage, &temp.0, &backup).await;
+    let _ = device.shell(&format!("rm -rf {stage}")).await;
     result
 }
 
 async fn stage_restore(
     app: &Setup,
-    target: SocketAddrV4,
+    device: &Device,
     stage: &str,
     temp: &Path,
     backup: &StagedBackup,
 ) -> Result<String, String> {
-    stage_backup_files(app, target, stage, temp, backup).await?;
+    stage_backup_files(app, device, stage, temp, backup).await?;
     app.log("Применяю данные на колонке…");
-    let script = format!(
-        r#"set -eu
-d=/data/opt/jarvisd; s={stage}
-{STOP_OLD_JARVIS_SH}
-cp -rf "$s/backup/." "$d/"
-chmod 600 "$d/settings.json" "$d/plugins.json" "$d/restore-plugins.json" 2>/dev/null || true
-chmod 600 "$d"/plugins-data/*.json "$d"/plugins/*/data.json 2>/dev/null || true
-sync
-"$d/jarvisd.sh" start"#
-    );
-    run_script(app, target, stage, temp, "restore.sh", &script).await?;
+    run_script(device, stage, temp, "restore.sh", &device.platform.restore_script(stage)).await?;
     let mut port = 8080u16;
-    let mut url = format!("http://{}:{port}/", target.ip());
+    let mut url = format!("http://{}:{port}/", device.target.ip());
     if app.skip_panel_check {
         app.job.lock().unwrap().panel_check_skipped = true;
         app.log("Готово. Бэкап применён (проверка по HTTP пропущена)");
@@ -1503,11 +1427,11 @@ sync
         .build()
         .map_err(|e| e.to_string())?;
     for _ in 0..25 {
-        if let Some(detected) = read_panel_port(app, target).await
+        if let Some(detected) = read_panel_port(device).await
             && detected != port
         {
             port = detected;
-            url = format!("http://{}:{port}/", target.ip());
+            url = format!("http://{}:{port}/", device.target.ip());
             app.log(&panel_port_log(port, true));
         }
         if let Ok(response) = client.get(format!("{url}healthz")).send().await
@@ -1524,8 +1448,10 @@ sync
     Err("Панель не ответила после восстановления бэкапа".into())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stage_install(
     app: &Setup,
+    device: &Device,
     input: Install,
     sp: &Speaker,
     stage: &str,
@@ -1533,11 +1459,11 @@ async fn stage_install(
     sums: &BTreeMap<String, String>,
     backup: Option<&StagedBackup>,
 ) -> Result<String, String> {
-    let target = input.adb_address;
+    let platform = device.platform;
     let wanted_vqe = format!("jarvis-vqe-{}", sp.userland);
     let wanted_bio = format!("jarvis-bio-{}", sp.userland);
     for (name, digest) in sums {
-        if name == "mini1-pcm" && !sp.mini1_pcm {
+        if name == EXTERNAL_PCM && !sp.external_pcm {
             continue;
         }
         if matches!(name.as_str(), "jarvis-vqe-armhf" | "jarvis-vqe-arm64") && name != &wanted_vqe {
@@ -1547,19 +1473,14 @@ async fn stage_install(
             continue;
         }
         app.log(&format!("Копирую {name}"));
-        app.push(target, &temp.join(name), &format!("{stage}/{name}"))
-            .await?;
-        let actual = app.shell(target, &format!("sha256sum {stage}/{name}")).await?;
+        device.push(&temp.join(name), &format!("{stage}/{name}")).await?;
+        let actual = device.shell(&format!("sha256sum {stage}/{name}")).await?;
         if actual.split_whitespace().next() != Some(digest.as_str()) {
             return Err(format!("Файл {name} повреждён при передаче"));
         }
     }
-    app.shell(
-        target,
-        &format!("chmod 700 {stage}/jarvisd {stage}/jarvis-supervisor"),
-    )
-    .await?;
-    let image = app.shell(target, &format!("{stage}/jarvisd core-info")).await?;
+    device.shell(&format!("chmod 700 {stage}/jarvisd {stage}/jarvis-supervisor")).await?;
+    let image = device.shell(&format!("{stage}/jarvisd core-info")).await?;
     let image: jarvis_station::Image =
         serde_json::from_str(&image).map_err(|_| "Колонка не запускает Rust-сборку")?;
     if image.format != jarvis_station::IDENTITY || image.arch != sp.arch {
@@ -1567,7 +1488,7 @@ async fn stage_install(
     }
     let mut required = std::collections::BTreeSet::new();
     if !sp.installed.is_empty() {
-        let manifests = app.shell(target, r#"printf '['; comma=; for f in /data/opt/jarvisd/plugins/*/plugin.json; do if [ -f "$f" ]; then printf '%s' "$comma"; cat "$f"; comma=,; fi; done; printf ']'"#).await?;
+        let manifests = device.shell(&format!(r#"printf '['; comma=; for f in {INSTALL_DIR}/plugins/*/plugin.json; do if [ -f "$f" ]; then printf '%s' "$comma"; cat "$f"; comma=,; fi; done; printf ']'"#)).await?;
         let manifests: Vec<Value> = serde_json::from_str(&manifests)
             .map_err(|_| "Не удалось проверить установленные модули")?;
         required.extend(
@@ -1589,15 +1510,13 @@ async fn stage_install(
         {
             return Err("Неверный идентификатор модуля в пакете".into());
         }
-        let manifest = app
-            .shell(target, &format!("{stage}/jarvisd module-manifest {id}"))
-            .await?;
+        let manifest = device.shell(&format!("{stage}/jarvisd module-manifest {id}")).await?;
         let filename = format!("module-{id}.json");
         let path = temp.join(&filename);
         tokio::fs::write(&path, manifest)
             .await
             .map_err(|e| e.to_string())?;
-        app.push(target, &path, &format!("{stage}/{filename}")).await?;
+        device.push(&path, &format!("{stage}/{filename}")).await?;
     }
     let password_hash = if input.password.is_empty() {
         String::new()
@@ -1606,29 +1525,24 @@ async fn stage_install(
     };
     let seed = temp.join("seed.json");
     jarvis_station::atomic(&seed, json!({"password_hash":password_hash,"timezone":input.timezone}).to_string().as_bytes()).map_err(|e| e.to_string())?;
-    app.push(target, &seed, &format!("{stage}/seed.json")).await?;
+    device.push(&seed, &format!("{stage}/seed.json")).await?;
     if let Some(backup) = backup {
-        stage_backup_files(app, target, stage, temp, backup).await?;
+        stage_backup_files(app, device, stage, temp, backup).await?;
     }
-    app.shell(
-        target,
-        &format!(
-            "chmod 700 {stage}/jarvisd {stage}/jarvis-supervisor; chmod 600 {stage}/seed.json"
-        ),
-    )
-    .await?;
+    device.shell(&format!("chmod 600 {stage}/seed.json")).await?;
     app.log("Добавляю автозапуск…");
-    let script = install_script(stage, &sp.userland, &sums["jarvisd"], &image.version, backup.is_some())?;
-    let output = run_script(app, target, stage, temp, "install.sh", &script).await?;
+    let script = platform.install_script(stage, &sp.userland, &sums["jarvisd"], &image.version, backup.is_some())?;
+    let output = run_script(device, stage, temp, "install.sh", &script).await?;
     let manual_autostart = output.lines().any(|line| line.trim() == AUTOSTART_MANUAL);
     let tap_changed = output.lines().any(|line| line.trim() == TAP_CHANGED);
+    let (manual_log, manual_warning) = platform.manual_autostart();
     if manual_autostart {
-        app.log("Скрипт для ручной настройки автозапуска сохранён в /data/opt/jarvisd/S98jarvisd");
+        app.log(&manual_log);
     }
     let mut port = 8080u16;
-    let mut url = format!("http://{}:{port}/", target.ip());
+    let mut url = format!("http://{}:{port}/", device.target.ip());
     let client = if app.skip_panel_check {
-        app.log("Проверяю завершение установки по ADB…");
+        app.log("Проверяю завершение установки на колонке…");
         None
     } else {
         app.log("Проверяю запуск панели…");
@@ -1641,11 +1555,11 @@ async fn stage_install(
         )
     };
     for _ in 0..35 {
-        if let Some(detected) = read_panel_port(app, target).await
+        if let Some(detected) = read_panel_port(device).await
             && detected != port
         {
             port = detected;
-            url = format!("http://{}:{port}/", target.ip());
+            url = format!("http://{}:{port}/", device.target.ip());
             app.log(&panel_port_log(port, false));
         }
         let mut mic_online = None;
@@ -1662,14 +1576,10 @@ async fn stage_install(
             None => true,
         };
         if panel_ready
-            && app
-                .shell(
-                    target,
-                    concat!(
-                        "test ! -e /data/opt/jarvisd/update-rust.json",
-                        " && test ! -e /data/opt/jarvisd/update-rust.error",
-                    ),
-                )
+            && device
+                .shell(&format!(
+                    "test ! -e {INSTALL_DIR}/update-rust.json && test ! -e {INSTALL_DIR}/update-rust.error"
+                ))
                 .await
                 .is_ok()
         {
@@ -1678,31 +1588,35 @@ async fn stage_install(
             {
                 for _ in 0..4 {
                     tokio::time::sleep(Duration::from_millis(500)).await;
-                    if let Ok(resp) = client.get(format!("{url}healthz")).send().await
-                        && let Ok(status) = resp.json::<Value>().await
-                    {
-                        mic_online = status["mic"].as_bool();
-                        if mic_online == Some(true) {
-                            break;
-                        }
+                    mic_online = read_mic(client, &url).await.or(mic_online);
+                    if mic_online == Some(true) {
+                        break;
                     }
                 }
             }
-            let vqe_state = voice_daemon_vqe_state(app, target).await;
-            if let Some(reason) = reboot_reason_for_mic(tap_changed, &vqe_state, mic_online) {
+            let mut vqe_state = voice_daemon_vqe_state(device).await;
+            if platform.voice_restart && voice_hook_pending(&vqe_state, mic_online) {
+                app.log("Жду, пока Алиса перезапустит голосовой процесс с перехватом микрофона (до 4 минут)…");
+                for _ in 0..VOICE_RESTART_POLLS {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    vqe_state = voice_daemon_vqe_state(device).await;
+                    if let Some(client) = &client {
+                        mic_online = read_mic(client, &url).await.or(mic_online);
+                    }
+                    if !voice_hook_pending(&vqe_state, mic_online) {
+                        break;
+                    }
+                }
+            }
+            if let Some(reason) = reboot_reason_for_mic(platform, tap_changed, &vqe_state, mic_online) {
                 app.log(&format!("Внимание: {reason}"));
                 let mut job = app.job.lock().unwrap();
                 job.reboot_needed = true;
                 job.reboot_reason = reason.into();
-                job.adb_address = target.to_string();
+                job.address = device.address();
             }
             if manual_autostart {
-                app.job.lock().unwrap().warning = concat!(
-                    "Автозапуск не удалось записать в прошивку. ",
-                    "Настройте запуск /data/opt/jarvisd/S98jarvisd start до запуска Quasar ",
-                    "и перезагрузите колонку.",
-                )
-                .into();
+                app.job.lock().unwrap().warning = manual_warning;
             }
             if app.skip_panel_check {
                 app.job.lock().unwrap().panel_check_skipped = true;
@@ -1718,9 +1632,14 @@ async fn stage_install(
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     if app.skip_panel_check {
-        return Err("Колонка не подтвердила завершение установки по ADB".into());
+        return Err("Колонка не подтвердила завершение установки".into());
     }
     Err("Панель новой сборки не ответила. Служба вернёт предыдущую версию, если она была установлена".into())
+}
+
+async fn read_mic(client: &reqwest::Client, url: &str) -> Option<bool> {
+    let response = client.get(format!("{url}healthz")).send().await.ok()?;
+    response.json::<Value>().await.ok()?["mic"].as_bool()
 }
 
 fn parse_panel_port(raw: &str) -> Option<u16> {
@@ -1741,8 +1660,9 @@ fn panel_port_log(port: u16, restoring: bool) -> String {
     }
 }
 
-async fn read_panel_port(app: &Setup, target: SocketAddrV4) -> Option<u16> {
-    app.shell(target, "cat /tmp/jarvisd/port 2>/dev/null || true")
+async fn read_panel_port(device: &Device) -> Option<u16> {
+    device
+        .shell(&device.platform.panel_port_command())
         .await
         .ok()
         .and_then(|s| parse_panel_port(&s))
@@ -1775,7 +1695,7 @@ async fn probe_panel_port(
     None
 }
 
-async fn voice_daemon_vqe_state(app: &Setup, target: SocketAddrV4) -> String {
+async fn voice_daemon_vqe_state(device: &Device) -> String {
     let script = r#"if [ -f /data/opt/jarvisd/no-alice ] && grep -q ' /system/vendor/quasar/launch.json ' /proc/mounts 2>/dev/null && ! pidof maind >/dev/null 2>&1; then
     echo no-alice
     exit 0
@@ -1793,10 +1713,16 @@ for p in /proc/[0-9]*; do
     fi
 done
 echo none"#;
-    app.shell(target, script).await.unwrap_or_else(|_| "unknown".into())
+    device.shell(script).await.unwrap_or_else(|_| "unknown".into())
+}
+
+/// Хук микрофона ещё не попал в голосовой процесс Алисы.
+fn voice_hook_pending(vqe_state: &str, mic_online: Option<bool>) -> bool {
+    matches!(vqe_state, "deleted" | "missing" | "none") || mic_online == Some(false)
 }
 
 fn reboot_reason_for_mic(
+    platform: &Platform,
     tap_changed: bool,
     vqe_state: &str,
     mic_online: Option<bool>,
@@ -1804,6 +1730,12 @@ fn reboot_reason_for_mic(
     if vqe_state == "no-alice" {
         return (mic_online == Some(false))
             .then_some("Звук с микрофона в режиме без Алисы пока не поступает — перезагрузите колонку.");
+    }
+    if platform.voice_restart {
+        // Алиса сама поднимет голосовой процесс; перезагрузка нужна, только если он не подхватил хук.
+        return voice_hook_pending(vqe_state, mic_online).then_some(
+            "Голосовой процесс Алисы ещё не подхватил перехват микрофона. Он перезапускается не чаще раза в 10 минут: подождите или перезагрузите колонку.",
+        );
     }
     if tap_changed || vqe_state == "deleted" {
         return Some("Библиотека микрофона обновилась, но Алиса (maind) держит старую версию до перезагрузки колонки.");
@@ -1815,136 +1747,6 @@ fn reboot_reason_for_mic(
         return Some("Звук с микрофона пока не поступает — перезагрузите колонку.");
     }
     None
-}
-
-fn install_script(
-    stage: &str,
-    userland: &str,
-    digest: &str,
-    version: &str,
-    has_backup: bool,
-) -> Result<String, String> {
-    if !matches!(userland, "armhf" | "arm64")
-        || digest.len() != 64
-        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
-        || !version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-        || version.is_empty()
-    {
-        return Err("Повреждён пакет установки".into());
-    }
-    let pending = json!({"version":version,"sha256":digest});
-    let restore_block = if has_backup {
-        r#"if [ -d "$s/backup" ]; then
-    cp -rf "$s/backup/." "$d/"
-    chmod 600 "$d/settings.json" "$d/plugins.json" "$d/restore-plugins.json" 2>/dev/null || true
-    chmod 600 "$d"/plugins-data/*.json "$d"/plugins/*/data.json 2>/dev/null || true
-fi"#
-    } else {
-        ""
-    };
-    Ok(format!(
-        r#"set -eu
-d=/data/opt/jarvisd; s={stage}
-mkdir -p "$d"
-test ! -e "$d/update-rust.json"
-rm -f "$d/jarvisd.prev-rust"
-cp "$s/jarvisd" "$d/jarvisd.next-rust"
-chmod 755 "$d/jarvisd.next-rust"
-cp "$s/jarvis-supervisor" "$d/jarvis-supervisor.new"
-chmod 755 "$d/jarvis-supervisor.new"
-for name in wake.bin oww.bin wake_oww.bin; do test -e "$d/$name" || cp "$s/$name" "$d/$name"; done
-tap_changed=0
-old_tap=""
-new_tap="$(sha256sum "$s/vqe_tap-{userland}.so" | awk '{{print $1}}')"
-if [ -f "$d/vqe_tap.so" ]; then
-    old_tap="$(sha256sum "$d/vqe_tap.so" | awk '{{print $1}}')"
-fi
-if [ "$new_tap" != "$old_tap" ]; then
-    cp "$s/vqe_tap-{userland}.so" "$d/vqe_tap.so.new"
-fi
-if [ -f "$s/spotcmd" ]; then cp "$s/spotcmd" "$d/spotcmd"; chmod 755 "$d/spotcmd"; fi
-if [ -f "$s/mini1-pcm" ]; then
-    cp "$s/mini1-pcm" "$d/mini1-pcm.new"
-    chmod 755 "$d/mini1-pcm.new"
-    mv -f "$d/mini1-pcm.new" "$d/mini1-pcm"
-fi
-if [ -f "$s/jarvis-vqe-{userland}" ]; then
-    cp "$s/jarvis-vqe-{userland}" "$d/jarvis-vqe.new"
-    chmod 755 "$d/jarvis-vqe.new"
-fi
-if [ -f "$s/jarvis-bio-{userland}" ]; then
-    cp "$s/jarvis-bio-{userland}" "$d/jarvis-bio.new"
-    chmod 755 "$d/jarvis-bio.new"
-fi
-init=/etc/init.d/S98jarvisd
-if [ -e /etc/init.d/S97quasar ]; then
-    init=/etc/init.d/S96jarvisd
-fi
-manual=0
-if [ ! -f "$init" ]; then
-    if mount -o remount,rw /; then
-        tmp=$(dirname "$init")/.jarvisd-init.$$
-        if [ -d "$init" ] || ! (cp "$s/S98jarvisd" "$tmp" && chmod 755 "$tmp" && mv -f "$tmp" "$init"); then
-            rm -f "$tmp" || true
-            manual=1
-        fi
-        if [ "$init" = /etc/init.d/S96jarvisd ] && [ -f /etc/init.d/S98jarvisd ]; then
-            rm -f /etc/init.d/S98jarvisd || true
-        fi
-        mount -o remount,ro /
-    else
-        manual=1
-    fi
-elif [ "$init" = /etc/init.d/S96jarvisd ] && [ -f /etc/init.d/S98jarvisd ]; then
-    if mount -o remount,rw /; then
-        rm -f /etc/init.d/S98jarvisd || true
-        mount -o remount,ro /
-    fi
-fi
-if [ "$manual" = 1 ]; then
-    cp "$s/S98jarvisd" "$d/S98jarvisd"
-    chmod 755 "$d/S98jarvisd"
-fi
-{STOP_OLD_JARVIS_SH}
-for manifest in "$s"/module-*.json; do
-    if [ -f "$manifest" ]; then
-        id=${{manifest##*/module-}}
-        id=${{id%.json}}
-        [ ! -e "$d/plugins/$id/plugin.json" ] || continue
-        mkdir -p "$d/plugins/$id"
-        cp "$manifest" "$d/plugins/$id/plugin.json"
-    fi
-done
-cp "$s/jarvisd.sh" "$d/jarvisd.sh"
-chmod 755 "$d/jarvisd.sh"
-mv "$d/jarvis-supervisor.new" "$d/jarvis-supervisor"
-if [ -f "$d/jarvis-vqe.new" ]; then
-    mv -f "$d/jarvis-vqe.new" "$d/jarvis-vqe"
-fi
-if [ -f "$d/jarvis-bio.new" ]; then
-    mv -f "$d/jarvis-bio.new" "$d/jarvis-bio"
-fi
-if [ -f "$d/vqe_tap.so.new" ]; then
-    mv "$d/vqe_tap.so.new" "$d/vqe_tap.so"
-    tap_changed=1
-fi
-{restore_block}
-cp "$s/seed.json" "$d/seed.json"
-chmod 600 "$d/seed.json"
-rm -f "$s/seed.json" "$d/disabled" "$d/update-rust.error"
-printf '%s' '{pending}' > "$d/update-rust.tmp"
-mv "$d/update-rust.tmp" "$d/update-rust.json"
-sync
-"$d/jarvisd.sh" boot
-if [ "$tap_changed" = 1 ]; then
-    printf '%s\n' '{TAP_CHANGED}'
-fi
-if [ "$manual" = 1 ]; then
-    printf '%s\n' '{AUTOSTART_MANUAL}'
-fi"#
-    ))
 }
 
 fn parse_elf_userland(raw: &str) -> &'static str {
@@ -1976,16 +1778,18 @@ fn parse_elf_userland(raw: &str) -> &'static str {
 }
 
 fn detect_compat_problems(
+    platform: &Platform,
     arch_raw: &str,
     arch: &str,
     userland: &str,
     sys_check: &str,
     profile: &str,
 ) -> Vec<String> {
-    detect_compat_problems_with(arch_raw, arch, userland, sys_check, profile, false)
+    detect_compat_problems_with(platform, arch_raw, arch, userland, sys_check, profile, false)
 }
 
 fn detect_compat_problems_with(
+    platform: &Platform,
     arch_raw: &str,
     arch: &str,
     userland: &str,
@@ -1999,7 +1803,8 @@ fn detect_compat_problems_with(
             problems.push("Не удалось определить архитектуру процессора колонки".into());
         } else {
             problems.push(format!(
-                "Неподдерживаемая архитектура процессора ({arch_raw}) — нужны armv7 или arm64"
+                "Неподдерживаемая архитектура процессора ({arch_raw}) — нужны {}",
+                platform.cpu_hint
             ));
         }
     }
@@ -2011,11 +1816,13 @@ fn detect_compat_problems_with(
     if sys_check != "ready" {
         match sys_check.strip_prefix("missing:").filter(|s| !s.is_empty()) {
             Some(missing) => problems.push(format!(
-                "На колонке не найдены системные компоненты Linux: {missing} (нужны /etc/init.d и start-stop-daemon)"
+                "На колонке не найдены системные компоненты {}: {missing} ({})",
+                platform.label, platform.system_hint
             )),
-            None => problems.push(
-                "На колонке не подтверждены системные компоненты Linux (/etc/init.d, start-stop-daemon)".into(),
-            ),
+            None => problems.push(format!(
+                "На колонке не подтверждены системные компоненты {} ({})",
+                platform.label, platform.system_hint
+            )),
         }
     }
     match serde_json::from_str::<Value>(profile) {
@@ -2040,11 +1847,11 @@ mod mic_and_script_tests {
 
     #[test]
     fn no_alice_empty_launch_passes_preflight_and_skips_reboot_warning() {
-        assert!(detect_compat_problems_with("aarch64", "arm64", "arm64", "ready", "{}", true).is_empty());
-        assert_eq!(detect_compat_problems_with("aarch64", "arm64", "arm64", "ready", "{}", false).len(), 1);
-        assert!(reboot_reason_for_mic(true, "no-alice", Some(true)).is_none());
-        assert!(reboot_reason_for_mic(false, "no-alice", None).is_none());
-        assert!(reboot_reason_for_mic(false, "no-alice", Some(false)).is_some());
+        assert!(detect_compat_problems_with(&LINUX, "aarch64", "arm64", "arm64", "ready", "{}", true).is_empty());
+        assert_eq!(detect_compat_problems_with(&LINUX, "aarch64", "arm64", "arm64", "ready", "{}", false).len(), 1);
+        assert!(reboot_reason_for_mic(&LINUX, true, "no-alice", Some(true)).is_none());
+        assert!(reboot_reason_for_mic(&LINUX, false, "no-alice", None).is_none());
+        assert!(reboot_reason_for_mic(&LINUX, false, "no-alice", Some(false)).is_some());
     }
 
     #[test]
@@ -2053,45 +1860,43 @@ mod mic_and_script_tests {
             {"path":"/system/vendor/quasar/maind","arg":["--mediad"]},
             {"path":"/system/vendor/quasar/maind","arg":["--cucumber"]}
         ]}"#;
-        assert!(detect_compat_problems("aarch64", "arm64", "arm64", "ready", profile).is_empty());
+        assert!(detect_compat_problems(&LINUX, "aarch64", "arm64", "arm64", "ready", profile).is_empty());
         let bad_profile = r#"{"notes":"maind --cucumber","tasks":[
             {"path":"/bin/sh","arg":["--cucumber"]},
             {"path":"/system/vendor/quasar/maind","arg":["--cucumber-test"]}
         ]}"#;
-        assert_eq!(detect_compat_problems("aarch64", "arm64", "arm64", "ready", bad_profile).len(), 1);
-    }
-
-    #[test]
-    fn install_script_tracks_tap_changes_and_optional_backup_restore() {
-        let hex = "a".repeat(64);
-        let plain = install_script("/tmp/s", "arm64", &hex, "0.10.16", false).unwrap();
-        assert!(plain.contains("tap_changed=0"));
-        assert!(plain.contains("jarvis-tap-changed"));
-        assert!(plain.contains("jarvis-vqe-arm64"));
-        assert!(plain.contains("jarvis-bio-arm64"));
-        assert!(!plain.contains("$s/backup"));
-
-        let with_backup = install_script("/tmp/s", "arm64", &hex, "0.10.16", true).unwrap();
-        assert!(with_backup.contains("cp -rf \"$s/backup/.\" \"$d/\""));
-        assert!(with_backup.find("$s/backup").unwrap() < with_backup.find("$s/seed.json").unwrap());
+        assert_eq!(detect_compat_problems(&LINUX, "aarch64", "arm64", "arm64", "ready", bad_profile).len(), 1);
     }
 
     #[test]
     fn script_runner_normalizes_crlf_and_uses_short_adb_command() {
         assert_eq!(normalize_sh_script("a\r\nb\r\n"), "a\nb\n");
-        let cmd = script_exec_command("/tmp/jarvis-setup-stage-0123456789abcdef", "install.sh");
-        assert_eq!(cmd, "sh /tmp/jarvis-setup-stage-0123456789abcdef/install.sh");
+        let cmd = LINUX.exec_script("/tmp/jarvis-setup-stage-0123456789abcdef", "install.sh");
+        assert_eq!(cmd, "/bin/sh /tmp/jarvis-setup-stage-0123456789abcdef/install.sh");
         assert!(cmd.len() < 128);
     }
 
     #[test]
     fn reboot_reason_flags_updated_or_missing_vqe_tap() {
-        assert!(reboot_reason_for_mic(true, "loaded", Some(true)).is_some());
-        assert!(reboot_reason_for_mic(false, "deleted", Some(true)).is_some());
-        assert!(reboot_reason_for_mic(false, "missing", Some(true)).is_some());
-        assert!(reboot_reason_for_mic(false, "loaded", Some(false)).is_some());
-        assert!(reboot_reason_for_mic(false, "loaded", Some(true)).is_none());
-        assert!(reboot_reason_for_mic(false, "loaded", None).is_none());
+        let reason = |tap, state, mic| reboot_reason_for_mic(&LINUX, tap, state, mic);
+        assert!(reason(true, "loaded", Some(true)).is_some());
+        assert!(reason(false, "deleted", Some(true)).is_some());
+        assert!(reason(false, "missing", Some(true)).is_some());
+        assert!(reason(false, "loaded", Some(false)).is_some());
+        assert!(reason(false, "loaded", Some(true)).is_none());
+        assert!(reason(false, "loaded", None).is_none());
+    }
+
+    #[test]
+    fn android_waits_for_the_voice_process_instead_of_asking_for_reboot_on_tap_change() {
+        let reason = |tap, state, mic| reboot_reason_for_mic(&ANDROID, tap, state, mic);
+        assert!(reason(true, "loaded", Some(true)).is_none());
+        assert!(reason(true, "loaded", None).is_none());
+        assert!(reason(false, "deleted", Some(true)).is_some());
+        assert!(reason(false, "none", None).is_some());
+        assert!(reason(false, "loaded", Some(false)).is_some());
+        assert!(voice_hook_pending("missing", None));
+        assert!(!voice_hook_pending("unknown", None));
     }
 
     #[test]
@@ -2115,32 +1920,45 @@ mod mic_and_script_tests {
 
     #[test]
     fn detect_compat_problems_separates_causes() {
-        assert!(detect_compat_problems("armv7l", "armv7", "armhf", "ready", PLATFORMD_PROFILE).is_empty());
+        assert!(detect_compat_problems(&LINUX, "armv7l", "armv7", "armhf", "ready", PLATFORMD_PROFILE).is_empty());
 
-        let only_maind = detect_compat_problems("aarch64", "arm64", "", "ready", PLATFORMD_PROFILE);
+        let only_maind = detect_compat_problems(&LINUX, "aarch64", "arm64", "", "ready", PLATFORMD_PROFILE);
         assert_eq!(only_maind.len(), 1);
         assert!(only_maind[0].contains("maind"));
 
-        let missing_tools = detect_compat_problems("armv7l", "armv7", "armhf", "missing:init.d,aplay", PLATFORMD_PROFILE);
+        let missing_tools = detect_compat_problems(&LINUX, "armv7l", "armv7", "armhf", "missing:init.d,aplay", PLATFORMD_PROFILE);
         assert_eq!(missing_tools.len(), 1);
         assert!(missing_tools[0].contains("init.d,aplay"));
 
-        let no_profile = detect_compat_problems("aarch64", "arm64", "arm64", "ready", "--mediad");
+        let no_profile = detect_compat_problems(&LINUX, "aarch64", "arm64", "arm64", "ready", "--mediad");
         assert_eq!(no_profile.len(), 1);
         assert!(no_profile[0].contains("launch.json"));
 
-        let bad_arch = detect_compat_problems("mips", "", "armhf", "ready", PLATFORMD_PROFILE);
+        let bad_arch = detect_compat_problems(&LINUX, "mips", "", "armhf", "ready", PLATFORMD_PROFILE);
         assert_eq!(bad_arch.len(), 1);
         assert!(bad_arch[0].contains("mips"));
     }
 
     #[test]
-    fn install_script_waits_for_stop_and_clears_stale_port() {
-        let hex = "b".repeat(64);
-        let script = install_script("/tmp/s", "arm64", &hex, "0.10.34", false).unwrap();
-        assert!(script.contains("/tmp/jarvisd/jarvisd.pid"));
-        assert!(script.contains("kill -0 \"$p\""));
-        assert!(script.contains("rm -f /tmp/jarvisd/port /tmp/jarvisd/rust.ready"));
+    fn android_package_needs_its_own_files_and_no_init_script() {
+        use std::io::Write;
+        fn zip_of(names: &[&str]) -> Vec<u8> {
+            let mut buf = Cursor::new(Vec::new());
+            let mut zip = zip::ZipWriter::new(&mut buf);
+            for name in names {
+                zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(b"x").unwrap();
+            }
+            zip.finish().unwrap();
+            buf.into_inner()
+        }
+        let android = ["jarvisd", "jarvis-supervisor", "jarvisd.sh", "wake.bin", "oww.bin", "wake_oww.bin", "vqe_tap-arm64.so", "mini1-pcm"];
+        let sizes = package_sizes(Cursor::new(zip_of(&android)), &ANDROID).unwrap();
+        assert!(sizes.contains_key(EXTERNAL_PCM) && !sizes.contains_key("S98jarvisd"));
+        // Без собственного проигрывателя пакет для Android не годится, для Linux он необязателен.
+        assert!(package_sizes(Cursor::new(zip_of(&android[..7])), &ANDROID).unwrap_err().contains("mini1-pcm"));
+        assert!(package_sizes(Cursor::new(zip_of(&android)), &LINUX).unwrap_err().contains("S98jarvisd"));
+        assert!(package_sizes(Cursor::new(zip_of(&["jarvisd"])), &ANDROID).is_err());
     }
 
     #[test]

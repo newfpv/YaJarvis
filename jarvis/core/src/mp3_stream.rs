@@ -344,16 +344,7 @@ impl Drop for Aplay {
 }
 
 pub(crate) fn mini1_helper(data: &Path) -> Option<PathBuf> {
-    data.join("mini1-pcm")
-        .is_file()
-        .then(|| data.join("mini1-pcm"))
-        .or_else(|| {
-            data.ancestors()
-                .skip(1)
-                .map(|dir| dir.join("mini1-pcm"))
-                .chain([PathBuf::from("/data/opt/jarvisd/mini1-pcm")])
-                .find(|path| path.is_file())
-        })
+    jarvis_station::find_pcm_helper(data)
 }
 
 fn downmix(stereo_pcm: &[u8], out: &mut Vec<u8>) {
@@ -705,7 +696,7 @@ impl Mp3StreamPlayer {
                 Some((&client, &url, &allowed)),
                 start_sec.max(0.0),
                 known_dur.max(0.0),
-                mini1_helper(&data_dir).as_deref(),
+                jarvis_station::find_pcm_helper(&data_dir).as_deref(),
                 &gain,
                 fade_in_ms,
                 &fade_out_task,

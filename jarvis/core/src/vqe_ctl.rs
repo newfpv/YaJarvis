@@ -2,11 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-#[cfg(unix)]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub const DEFAULT_CTL_SOCKET: &str = "/tmp/jarvisd/vqe.ctl";
+pub const DEFAULT_CTL_SOCKET: &str = jarvis_station::run_path!("vqe.ctl");
 
 static DESIRED_MUTE: AtomicBool = AtomicBool::new(false);
 static MUTE_PENDING: AtomicBool = AtomicBool::new(false);
@@ -40,10 +39,10 @@ pub struct VqeStatus {
     pub reason: String,
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(any(target_os = "linux", target_os = "android"), test))]
 const BUNDLED_JARVISD_SH: &str = include_str!("../../../station/jarvisd.sh");
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(any(target_os = "linux", target_os = "android"), test))]
 pub(crate) fn elf_userland(path: &std::path::Path) -> Option<&'static str> {
     use std::io::Read;
     let mut header = [0u8; 20];
@@ -58,12 +57,12 @@ pub(crate) fn elf_userland(path: &std::path::Path) -> Option<&'static str> {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn detect_userland_in(paths: &[&std::path::Path]) -> Option<&'static str> {
     paths.iter().find_map(|p| elf_userland(p))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn detect_station_userland(data_dir: &std::path::Path) -> Option<&'static str> {
     // The executable loading the libraries is authoritative, even on a 64-bit kernel.
     // An outdated tap can be the wrong ABI after a firmware or manual update.
@@ -87,7 +86,7 @@ pub(crate) fn detect_station_userland(data_dir: &std::path::Path) -> Option<&'st
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 #[allow(dead_code)]
 fn write_executable_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
@@ -119,7 +118,7 @@ fn write_executable_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Res
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn bundled_vqe(userland: &str) -> Option<&'static [u8]> {
     match userland {
         #[cfg(bundled_vqe_armhf)]
@@ -130,7 +129,7 @@ fn bundled_vqe(userland: &str) -> Option<&'static [u8]> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn bundled_tap(userland: &str) -> Option<&'static [u8]> {
     match userland {
         #[cfg(bundled_tap_armhf)]
@@ -141,7 +140,7 @@ fn bundled_tap(userland: &str) -> Option<&'static [u8]> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn bundled_bio(userland: &str) -> Option<&'static [u8]> {
     match userland {
         #[cfg(bundled_bio_armhf)]
@@ -152,7 +151,7 @@ fn bundled_bio(userland: &str) -> Option<&'static [u8]> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) fn ensure_helper(data_dir: &std::path::Path, name: &str, userland: &str, bytes: &[u8]) {
     let target = data_dir.join(name);
     let existed = target.is_file();
@@ -174,7 +173,7 @@ pub(crate) fn ensure_helper(data_dir: &std::path::Path, name: &str, userland: &s
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 pub(crate) fn ensure_jarvisd_sh(data_dir: &std::path::Path) {
     let target = data_dir.join("jarvisd.sh");
     if !target.is_file() {
@@ -202,7 +201,7 @@ pub(crate) fn ensure_jarvisd_sh(data_dir: &std::path::Path) {
 
 /// Обновляет оба пути захвата микрофона, биометрию и скрипт запуска при замене ядра.
 pub fn ensure_station_helpers(data_dir: &std::path::Path) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         if !data_dir.join("jarvisd.sh").is_file() {
             return;
@@ -222,7 +221,7 @@ pub fn ensure_station_helpers(data_dir: &std::path::Path) {
             ensure_helper(data_dir, "jarvis-bio", ul, bytes);
         }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let _ = data_dir;
 }
 
@@ -269,10 +268,82 @@ fn verify_no_alice_ready_at(
     Ok(())
 }
 
+/// Android-режим без Алисы: голосовой процесс остаётся источником VQE-микрофона,
+/// но его активация глушится preload-модулем alice_mute.so. Состояние применяется
+/// только после загрузки и подтверждения watchdog'ом.
+pub const ANDROID_QUIET_ACTIVE: &str = jarvis_station::run_path!("no-alice.active");
+
+#[cfg(any(unix, test))]
+pub(crate) fn android_quiet_active_at(path: &Path) -> bool {
+    path.is_file()
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn android_quiet_desired(data_dir: &Path) -> bool {
+    data_dir.join("no-alice").exists() || data_dir.join("no-alice.trying").exists()
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn android_quiet_failure(data_dir: &Path) -> Option<String> {
+    if android_quiet_desired(data_dir) {
+        return None;
+    }
+    std::fs::read_to_string(data_dir.join("no-alice.failed"))
+        .ok()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+}
+
+pub fn android_quiet_active() -> bool {
+    cfg!(target_os = "android") && android_quiet_active_at(Path::new(ANDROID_QUIET_ACTIVE))
+}
+
+#[cfg(any(unix, test))]
+fn verify_android_quiet_ready_at(
+    data_dir: &std::path::Path,
+    expected_userland: Option<&str>,
+) -> Result<(), String> {
+    let script_path = data_dir.join("jarvisd.sh");
+    if !script_path.is_file() {
+        return Ok(());
+    }
+    let script = std::fs::read_to_string(&script_path).unwrap_or_default();
+    if !script.contains("android_quiet_begin")
+        || !script.contains("alice_mute.so")
+        || !script.contains("no-alice.active")
+    {
+        return Err(
+            "Служба запуска jarvisd.sh устарела и не поддерживает режим без Алисы — обновите Джарвиса через панель или установщик."
+                .into(),
+        );
+    }
+    let mute_path = data_dir.join("alice_mute.so");
+    if !mute_path.is_file() {
+        return Err(
+            "Режим без Алисы пока недоступен на этой колонке: нет модуля alice_mute.so. Обновите Джарвиса через панель или установщик."
+                .into(),
+        );
+    }
+    if let (Some(expected), Some(actual)) = (expected_userland, elf_userland(&mute_path))
+        && expected != actual
+    {
+        return Err(
+            "Модуль alice_mute.so собран под другую архитектуру — обновите Джарвиса через панель или установщик."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Проверяет готовность колонки к безопасному включению режима «Без Алисы».
 pub fn verify_no_alice_ready(data_dir: &std::path::Path) -> Result<(), String> {
     ensure_station_helpers(data_dir);
-    #[cfg(unix)]
+    #[cfg(target_os = "android")]
+    {
+        let expected = detect_station_userland(data_dir);
+        verify_android_quiet_ready_at(data_dir, expected)
+    }
+    #[cfg(all(unix, not(target_os = "android")))]
     {
         #[cfg(target_os = "linux")]
         let expected = detect_station_userland(data_dir);
@@ -298,6 +369,11 @@ pub fn ctl_path() -> std::path::PathBuf {
 
 pub fn is_standalone_vqe() -> bool {
     cfg!(unix) && ctl_path().exists()
+}
+
+/// Активен ли автономный звук: настоящий jarvis-vqe (Linux) или тихий Android-режим.
+pub fn standalone_active() -> bool {
+    is_standalone_vqe() || android_quiet_active()
 }
 
 pub fn parse_status(raw: &str) -> Option<VqeStatus> {
@@ -337,7 +413,7 @@ fn request(payload: &Value, timeout_ms: u64) -> Result<String, String> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let reply_path = format!("/tmp/jarvisd/.ctl-reply-{}-{ns}.sock", std::process::id());
+    let reply_path = format!("{}/.ctl-reply-{}-{ns}.sock", jarvis_station::run_path!(), std::process::id());
     struct Guard(String);
     impl Drop for Guard {
         fn drop(&mut self) {
@@ -749,6 +825,58 @@ mod tests {
         .unwrap();
         assert!(verify_no_alice_ready_at(&dir, Some("arm64")).is_ok());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_quiet_files_track_desired_active_and_failed() {
+        let dir = std::env::temp_dir().join(format!("jarvis-quiet-test-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let active = dir.join("active");
+        assert!(!android_quiet_active_at(&active));
+        assert!(!android_quiet_desired(&dir));
+        assert_eq!(android_quiet_failure(&dir), None);
+
+        std::fs::write(dir.join("no-alice.trying"), b"").unwrap();
+        assert!(android_quiet_desired(&dir));
+        std::fs::write(dir.join("no-alice.failed"), b"old failure\n").unwrap();
+        assert_eq!(android_quiet_failure(&dir), None, "stale failure hides during a new try");
+
+        std::fs::remove_file(dir.join("no-alice.trying")).unwrap();
+        assert_eq!(android_quiet_failure(&dir).as_deref(), Some("old failure"));
+        std::fs::write(active.as_path(), b"1").unwrap();
+        assert!(android_quiet_active_at(&active));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verifies_android_quiet_ready_without_jarvis_vqe() {
+        let dir = std::env::temp_dir().join(format!("jarvis-quiet-ready-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let elf = |class: u8, machine: u16| -> Vec<u8> {
+            let mut h = vec![0u8; 20];
+            h[..6].copy_from_slice(b"\x7fELF\x02\x01");
+            h[4] = class;
+            h[18..20].copy_from_slice(&machine.to_le_bytes());
+            h
+        };
+        let script = "#!/bin/sh\nandroid_quiet_begin() { :; }\nalice_mute.so\nno-alice.active\n";
+        std::fs::write(dir.join("jarvisd.sh"), script).unwrap();
+        let err = verify_android_quiet_ready_at(&dir, Some("arm64")).unwrap_err();
+        assert!(err.contains("alice_mute.so"), "{err}");
+
+        write_executable_atomic(&dir.join("alice_mute.so"), &elf(1, 40)).unwrap();
+        let err = verify_android_quiet_ready_at(&dir, Some("arm64")).unwrap_err();
+        assert!(err.contains("архитектур"), "{err}");
+
+        write_executable_atomic(&dir.join("alice_mute.so"), &elf(2, 183)).unwrap();
+        std::fs::write(dir.join("jarvisd.sh"), "#!/bin/sh\necho old\n").unwrap();
+        let err = verify_android_quiet_ready_at(&dir, Some("arm64")).unwrap_err();
+        assert!(err.contains("режим без Алисы"), "{err}");
+
+        std::fs::write(dir.join("jarvisd.sh"), script).unwrap();
+        assert!(verify_android_quiet_ready_at(&dir, Some("arm64")).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

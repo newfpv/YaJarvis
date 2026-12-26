@@ -185,6 +185,11 @@
   width: 0;
 }
 
+.keyInput {
+  width: 100%;
+  margin-top: 10px;
+}
+
 .helpLink {
   display: inline-block;
   color: var(--dim2);

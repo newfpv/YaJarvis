@@ -1378,11 +1378,14 @@ pub struct Store {
     inner: Arc<RwLock<Settings>>,
     path: Arc<PathBuf>,
     hot: Arc<Hot>,
+    secrets: crate::secrets::SecretBox,
 }
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Store> {
         let path = path.as_ref().to_path_buf();
+        let data_dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let secrets = crate::secrets::SecretBox::open(data_dir)?;
         let data = match fs::read(&path) {
             Ok(d) => Some(d),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -1391,13 +1394,20 @@ impl Store {
         let Some(data) = data else {
             let s = Settings { vol_scale: 2, ..Default::default() }; // новая установка — сразу в новой шкале громкости
             let hot = Arc::new(Hot::new(&s));
-            let st = Store { inner: Arc::new(RwLock::new(s)), path: Arc::new(path), hot };
+            let st = Store { inner: Arc::new(RwLock::new(s)), path: Arc::new(path), hot, secrets };
             st.save(&st.inner.read().unwrap())?;
             st.apply_seed()?;
             return Ok(st);
         };
-        let mut s: Settings = serde_json::from_slice(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let mut dirty = migrate(&mut s);
+        let mut raw: serde_json::Value = serde_json::from_slice(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut dirty = crate::secrets::SecretBox::needs_encryption(&raw);
+        let failed = secrets.decrypt_json(&mut raw);
+        if failed > 0 {
+            log::warn!("секреты: {failed} значений не расшифровано в {}, их придётся ввести заново", path.display());
+            dirty = true;
+        }
+        let mut s: Settings = serde_json::from_value(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        dirty |= migrate(&mut s);
         if s.auto_once < 1 || !contains(&data, b"\"auto_once\"") {
             // автообновление теперь по умолчанию: один раз включаем и тем, кто ставил раньше
             s.update_check = true;
@@ -1406,7 +1416,7 @@ impl Store {
             dirty = true;
         }
         let hot = Arc::new(Hot::new(&s));
-        let st = Store { inner: Arc::new(RwLock::new(s)), path: Arc::new(path), hot };
+        let st = Store { inner: Arc::new(RwLock::new(s)), path: Arc::new(path), hot, secrets };
         if dirty {
             st.save(&st.inner.read().unwrap())?;
         }
@@ -1484,7 +1494,9 @@ impl Store {
     }
 
     fn save(&self, s: &Settings) -> io::Result<()> {
-        let data = serde_json::to_vec_pretty(s).map_err(io::Error::other)?;
+        let mut value = serde_json::to_value(s).map_err(io::Error::other)?;
+        self.secrets.encrypt_json(&mut value);
+        let data = serde_json::to_vec_pretty(&value).map_err(io::Error::other)?;
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
@@ -1726,12 +1738,34 @@ mod tests {
             Ok::<(), io::Error>(())
         })
         .unwrap();
-        let v: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        let raw = fs::read_to_string(&p).unwrap();
+        assert!(!raw.contains("\"plus\""), "аккаунт chatgpt зашифрован на диске");
+        let v = crate::secrets::read_decrypted(&dir, &p).unwrap();
         assert_eq!(v["youtube_refresh"], "x");
         assert_eq!(v["chatgpt"]["plan"], "plus");
         assert_eq!(v["profiles"][0]["future"], 1);
         assert_eq!(v["volume"], 33);
         assert_eq!(v["profiles"][0]["volume"], 30);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_secrets_migrate_on_open() {
+        let dir = std::env::temp_dir().join(format!("jarvis-st-{}", rand_hex(4)));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        fs::write(&p, r#"{"openai_key":"sk-legacy","session_key":"sess-legacy","chatgpt":{"access":"tok-legacy"}}"#).unwrap();
+        let first = Store::open(&p).unwrap();
+        assert_eq!(first.get().openai_key, "sk-legacy");
+        assert_eq!(first.get().session_key, "sess-legacy");
+        let raw = fs::read_to_string(&p).unwrap();
+        for secret in ["sk-legacy", "sess-legacy", "tok-legacy"] {
+            assert!(!raw.contains(secret), "секрет остался открытым: {secret}");
+        }
+        let reopened = Store::open(&p).unwrap().get();
+        assert_eq!(reopened.openai_key, "sk-legacy");
+        assert_eq!(reopened.session_key, "sess-legacy");
+        assert_eq!(reopened.chatgpt["access"], "tok-legacy");
         let _ = fs::remove_dir_all(dir);
     }
 

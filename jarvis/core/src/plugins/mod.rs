@@ -1170,8 +1170,11 @@ impl Host {
     }
 
     pub fn save(&self, inner: &Inner) {
-        if let Ok(b) = serde_json::to_vec_pretty(&inner.state) {
-            let _ = crate::settings::write_atomic(&self.state_path(), &b, 0o600);
+        let result = serde_json::to_value(&inner.state)
+            .map_err(std::io::Error::other)
+            .and_then(|value| crate::secrets::write_encrypted(&self.data_dir, &self.state_path(), &value, false));
+        if let Err(error) = result {
+            log::warn!("плагины: не удалось сохранить {}: {error}", self.state_path().display());
         }
     }
 
@@ -1301,7 +1304,9 @@ impl Host {
     /// Прочитать установленные плагины; вернуть те, что пора запустить.
     fn scan(self: &Arc<Self>) -> Vec<String> {
         let state: BTreeMap<String, Option<PluginState>> =
-            std::fs::read(self.state_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            crate::secrets::read_decrypted(&self.data_dir, &self.state_path())
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default();
         let builtins = modules::manifests();
         let mut to_start = vec![];
         {

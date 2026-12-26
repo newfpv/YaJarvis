@@ -64,6 +64,7 @@ mod net;
 mod plugins;
 mod quasar_state;
 mod rules;
+mod secrets;
 mod session;
 mod settings;
 mod timers;

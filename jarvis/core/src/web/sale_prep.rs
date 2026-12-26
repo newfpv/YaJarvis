@@ -91,6 +91,7 @@ const PRESERVE_JARVIS_FILES: &[&str] = &[
 
 const WIPE_JARVIS_ITEMS: &[&str] = &[
     "settings.json",
+    "secrets.key",
     "settings.json.tmp",
     "speaker-group.json",
     "speaker-home.json",
@@ -684,6 +685,7 @@ mod tests {
         }
         for secret in [
             "settings.json",
+            "secrets.key",
             "seed.json",
             "chatgpt-chat.json",
             "timers.json",

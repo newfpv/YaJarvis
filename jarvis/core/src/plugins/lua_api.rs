@@ -256,15 +256,17 @@ pub fn install(
         })?,
     )?;
     if m.permissions.iter().any(|p| p == "storage") {
-        let dir = host
+        let data_dir = host
             .upgrade()
             .ok_or_else(|| fail("хост завершился"))?
             .data_dir
-            .join("plugins-data");
+            .clone();
+        let dir = data_dir.join("plugins-data");
         std::fs::create_dir_all(&dir).map_err(fail)?;
         let path = dir.join(format!("{}.json", m.id));
         let store = lua.create_table()?;
         let p = path.clone();
+        let get_dir = data_dir.clone();
         let stop = stopped.clone();
         store.set(
             "get",
@@ -273,7 +275,7 @@ pub fn install(
                 if stop.load(Ordering::Relaxed) {
                     return Err(fail("плагин остановлен"));
                 }
-                let data = read_store(&p)?;
+                let data = read_store(&p, &get_dir)?;
                 match data.get(&key) {
                     Some(value) => lua.to_value(value),
                     None => Ok(mlua::Value::Nil),
@@ -281,6 +283,7 @@ pub fn install(
             })?,
         )?;
         let stop = stopped.clone();
+        let set_dir = data_dir.clone();
         store.set(
             "set",
             lua.create_function(move |lua, (key, value): (String, mlua::Value)| {
@@ -295,7 +298,7 @@ pub fn install(
                 if stop.load(Ordering::Relaxed) {
                     return Err(fail("плагин остановлен"));
                 }
-                let mut data = read_store(&path)?;
+                let mut data = read_store(&path, &set_dir)?;
                 if value.is_null() {
                     data.remove(&key);
                 } else {
@@ -305,7 +308,7 @@ pub fn install(
                 if bytes.len() > 256 * 1024 {
                     return Err(fail("хранилище больше 256 КБ"));
                 }
-                crate::settings::write_atomic(&path, &bytes, 0o600).map_err(fail)
+                crate::secrets::write_encrypted(&set_dir, &path, &serde_json::to_value(&data).map_err(fail)?, true).map_err(fail)
             })?,
         )?;
         api.set("store", store)?;
@@ -875,20 +878,24 @@ impl Udp {
     }
 }
 
-fn read_store(path: &std::path::Path) -> mlua::Result<Map<String, Value>> {
+fn read_store(path: &std::path::Path, data_dir: &std::path::Path) -> mlua::Result<Map<String, Value>> {
     let file = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
         Err(e) => return Err(fail(e)),
     };
     let mut bytes = Vec::new();
-    file.take(256 * 1024 + 1)
+    // На диске строки-секреты лежат в base64 с nonce и тегом, поэтому файл больше открытого JSON.
+    file.take(512 * 1024 + 1)
         .read_to_end(&mut bytes)
         .map_err(fail)?;
-    if bytes.len() > 256 * 1024 {
+    if bytes.len() > 512 * 1024 {
         return Err(fail("хранилище больше 256 КБ"));
     }
-    serde_json::from_slice(&bytes).map_err(fail)
+    let mut value: Value = serde_json::from_slice(&bytes).map_err(fail)?;
+    let secrets = crate::secrets::SecretBox::open(data_dir).map_err(fail)?;
+    secrets.decrypt_json(&mut value);
+    serde_json::from_value(value).map_err(fail)
 }
 
 #[cfg(test)]

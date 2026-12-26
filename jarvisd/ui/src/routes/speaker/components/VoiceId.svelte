@@ -49,6 +49,15 @@
     });
   }
 
+  function setProfile(person, profileId) {
+    return run("profile:" + person.id, async () => {
+      await api("POST", `/api/bio/${encodeURIComponent(person.id)}/profile`, { profile_id: profileId });
+      await load();
+      const name = assistants.find((a) => a.id === profileId)?.name;
+      toast(profileId ? `«${person.name}» → ${name || "выбранный ассистент"}` : "Голос больше не привязан к ассистенту");
+    });
+  }
+
   function check() {
     return run("check", async () => {
       result = (await api("POST", "/api/bio/check", { profile_id: checkId })).result;
@@ -57,12 +66,23 @@
 </script>
 
 {#each people as person (person.id)}
+  {@const linked = assistants.some((a) => a.id === person.profile_id)}
   <div class="f">
     <label for={"voice-" + person.id}>{person.name}</label>
     <button id={"voice-" + person.id} type="button" class="btn" disabled={!!busy || person.samples >= max} onclick={() => record(person.name)}>
       {busy === "record:" + person.name ? "Говорите…" : "Добавить образец"}
     </button>
     <small>Образцов: {person.samples} из {max}</small>
+  </div>
+  <div class="f">
+    <label for={"voice-profile-" + person.id}>Ассистент для «{person.name}»</label>
+    <select id={"voice-profile-" + person.id} value={person.profile_id || ""} disabled={!!busy}
+      onchange={(event) => setProfile(person, event.currentTarget.value)}>
+      <option value="">Не выбран — только имя</option>
+      {#each assistants as a (a.id)}<option value={a.id}>{a.name}</option>{/each}
+      {#if person.profile_id && !linked}<option value={person.profile_id}>Профиль удалён ({person.profile_id})</option>{/if}
+    </select>
+    <small>Если включён выбор ассистента по голосу, разговор с этим голосом начнёт выбранный профиль.</small>
   </div>
   <details class="samples">
     <summary>Образцы «{person.name}»</summary>

@@ -18,7 +18,7 @@ const LIKELY_LEAD: f32 = 0.15;
 /// Образцов на человека.
 pub const MAX_SAMPLES: usize = 5;
 /// Сколько открытие разговора ждёт имя. Не успели — разговор идёт без имени.
-const NAME_WAIT: std::time::Duration = std::time::Duration::from_millis(450);
+pub(crate) const NAME_WAIT: std::time::Duration = std::time::Duration::from_millis(450);
 
 /// Кто говорит, по слову активации. Анализ идёт рядом с открытием разговора.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +65,23 @@ pub fn profile_threshold(s: &crate::settings::Settings, profile_id: &str) -> f32
     s.bio_thresholds
         .get(profile_id)
         .map_or(CONFIDENCE_THRESHOLD, |v| (v.clamp(66.0, 100.0) / 100.0) as f32)
+}
+
+/// Ассистент, которого нужно выбрать по голосу в начале разговора.
+/// Только при включённой настройке, уверенном совпадении и существующем привязанном профиле.
+pub fn voice_profile_target<'a>(
+    s: &'a crate::settings::Settings,
+    current_profile_id: &str,
+    matched: Option<&SpeakerMatch>,
+) -> Option<&'a crate::settings::Profile> {
+    if !s.bio_auto_profile {
+        return None;
+    }
+    let m = matched?;
+    if !m.confident || m.profile_id.is_empty() || m.profile_id == current_profile_id {
+        return None;
+    }
+    s.profiles.iter().find(|p| p.id == m.profile_id)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -258,6 +275,19 @@ impl BioStore {
         let view = json!({"id": person.id, "name": person.name, "samples": person.embeddings.len()});
         self.commit(&mut current, next)?;
         Ok(view)
+    }
+
+    /// Привязать голос к ассистенту или отвязать (пустая строка). Звук не перезаписывается.
+    pub fn set_profile(&self, id: &str, profile_id: &str) -> Result<(), String> {
+        let mut current = self.prints.lock().unwrap();
+        let mut next = current.clone();
+        let person = next.iter_mut().find(|p| p.id == id).ok_or("Голос не найден")?;
+        let profile_id = profile_id.trim();
+        if person.profile_id == profile_id {
+            return Ok(());
+        }
+        person.profile_id = profile_id.into();
+        self.commit(&mut current, next)
     }
 
     pub fn remove(&self, id: &str) -> Result<(), String> {
@@ -602,6 +632,54 @@ mod tests {
         let (tx, rx) = tokio::sync::watch::channel(Heard::Pending);
         drop(tx);
         assert!(speaker_note(Some(rx)).await.is_empty());
+    }
+
+    #[test]
+    fn voice_profile_switch_is_off_by_default_and_requires_a_confident_known_profile() {
+        let mut s = crate::settings::Settings::default();
+        s.profiles = vec![
+            crate::settings::Profile { id: "main".into(), name: "Гость".into(), ..Default::default() },
+            crate::settings::Profile { id: "p1".into(), name: "Иван".into(), ..Default::default() },
+        ];
+        let matched = SpeakerMatch {
+            id: "vp1".into(),
+            name: "Иван".into(),
+            profile_id: "p1".into(),
+            score: 0.95,
+            confident: true,
+        };
+        // По умолчанию автовыбор выключен — старые настройки ничего не меняют.
+        assert!(!s.bio_auto_profile);
+        assert!(voice_profile_target(&s, "main", Some(&matched)).is_none());
+        s.bio_auto_profile = true;
+        assert_eq!(voice_profile_target(&s, "main", Some(&matched)).map(|p| p.id.as_str()), Some("p1"));
+        // Неуверенное совпадение и двое похожих не переключают профиль.
+        let unsure = SpeakerMatch { confident: false, ..matched.clone() };
+        assert!(voice_profile_target(&s, "main", Some(&unsure)).is_none());
+        assert!(voice_profile_target(&s, "main", None).is_none());
+        // Слепок без привязки, с несуществующим или совпадающим профилем не переключает.
+        for profile_id in ["", "deleted", "main"] {
+            let m = SpeakerMatch { profile_id: profile_id.into(), ..matched.clone() };
+            assert!(voice_profile_target(&s, "main", Some(&m)).is_none(), "{profile_id}");
+        }
+        // Если профиль уже выбран, повторный выбор ничего не меняет.
+        assert!(voice_profile_target(&s, "p1", Some(&matched)).is_none());
+    }
+
+    #[test]
+    fn voiceprint_profile_link_is_saved_without_re_recording() {
+        let (dir, st) = store();
+        st.enroll("Иван", "", vec![1.0, 0.0], None).unwrap();
+        let id = st.list_view()["voiceprints"][0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(st.list_view()["voiceprints"][0]["profile_id"], "");
+        st.set_profile(&id, "p1").unwrap();
+        let st2 = BioStore::open(&dir);
+        assert_eq!(st2.list_view()["voiceprints"][0]["profile_id"], "p1");
+        assert_eq!(samples(&st2, 0).len(), 1, "образцы не пострадали");
+        st.set_profile(&id, "").unwrap();
+        assert_eq!(st.list_view()["voiceprints"][0]["profile_id"], "");
+        assert!(st.set_profile("missing", "p1").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

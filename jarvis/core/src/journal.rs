@@ -22,6 +22,9 @@ pub struct Turn {
     pub audio_s: f64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub live: bool,
+    /// Transcript fragments without a provider-guaranteed turn boundary.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub fragments: bool,
     pub route: String,
     pub model: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -79,6 +82,19 @@ impl Journal {
         let mut st = self.st.lock().unwrap();
         if let Some(t) = st.items.iter_mut().find(|t| t.id == id) {
             f(t);
+        }
+    }
+
+    // Amend a retained row and its short-term history copy together.
+    // Never call external memory hooks twice for a late correction.
+    pub(crate) fn amend(&self, id: i64, patch: impl FnOnce(&mut Turn)) {
+        let mut st = self.st.lock().unwrap();
+        let St { items, history, .. } = &mut *st;
+        let Some(item) = items.iter_mut().find(|t| t.id == id) else { return };
+        patch(item);
+        if let Some(copy) = history.iter_mut().find(|t| t.id == id) {
+            copy.text.clone_from(&item.text);
+            copy.answer.clone_from(&item.answer);
         }
     }
 

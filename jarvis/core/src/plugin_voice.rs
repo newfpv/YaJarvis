@@ -49,14 +49,18 @@ pub struct Open {
     pub speaker: Option<crate::bio::Speaker>,
 }
 
+mod feedback;
+mod scope;
+
 pub struct PluginVoice {
+    feedback: Option<feedback::Feedback>,
     id: String,
     plugin: String,
     dialog: Dialog,
     rt: tokio::runtime::Handle,
     tools: Arc<Tools>,
     pending: Mutex<Vec<i16>>,
-    out_tx: Mutex<Option<SyncSender<Vec<i16>>>>,
+    output: Mutex<scope::Output>,
     out_rx: Mutex<Option<Receiver<Vec<i16>>>>,
     rate: AtomicUsize,
     provider: Mutex<Option<Runtime>>,
@@ -78,15 +82,22 @@ impl PluginVoice {
     pub fn open(rt: &tokio::runtime::Handle, o: Open) -> Arc<PluginVoice> {
         let (tx, rx) = sync_channel(400);
         let (stx, srx) = sync_channel(1);
-        let name = o.host.inner.lock().unwrap().plugins.get(&o.plugin).map_or_else(|| o.plugin.clone(), |p| p.manifest.name.clone());
+        let (name, feedback) = {
+            let g = o.host.inner.lock().unwrap();
+            let m = g.plugins.get(&o.plugin).map(|p| &p.manifest);
+            let name = m.map_or(&o.plugin, |m| &m.name).clone();
+            let enabled = m.is_some_and(|m| m.permissions.iter().any(|s| s == "realtime.feedback.v1"));
+            (name, enabled.then(feedback::Feedback::default))
+        };
         let s = Arc::new(PluginVoice {
+            feedback,
             id: new_id(),
             plugin: o.plugin.clone(),
             dialog: Dialog::new(o.journal.clone(), &name, if o.model.is_empty() { &name } else { &o.model }),
             rt: rt.clone(),
             tools: o.tools.clone(),
             pending: Mutex::default(),
-            out_tx: Mutex::new(Some(tx)),
+            output: Mutex::new(scope::Output::new(tx)),
             out_rx: Mutex::new(Some(rx)),
             rate: AtomicUsize::new(DEFAULT_RATE),
             provider: Mutex::default(),
@@ -127,24 +138,27 @@ impl PluginVoice {
         let (context, tools) = self.tools.prepare_except(Some(&self.plugin)).await;
         let mut instructions = if context.is_empty() { o.instructions } else { format!("{}\n{context}", o.instructions) };
         instructions.push_str(&crate::bio::speaker_note(o.speaker).await);
-        let open = n.request(
-            "realtime.open",
-            json!({
-                "id": self.id,
-                "instructions": instructions,
-                "voice": o.voice,
-                "model": o.model,
-                "language": o.language,
-                "input_rate": 16000,
-                "tools": tools,
-            }),
-            OPEN_TIMEOUT,
-        );
+        let mut params = json!({
+            "id": self.id,
+            "instructions": instructions,
+            "voice": o.voice,
+            "model": o.model,
+            "language": o.language,
+            "input_rate": 16000,
+            "tools": tools,
+        });
+        if self.feedback.is_some() {
+            params["extensions"] = json!(["input.v1", "output.v1", "cut.v2", "turn.v1", "fragments.v1"]);
+        }
+        let open = n.request("realtime.open", params, OPEN_TIMEOUT);
         let res = tokio::select! {
             r = open => r,
             _ = self.wake.notified() => Err("разговор отменён".into()),
         };
         let res = res.map(|reply| {
+            if self.feedback.is_some() && reply["transcript"] == "fragments" {
+                self.dialog.mark_fragments();
+            }
             if let Some(rate) = reply["rate"].as_u64().filter(|r| (8000..=48000).contains(r)) {
                 self.rate.store(rate as usize, Ordering::Relaxed);
             }
@@ -172,15 +186,22 @@ impl PluginVoice {
             }
             self.dialog.sent_audio(&pcm);
             let bytes: Vec<u8> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
-            if let Err(e) = n.request("realtime.feed", json!({"id": self.id, "pcm": B64.encode(bytes)}), Duration::from_secs(3)).await {
+            let mut feed = json!({"id": self.id, "pcm": B64.encode(bytes)});
+            if let Some(f) = &self.feedback { f.attach(&mut feed); }
+            if let Err(e) = n.request("realtime.feed", feed, Duration::from_secs(3)).await {
                 log::info!("{}: realtime.feed: {e}", self.plugin);
                 self.fail(crate::voice_error::Stage::Stream, &e);
                 break;
             }
         }
-        self.out_tx.lock().unwrap().take();
+        self.output.lock().unwrap().tx.take();
         SESSIONS.lock().unwrap().remove(&self.id);
-        let _ = n.request("realtime.close", json!({"id": self.id}), Duration::from_secs(1)).await;
+        let mut closing = json!({"id": self.id});
+        if let Some(f) = &self.feedback {
+            f.output("stopped");
+            f.attach(&mut closing);
+        }
+        let _ = n.request("realtime.close", closing, Duration::from_secs(1)).await;
         let lost = self.output_overflow.load(Ordering::Relaxed);
         if lost > 0 {
             log::warn!("{}: очередь голоса переполнилась, пропущено кадров — {lost}", self.plugin);
@@ -189,12 +210,12 @@ impl PluginVoice {
     }
 
     fn finish(&self) {
-        self.out_tx.lock().unwrap().take();
+        self.output.lock().unwrap().tx.take();
         *self.done.0.lock().unwrap() = true;
         self.done.1.notify_all();
     }
 
-    fn audio(&self, b64: &str) {
+    fn audio(&self, b64: &str, generation: Option<u64>) {
         if b64.len() > MAX_AUDIO_B64 {
             return log::info!("{}: слишком большой кусок голоса", self.plugin);
         }
@@ -202,11 +223,22 @@ impl PluginVoice {
         if data.len() % 2 != 0 || data.is_empty() {
             return;
         }
+        if generation.is_some() && data.len() > 4 * self.rate() { return; }
         let pcm = data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-        if let Some(tx) = self.out_tx.lock().unwrap().as_ref()
-            && let Err(std::sync::mpsc::TrySendError::Full(_)) = tx.try_send(pcm)
-        {
-            self.output_overflow.fetch_add(1, Ordering::Relaxed);
+        let mut output = self.output.lock().unwrap();
+        if !output.admit(generation) { return; }
+        let Some(tx) = &output.tx else { return };
+        match tx.try_send(pcm) {
+            Ok(()) => {
+                if generation.is_some() { output.queued += 1; }
+                drop(output);
+                if !self.first_audio.swap(true, Ordering::AcqRel) { self.dialog.heard_voice(); }
+                self.playback("queued");
+            }
+            Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                self.output_overflow.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(_) => {}
         }
     }
 }
@@ -226,7 +258,7 @@ pub fn on_event(plugin: &str, p: Value) {
     match kind {
         "speech_started" => {
             s.dialog.confirmed_speech(Instant::now());
-            if s.first_audio.load(Ordering::Acquire) {
+            if s.first_audio.load(Ordering::Acquire) && !s.output.lock().unwrap().labelled() {
                 s.interrupted.store(true, Ordering::Release);
             }
         }
@@ -238,11 +270,23 @@ pub fn on_event(plugin: &str, p: Value) {
             }
         }
         "bot" => s.dialog.on_bot(text),
-        "audio" => {
-            if !s.first_audio.swap(true, Ordering::AcqRel) {
-                s.dialog.heard_voice();
+        "audio" => s.audio(text, None),
+        "audio_part" if s.feedback.is_some() => {
+            if let (Some(seq @ 1..), Some(data)) = (p["value"]["seq"].as_u64(), p["value"]["pcm"].as_str()) {
+                s.audio(data, Some(seq));
             }
-            s.audio(text);
+        }
+        "turn_begin" | "user_part" | "bot_part" if s.feedback.is_some() => {
+            s.dialog.addressed(kind, &p["value"]);
+        }
+        "utterance" if s.feedback.is_some() => {
+            if s.dialog.addressed_onset(p["value"]["turn"].as_u64())
+                && let Some(seq) = p["value"]["seq"].as_u64() {
+                s.output.lock().unwrap().cancel(seq);
+            }
+        }
+        "cancel_output" if s.feedback.is_some() => {
+            if let Some(seq) = p["value"].as_u64() { s.output.lock().unwrap().cancel(seq); }
         }
         "heard" => s.dialog.heard_voice(),
         "model" => s.dialog.set_model(text),
@@ -297,8 +341,32 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
 }
 
 impl Session for PluginVoice {
+    fn input_state(&self, active: bool, muted: bool, gated: bool) {
+        if let Some(f) = &self.feedback { f.input(active, muted, gated); }
+    }
+    fn playback(&self, event: &'static str) {
+        if let Some(f) = &self.feedback { f.output(event); }
+    }
+    fn wants_playback(&self) -> bool { self.feedback.is_some() }
+    fn speech_onset(&self) {
+        if let Some(f) = &self.feedback { f.edge("double_talk"); }
+    }
+    fn wake_interrupt(&self) {
+        let mut output = self.output.lock().unwrap();
+        if output.cancel_current() {
+            self.dialog.mute_for_wake();
+        } else {
+            self.dialog.mute();
+        }
+    }
+    fn addressed_audio(&self) -> bool {
+        self.feedback.is_some() && self.output.lock().unwrap().addressed()
+    }
+    fn cut_output(&self, out: &Receiver<Vec<i16>>, frame: &mut Result<Vec<i16>, std::sync::mpsc::RecvTimeoutError>) -> bool {
+        self.feedback.is_some() && self.output.lock().unwrap().consume(out, frame)
+    }
     fn interrupted(&self) -> bool {
-        self.interrupted.swap(false, Ordering::AcqRel)
+        self.interrupted.swap(false, Ordering::AcqRel) && !self.output.lock().unwrap().labelled()
     }
     fn feed(&self, pcm: &[i16]) {
         queue_mic(&mut self.pending.lock().unwrap(), pcm);

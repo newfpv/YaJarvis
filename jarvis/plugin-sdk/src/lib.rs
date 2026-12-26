@@ -29,3 +29,5 @@ pub struct Registration {
     pub chat: bool,
     pub start: fn(Context) -> Result<Box<dyn Plugin>, String>,
 }
+
+pub mod feedback;

@@ -359,7 +359,8 @@ int main(int argc, char **argv) {
                 last_ph[slot][sizeof last_ph[slot] - 1] = 0;
             }
             last_t[slot] = t;
-            printf("HIT %s\n", name);
+            fprintf(stdout, "HIT %s\n", name);
+            fflush(stdout);
         }
         if (sp_destroy && (samples += got) >= renew_after) {
             for (size_t i = 0; i < got; i++)

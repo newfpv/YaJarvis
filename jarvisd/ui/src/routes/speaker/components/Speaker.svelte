@@ -104,6 +104,9 @@
   let current = $derived(settingFor(page.url));
   let section = $derived(current?.[2].split("#")[1] || "audio");
   let supportsBattery = $derived(state.speaker?.model_id === "mini3pro");
+  let dnsBackend = $derived(state.dns?.backend || "none");
+  let dnsDot = $derived(!!state.dns?.dot);
+  let dnsMode = $derived(settings.dns_mode || "auto");
   let battery = $state.raw(null);
   let readingBattery = $state(false);
   async function readBattery() {
@@ -263,9 +266,28 @@
       : key === "local_domain"
         ? (value ? `Локальный домен сохранён: http://${value.replace(/\.local\.?$/i, "").toLowerCase()}.local` : "Локальный домен по умолчанию: http://yajarvis.local")
         : key === "dns_servers"
-          ? (value ? `DNS сохранён: ${value}` : "DNS снова берётся от роутера")
+          ? (value ? `DNS сохранён: ${value}` : "DNS снова берётся из системы")
           : value ? `Колонка стоит: ${value}` : "Комната колонки не задана";
+    if (key === "dns_servers") {
+      void save("dns_servers", () => ({ dns_servers: value, dns_mode: value ? "custom" : "auto" }), message);
+      return;
+    }
     void save(key, () => ({ [key]: value }), message);
+  }
+
+  function saveDnsMode(event) {
+    const mode = event.currentTarget.value;
+    if (mode === "custom" && !(settings.dns_servers || "").trim()) {
+      toast("Сначала укажите DNS-серверы в поле ниже", true);
+      event.currentTarget.value = dnsMode;
+      return;
+    }
+    const message = mode === "dhcp"
+      ? "DNS берётся только из DHCP"
+      : mode === "custom"
+        ? "Применяются свои DNS-серверы"
+        : "DNS как настроено сетью";
+    void save("dns_mode", () => ({ dns_mode: mode }), message);
   }
 
   function saveTimezone(event) {
@@ -408,10 +430,30 @@
     <small>Адрес панели: http://{state.speaker?.local_domain || "yajarvis.local"}{state.speaker?.panel_port && state.speaker.panel_port !== 80 ? `:${state.speaker.panel_port}` : ""}</small>
   </div>
   <div class="f">
-    <label for="s-dns-servers">DNS-серверы</label>
-    <input id="s-dns-servers" type="text" value={settings.dns_servers || ""} disabled={pending.has("dns_servers")}
-      placeholder="Автоматически (от роутера)" autocomplete="off" spellcheck="false" onchange={(event) => saveText(event, "dns_servers")}>
-    <small>Через запятую или пробел, например 1.1.1.1, 8.8.8.8. Пусто — DNS от роутера. До трёх адресов.</small>
+    <label for="s-dns-mode">DNS</label>
+    <select id="s-dns-mode" value={dnsMode} disabled={pending.has("dns_mode") || dnsBackend === "none"} onchange={saveDnsMode}>
+      <option value="auto">Автоматически (как в системе)</option>
+      {#if dnsBackend === "unbound"}
+        <option value="dhcp">Только DNS из DHCP (без серверов Яндекса)</option>
+      {/if}
+      <option value="custom">Свои серверы</option>
+    </select>
+    {#if dnsBackend === "none"}
+      <small>Штатный Unbound на этой модели не найден — настройка DNS недоступна.</small>
+    {:else if dnsBackend === "android"}
+      <small>Системный DNS Android. Пусто — автоматически от сети; пустое поле и режим «Автоматически» возвращают DNS от Wi-Fi. Только IP-адреса.</small>
+    {:else if dnsMode === "dhcp"}
+      <small>Используется только DNS из DHCP/роутера, облачные серверы Яндекса убираются. Подходит для AdGuard Home по DHCP.</small>
+    {:else if dnsMode === "custom"}
+      <small>Через запятую или пробел, до трёх адресов: 1.1.1.1, 8.8.8.8. {#if dnsDot}DoT: tls://1.1.1.1#cloudflare-dns.com.{/if} Локальные домены из DHCP идут через DNS из DHCP.</small>
+    {:else}
+      <small>Штатный DNS колонки: серверы из облака и DHCP, локальные домены работают как настроено сетью.</small>
+    {/if}
+  </div>
+  <div class="f">
+    <label for="s-dns-servers">Свои DNS-серверы</label>
+    <input id="s-dns-servers" type="text" value={settings.dns_servers || ""} disabled={pending.has("dns_servers") || dnsBackend === "none"}
+      placeholder={dnsDot ? "1.1.1.1 или tls://1.1.1.1#cloudflare-dns.com" : "1.1.1.1, 8.8.8.8"} autocomplete="off" spellcheck="false" onchange={(event) => saveText(event, "dns_servers")}>
   </div>
   <div class="f">
     <label for="wifi-ap">Другая сеть Wi-Fi</label>

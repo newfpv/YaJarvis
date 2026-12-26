@@ -818,9 +818,12 @@ pub struct Settings {
     /// Локальный mDNS-домен `<имя>.local` (пусто — `yajarvis`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub local_domain: String,
-    /// DNS-серверы через запятую; пусто — автоматически от роутера.
+    /// DNS-серверы через запятую; пусто — автоматически от сети.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub dns_servers: String,
+    /// Режим DNS: auto (как в системе), dhcp (только DNS из DHCP), custom (свои серверы).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dns_mode: String,
     #[serde(default = "default_true")]
     pub native_timers: bool,
     #[serde(default)]
@@ -981,6 +984,7 @@ impl Default for Settings {
             bt_route_sounds: true,
             local_domain: String::new(),
             dns_servers: String::new(),
+            dns_mode: String::new(),
             native_timers: true,
             alarm_button_only: false,
             alarm_repeat: false,

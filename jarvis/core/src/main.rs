@@ -168,6 +168,14 @@ fn main() {
         println!("{}", serde_json::to_string(&plugins::compiled_modules()).expect("список модулей"));
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("dns-sync") {
+        let dir = std::env::args().nth(2).map(PathBuf::from).unwrap_or_else(|| "/data/opt/jarvisd".into());
+        if let Err(e) = dns::cli_sync(&dir) {
+            eprintln!("DNS: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if matches!(std::env::args().nth(1).as_deref(), Some("version" | "--version" | "-v" | "-V")) {
         println!("{}", version());
         return;

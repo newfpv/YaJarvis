@@ -3,7 +3,7 @@
 //! голос и щелчки складываются здесь и уходят одним потоком: музыка тихо играет под ответом.
 //!
 //! Каждый звук пишет в свой канал. Закрыли канал — звук доиграет, `Input::cancel` — смолкнет сразу.
-//! Плагины со своим процессом вывода сюда не попадают.
+//! Плагины со своим процессом отдают звук через `music.pcm`.
 
 use std::io;
 use std::sync::Arc;
@@ -14,6 +14,11 @@ use std::time::Duration;
 pub(crate) fn mixes(pcm: &str) -> bool {
     pcm.ends_with("PROFILE=a2dp")
 }
+
+/// Через столько звук, отданный микшеру, слышен из колонки: наш запас, буфер ALSA и сама колонка.
+/// Точного числа она не сообщает. Меньше настоящего — микрофон откроется раньше, чем стихнет ответ,
+/// и модель примет его хвост за реплику человека.
+pub(crate) const DELAY: Duration = Duration::from_millis(700);
 
 const PLAYING: u8 = 0;
 const CANCELLED: u8 = 1;
@@ -86,9 +91,11 @@ mod imp {
     /// Колонка открывается не мгновенно: первой уходит тишина, а не начало слова.
     const WAKE: Duration = Duration::from_millis(200);
     /// Столько колонка ещё доигрывает после того, как мы отдали последний отсчёт.
-    const TAIL: Duration = Duration::from_millis(200);
+    const TAIL: Duration = Duration::from_millis(DELAY.as_millis() as u64 - CUSHION_WAIT.as_millis() as u64);
     /// После последнего звука держим колонку открытой: следующий начнётся без задержки.
     const LINGER: Duration = Duration::from_secs(2);
+    /// Звук открыт, но столько молчит (музыка на паузе): колонку больше не держим.
+    const IDLE: Duration = Duration::from_secs(15);
     /// Колонка столько не принимает звук — считаем, что её нет.
     const STUCK: Duration = Duration::from_secs(3);
 
@@ -102,15 +109,20 @@ mod imp {
         started: bool,
         eof: bool,
         drained: Option<Instant>,
+        heard: Instant,
     }
 
     impl Source {
         fn new(input: File, channels: usize, state: Arc<AtomicU8>) -> Self {
-            Self { input, channels, state, buf: vec![], waiting: None, started: false, eof: false, drained: None }
+            Self { input, channels, state, buf: vec![], waiting: None, started: false, eof: false, drained: None, heard: Instant::now() }
         }
 
         fn cancelled(&self) -> bool {
             self.state.load(Ordering::Acquire) == CANCELLED
+        }
+
+        fn idle(&self) -> bool {
+            !self.eof && self.buf.is_empty() && self.heard.elapsed() >= IDLE
         }
 
         fn end(&self, state: u8) {
@@ -125,7 +137,10 @@ mod imp {
                 let room = (full - self.buf.len()).min(chunk.len());
                 match self.input.read(&mut chunk[..room]) {
                     Ok(0) => self.eof = true,
-                    Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                    Ok(n) => {
+                        self.buf.extend_from_slice(&chunk[..n]);
+                        self.heard = Instant::now();
+                    }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(_) => self.eof = true,
@@ -284,14 +299,19 @@ mod imp {
             let cut = sources.iter().any(|s| s.cancelled() && s.drained.is_none());
             sources.retain(|s| !s.cancelled());
             sources.retain(|s| {
-                let done = s.drained.is_some_and(|at| at.elapsed() >= LEAD + TAIL);
+                let done = s.drained.is_some_and(|at| at.elapsed() >= TAIL);
                 if done { s.end(FINISHED); }
                 !done
             });
-            if sources.is_empty() {
+            if sources.iter().all(Source::idle) {
                 if cut { speaker = None; }
                 if speaker.is_none() || replaced || quiet_since.elapsed() >= LINGER {
                     if let Some(speaker) = speaker.take() { speaker.close(); }
+                    if !sources.is_empty() {
+                        std::thread::sleep(PERIOD_TIME);
+                        for source in &mut sources { source.fill(); }
+                        continue;
+                    }
                     match rx.recv_timeout(LINGER) {
                         Ok(source) => sources.push(source),
                         Err(RecvTimeoutError::Disconnected) => return,
@@ -369,6 +389,17 @@ mod imp {
             music_in.write_all(&pcm(100, CUSHION * 2 + PERIOD * 4)).unwrap();
             voice_in.write_all(&pcm(1000, CUSHION + PERIOD)).unwrap();
             assert_eq!(mixed(&mut [&mut music, &mut voice]), [1100; PERIOD * 2]);
+        }
+
+        #[test]
+        fn paused_sound_stops_holding_the_speaker_until_new_data() {
+            let (mut input, mut music, _handle) = source(2);
+            assert!(!music.idle());
+            music.heard = Instant::now().checked_sub(IDLE).unwrap();
+            assert!(music.idle());
+            input.write_all(&pcm(1, 4)).unwrap();
+            music.fill();
+            assert!(!music.idle());
         }
 
         #[test]

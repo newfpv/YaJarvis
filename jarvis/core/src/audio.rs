@@ -411,6 +411,8 @@ impl Sink {
             Sink::Process(child) => return wait_child(child, timeout, cancelled).map(Some),
             Sink::Mixer(input) => input,
         };
+        // Колонка доигрывает дольше динамика Станции.
+        let timeout = timeout.max(crate::bluetooth::mix::DELAY * 2);
         let start = Instant::now();
         loop {
             if let Some(result) = input.ended() { return result.map(|()| None); }
@@ -524,6 +526,14 @@ impl Player {
             .unwrap()
             .as_ref()
             .is_some_and(|p| !p.exited.load(Ordering::Acquire))
+    }
+
+    /// На сколько звук слышен позже, чем отдан плееру. Динамик Станции — почти сразу.
+    pub fn delay(&self) -> Duration {
+        match self.cur.lock().unwrap().as_ref().map(|p| &p.sink) {
+            Some(Sink::Mixer(_)) => crate::bluetooth::mix::DELAY,
+            _ => Duration::ZERO,
+        }
     }
 
     /// Bluetooth-колонку подключили или отключили уже после того, как плеер открылся.

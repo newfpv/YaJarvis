@@ -163,25 +163,31 @@ pub fn resolve_music_route() -> RoutePlan {
     g.session_music.unwrap_or(g.default_music)
 }
 
+fn is_dialog_continuation(source: &str) -> bool {
+    matches!(source, "ready" | "after_reply" | "interrupt" | "resume")
+}
+
 pub fn on_dialog_start(source: &str) {
     if !ACTIVE.load(Ordering::Acquire) {
         return;
     }
     {
         let mut g = write_state();
-        let origin = g.mic_origin.as_ref().and_then(|m| {
-            if m.at.elapsed() <= MIC_ORIGIN_TTL || source == "удалённый микрофон" {
-                Some((m.voice, m.music))
+        if !is_dialog_continuation(source) {
+            let origin = g.mic_origin.as_ref().and_then(|m| {
+                if m.at.elapsed() <= MIC_ORIGIN_TTL || source == "удалённый микрофон" {
+                    Some((m.voice, m.music))
+                } else {
+                    None
+                }
+            });
+            if let Some((voice, music)) = origin {
+                g.dialog_voice = Some(voice);
+                g.dialog_music = Some(music);
             } else {
-                None
+                g.dialog_voice = None;
+                g.dialog_music = None;
             }
-        });
-        if let Some((voice, music)) = origin {
-            g.dialog_voice = Some(voice);
-            g.dialog_music = Some(music);
-        } else {
-            g.dialog_voice = None;
-            g.dialog_music = None;
         }
     }
     send_control(&json!({"type": "dialog", "state": "listening", "source": source}));
@@ -721,6 +727,32 @@ mod tests {
         on_dialog_end();
 
         // Remote mic -> remote voice reply; music follows explicit defaults/session_music only.
+        handle_inbound_control(
+            br#"{"type":"mic_route","voice":{"local":false,"bridge":true},"music":{"local":false,"bridge":true,"sync_timed":true}}"#,
+            &noop,
+        );
+        on_dialog_start("удалённый микрофон");
+        assert_eq!(
+            resolve_voice_route(AudioRole::Voice),
+            RoutePlan { play_local: false, send_bridge: true, sync_timed: false }
+        );
+        // Continuation events within the same dialog must keep the active remote route
+        // even after mic_origin expires or is cleared.
+        write_state().mic_origin = None;
+        for cont in ["ready", "after_reply", "interrupt", "resume"] {
+            on_dialog_start(cont);
+            assert_eq!(
+                resolve_voice_route(AudioRole::Voice),
+                RoutePlan { play_local: false, send_bridge: true, sync_timed: false },
+                "route must persist across continuation source={cont}"
+            );
+        }
+        // A fresh local wake resets back to default (local).
+        on_dialog_start("слово");
+        assert_eq!(
+            resolve_voice_route(AudioRole::Voice),
+            RoutePlan { play_local: true, send_bridge: false, sync_timed: false }
+        );
         handle_inbound_control(
             br#"{"type":"mic_route","voice":{"local":false,"bridge":true},"music":{"local":false,"bridge":true,"sync_timed":true}}"#,
             &noop,

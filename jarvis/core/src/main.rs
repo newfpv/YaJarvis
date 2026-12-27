@@ -709,12 +709,7 @@ async fn run(f: Flags, store: settings::Store) {
             let (music, host, player_music) = (music.clone(), host.clone(), player_music.clone());
             Box::pin(async move {
                 if !queue {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        player_music.finish(std::time::Duration::from_millis(800));
-                        player_music.stop(true);
-                        player_music.wait_released(std::time::Duration::from_millis(1200));
-                    })
-                    .await;
+                    let _ = tokio::task::spawn_blocking(move || player_music.make_way_for_music()).await;
                 }
                 if req.shorts {
                     return music.play_youtube_shorts(&host, &req.query, queue).await;

@@ -68,39 +68,47 @@ fn whisper_body(text:&str,voice:&str)->Value{
     })
 }
 /// То же для потока: звук приходит, пока фраза ещё озвучивается.
-fn whisper_stream_body(model:&str,text:&str,voice:&str)->Value{
+fn gemini_stream_body(model:&str,text:&str,voice:&str,style:Option<&str>)->Value{
+    let mut content=json!({"type":"text","text":text});
+    if let Some(style)=style{content["annotations"]=json!([{"type":"speech_metadata","style":style}]);}
     json!({
         "model":model,"stream":true,"store":false,
-        "input":[{"type":"user_input","content":[{"type":"text","text":text,
-            "annotations":[{"type":"speech_metadata","style":"whispering, soft and calm"}]}]}],
+        "input":[{"type":"user_input","content":[content]}],
         "response_format":{"type":"audio"},
         "generation_config":{"speech_config":[{"voice":voice}]}
     })
 }
-/// Потока нет, а обычный запрос работает: больше не пробуем, чтобы не терять время на каждой фразе.
-static WHISPER_STREAM:AtomicBool=AtomicBool::new(true);
+/// Модели, у которых потока нет, а обычный запрос работает: больше не пробуем, чтобы не терять время на каждой фразе.
+static NO_STREAM:Mutex<std::collections::BTreeSet<String>>=Mutex::new(std::collections::BTreeSet::new());
+fn streams(model:&str)->bool{!NO_STREAM.lock().unwrap().contains(model)}
+/// Обычный запрос сработал после отказа потока `why`.
+fn stream_refused(model:&str,why:&str){
+    if why.contains("400")||why.contains("404"){NO_STREAM.lock().unwrap().insert(model.to_owned());}
+}
+/// Речь Gemini потоком, куски 24 кГц уходят в `sound`. Ошибка снаружи — не прозвучало ничего, внутри — фраза оборвалась.
+async fn gemini_stream(gemini:&GeminiVoice<'_>,model:&str,body:Value,timeout:Duration,sound:&mpsc::UnboundedSender<Vec<i16>>)->Result<Result<(),String>,String>{
+    let provider=gemini.host.provider("gemini")?;
+    let (provider,body)=(&provider,&body);
+    with_gemini_key(gemini,model,|key|async move{
+        let mut heard=false;
+        let result=provider.speak(json!({"key":key,"body":body}),timeout,|pcm|{
+            heard=true;
+            let _=sound.send(pcm.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])).collect());
+        }).await;
+        // Часть фразы уже прозвучала: начинать её заново другим ключом нельзя.
+        match result {Err(err) if !heard=>Err(err),result=>Ok(result)}
+    }).await
+}
 /// Текст шёпотом, куски 24 кГц уходят в `sound`. Голоса каталога и обычные называются по-разному: не подошёл первый, берём следующий.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn whisper(host:&Host,settings:&Settings,pool:Option<&crate::gemini_pool::GeminiPool>,proxy:Option<&crate::vpn::Proxy>,model:&str,voices:&[&str],text:&str,sound:&mpsc::UnboundedSender<Vec<i16>>)->Result<(),String>{
     let gemini=GeminiVoice{host,settings,pool,proxy};
-    let provider=host.provider("gemini")?;
     let mut why=String::from("не выбран голос");
     for voice in voices.iter().filter(|v|!v.is_empty()) {
-        let streaming=WHISPER_STREAM.load(Ordering::Relaxed);
+        let streaming=streams(model);
         if streaming {
-            let body=whisper_stream_body(model,text,voice);
-            let result=with_gemini_key(&gemini,model,|key|{
-                let (provider,body)=(&provider,&body);
-                async move {
-                    let mut heard=false;
-                    let result=provider.speak(json!({"key":key,"body":body}),Duration::from_secs(20),|pcm|{
-                        heard=true;
-                        let _=sound.send(pcm.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])).collect());
-                    }).await;
-                    // Часть фразы уже прозвучала: начинать её заново другим ключом нельзя.
-                    match result {Err(err) if !heard=>Err(err),result=>Ok(result)}
-                }
-            }).await;
+            let body=gemini_stream_body(model,text,voice,Some("whispering, soft and calm"));
+            let result=gemini_stream(&gemini,model,body,Duration::from_secs(20),sound).await;
             match result {
                 Ok(done)=>{
                     if let Err(err)=done{log::warn!("шёпот: фраза оборвалась ({err})");}
@@ -113,7 +121,7 @@ pub(crate) async fn whisper(host:&Host,settings:&Settings,pool:Option<&crate::ge
         }
         match gemini_voice_request(&gemini,"tts",model,whisper_body(text,voice),Duration::from_secs(20)).await {
             Ok(result)=>{
-                if streaming&&(why.contains("400")||why.contains("404")){WHISPER_STREAM.store(false,Ordering::Relaxed);}
+                if streaming{stream_refused(model,&why);}
                 let _=sound.send(tts_samples(&result)?);
                 return Ok(());
             }
@@ -188,6 +196,14 @@ async fn with_gemini_key<T,F:Future<Output=Result<T,String>>>(context:&GeminiVoi
         }
     }
     Err(last_err.unwrap_or_else(||"Все ключи Gemini в лимите".into()))
+}
+fn tts_voice(context:&Context)->&str{
+    let provider=context.profile.effective_tts_engine();
+    if !context.profile.tts_voice.is_empty(){context.profile.tts_voice.as_str()}else if provider=="gemini"{crate::settings::GEMINI_TTS_DEFAULT_VOICE}else if !context.profile.voice.is_empty(){context.profile.voice.as_str()}else if provider=="openai"{"alloy"}else{""}
+}
+/// Модель озвучки Gemini.
+fn tts_model(context:&Context)->&str{
+    if context.profile.tts_model.is_empty(){crate::settings::GEMINI_TTS_DEFAULT_MODEL}else{&context.profile.tts_model}
 }
 /// Голос ответа уже отдаётся в плеер. Снимается и при отмене задачи.
 struct Sounding<'a>(&'a AtomicBool);
@@ -639,9 +655,25 @@ impl Classic {
                 )
                 .await;
         }
-        // У Gemini лимит считается по запросам, и он небольшой: там ответ просим целиком.
+        // У Gemini звук идёт потоком: один запрос, а речь начинается сразу. Дробить ответ незачем, лимит там по запросам.
+        let mut refused=None;
+        if provider=="gemini"{
+            let model=tts_model(context);
+            if streams(model){
+                match self.speak_stream(context,model,text,generation).await{
+                    Ok(())=>return Ok(()),
+                    // Минуту уже промолчали: вторую на обычный запрос не тратим.
+                    Err(why) if why.contains("вовремя")=>{self.record_failure(context,"gemini",crate::voice_error::Stage::Connect,&why);return Err(why);}
+                    Err(why)=>{
+                        log::info!("озвучка: поток не открылся ({}), прошу ответ целиком",why.chars().take(160).collect::<String>());
+                        refused=Some((model,why));
+                    }
+                }
+            }
+        }
         let parts=if provider=="gemini"{vec![text.to_owned()]}else{crate::speech_parts::split(text)};
-        let (asked,played)=(AtomicU64::new(0),AtomicU64::new(0));
+        // Ответ считается звучащим и между частями: перебить его можно в любой момент.
+        let (asked,sounding)=(AtomicU64::new(0),std::sync::OnceLock::new());
         crate::speech_parts::speak(parts,|part|{
             let start=asked.fetch_add(1,Ordering::SeqCst)==0;
             async move{
@@ -651,14 +683,41 @@ impl Classic {
                 sound
             }
         },|samples|{
-            if played.fetch_add(1,Ordering::SeqCst)==0{crate::lat::mark("TTS: синтез готов, отдаю в плеер");}
+            sounding.get_or_init(||{
+                crate::lat::mark("TTS: синтез готов, отдаю в плеер");
+                if let Some((model,why))=&refused{stream_refused(model,why);}
+                Sounding::new(&self.sounding)
+            });
             self.play_samples(samples,generation)
         }).await
+    }
+    /// Озвучить ответ потоком Gemini. Ошибка — не прозвучало ничего, и ответ можно попросить целиком.
+    async fn speak_stream(&self,context:&Context,model:&str,text:&str,generation:u64)->Result<(),String>{
+        let (sound,mut pieces)=mpsc::unbounded_channel();
+        let gemini=context.gemini();
+        let body=gemini_stream_body(model,text,tts_voice(context),None);
+        self.play_stream(async move{gemini_stream(&gemini,model,body,Duration::from_secs(60),&sound).await},&mut pieces,generation).await
+    }
+    /// Отдавать в плеер куски, пока запрос `make` их присылает. Ответ перебили — запрос отменяется.
+    async fn play_stream(&self,make:impl Future<Output=Result<Result<(),String>,String>>,pieces:&mut mpsc::UnboundedReceiver<Vec<i16>>,generation:u64)->Result<(),String>{
+        let play=async{
+            let mut sounding=None;
+            while let Some(pcm)=pieces.recv().await{
+                sounding.get_or_insert_with(||{crate::lat::mark("TTS: первый звук, отдаю в плеер");Sounding::new(&self.sounding)});
+                if !matches!(self.play_samples(pcm,generation).await,Ok(Some(_))){return Err(None);}
+            }
+            Ok(())
+        };
+        match tokio::try_join!(async{make.await.map_err(Some)},play){
+            Ok((Err(why),()))=>{log::warn!("озвучка: конец ответа не прозвучал ({why})");Ok(())}
+            Ok(_)|Err(None)=>Ok(()),
+            Err(Some(why))=>Err(why),
+        }
     }
     /// Озвучить текст выбранным синтезом: 24 кГц моно.
     async fn synthesize(&self,context:&Context,text:&str)->Result<Vec<i16>,String>{
         let provider=context.profile.effective_tts_engine();
-        let voice=if !context.profile.tts_voice.is_empty(){context.profile.tts_voice.as_str()}else if provider=="gemini"{crate::settings::GEMINI_TTS_DEFAULT_VOICE}else if !context.profile.voice.is_empty(){context.profile.voice.as_str()}else if provider=="openai"{"alloy"}else{""};
+        let voice=tts_voice(context);
         let result=match provider {
             "openai"=>{
                 let model=if context.profile.tts_model.is_empty(){"gpt-4o-mini-tts"}else{&context.profile.tts_model};
@@ -677,7 +736,7 @@ impl Classic {
                 }
             },
             "gemini"=>{
-                let model=if context.profile.tts_model.is_empty(){crate::settings::GEMINI_TTS_DEFAULT_MODEL}else{&context.profile.tts_model};
+                let model=tts_model(context);
                 let body=gemini_tts_body(text,voice);
                 match gemini_voice_request(&context.gemini(),"tts",model,body,Duration::from_secs(60)).await {
                     Ok(v) => v,
@@ -693,7 +752,6 @@ impl Classic {
     }
     /// Отдать звук в плеер. `None` — ответ перебили или разговор закрыт.
     async fn play_samples(&self,samples:Vec<i16>,generation:u64)->Result<Option<Duration>,String>{
-        let _sounding=Sounding::new(&self.sounding);
         for chunk in samples.chunks(1200){
             let mut pcm=chunk.to_vec();
             loop {
@@ -937,11 +995,62 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         sess.speak(&ctx,&text,0).await.unwrap();
         let mut heard=vec![];while let Ok(pcm)=rx.try_recv(){heard.extend(pcm);}
         assert_eq!(heard,[vec![1i16;2400],vec![2;2400]].concat(),"две части по порядку");
+        assert!(!sess.sounding.load(Ordering::SeqCst),"ответ кончился");
         assert!(sess.last_failure().is_none(),"конец не озвучен, но разговор продолжается");
         // Начало не озвучилось совсем — это сбой, как и раньше.
         assert!(sess.speak(&ctx,"Привет.",0).await.is_err());
         assert!(sess.last_failure().is_some());
         sess.close();host.stop_all().await;std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn streamed_answer_sounds_at_once_and_stops_with_the_request() {
+        let dir=std::env::temp_dir().join(format!("jarvis-classic-stream-{}",crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host=Host::new(dir.clone(),crate::plugins::Hooks::default());
+        let tools=Arc::new(Tools::new(host.clone(),crate::settings::Store::open(dir.join("settings.json")).unwrap()));
+        let sess=Classic::open(&tokio::runtime::Handle::current(),host,tools,Arc::new(Journal::default()),Settings::default(),Profile::default(),"inst".into(),"Джарвис".into());
+        let rx=sess.take_audio().unwrap();
+        let ms=Duration::from_millis;
+        // Первый кусок слышно, пока остальное ещё готовится; обрыв в середине ответ не повторяет.
+        let (sound,mut pieces)=mpsc::unbounded_channel();
+        let sess=&sess;
+        let make=async move{
+            sound.send(vec![1i16;10]).unwrap();tokio::time::sleep(ms(200)).await;
+            assert_eq!(rx.try_recv().unwrap(),vec![1;10],"первый кусок не ждёт второго");
+            assert!(sess.sounding.load(Ordering::SeqCst),"между кусками ответ тоже звучит");
+            sound.send(vec![2;10]).unwrap();drop(sound);tokio::time::sleep(ms(50)).await;
+            assert_eq!(rx.try_recv().unwrap(),vec![2;10]);
+            Ok(Err("оборвалось".to_owned()))
+        };
+        assert_eq!(sess.play_stream(make,&mut pieces,0).await,Ok(()));
+        assert!(!sess.sounding.load(Ordering::SeqCst),"ответ кончился");
+        // Ничего не прозвучало: ошибка, ответ можно попросить целиком.
+        let (sound,mut pieces)=mpsc::unbounded_channel();
+        assert_eq!(sess.play_stream(async move{let _sound=sound;Err("404".to_owned())},&mut pieces,0).await,Err("404".into()));
+        // Ответ перебили: запрос не дослушиваем.
+        let (sound,mut pieces)=mpsc::unbounded_channel();
+        let make=async move{sound.send(vec![3i16;10]).unwrap();std::future::pending().await};
+        sess.generation.store(1,Ordering::SeqCst);
+        assert_eq!(tokio::time::timeout(ms(500),sess.play_stream(make,&mut pieces,0)).await,Ok(Ok(())));
+        sess.close();std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gemini_stream_asks_for_a_style_only_when_there_is_one() {
+        let plain=gemini_stream_body("m","Привет","Kore",None);
+        assert_eq!((&plain["stream"],&plain["store"]),(&json!(true),&json!(false)));
+        assert_eq!(plain["input"][0]["content"][0],json!({"type":"text","text":"Привет"}));
+        assert_eq!(plain["generation_config"]["speech_config"][0]["voice"],"Kore");
+        assert_eq!(gemini_stream_body("m","Привет","Kore",Some("whispering"))["input"][0]["content"][0]["annotations"][0]["style"],"whispering");
+    }
+
+    #[test]
+    fn only_a_refused_model_loses_its_stream() {
+        stream_refused("test-limited","gemini ответил 429: лимит");
+        assert!(streams("test-limited"),"лимит пройдёт");
+        stream_refused("test-old","gemini ответил 404: model not found");
+        assert!(!streams("test-old")&&streams("test-new"));
     }
 
     fn sine_wave(samples: usize, amp: i16) -> Vec<i16> {

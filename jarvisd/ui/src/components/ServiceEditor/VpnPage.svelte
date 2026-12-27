@@ -165,7 +165,7 @@
       <small>Запрос к каждому сервису, включая установку соединения.</small>
     </div>
     {#if network?.pending}
-      <div class="vpn-net" id="net-res"><div class="nr"><span class="spin"></span>Проверяю…</div></div>
+      <div class="vpn-net" id="net-res"><div class="nr pending"><span class="spin"></span>Проверяю…</div></div>
     {:else if network}
       <div class="vpn-net" id="net-res">
         {#each Object.entries(network.results) as [name, result] (name)}
@@ -185,8 +185,10 @@
   .vpn-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); column-gap: 32px; }
   .vpn-list :global(.vpn-sw) { min-height: 44px; }
   .vpn-net { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 0 32px; }
-  .vpn-net .nr { display: flex; justify-content: space-between; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--soft-line); font-size: 13.5px; }
-  .vpn-net .nr span { color: var(--fg2); font-variant-numeric: tabular-nums; }
+  .vpn-net .nr { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; min-height: 0; padding: 9px 0; border: 0; border-bottom: 1px solid var(--soft-line); border-radius: 0; background: none; font-size: 13.5px; }
+  .vpn-net .nr.pending { align-items: center; justify-content: flex-start; border-bottom: 0; }
+  .vpn-net .nr b { min-width: 0; }
+  .vpn-net .nr span { color: var(--fg2); font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
   .vpn-net .nr.ok span { color: var(--ok, #3ccf7a); }
   .vpn-net .nr.bad span { color: var(--err, #ff6b6b); }
   .vpn-subs { padding-block: 16px !important; }

@@ -256,6 +256,9 @@ impl Home {
                     Err(e) => {
                         log::warn!("zigbee: запуск не удался ({attempt}): {e}");
                         *h.zigbee_note.lock().unwrap() = format!("Zigbee не запустился: {e}");
+                        if e == zigbee::OTHER_CHIP {
+                            return;
+                        }
                     }
                 }
                 drop(h);

@@ -3,7 +3,7 @@
 //! если она уже собрана.
 
 use super::{
-    hci::{Frame, Hci, Port},
+    hci::{self, Frame, Hci, Port},
     zcl::{self, Attr, cluster},
 };
 use serde_json::{Map, Value, json};
@@ -20,8 +20,19 @@ use std::{
 pub const TTY: &str = "/dev/ttyS2";
 const GPIO_RESET: &str = "/sys/devices/platform/zigbee/zb-reset/value";
 
+const TTY_STATION2: &str = "/dev/ttyS3";
+/// Станцию 2 выпускали с двумя разными модулями, с этим говорить пока не умеем.
+pub const OTHER_CHIP: &str = "на этой Станции 2 модуль не Telink, он пока не поддерживается";
+
+fn is_station2() -> bool {
+    crate::hardware::station_model().id == "station2"
+}
+
 /// Модуль Zigbee есть на этой колонке.
 pub fn hardware_present() -> bool {
+    if is_station2() {
+        return std::path::Path::new(TTY_STATION2).exists();
+    }
     std::path::Path::new(GPIO_RESET).exists() && std::path::Path::new(TTY).exists()
 }
 
@@ -208,10 +219,39 @@ fn ieee_le(hex: &str) -> Vec<u8> {
     v
 }
 
+/// Отвечает ли модуль по протоколу Telink. Спрашиваем только состояние сети; чужой модуль примет вопрос за мусор.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn speaks_telink(port: &dyn Port) -> bool {
+    let mut decoder = hci::Decoder::default();
+    let mut buf = [0; 256];
+    for _ in 0..3 {
+        if port.write_all(&hci::encode(0x0045, &[])).is_err() {
+            return false;
+        }
+        let (asked, mut answered) = (Instant::now(), false);
+        while asked.elapsed() < Duration::from_millis(600) {
+            match port.read(&mut buf) {
+                Ok(0) if answered => return true, // ответ дочитан: драйвер начнёт с чистого потока
+                Ok(n) => answered |= !decoder.push(&buf[..n]).is_empty(),
+                Err(_) => return false,
+            }
+        }
+        if answered {
+            return true;
+        }
+    }
+    false
+}
+
 impl Coordinator {
     #[cfg(unix)]
     pub fn open(sink: Weak<dyn Sink>) -> Result<Arc<Self>, String> {
-        let port = super::hci::serial::Serial::open(TTY).map_err(|e| format!("{TTY}: {e}"))?;
+        if is_station2() {
+            // Модуль сбрасывает сама колонка при загрузке, отдельной линии сброса в /sys у него нет.
+            let port = hci::serial::Serial::open(TTY_STATION2, true).map_err(|e| format!("{TTY_STATION2}: {e}"))?;
+            return if speaks_telink(&port) { Self::start(Arc::new(port), sink, false) } else { Err(OTHER_CHIP.into()) };
+        }
+        let port = hci::serial::Serial::open(TTY, false).map_err(|e| format!("{TTY}: {e}"))?;
         Self::start(Arc::new(port), sink, true)
     }
 
@@ -812,6 +852,48 @@ mod tests {
 
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// Модуль Telink отвечает на любую команду кадром, другой на чужой протокол молчит.
+    struct Chip {
+        telink: bool,
+        /// Столько первых команд остаются без ответа.
+        deaf: usize,
+        asked: Mutex<Vec<Vec<u8>>>,
+        reply: Mutex<Vec<u8>>,
+    }
+    impl Port for Chip {
+        fn write_all(&self, bytes: &[u8]) -> std::io::Result<()> {
+            let mut asked = self.asked.lock().unwrap();
+            asked.push(bytes.to_vec());
+            if self.telink && asked.len() > self.deaf {
+                let mut reply = vec![0x04, 0xaa]; // хвост старого кадра
+                reply.extend(hci::encode(hci::ACK, &[0, 0x45, 0, 0]));
+                reply.extend(hci::encode(0x8045, &[0; 23]));
+                *self.reply.lock().unwrap() = reply;
+            }
+            Ok(())
+        }
+        fn read(&self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let mut reply = self.reply.lock().unwrap();
+            let n = reply.len().min(4);
+            buf[..n].copy_from_slice(&reply[..n]);
+            reply.drain(..n);
+            if n == 0 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn the_chip_of_station_2_is_told_by_its_answer() {
+        for (telink, deaf, questions) in [(true, 0, 1), (true, 2, 3), (false, 0, 3)] {
+            let chip = Chip { telink, deaf, asked: Mutex::default(), reply: Mutex::default() };
+            assert_eq!(speaks_telink(&chip), telink, "{deaf}");
+            assert_eq!(chip.asked.lock().unwrap().len(), questions);
+            assert!(chip.reply.lock().unwrap().is_empty(), "ответ дочитан");
+        }
     }
 
     #[test]

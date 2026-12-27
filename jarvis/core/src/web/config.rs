@@ -91,6 +91,8 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "maintenance",
         "watchdog",
         "music_source",
+        #[cfg(target_os = "android")]
+        "android_commands",
         "offline_home_commands",
         "bio_enabled",
         "bio_auto_profile",

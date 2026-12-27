@@ -1,9 +1,10 @@
+import { androidPanel } from "./platform.js";
 // Отдельные настройки для поиска по панели: [подпись на странице, где она, другие слова].
 // «@» — страница ассистента по умолчанию, четвёртое поле — её вкладка. Подписи должны совпадать с подписями на экране:
 // по ним страница находит строку, прокручивает к ней и подсвечивает.
 import { matches } from "./preferences.js";
 
-export const settingsIndex = [
+const stationSettings = [
   ["Режим без Алисы", "/speaker#alice", "отключить алису автономно"],
   ["Локальные таймеры и будильники", "/speaker#alice", "без алисы"],
   ["Офлайн-команды умного дома", "/speaker#alice", "без интернета"],
@@ -83,6 +84,17 @@ export const settingsIndex = [
   ["Поиск в интернете", "@", "ассистент", "Модель"],
 ];
 
+const androidSettings = [
+  "Громкость музыки", "Город", "Часовой пояс", "Язык общения", "Умный дом и музыка",
+  "Эквалайзер", "Автогромкость", "Имя колонки", "Объединить колонки", "Не беспокоить",
+  "Ночной режим", "Голос Джарвиса не громче", "Откликаться на слово активации", "Перебивать голосом",
+  "Звук окончания", "Быстрый отклик", "Чем откликаться", "Общее усиление микрофона", "Усиление микрофона для ИИ",
+];
+export const settingsIndex = androidPanel
+  ? stationSettings.filter(([label, url]) => androidSettings.includes(label)
+      || (!url.startsWith("/speaker") && url !== "/security#updates" && label !== "Сетевые службы"))
+  : stationSettings;
+
 const sectionNames = {
   "/speaker#alice": "Алиса и Джарвис", "/speaker#audio": "Звук", "/speaker#light": "Свет и часы", "/speaker#house": "Колонки дома",
   "/speaker#bluetooth": "Сеть", "/speaker#modes": "Режимы", "/speaker#wake": "Микрофоны", "/speaker#system": "Система",
@@ -90,7 +102,11 @@ const sectionNames = {
   "/security#backup": "Резервная копия", "/home-assistant": "Умный дом", "@": "Ассистент",
 };
 
-const sectionName = (url) => sectionNames[url.split("?")[0]];
+const sectionName = (url) => {
+  if (androidPanel && url === "/speaker#system") return "Язык и регион";
+  if (androidPanel && url === "/speaker#sounds") return "Системные звуки";
+  return sectionNames[url.split("?")[0]];
+};
 
 /** Настройки, подходящие под запрос. assistantUrl — страница ассистента по умолчанию. */
 export function findSettings(query, assistantUrl) {

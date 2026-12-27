@@ -1,4 +1,5 @@
 <script>
+  import { androidPanel } from "#helpers/platform.js";
   import { onMount } from "svelte";
   import { afterNavigate, beforeNavigate, goto } from "$app/navigation";
   import { page, updated } from "$app/state";
@@ -20,7 +21,7 @@
     path: page.url.pathname + page.url.search,
     revision: $routeRequests,
   });
-  let orb = $state.raw({ state: "idle", text: "Состояние колонки" });
+  let orb = $state.raw({ state: "idle", text: androidPanel ? "Состояние ассистента" : "Состояние колонки" });
   let Wizard = $state.raw(null);
   let pageRefresh;
   let session;
@@ -51,7 +52,7 @@
       }
       session = new AbortController();
       orb = readOrb();
-      if (!S.settings.onboarded) wizOpen(0);
+      if (!androidPanel && !S.settings.onboarded) wizOpen(0);
       interval = setInterval(poll, 2000);
       void poll();
     });
@@ -67,7 +68,7 @@
   });
 
   $effect(() => {
-    if ($access.status !== "active" || !$wizardRequest || Wizard) return;
+    if (androidPanel || $access.status !== "active" || !$wizardRequest || Wizard) return;
     let cancelled = false;
     void import("#components/Wizard/Wizard.svelte").then(({ default: component }) => {
       if (!cancelled) Wizard = component;
@@ -176,7 +177,7 @@
 </Shell>
 
 {#if offline}
-  <div class="offline" role="alert">Нет связи с колонкой, пробую снова…</div>
+  <div class="offline" role="alert">{androidPanel ? "Нет связи с ассистентом, пробую снова…" : "Нет связи с колонкой, пробую снова…"}</div>
 {/if}
 
 {#if $access.status === "active" && $wizardRequest && Wizard}

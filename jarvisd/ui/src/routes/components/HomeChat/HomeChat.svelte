@@ -1,4 +1,5 @@
 <script>
+  import { androidPanel } from "#helpers/platform.js";
   import { getContext } from "svelte";
   const choose=getContext("openAssistantPicker");
   import { onMount, tick } from "svelte";
@@ -190,8 +191,8 @@
   <input type="text" id="say" maxlength="600" bind:value={draft} autocomplete="off" aria-label="Сообщение ассистенту"
     placeholder={snapshot.talking ? "Идёт разговор — можно и написать" : "Сообщение"}>
   <button class="ib lg" class:on={speak} id="say-voice" type="button" aria-pressed={speak} onclick={toggleVoice}
-    data-tip={speak ? "Ответ прозвучит на колонке. Нажмите, чтобы отвечал только текстом" : "Ответ только текстом. Нажмите, чтобы читал вслух на колонке"}
-    aria-label="Читать ответ вслух на колонке">{@html icon(speak ? "voice" : "mute")}</button>
+    data-tip={androidPanel ? (speak ? "Ответ будет озвучен. Нажмите для текстового ответа" : "Ответ текстом. Нажмите для озвучивания") : speak ? "Ответ прозвучит на колонке. Нажмите, чтобы отвечал только текстом" : "Ответ только текстом. Нажмите, чтобы читал вслух на колонке"}
+    aria-label={androidPanel ? "Читать ответ вслух" : "Читать ответ вслух на колонке"}>{@html icon(speak ? "voice" : "mute")}</button>
   {#if snapshot.talking}
     <button class="rb" id="stop" type="button" disabled={speakerActions.stop} onclick={() => controlSpeaker("stop")}
       data-tip="Оборвать разговор" aria-label="Стоп">{@html icon("stop", "solid")}</button>
@@ -200,6 +201,6 @@
     <button class="rb primary" id="send" type="submit" disabled={sending} aria-label="Отправить">{@html icon("send")}</button>
   {:else}
     <button class="rb primary" id="talk" type="button" disabled={speakerActions.talk} onclick={() => controlSpeaker("talk")}
-      data-tip="Колонка сразу начнёт слушать — как при голосовой активации" aria-label="Поговорить">{@html icon("mic")}</button>
+      data-tip={androidPanel ? "Начать голосовой разговор" : "Колонка сразу начнёт слушать — как при голосовой активации"} aria-label="Поговорить">{@html icon("mic")}</button>
   {/if}
 </form>

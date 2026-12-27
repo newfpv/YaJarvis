@@ -1,4 +1,5 @@
 <script>
+  import { androidPanel } from "#helpers/platform.js";
   import { onMount } from "svelte";
   import { api, upload, toast } from "#helpers/core.js";
   import SettingSelect from "#components/SettingSelect.svelte";
@@ -15,7 +16,7 @@
   const groups = [
     ["Разговор", ["spotter_start", "spotter_cancel", "error"]],
     ["Колонка", ["volume_up", "volume_down", "volume", "timer", "notification"]],
-    ["Устройства", ["on", "off", "bluetooth_on", "bluetooth_off"]],
+    ...androidPanel ? [] : [["Устройства", ["on", "off", "bluetooth_on", "bluetooth_off"]]],
   ];
   function setMode(value) {
     return save("wake_reply_sound", () => ({
@@ -114,7 +115,7 @@
       </div>
     </section>
   {/each}
-  <p class="note">Здесь меняются сигналы Джарвиса. Голосовые подтверждения Алисы и мелодии отдельных будильников имеют приоритет.</p>
+  <p class="note">Здесь меняются сигналы Джарвиса. {androidPanel ? "Мелодии отдельных будильников имеют приоритет." : "Голосовые подтверждения Алисы и мелодии отдельных будильников имеют приоритет."}</p>
 {/if}
 
 <style>

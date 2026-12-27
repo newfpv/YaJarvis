@@ -1,4 +1,5 @@
 <script module>
+  import { androidPanel } from "#helpers/platform.js";
   const controls = [
     {
       key: "voice", title: "Голос Джарвиса не громче", name: "Голос ночью",
@@ -42,7 +43,7 @@
     <div class="f">
       <label for="n-enabled">Включать по расписанию</label>
       <SettingSelect id="n-enabled" label="Включать по расписанию" value={night.enabled} disabled={pending.has("night.enabled")} onchange={changeEnabled} />
-      <small>Джарвис говорит тише и короче, кольцо светит слабее, колонка не играет громче заданного.</small>
+      <small>{androidPanel ? "Ночью Джарвис говорит тише и короче." : "Джарвис говорит тише и короче, кольцо светит слабее, колонка не играет громче заданного."}</small>
     </div>
     <div class="f">
       <label for="n-from">Время</label>
@@ -56,7 +57,7 @@
       {#if now}<small>Сейчас ночь</small>{/if}
     </div>
     {#each controls as control (control.key)}
-      {#if control.key !== "bright" || leds}
+      {#if (control.key !== "bright" || leds) && (!androidPanel || control.key !== "speaker")}
         <div class="f">
           <label for={"n-" + control.key}>{control.title}</label>
           <SettingRange id={"n-" + control.key} label={control.name} min={control.min} max={control.max} step={control.step}

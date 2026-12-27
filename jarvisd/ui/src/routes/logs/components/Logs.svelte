@@ -1,9 +1,11 @@
 <script module>
-  const sources = [
+  import { androidPanel } from "#helpers/platform.js";
+  const stationSources = [
     ["jarvis", "Джарвис"],
     ["alice", "Алиса"],
     ["media", "Звук и музыка"],
   ];
+  const sources = androidPanel ? stationSources.filter(([id]) => id === "jarvis") : stationSources;
   const preferences = { source: "jarvis", query: "", autoRefresh: true };
 </script>
 
@@ -106,6 +108,7 @@
 
   function changeAutoRefresh(event) {
     autoRefresh = preferences.autoRefresh = event.currentTarget.checked;
+    if (androidPanel) return;
     const now = performance.now();
     while (taps.length && now - taps[0] > 5000) taps.shift();
     taps.push(now);
@@ -217,11 +220,13 @@
 <header class="ph ph-row">
   <div>
     <h1>Логи</h1>
-    <p class="sub">Что делали Джарвис и Алиса — последние 400 строк. Тексты разговоров пишутся только в журнал Джарвиса</p>
+    <p class="sub">{androidPanel ? "Последние 400 строк журнала Джарвиса" : "Что делали Джарвис и Алиса — последние 400 строк. Тексты разговоров пишутся только в журнал Джарвиса"}</p>
   </div>
+  {#if !androidPanel}
   <div class="actions">
     <SettingSelect label="Источник логов" value={source} options={sources} onchange={selectSource} />
   </div>
+  {/if}
 </header>
 
 <section class={["card", styles.card]} data-surface="1">

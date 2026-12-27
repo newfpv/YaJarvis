@@ -15,6 +15,26 @@ use std::{
     time::{Duration, Instant},
 };
 
+// The Android app owns STREAM_MUSIC. A single byte requests a percentage
+// or a relative operation. The reply is the actual quantized phone level.
+#[cfg(target_os = "android")]
+fn phone_volume(op: u8) -> Result<i64, String> {
+    use std::{io::Write, os::unix::net::UnixStream};
+    let request = || -> std::io::Result<u8> {
+        let mut socket = UnixStream::connect("volume.sock")?;
+        socket.set_read_timeout(Some(Duration::from_millis(500)))?;
+        socket.write_all(&[op])?;
+        let mut level = [0];
+        socket.read_exact(&mut level)?;
+        Ok(level[0])
+    };
+    request()
+        .ok()
+        .filter(|v| *v <= 100)
+        .map(i64::from)
+        .ok_or_else(|| "Громкость Android недоступна".to_owned())
+}
+
 // Cucumber output levels in dB relative to step 10. Level zero is always mute.
 const MIDI_DB: [f64;11] = [31.8,33.9,36.2,39.9,44.4,49.4,54.1,59.2,64.0,68.9,73.6];
 const MINI1_MASTER_PCT: [i64; 11] = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
@@ -258,6 +278,10 @@ static FINE: LazyLock<Mutex<Option<(f64, i64)>>> = LazyLock::new(Mutex::default)
 /// Шаг кнопками громкости по 5 % (полуровня: 5, 10, 15 … 100). Возвращает уровень 0.0..10.0.
 /// С Алисой или во время будильника — обычный шаг на целый уровень.
 pub fn step_volume_fine(dir: i64) -> f64 {
+    #[cfg(target_os = "android")]
+    if std::env::var_os("YJ_DIR").is_some() {
+        return phone_volume(if dir > 0 { 101 } else { 102 }).unwrap_or_default() as f64 / 10.0;
+    }
     if is_alarm_vol_active() || is_alice_available() {
         return step_volume(dir) as f64;
     }
@@ -294,6 +318,10 @@ pub fn step_volume_fine(dir: i64) -> f64 {
 
 /// Громкость колонки в процентах 0..100 с шагом 5 (None — неизвестна).
 pub fn speaker_percent() -> Option<i64> {
+    #[cfg(target_os = "android")]
+    if std::env::var_os("YJ_DIR").is_some() {
+        return phone_volume(105).ok();
+    }
     let fine = if alarm_active_level().is_some() || ducked_level().is_some() {
         None
     } else {
@@ -314,6 +342,10 @@ pub fn set_volume_percent(pct: i64) -> Result<i64, String> {
 
 /// Установить громкость без обратного оповещения других колонок (используется синхронизацией).
 pub fn set_volume_percent_from_sync(pct: i64) -> Result<i64, String> {
+    #[cfg(target_os = "android")]
+    if std::env::var_os("YJ_DIR").is_some() {
+        return phone_volume(pct.clamp(0, 100) as u8);
+    }
     let pct = (pct.clamp(0, 100) as f64 / 5.0).round() as i64 * 5;
     let level = pct as f64 / 10.0;
     let _write = VOLUME_WRITE.lock().unwrap();
@@ -337,6 +369,8 @@ pub fn set_volume_percent_from_sync(pct: i64) -> Result<i64, String> {
 /// Громкость кольца Orion: дробный уровень 0..10, шкала идёт за пальцем без ступенек.
 /// Без Алисы пишем ALSA Master напрямую, поэтому уровень не округляется до 5 %.
 pub fn set_volume_level_fine(level: f64) -> Result<f64, String> {
+    #[cfg(target_os = "android")]
+    if std::env::var_os("YJ_DIR").is_some() { return phone_volume((level.clamp(0.0,10.0) * 10.0).round() as u8).map(|p| p as f64 / 10.0); }
     let level = if level.is_finite() { level.clamp(0.0, 10.0) } else { 0.0 };
     let _write = VOLUME_WRITE.lock().unwrap();
     if is_alarm_vol_active() || is_alice_available() {
@@ -371,6 +405,8 @@ static FINE_LOG: LazyLock<Mutex<Option<i64>>> = LazyLock::new(Mutex::default);
 
 /// Текущая дробная громкость 0..10 (шаг 0.5) — для плавной шкалы на кольце Orion.
 pub fn current_fine_level() -> f64 {
+    #[cfg(target_os = "android")]
+    if std::env::var_os("YJ_DIR").is_some() { return speaker_percent().unwrap_or(50) as f64 / 10.0; }
     let fresh = LIVE_VOL.lock().unwrap().is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(4));
     let cached = FINE.lock().unwrap().filter(|_| fresh).map(|(level, _)| level);
     cached.unwrap_or_else(|| {
@@ -382,6 +418,10 @@ pub fn current_fine_level() -> f64 {
 
 /// Шаг громкости колонки на dir (±1). Возвращает новый уровень 0..10.
 pub fn step_volume(dir: i64) -> i64 {
+    #[cfg(target_os = "android")]
+    if std::env::var_os("YJ_DIR").is_some() {
+        return step_volume_fine(dir).round() as i64;
+    }
     let _write = VOLUME_WRITE.lock().unwrap();
     let next = (speaker_volume().unwrap_or(5) + dir).clamp(0, 10);
     if let Err(e) = apply_volume_level(next) {
@@ -421,6 +461,10 @@ fn recent(t: Option<Instant>, d: Duration) -> bool {
 
 /// Громкость колонки 0..10 (None — неизвестна).
 pub fn speaker_volume() -> Option<i64> {
+    #[cfg(target_os = "android")]
+    if std::env::var_os("YJ_DIR").is_some() {
+        return speaker_percent().map(|p| (p + 5) / 10);
+    }
     if let Some(level) = alarm_active_level() {
         return Some(level.round() as i64);
     }
@@ -1005,6 +1049,10 @@ fn own_direct_level(saved: Option<i64>, pct: Option<i64>) -> Option<f64> {
 /// то есть на 10. Поэтому сами помним последний уровень и сразу после загрузки ставим его.
 /// После обычного перезапуска ядра (колонка работает дольше 10 минут) громкость не трогаем.
 pub fn restore_saved_volume(data: &Path, alice_expected: bool) {
+    #[cfg(target_os = "android")]
+    if std::env::var_os("YJ_DIR").is_some() {
+        return;
+    }
     let path = data.join("speaker-volume");
     let _ = SAVED_VOLUME.set(path.clone());
     let uptime = std::fs::read_to_string("/proc/uptime")
@@ -1098,6 +1146,10 @@ fn set_direct_volume(lvl: i64) -> Result<(), String> {
 }
 
 pub fn set_mute(mute: bool) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    if std::env::var_os("YJ_DIR").is_some() {
+        return phone_volume(if mute { 103 } else { 104 }).map(|_| ());
+    }
     let _write = VOLUME_WRITE.lock().unwrap();
     apply_mute(mute)?;
     if let Some(a) = ALARM_VOL.lock().unwrap().as_mut() {
@@ -1114,6 +1166,10 @@ fn apply_mute(mute: bool) -> Result<(), String> {
 }
 
 pub fn is_muted() -> bool {
+    #[cfg(target_os = "android")]
+    if std::env::var_os("YJ_DIR").is_some() {
+        return speaker_percent() == Some(0);
+    }
     MUTED.load(Ordering::Acquire)
 }
 
@@ -1492,6 +1548,10 @@ pub fn set_alice_volume(lvl: i64) -> Result<(), String> {
 }
 
 fn apply_volume_level(lvl: i64) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    if std::env::var_os("YJ_DIR").is_some() {
+        return phone_volume((lvl.clamp(0, 10) * 10) as u8).map(|_| ());
+    }
     if let Some(result) = set_alarm_volume(lvl) {
         return result;
     }

@@ -43,7 +43,6 @@ pub struct VqeStatus {
 #[cfg(any(target_os = "linux", test))]
 const BUNDLED_JARVISD_SH: &str = include_str!("../../../station/jarvisd.sh");
 
-#[cfg(any(target_os = "linux", test))]
 pub(crate) fn elf_userland(path: &std::path::Path) -> Option<&'static str> {
     use std::io::Read;
     let mut header = [0u8; 20];
@@ -58,7 +57,6 @@ pub(crate) fn elf_userland(path: &std::path::Path) -> Option<&'static str> {
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 pub(crate) fn detect_userland_in(paths: &[&std::path::Path]) -> Option<&'static str> {
     paths.iter().find_map(|p| elf_userland(p))
 }

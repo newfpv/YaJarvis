@@ -6,7 +6,8 @@ import adapter from "@sveltejs/adapter-static";
 import { sveltekit } from "@sveltejs/kit/vite";
 import { defineConfig } from "vite";
 
-const output = fileURLToPath(new URL("../../build/ui/panel", import.meta.url));
+const root = process.env.VITE_ANDROID === "1" ? "../../android/build" : "../../build/ui";
+const output = fileURLToPath(new URL(root + "/panel", import.meta.url));
 const staticPanel = adapter({ pages: output, assets: output, fallback: "index.html" });
 
 async function adaptPanel(builder) {
@@ -38,6 +39,6 @@ export default defineConfig({
   } : undefined,
   plugins: [sveltekit({
     adapter: { ...staticPanel, adapt: adaptPanel },
-    outDir: fileURLToPath(new URL("../../build/ui/panel-kit", import.meta.url)),
+    outDir: fileURLToPath(new URL(root + "/panel-kit", import.meta.url)),
   })],
 });

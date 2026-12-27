@@ -1,4 +1,5 @@
 <script>
+  import { androidPanel } from "#helpers/platform.js";
   import { beforeNavigate, goto } from "$app/navigation";
   import { page as route } from "$app/state";
 
@@ -13,6 +14,7 @@
   import { profilePath } from "#helpers/paths.js";
   import Gate from "#components/Shell/Gate/Gate.svelte";
 
+  const embedded = androidPanel && typeof location !== "undefined" && location.hostname === "127.0.0.1";
   let { access, login, logout, sidebar, orb, navigation, children } = $props();
   let active = $derived(access.status === "active");
   let profiles = $derived(sidebar?.profiles || []);
@@ -239,11 +241,11 @@
       </div>
       <a href={profilePath("new")} class="navbtn" id="add-profile"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>Новый ассистент</a>
       <div class="nav-sep"></div>
-      <a class="open-preferences" href="/speaker#audio" class:on={modal} data-page="settings">{@html icon("tune")}Настройки{#if sidebar?.updateAvailable || hasPluginUpdates}<span class="dot"></span>{/if}</a>
+      <a class="open-preferences" href={androidPanel ? "/speaker#system" : "/speaker#audio"} class:on={modal} data-page="settings">{@html icon("tune")}Настройки{#if sidebar?.updateAvailable || hasPluginUpdates}<span class="dot"></span>{/if}</a>
 
     </nav>
     <div class="spacer"></div>
-    <button class="navbtn" id="logout" type="button" onclick={logout}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>Выйти</button>
+    {#if !embedded}<button class="navbtn" id="logout" type="button" onclick={logout}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>Выйти</button>{/if}
   </aside>
   {#if active}<QuickFind {profiles} training={sidebar?.training}/>{/if}
   <nav class={["phone-dock", { "dock-hidden": dockHidden }]} aria-label="Быстрый доступ">
@@ -312,7 +314,7 @@
         <header class="ph"><h1>Настройки</h1></header>
         {@render preferences()}
         <footer class="phone-foot">
-          <button class="btn ghost" id="phone-logout" type="button" onclick={logout}>Выйти из панели</button>
+          {#if !embedded}<button class="btn ghost" id="phone-logout" type="button" onclick={logout}>Выйти из панели</button>{/if}
           <small>YaJarvis v{sidebar?.version ?? "…"}</small>
         </footer>
       {:else}

@@ -1,4 +1,5 @@
 <script>
+  import { androidPanel } from "#helpers/platform.js";
   import { tick } from "svelte";
 
   let { access, login } = $props();
@@ -37,16 +38,18 @@
 <div id="gate" class="gate" class:hidden={!visible}>
   <form id="gate-form" class="gate-card" autocomplete="on" onsubmit={submit}>
     <div class="brand"><span class="logo"></span>Джарвис</div>
-    <p id="gate-text" class="gate-text">{setup ? "Придумайте пароль для настроек колонки. Он понадобится, чтобы зайти сюда снова." : "Пароль от настроек колонки"}</p>
+    <p id="gate-text" class="gate-text">{androidPanel ? (setup ? "Придумайте пароль для настроек YaJarvis. Минимум 6 символов." : "Пароль от настроек YaJarvis") : setup ? "Придумайте пароль для настроек колонки. Он понадобится, чтобы зайти сюда снова." : "Пароль от настроек колонки"}</p>
     <input id="gate-pass" type="password" autocomplete={setup ? "new-password" : "current-password"}
       placeholder="Пароль" required bind:this={input} bind:value={password}>
     <input id="gate-pass2" type="password" autocomplete="new-password" placeholder="Пароль ещё раз"
       class:hidden={!setup} bind:value={confirmation}>
     <button class="btn primary" class:save={setup} id="gate-btn" type="submit" disabled={pending || (setup && (!password || !confirmation))}>{setup ? "Сохранить пароль" : "Войти"}</button>
     <p id="gate-err" class="err">{error}</p>
+    {#if !androidPanel}
     <details id="gate-forgot" class="gate-forgot" class:hidden={setup}>
       <summary>Забыли пароль?</summary>
       <p>Нажмите на колонке кнопки громкости по очереди 8 раз: <b>+ − + − + − + −</b>, между нажатиями не дольше полутора секунд. Колонка скажет, что пароль сброшен, — в течение 30 минут обновите эту страницу и задайте новый.</p>
     </details>
+    {/if}
   </form>
 </div>

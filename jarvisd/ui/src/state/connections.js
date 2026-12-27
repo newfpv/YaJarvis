@@ -1,3 +1,4 @@
+import { androidPanel } from "#helpers/platform.js";
 // Подключения: две вкладки на одной странице.
 // «Сервисы» — ключи и входы в аккаунты, плитками по разделам; всё остальное — в окне по нажатию.
 // «Плагины» — что стоит на колонке (список: включить, настроить) и что можно поставить.
@@ -69,8 +70,8 @@ export function connDefs() {
     key("elevenlabs", { mono: "11", name: "ElevenLabs", place: "sk_…", optional: true,
       about: "Распознавание речи и голоса классического режима. Выбирается в настройках ассистента → Мозг" }),
     key("yandex", { group: "home", plugin: servicePlugin("yandex"), mono: "Я", name: "Яндекс Умный дом", place: "y0_…",
-      about: "Джарвис сам управляет светом, пылесосом и сценариями", more: "В режиме «через Алису» можно обойтись без него." }),
-    homeProvider("smartlife", "SL", "Smart Life", "Лампы, розетки и другие устройства Tuya — напрямую, без Алисы",
+      about: "Джарвис сам управляет светом, пылесосом и сценариями", more: androidPanel ? "Для прямого управления нужен токен Яндекса." : "В режиме «через Алису» можно обойтись без него." }),
+    homeProvider("smartlife", "SL", "Smart Life", androidPanel ? "Прямое управление устройствами Tuya" : "Лампы, розетки и другие устройства Tuya — напрямую, без Алисы",
       "«Включи/выключи …» выполняется сразу по домашней сети, за доли секунды"),
     homeProvider("xiaomi", "Mi", "Xiaomi Home", "Лампы, розетки, пылесосы и другие устройства из приложения Mi Home",
       "Джарвис управляет ими голосом: «включи лампу в спальне», «запусти пылесос»"),
@@ -79,7 +80,7 @@ export function connDefs() {
       on: Boolean(account.signed_in || youtube.set), wait: !account.signed_in && Boolean(account.code),
       state: account.signed_in ? (ytLabel || "вход выполнен") : youtube.set ? (ytLabel ? `${ytLabel} · куки` : "куки загружены") : account.code ? "ждёт код" : "не подключено" },
     { id: "yandex-music", group: "media", plugin: "yandex-music", mono: "ЯМ", name: "Яндекс Музыка",
-      about: "Поиск треков, Моя волна, Мне нравится и плейлисты напрямую без Алисы",
+      about: androidPanel ? "Поиск треков, Моя волна, Мне нравится и плейлисты" : "Поиск треков, Моя волна, Мне нравится и плейлисты напрямую без Алисы",
       more: "Войдите в свой аккаунт Яндекса по коду или по ссылке",
       on: ymCount > 0, need: ymCount === 0, wait: Boolean(ym.login?.code),
       state: ym.login?.code ? "ждёт код" : ymCount > 1
@@ -88,7 +89,7 @@ export function connDefs() {
           ? (ymActiveName || ym.status || "вход сохранён")
           : "войдите в Яндекс" },
     { id: "vpn", group: "system", plugin: "vpn", icon: "shield", name: "VPN для Джарвиса",
-      about: "Выберите способ подключения и сервисы Джарвиса. Алиса подключается напрямую.",
+      about: androidPanel ? "Выберите способ подключения и сервисы Джарвиса." : "Выберите способ подключения и сервисы Джарвиса. Алиса подключается напрямую.",
       on: Boolean(vpn.set) && !vpn.error && (vpn.handshake === true || vpn.tcp_tunnel_health?.status === "traffic_ok"), bad: Boolean(vpn.error) || ["setup_failed", "setup_timeout"].includes(vpn.tcp_tunnel_health?.status), need: !vpn.set,
       state: vpn.set ? (vpn.error ? "ошибка" : ["setup_failed", "setup_timeout"].includes(vpn.tcp_tunnel_health?.status) ? "последнее TCP-подключение не удалось" : vpn.handshake || vpn.tcp_tunnel_health?.status === "traffic_ok" ? vpn.name || vpn.host : "настроен, связь не подтверждена") : (S.vpn_subscriptions?.length ? `подписок: ${S.vpn_subscriptions.length}` : "не задан") },
   ];

@@ -122,9 +122,10 @@ static LIVE_VOL: LazyLock<Mutex<Option<(f64, Instant)>>> = LazyLock::new(Mutex::
 // или позже spotcmd. Даём ему закончить, прежде чем отправлять свой запрос.
 const VOICE_GRACE: Duration = Duration::from_millis(400);
 const VOICE_LOOKBACK_MS: i64 = 350;
-// Она услышала, но громкость ещё не меняла: на Миди на это уходит 0,6 с, а после имени
-// она ещё дослушивает фразу. Ждём дольше и смотрим в журнал чаще.
+// Она услышала, но громкость ещё не меняла: на это уходит 0,6–0,8 с, а после имени, когда она
+// ещё дослушивает фразу, около 2 с. Ждём дольше и смотрим в журнал чаще.
 const NATIVE_WAIT_MS: i64 = 2_000;
+const NAME_WAIT_MS: i64 = 4_000;
 const NATIVE_POLL: Duration = Duration::from_millis(100);
 const NAME_LOOKBACK_MS: i64 = 3_000;
 const NATIVE_LOGS: [&str; 4] = [
@@ -154,28 +155,34 @@ fn line_ms(line: &str, tz: &jiff::tz::TimeZone) -> Option<i64> {
     Some(dt.to_zoned(tz.clone()).ok()?.timestamp().as_millisecond())
 }
 
-/// Алиса уже услышала эту команду сама или её только что позвали по имени.
-fn native_coming(log: &str, dir: i64, hit_ms: i64, end_ms: i64, tz: &jiff::tz::TimeZone) -> bool {
+/// Алиса уже услышала эту команду сама или её только что позвали по имени: сколько её ждать.
+fn native_coming(log: &str, dir: i64, hit_ms: i64, end_ms: i64, tz: &jiff::tz::TimeZone) -> Option<i64> {
     let word = if dir < 0 { "тише" } else { "громче" };
-    log.lines().any(|line| {
-        let back = if line.split_once("Command phrase spotted: ").is_some_and(|(_, said)| said.contains(word)) {
-            VOICE_LOOKBACK_MS
-        } else if line.contains("onPhraseSpotted: ") {
-            NAME_LOOKBACK_MS
-        } else {
-            return false;
-        };
-        line_ms(line, tz).is_some_and(|at| at >= hit_ms.saturating_sub(back) && at <= end_ms)
-    })
+    log.lines()
+        .filter_map(|line| {
+            let (back, wait) = if line.split_once("Command phrase spotted: ").is_some_and(|(_, said)| said.contains(word)) {
+                (VOICE_LOOKBACK_MS, NATIVE_WAIT_MS)
+            } else if line.contains("onPhraseSpotted: ") {
+                (NAME_LOOKBACK_MS, NAME_WAIT_MS)
+            } else {
+                return None;
+            };
+            let at = line_ms(line, tz)?;
+            (at >= hit_ms.saturating_sub(back) && at <= end_ms).then_some(wait)
+        })
+        .max()
 }
 
 fn native_steps(log: &str, dir: i64, hit_ms: i64, end_ms: i64, tz: &jiff::tz::TimeZone) -> Vec<NativeStep> {
-    // «sound_quiter.command» — короткая команда без имени, «sound_quiter» — ответ на полную фразу.
+    // «sound_quiter.command» — короткая команда без имени. На «Алиса, тише» она сразу ставит
+    // готовый уровень: «sound_set_level.activation».
     let marker = if dir < 0 { "sound_quiter" } else { "sound_louder" };
     log.lines()
         .filter_map(|line| {
             // Именно штатная команда, не наш TEXT_INPUT и не другое изменение громкости.
-            if !line.contains("routeDirective") || !line.contains(marker) || !line.contains("via VolumeCapability") {
+            if !line.contains("routeDirective") || !line.contains("via VolumeCapability")
+                || !(line.contains(marker) || line.contains("sound_set_level"))
+            {
                 return None;
             }
             let request = line.split_once("vins=")?.1.split_whitespace().next()?;
@@ -216,7 +223,7 @@ fn native_handled(
         if claim_native(native_steps(&log, dir, hit_ms, now, tz), hit_ms, &mut used.lock().unwrap()) {
             return true;
         }
-        if now - hit_ms >= NATIVE_WAIT_MS || !native_coming(&log, dir, hit_ms, now, tz) {
+        if native_coming(&log, dir, hit_ms, now, tz).is_none_or(|limit| now - hit_ms >= limit) {
             return false;
         }
         wait = NATIVE_POLL;
@@ -2066,12 +2073,19 @@ mod voice_step_tests {
 
     #[test]
     fn alice_called_by_name_finishes_listening_first() {
-        // «Алиса, громче»: распознаватель слышит слово раньше, чем она дослушала фразу.
-        let log = "[2026-12-26 21:20:19.900] [sdk] [info] [alice_capability.cpp:604] onPhraseSpotted: алиса {}\n\
-            [2026-12-26 21:20:22.050] [sdk] [info] routeDirective (xx1)sound_louder via VolumeCapability, vins=native\n";
-        let hit = ms("2026-12-26T21:20:20.700Z");
-        assert_eq!(waited(log, 1, hit, &Mutex::default()), (true, 1_400));
+        // «Алиса, громче» на Мини 2: распознаватель слышит слово раньше, чем она дослушала фразу.
+        let name = "[2026-12-27 16:00:06.618] [sdk] [info] [alice_capability.cpp:604] onPhraseSpotted: алиса {}\n";
+        let step = "[2026-12-27 16:00:09.859] [sdk] [info] [directive_sequencer.cpp:758] routeDirective (xx05ea0009)sound_set_level.activation via VolumeCapability, vins=native\n";
+        let hit = ms("2026-12-27T16:00:07.900Z");
+        let log = format!("{name}{step}");
+        assert_eq!(waited(&log, 1, hit, &Mutex::default()), (true, 2_000));
+        // Отвечает медленно: до 4 с её шаг ещё впереди.
+        assert_eq!(waited(&log, 1, hit - 1_200, &Mutex::default()), (true, 3_200));
+        assert_eq!(waited(name, 1, hit, &Mutex::default()), (false, NAME_WAIT_MS));
+        // Готовый уровень, который поставили мы сами, её шагом не считается.
+        let ours = log.replace("vins=native", "vins=jarvis-1");
+        assert_eq!(waited(&ours, 1, hit, &Mutex::default()), (false, NAME_WAIT_MS));
         // Имя звучало давно и к этому «громче» не относится.
-        assert_eq!(waited(log, 1, hit + 10_000, &Mutex::default()), (false, 400));
+        assert_eq!(waited(&log, 1, hit + 10_000, &Mutex::default()), (false, 400));
     }
 }

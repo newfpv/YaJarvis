@@ -21,6 +21,10 @@ pub trait Session: Send + Sync {
     fn expect_reply_echo(&self, _samples: usize) {}
     /// Запись слова активации: только мерка громкости хозяина, модели её не отправляем.
     fn calibrate_mic(&self, _wake: &[i16]) {}
+    /// Во сколько раз усиливается тихий голос хозяина (1 — громкий, не мерили или движку не нужно).
+    fn mic_gain(&self) -> f32 {
+        1.0
+    }
     /// Звук микрофона, пока из динамика идёт ответ: в нём может оставаться эхо.
     fn feed_over_reply(&self, pcm: &[i16]) {
         self.feed(pcm);
@@ -45,6 +49,10 @@ pub trait Session: Send + Sync {
     /// Передавать провайдеру речь, прошедшую подавление эха во время ответа.
     fn voice_barge_in(&self) -> bool {
         true
+    }
+    /// Не тратить однократное срабатывание на звук активации и начальное эхо.
+    fn needs_settled_playback(&self) -> bool {
+        false
     }
     /// Локально подтверждено начало новой фразы во время ответа.
     fn speech_onset(&self) {}

@@ -12,6 +12,8 @@ pub(super) struct EchoSummary {
     pub avg_erle_db: f64,
     pub avg_in_rms: f64,
     pub avg_out_rms: f64,
+    /// Самый громкий кадр после очистки до первого перебивания: запас детектора над остатком эха.
+    pub peak_out_rms: f64,
     pub delay_ms: i32,
     pub triggers: u32,
 }
@@ -62,6 +64,7 @@ pub(super) struct DoubleTalkDetector {
     triggers: u32,
     in_rms_sum: f64,
     out_rms_sum: f64,
+    out_rms_peak: f64,
     erle_sum: f64,
     last_delay_ms: i32,
 }
@@ -78,6 +81,7 @@ impl Default for DoubleTalkDetector {
             triggers: 0,
             in_rms_sum: 0.0,
             out_rms_sum: 0.0,
+            out_rms_peak: 0.0,
             erle_sum: 0.0,
             last_delay_ms: 0,
         }
@@ -111,6 +115,7 @@ impl DoubleTalkDetector {
         if self.triggered {
             return false;
         }
+        self.out_rms_peak = self.out_rms_peak.max(f64::from(stats.out_rms));
 
         for chunk in clean.chunks(RATE / 100) {
             let n = chunk.len();
@@ -180,6 +185,7 @@ impl DoubleTalkDetector {
                 avg_erle_db: self.erle_sum / n,
                 avg_in_rms: self.in_rms_sum / n,
                 avg_out_rms: self.out_rms_sum / n,
+                peak_out_rms: self.out_rms_peak,
                 delay_ms: self.last_delay_ms,
                 triggers: self.triggers,
             }
@@ -192,6 +198,7 @@ impl DoubleTalkDetector {
         self.triggers = 0;
         self.in_rms_sum = 0.0;
         self.out_rms_sum = 0.0;
+        self.out_rms_peak = 0.0;
         self.erle_sum = 0.0;
         self.last_delay_ms = 0;
         self.floor = self.floor.clamp(15.0, 90.0);
@@ -238,6 +245,44 @@ mod tests {
             let elapsed = triggered_ms.expect("speech should trigger double-talk");
             assert!(elapsed <= 120, "frame={frame} human={human} took {elapsed}ms");
         }
+    }
+
+    #[test]
+    fn quiet_near_end_speech_crosses_the_threshold_with_capped_mic_gain() {
+        let mut raw = DoubleTalkDetector::default();
+        let mut gained = DoubleTalkDetector::default();
+        for i in 0..80 {
+            let frame: Vec<_> = (i * 160..(i + 1) * 160)
+                .map(|n| speech(n, if i < 60 { 18. } else { 105. }))
+                .collect();
+            let stats = converged_stats(90., rms(&frame) as f32);
+            assert!(!raw.observe(&frame, true, stats));
+            if gained.observe(&super::super::boost(&frame, 12), true, stats) {
+                assert!(i >= 60, "low residual echo triggered a stop");
+                return;
+            }
+        }
+        panic!("missed quiet speech");
+    }
+
+    #[test]
+    fn distant_speech_needs_the_measured_gain_and_residual_echo_still_does_not_trigger() {
+        let extra = crate::cloud_voice::GEMINI_GAIN_OVER_REPLY;
+        let mut capped = DoubleTalkDetector::default();
+        let mut measured = DoubleTalkDetector::default();
+        let mut found = None;
+        for i in 0..100 {
+            // 0,6 с остатка эха, дальше голос издалека (RMS около 15).
+            let frame: Vec<_> = (i * 160..(i + 1) * 160).map(|n| speech(n, if i < 60 { 8. } else { 32. })).collect();
+            let stats = converged_stats(90., rms(&frame) as f32);
+            let near = super::super::boost(&frame, 12);
+            assert!(!capped.observe(&near, true, stats));
+            if found.is_none() && measured.observe(&crate::cloud_voice::louder(&near, extra), true, stats) {
+                found = Some(i);
+            }
+        }
+        let at = found.expect("distant speech must stop the reply");
+        assert!((60..75).contains(&at), "{at}");
     }
 
     #[test]

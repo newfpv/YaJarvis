@@ -685,6 +685,18 @@ pub fn loud(pcm: &[i16]) -> bool {
 
 const PLAYBACK_TAIL_GRACE: Duration = Duration::from_millis(250);
 
+// Поднимаем уровень только на начале встречной реплики и в пределах штатного
+// диапазона микрофона. Сигнал для AEC и слова активации остаётся прежним.
+// Если сессия сама усиливает тихий голос, добавляем только недостающее.
+fn barge_gain(db: i64, until: Option<Instant>, mic_gain: f32) -> i64 {
+    if until.is_some_and(|end| Instant::now() < end) {
+        let extra = (12.0 - 20.0 * mic_gain.max(1.0).log10()).max(0.0).round() as i64;
+        (db + extra).min(crate::settings::MIC_BOOST_DB.1)
+    } else {
+        db
+    }
+}
+
 fn feed_voice(session: &dyn Session, pcm: &[i16], boost_db: i64) {
     if pcm.is_empty() {
         return;
@@ -713,6 +725,11 @@ fn feed_silence(session: &dyn Session, samples: usize) {
 /// пока в очереди aplay ещё есть непроизнесённый звук.
 fn playback_drained(playback_ends_at: Option<Instant>, now: Instant) -> bool {
     playback_ends_at.is_none_or(|end| now >= end + PLAYBACK_TAIL_GRACE)
+}
+
+fn reply_settled(start: Option<Instant>, end: Option<Instant>, now: Instant) -> bool {
+    start.is_some_and(|t| now.saturating_duration_since(t) >= WAKE_INTERRUPT_AEC_GRACE)
+        && !playback_drained(end, now)
 }
 
 fn single_reply_drained(turn_complete: bool, since_voice: Option<Duration>) -> bool {
@@ -1680,6 +1697,7 @@ impl Engine {
                 let mut late: Vec<i16> = Vec::new();
                 let mut last_render_gen: u64 = 0;
                 let mut double_talk = voice_input::DoubleTalkDetector::default();
+                let mut barge_gain_until = None;
                 // Как у Алисы: слово ищем и в шумоочищенном канале BNR (телевизор, вытяжка — ему не помеха).
                 let bnr_wake = !e.data.join("no-bnr-wake").exists();
                 let mut det_bnr: Option<crate::wake::Detector> = None;
@@ -1704,7 +1722,7 @@ impl Engine {
                     } else {
                         crate::audio::multi().take(raw.len())
                     }.unzip();
-                    let (live, busy, muted_input, holding, before_wake) = {
+                    let (live, busy, muted_input, holding, before_wake, reply_ready) = {
                         let mut st = e.st.lock().unwrap();
                         let holding = st.holding && st.live.is_none();
                         // Первый кадр после активации: в кольце пока только звук до неё.
@@ -1731,7 +1749,8 @@ impl Engine {
                         }
                         let now = Instant::now();
                         let playback = st.echo.muted(now);
-                        (st.live.clone(), st.busy, playback, holding, before_wake)
+                        let reply_ready = reply_settled(st.playback_started_at, st.playback_ends_at, now);
+                        (st.live.clone(), st.busy, playback, holding, before_wake, reply_ready)
                     };
                     let boost_db = e.store.mic_boost_db();
                     let input_locked = live.as_ref().is_some_and(|session| session.dialog().followups_blocked());
@@ -1778,8 +1797,8 @@ impl Engine {
                         last_render_gen = 0;
                         if let Some(s) = double_talk.reset() {
                             log::info!(
-                                "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}",
-                                s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers
+                                "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0} (пик {:.0}), перебиваний {}",
+                                s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.peak_out_rms, s.triggers
                             );
                         }
                     }
@@ -2004,6 +2023,9 @@ impl Engine {
                             v.idle();
                         }
                     }
+                    if live.is_none() || mic_muted || closing || !barge_enabled {
+                        barge_gain_until = None;
+                    }
                     if let Some(live) = live {
                         if !mic_muted && let Some(replay) = e.st.lock().unwrap().replay.as_mut() {
                             replay.push(&clean);
@@ -2015,16 +2037,29 @@ impl Engine {
                             if closing {
                                 if let Some(s) = double_talk.reset() {
                                     log::info!(
-                                        "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}",
-                                        s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers
+                                        "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0} (пик {:.0}), перебиваний {}",
+                                        s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.peak_out_rms, s.triggers
                                     );
                                 }
                                 feed_silence(&*live, clean.len());
                             } else if hides_answer_echo(barge_enabled, muted_input) {
                                 let _ = double_talk.reset();
                                 feed_silence(&*live, clean.len());
-                            } else if playback_active && barge_enabled {
-                                if double_talk.observe(&clean, e.human_speaking(), proc_stats) {
+                            } else if playback_active && barge_enabled && (reply_ready || !live.needs_settled_playback()) {
+                                let local = live.needs_settled_playback();
+                                let gained;
+                                let detect = if local {
+                                    // После AEC тихая речь может не дойти до абсолютного порога.
+                                    // Ограничиваем усиление детектора, чтобы не поднять остаточное эхо.
+                                    gained = crate::cloud_voice::louder(
+                                        &boost(&clean, boost_db.min(12)),
+                                        live.mic_gain().min(crate::cloud_voice::GEMINI_GAIN_OVER_REPLY),
+                                    );
+                                    &gained[..]
+                                } else {
+                                    &clean[..]
+                                };
+                                if double_talk.observe(detect, e.human_speaking(), proc_stats) {
                                     log::info!(
                                         "перебивание: голос поверх ответа (AEC3+NS, ERLE {:.1} дБ, задержка {} мс, эхо {:.0}→{:.0}{})",
                                         proc_stats.erle_db,
@@ -2035,20 +2070,26 @@ impl Engine {
                                     );
                                     live.dialog().confirmed_speech(Instant::now());
                                     live.speech_onset();
+                                    if local {
+                                        barge_gain_until = Some(Instant::now() + Duration::from_secs(2));
+                                    }
                                 }
                                 // The detector can interrupt playback, but waiting for it
                                 // must not erase the first consonant of a short command.
-                                if !clean.is_empty() {
+                                if barge_gain_until.is_some_and(|end| Instant::now() < end) {
+                                    // Фраза подтверждена: дальше она идёт с полным усилением.
+                                    feed_voice(&*live, &clean, barge_gain(boost_db, barge_gain_until, live.mic_gain()));
+                                } else {
                                     live.feed_over_reply(&boost(&clean, boost_db));
                                 }
                             } else {
                                 if let Some(s) = double_talk.reset() {
                                     log::info!(
-                                        "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0}, перебиваний {}",
-                                        s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.triggers
+                                        "эхоподавление: AEC3+NS, ERLE ~{:.1} дБ, задержка {} мс, эхо ~{:.0}→{:.0} (пик {:.0}), перебиваний {}",
+                                        s.avg_erle_db, s.delay_ms, s.avg_in_rms, s.avg_out_rms, s.peak_out_rms, s.triggers
                                     );
                                 }
-                                feed_voice(&*live, &clean, boost_db);
+                                feed_voice(&*live, &clean, barge_gain(boost_db, barge_gain_until, live.mic_gain()));
                             }
                         }
                         // «Джарвис» (или слово другого ассистента) во время разговора — замолкает, слушает или переключается
@@ -7416,7 +7457,36 @@ mod tests {
     }
 
     #[test]
+    fn barge_gain_only_applies_to_the_start_of_a_new_phrase() {
+        use super::{Duration, Instant, barge_gain};
+        let active = Some(Instant::now() + Duration::from_secs(2));
+        assert_eq!(barge_gain(12, None, 1.0), 12);
+        assert_eq!(barge_gain(12, active, 1.0), 24);
+        assert_eq!(barge_gain(20, active, 1.0), 24);
+        assert_eq!(barge_gain(12, active, 2.0), 18, "сессия уже подняла голос вдвое");
+        assert_eq!(barge_gain(12, active, 10.0), 12, "сессия уже подняла голос достаточно");
+        assert_eq!(barge_gain(12, Some(Instant::now()), 1.0), 12);
+    }
+
+    #[test]
+    fn voice_onset_excludes_wake_chime_initial_echo_and_drained_reply() {
+        use super::{Duration, Instant};
+        let t = Instant::now();
+        let end = Some(t + Duration::from_secs(2));
+        assert!(!super::reply_settled(None, None, t));
+        assert!(!super::reply_settled(Some(t), end, t + Duration::from_millis(200)));
+        assert!(super::reply_settled(Some(t), end, t + Duration::from_secs(1)));
+        assert!(!super::reply_settled(Some(t), end, t + Duration::from_secs(4)));
+    }
+
+    #[test]
     fn full_duplex_voice_processor_cancels_echo_and_detects_double_talk() {
+        for db in [0, 12] {
+            check_double_talk(db);
+        }
+    }
+
+    fn check_double_talk(db: i64) {
         let total = 450 * 160;
         let mut render = Vec::with_capacity(total);
         let mut capture = Vec::with_capacity(total);
@@ -7460,6 +7530,7 @@ mod tests {
             vp.feed_render(r);
             let stats = vp.process_capture(c, &mut clean, true);
             last_stats = stats;
+            let clean = super::boost(&clean, db);
             if (60..300).contains(&idx) {
                 assert!(
                     !det.observe(&clean, true, stats),

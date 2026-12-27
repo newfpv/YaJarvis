@@ -97,7 +97,8 @@ pub(crate) fn live_setup(model: &str, voice: &str, fallback_voice: &str, instruc
             "automaticActivityDetection": {
                 // Короткие ответы («да», «нет», «стоп») иначе не засчитываются как речь.
                 "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
-                "prefixPaddingMs": 20,
+                // Сохраняем начало вопроса, когда VAD слышит голос только после остановки динамика.
+                "prefixPaddingMs": 300,
                 "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
                 "silenceDurationMs": 750
             }
@@ -172,6 +173,7 @@ mod tests {
         assert!(!is_quota_error("API key not valid"));
         assert_eq!(setup["setup"]["inputAudioTranscription"], json!({"languageCodes": ["ru-RU"]}));
         assert_eq!(setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"], 750);
+        assert_eq!(setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["prefixPaddingMs"], 300);
         assert!(
             live_setup("model", "voice", "", "instructions", "", &[], false)["setup"]
                 .get("tools")

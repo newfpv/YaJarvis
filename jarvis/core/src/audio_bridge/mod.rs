@@ -89,6 +89,10 @@ fn clear_stream_flags() {
     MUSIC_ACTIVE.store(false, Ordering::Release);
 }
 
+pub fn is_active() -> bool {
+    ACTIVE.load(Ordering::Acquire)
+}
+
 pub fn music_sync_buffer_us() -> i64 {
     if !ACTIVE.load(Ordering::Acquire) {
         return DEFAULT_SYNC_BUFFER_US;

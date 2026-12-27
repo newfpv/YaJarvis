@@ -2736,11 +2736,11 @@ fn sound_target(cmd: &str) -> bool {
 }
 
 fn intent(text: &str) -> Option<ResultMsg<(Peer, &'static str, String)>> {
-    intent_in(text, crate::bluetooth::is_source_mode())
+    intent_in(text, crate::bluetooth::is_source_mode() || crate::audio_bridge::is_active())
 }
 
-/// `bluetooth` — Станция отдаёт звук Bluetooth-колонке (режим «Передача»).
-fn intent_in(text: &str, bluetooth: bool) -> Option<ResultMsg<(Peer, &'static str, String)>> {
+/// `external_outputs` — есть внешние выходы вне списка дома (Bluetooth «Передача» или активный `audio_bridge`).
+fn intent_in(text: &str, external_outputs: bool) -> Option<ResultMsg<(Peer, &'static str, String)>> {
     let clean=voice::clean(text);
     let cmd=clean.as_str();
     let Some(h) = home() else {
@@ -2764,8 +2764,8 @@ fn intent_in(text: &str, bluetooth: bool) -> Option<ResultMsg<(Peer, &'static st
     if found.is_empty() && let Some(next)=voice::resume(cmd,&list) {return Some(Ok(next));}
     if found.is_empty() && let Some(next)=voice::resume(cmd,std::slice::from_ref(&me)) {return Some(Ok(next));}
     // Станции без имени зовутся просто «Колонка», и «перенеси музыку на колонку» подходит им всем сразу.
-    // Рядом с Bluetooth-колонкой это не уточнить: кого имели в виду, решит модель.
-    if bluetooth && found.len() > 1
+    // Рядом с внешним выходом (Bluetooth / audio_bridge) это не уточнить: кого имели в виду, решит модель.
+    if external_outputs && found.len() > 1
         && found.iter().all(|(p, op, _)| matches!(*op, "move" | "play_there") && norm_text(&p.who.name) == "колонка")
     {
         return None;
@@ -2856,8 +2856,8 @@ fn intent_in(text: &str, bluetooth: bool) -> Option<ResultMsg<(Peer, &'static st
             || matches!(w.as_slice(), [.., unit, name] if recipient(name) &&
                 (unit.starts_with("минут") || unit.starts_with("секунд") || unit.starts_with("час")))
     });
-    // Незнакомая колонка для музыки может быть Bluetooth-колонкой: её подключает модель.
-    if found.is_empty() && bluetooth && sound_target(cmd) {
+    // Незнакомая колонка для музыки может быть Bluetooth- или виртуальной колонкой (audio_bridge): её подключает модель/плагин.
+    if found.is_empty() && external_outputs && sound_target(cmd) {
         return None;
     }
     if found.is_empty()
@@ -3267,6 +3267,8 @@ mod tests {
         network.peers.insert(lite.who.id.clone(), lite.clone());
         assert!(NET.lock().unwrap().replace(network).is_none());
         let _reset = Reset;
+        // Isolate from concurrent audio_bridge tests toggling global ACTIVE.
+        let intent = |phrase: &str| intent_in(phrase, false);
         for (phrase, op, arg) in [
             (
                 "Джарвис, передай Лайт: иди кушать!",
@@ -3505,7 +3507,14 @@ mod tests {
             assert!(intent_in("Перенеси музыку на другую колонку", true).unwrap().is_ok());
         });
         check("Миди", "Кухня", &|| {
-            for phrase in ["Перенеси музыку на колонку Гинзу", "Перенеси музыку на Гинзу", "Включи на колонке Гинзу джаз", "Включи джаз на колонке Гинзу"] {
+            for phrase in [
+                "Перенеси музыку на колонку Гинзу",
+                "Перенеси музыку на Гинзу",
+                "Перенеси музыку на ПК",
+                "Перенеси музыку на компьютер",
+                "Включи на колонке Гинзу джаз",
+                "Включи джаз на колонке Гинзу",
+            ] {
                 assert_eq!(error(phrase).unwrap(), "Не нашёл такую колонку в доме.", "{phrase}");
                 assert!(intent_in(phrase, true).is_none(), "{phrase}");
             }

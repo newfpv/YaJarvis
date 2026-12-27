@@ -427,8 +427,8 @@ fn handle_inbound_control(
             if let Some(voice) = voice {
                 g.default_voice = voice;
             }
-            if cue.is_some() {
-                g.default_cue = cue;
+            if let Some(cue_opt) = cue {
+                g.default_cue = cue_opt;
             }
             if let Some(music) = music {
                 g.default_music = music;
@@ -1076,6 +1076,15 @@ mod tests {
         assert_eq!(resolve_voice_route(AudioRole::Cue), RoutePlan::default());
         assert_eq!(resolve_voice_route(AudioRole::SystemSound), RoutePlan::default());
         on_dialog_end();
+
+        // Setting cue=null resets cue routing back to following voice.
+        handle_inbound_control(br#"{"type":"defaults","cue":null}"#, &noop);
+        handle_inbound_control(
+            br#"{"type":"defaults","voice":{"local":false,"bridge":true}}"#,
+            &noop,
+        );
+        assert_eq!(resolve_voice_route(AudioRole::Cue), remote_only);
+        assert_eq!(resolve_voice_route(AudioRole::SystemSound), remote_only);
 
         handle_inbound_control(
             br#"{"type":"defaults","voice":{"local":true,"bridge":false},"cue":{"local":false,"bridge":true}}"#,

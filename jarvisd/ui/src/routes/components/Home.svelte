@@ -5,6 +5,9 @@
   import { getPanel } from "#state/panelContext.js";
   import { household } from "#state/house.js";
   import { S } from "#state/panelState.js";
+  import { appearance } from "#state/appearance.js";
+  import { widgets } from "#helpers/appearance.js";
+  import { packDashboard } from "#helpers/packDashboard.js";
   import HomeChat from "./HomeChat/HomeChat.svelte";
   import HomeLogs from "./HomeLogs/HomeLogs.svelte";
   import HomeMetrics from "./HomeMetrics/HomeMetrics.svelte";
@@ -72,6 +75,16 @@
   let metrics = $state();
   let logs = $state();
   let schedule = $state();
+  let desktop = $state(false);
+  let meow = $derived($appearance.theme === "meow");
+  let order = $derived(meow ? $appearance[desktop ? "desktop" : "phone"].order : widgets.map(([id]) => id));
+  onMount(() => {
+    const query = matchMedia("(min-width:861px)");
+    const sync = () => desktop = query.matches;
+    sync();
+    query.addEventListener("change", sync);
+    return () => query.removeEventListener("change", sync);
+  });
 
   onMount(() => onPoll(() => {
     overview = readOverview(S);
@@ -93,14 +106,27 @@
     {@html icon("tune")}
   </a>
 </header>
-<div class="dashboard">
-  <HomeMetrics bind:this={metrics} />
-  <section class="tg" id="home-chat" aria-label="Переписка с ассистентом">
-    <HomeChat {poll} {overview} bind:this={chat} />
-  </section>
-  <div class="music-panel"><HomePlayer /></div>
-  <HomeSchedule bind:this={schedule} />
-  <HomeLogs bind:this={logs} />
+{#if meow}<a class="meow-configure" href="/appearance">{@html icon("tune")}Настроить главную</a>{/if}
+<div class="dashboard" class:meow-dashboard={meow} use:packDashboard={meow && desktop}
+  data-chat-width={$appearance.desktop.widths.chat}
+  data-player-width={$appearance.desktop.widths.player}
+  data-agenda-width={$appearance.desktop.widths.agenda}
+  data-logs-width={$appearance.desktop.widths.logs}>
+  {#each order as id (id)}
+    {#if id === "metrics"}
+      <HomeMetrics bind:this={metrics} />
+    {:else if id === "chat"}
+      <section class="tg" id="home-chat" aria-label="Переписка с ассистентом">
+        <HomeChat {poll} {overview} bind:this={chat} />
+      </section>
+    {:else if id === "player"}
+      <div class="music-panel"><HomePlayer /></div>
+    {:else if id === "agenda"}
+      <HomeSchedule bind:this={schedule} />
+    {:else if id === "logs"}
+      <HomeLogs bind:this={logs} />
+    {/if}
+  {/each}
 </div>
 {#if showUpdates}
   <aside class="notice update-notice" id="update-notice">

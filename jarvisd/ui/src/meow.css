@@ -1,0 +1,75 @@
+/* Meow is opt-in. Existing selectors and styles remain the default.
+   Keep semantic success/warning/error colours independent of the accent. */
+:root[data-yajarvis-theme=meow] {
+  --bg0:#0d0d11; --bg:#111116; --card:#1a1a21; --raise:#22222a; --raise2:#2c2c36;
+  --line:#2a2a33; --soft-line:#34343f; --fg:#ededf2; --fg2:#b0afb9; --fg3:#9898a5;
+  --acc:#f47a2e; --acc-ink:#ffb98f; --acc-soft:#3a2619; --on-acc:#17100b;
+  --radius:20px; --panel-edge:none;
+}
+:root[data-yajarvis-theme=meow][data-yajarvis-palette=blue] {--acc:#438fff;--acc-ink:#a8ccff;--acc-soft:#182d4b}
+:root[data-yajarvis-theme=meow][data-yajarvis-palette=purple] {--acc:#9c76ff;--acc-ink:#cebaff;--acc-soft:#30234b}
+:root[data-yajarvis-theme=meow][data-yajarvis-palette=green] {--acc:#4cbf83;--acc-ink:#a9ecc7;--acc-soft:#183b2c}
+:root[data-yajarvis-theme=meow][data-yajarvis-palette=pink] {--acc:#eb7ba8;--acc-ink:#ffc0d9;--acc-soft:#48273a}
+:root[data-yajarvis-theme=meow][data-yajarvis-palette=slate] {--acc:#93a4ba;--acc-ink:#c8d8ec;--acc-soft:#2a3444}
+
+[data-yajarvis-theme=meow] body::before {background:none}
+[data-yajarvis-theme=meow] .app .side {background:var(--bg0);border-right:1px solid var(--line)}
+[data-yajarvis-theme=meow] .side .nav a.on,
+[data-yajarvis-theme=meow] .phone-dock a.on {background:var(--acc-soft);color:var(--acc-ink)}
+[data-yajarvis-theme=meow] .app .dashboard :is(.card,.tg,.kpi) {background:var(--card);border-color:var(--line);box-shadow:none}
+[data-yajarvis-theme=meow] .app .dashboard .tg-body {background:var(--bg)}
+[data-yajarvis-theme=meow] .app .view[data-route=home] .meow-configure {
+  display:inline-flex;align-items:center;gap:8px;padding:8px 12px;margin:0 0 12px;
+  min-height:44px;border:1px solid var(--line);border-radius:11px;background:var(--card);color:var(--acc-ink);
+}
+[data-yajarvis-theme=meow] .app .view[data-route=home] .meow-dashboard {
+  grid-template-columns:minmax(0,1fr);grid-template-areas:none;grid-template-rows:none;
+  grid-auto-flow:row;grid-auto-rows:auto;align-items:start;height:auto;gap:var(--space);
+}
+[data-yajarvis-theme=meow] .app .meow-dashboard > * {grid-area:auto;min-width:0;max-width:100%;align-self:start}
+[data-yajarvis-theme=meow] .app .meow-dashboard .tg {height:clamp(380px,56dvh,620px);min-height:380px}
+[data-yajarvis-theme=meow] .app .meow-dashboard .home-logs {height:240px;min-height:240px}
+[data-yajarvis-theme=meow] .app .meow-dashboard .kpis {overflow:visible}
+[data-yajarvis-theme=meow] .app .meow-dashboard .kpi {min-height:96px}
+[data-yajarvis-theme=meow] .app .meow-dashboard .np {height:auto;min-height:max-content}
+[data-yajarvis-theme=meow][data-yajarvis-density=compact] .app .view[data-route=home] {--space:8px;--pad:12px}
+[data-yajarvis-theme=meow][data-yajarvis-density=compact] .app .meow-dashboard .kpi {min-height:84px;padding-block:8px}
+
+@media(min-width:861px) {
+  [data-yajarvis-theme=meow] .app .settings-frame:not(.overlay) .view[data-route=home] {
+    display:block;height:auto;max-height:none;max-width:none;padding-bottom:32px;overflow:visible;
+  }
+  [data-yajarvis-theme=meow] .app .view[data-route=home] .overview-heading {display:flex;margin:0 0 16px;flex-wrap:wrap}
+  [data-yajarvis-theme=meow] .app .view[data-route=home] .notice {margin-top:16px;flex-wrap:wrap}
+  [data-yajarvis-theme=meow] .app .view[data-route=home] .project-links {display:flex;margin-top:16px}
+  [data-yajarvis-theme=meow] .app .view[data-route=home] .meow-dashboard {
+    grid-template-columns:repeat(12,minmax(0,1fr));grid-auto-rows:auto;
+  }
+  [data-yajarvis-theme=meow] .app .view[data-route=home] .meow-dashboard.meow-packed {
+    grid-auto-rows:4px;row-gap:0;
+  }
+  [data-yajarvis-theme=meow] .app .meow-dashboard.meow-packed > * {
+    grid-row-end:span var(--meow-rows,1);
+  }
+  [data-yajarvis-theme=meow] .app .meow-dashboard {
+    --chat-span:6;--player-span:6;--agenda-span:6;--logs-span:6;
+  }
+  [data-yajarvis-theme=meow] .app .meow-dashboard[data-chat-width="12"] {--chat-span:12}
+  [data-yajarvis-theme=meow] .app .meow-dashboard[data-player-width="12"] {--player-span:12}
+  [data-yajarvis-theme=meow] .app .meow-dashboard[data-agenda-width="12"] {--agenda-span:12}
+  [data-yajarvis-theme=meow] .app .meow-dashboard[data-logs-width="12"] {--logs-span:12}
+  [data-yajarvis-theme=meow] .app .meow-dashboard > .kpis {grid-column:1/-1}
+  [data-yajarvis-theme=meow] .app .meow-dashboard > .tg {grid-column:span var(--chat-span)}
+  [data-yajarvis-theme=meow] .app .meow-dashboard > .music-panel {grid-column:span var(--player-span)}
+  [data-yajarvis-theme=meow] .app .meow-dashboard > .agenda {grid-column:span var(--agenda-span)}
+  [data-yajarvis-theme=meow] .app .meow-dashboard > .home-logs {grid-column:span var(--logs-span)}
+}
+@media(min-width:1450px) {
+  [data-yajarvis-theme=meow] .app .meow-dashboard[data-chat-width="4"] {--chat-span:4}
+  [data-yajarvis-theme=meow] .app .meow-dashboard[data-player-width="4"] {--player-span:4}
+  [data-yajarvis-theme=meow] .app .meow-dashboard[data-agenda-width="4"] {--agenda-span:4}
+  [data-yajarvis-theme=meow] .app .meow-dashboard[data-logs-width="4"] {--logs-span:4}
+}
+@media(min-width:861px) and (max-width:1050px) {
+  [data-yajarvis-theme=meow] .app .meow-dashboard > :is(.kpis,.tg,.music-panel,.agenda,.home-logs) {grid-column:1/-1}
+}

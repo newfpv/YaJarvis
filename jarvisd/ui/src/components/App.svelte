@@ -8,6 +8,7 @@
   import { QUESTION, hasDrafts } from "#helpers/drafts.js";
   import { legacyHashPath } from "#helpers/paths.js";
   import { setPanel } from "#state/panelContext.js";
+  import { initAppearance } from "#state/appearance.js";
   import { S, access, readJournal, readOrb, readSidebar, reload, routeRequests, showGate, speaker } from "#state/panelState.js";
   import { musicData, refreshVolume } from "#state/player.js";
   import { closeWizard, wizardRequest, wizOpen } from "#state/wizard.js";
@@ -39,6 +40,7 @@
   afterNavigate(() => setDirty(false));
 
   onMount(() => {
+    const disposeAppearance = initAppearance();
     const legacyPath = location.pathname === "/" ? legacyHashPath(location.hash) : "";
     if (legacyPath) void goto(legacyPath, { replaceState: true });
     const unsubscribeRoutes = routeRequests.subscribe(() => setDirty(false));
@@ -58,6 +60,7 @@
 
     void connect();
     return () => {
+      disposeAppearance();
       lifetime.abort();
       stopPolling();
       unsubscribeRoutes();

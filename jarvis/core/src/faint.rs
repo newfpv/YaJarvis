@@ -154,6 +154,11 @@ impl Ear {
     pub fn level(&self) -> Option<f32> {
         self.level
     }
+
+    /// Последнюю реплику сказали в голос.
+    pub fn voice(&self) -> bool {
+        self.level.is_none() && self.meter.whispering(false) == Some(false)
+    }
 }
 
 fn gain(level: f32) -> f32 {

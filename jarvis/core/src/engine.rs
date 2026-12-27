@@ -80,6 +80,8 @@ struct St {
     in_phrase: Option<usize>,
     /// Имя сказали шёпотом: отклик не звучит, ответ тоже шёпотом.
     whispered: bool,
+    /// Имя узнали только по порогу для шёпота: оно могло и послышаться.
+    misheard: bool,
     hold_echo: usize, // столько отсчётов с начала hold мог звучать отклик («Да?»)
     phrase_claimed: bool,
     local_turn: LocalTurn,
@@ -321,6 +323,30 @@ struct FirstPhrase {
     acting: bool,
 }
 
+/// После ответа люди говорят между собой, а модель молчит. Шум этот разговор продлевал бы без конца.
+#[derive(Default)]
+struct Aside {
+    since: Option<Instant>,
+    heard: (i64, usize),
+}
+
+impl Aside {
+    /// Дольше одной просьбы к нам: на неё модель ответила бы в первой же паузе.
+    const LONG: Duration = Duration::from_secs(15);
+
+    /// `turn` — реплика и длина её расшифровки, `acting` — модель отвечает или работает инструмент.
+    fn over(&mut self, now: Instant, turn: (i64, usize), acting: bool) -> bool {
+        let more = turn != self.heard && turn.1 > 0;
+        self.heard = turn;
+        if acting {
+            self.since = None;
+        } else if more {
+            return now.saturating_duration_since(*self.since.get_or_insert(now)) >= Self::LONG;
+        }
+        false
+    }
+}
+
 /// Пора закончить разговор молча: звали не нас.
 fn talk_is_over(p: &FirstPhrase) -> bool {
     match p.said {
@@ -334,6 +360,12 @@ fn talk_is_over(p: &FirstPhrase) -> bool {
 /// Первая реплика разговора — рассказ об ассистенте, а не обращение к нему.
 fn talked_about(dialog: &crate::session::Dialog, wake_phrase: &str) -> bool {
     dialog.user_turns() <= 1 && said(&dialog.utterance().1, wake_phrase) == Said::About
+}
+
+/// В первой реплике имени нет: значит, оно послышалось.
+fn not_named(dialog: &crate::session::Dialog, wake_phrase: &str) -> bool {
+    let text = dialog.utterance().1;
+    dialog.user_turns() == 1 && !text.is_empty() && !crate::addressed::named(&text, wake_phrase)
 }
 
 /// Сколько отсчётов с конца буфера взять, чтобы слово активации попало в разговор целиком.
@@ -3020,6 +3052,7 @@ impl Engine {
             st.preroll_clean.clear();
             st.in_phrase = None;
             st.whispered = false;
+            st.misheard = false;
             st.hold_echo = 0;
             st.holding = true;
             // Reserve the epoch with the turn so mute can cancel it before the worker starts.
@@ -3044,7 +3077,9 @@ impl Engine {
         if let Some(name) = name {
             let whispered = name.whispering(false) == Some(true);
             log::info!("Джарвис: позвали {} ({})", if whispered { "шёпотом — отвечу так же" } else { "голосом" }, name.describe());
-            self.st.lock().unwrap().whispered = whispered;
+            let mut st = self.st.lock().unwrap();
+            st.whispered = whispered;
+            st.misheard = whispered && source == "слово" && prob < crate::whisper::Name::SURE;
         }
         // хвост перед срабатыванием: фразу часто начинают говорить сразу за «Джарвис»
         if by_word && source == "слово" && !self.store.with(|s| s.standalone_no_alice) {
@@ -3373,8 +3408,12 @@ impl Engine {
 
     /// Открыть разговор с моделью с явным словом активации.
     fn new_session_with_wake(&self, s: &Settings, p: &Profile, phrase: &str, speaker: Option<crate::bio::Speaker>) -> Arc<dyn Session> {
-        let hints = rules::addressing(phrase) + rules::WHISPER_RULES
-            + if self.st.lock().unwrap().whispered { rules::WHISPER_NOW } else { "" };
+        let hints = {
+            let st = self.st.lock().unwrap();
+            rules::addressing(phrase)
+                + if st.misheard { rules::MISHEARD } else if st.in_phrase.is_some() { rules::MENTIONED } else { "" }
+                + rules::WHISPER_RULES + if st.whispered { rules::WHISPER_NOW } else { "" }
+        };
         if p.is_classic() {
             return crate::classic_voice::Classic::open_with(
                 &self.rt,
@@ -4229,6 +4268,7 @@ impl Engine {
         let mut user_spoke = !by_word;
         let mut first_heard: Option<Instant> = None;
         let mut first_said = Said::Unclear;
+        let mut aside = Aside::default();
         let mut checked = 0i64;
         let mut checked_text = String::new();
         let mut pre_checked = 0i64;
@@ -4242,9 +4282,9 @@ impl Engine {
         let close_after_flag = Arc::new(AtomicBool::new(false));
         let stop_session_flag = Arc::new(AtomicBool::new(false));
         let not_called_flag = Arc::new(AtomicBool::new(false));
-        let (in_phrase, whispered) = {
+        let (in_phrase, whispered, misheard) = {
             let st = self.st.lock().unwrap();
-            (st.in_phrase.is_some(), st.whispered)
+            (st.in_phrase.is_some(), st.whispered, st.misheard)
         };
         let mut hushed = whispered; // последнюю реплику сказали шёпотом
         let mut asked = usize::MAX; // после скольких реплик человека решали, шептать ли
@@ -4339,7 +4379,7 @@ impl Engine {
                 Arc::new(move || {
                     let Some(s) = active.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade) else { return false };
                     let turn = s.dialog().user_turn_snapshot();
-                    if turn.user_turns > 1 || said(&turn.text, &wake_phrase) == Said::Called {
+                    if said(&turn.text, &wake_phrase) == Said::Called {
                         return false;
                     }
                     s.dialog().mute();
@@ -4558,7 +4598,8 @@ impl Engine {
                 Err(RecvTimeoutError::Timeout) => {}
                 Ok(pcm) => {
                     // Модель собралась отвечать, а по тексту видно, что говорили о ней.
-                    if by_word && !answered && loud(&pcm) && talked_about(x.dialog(), &wake_phrase) {
+                    if by_word && !answered && loud(&pcm) && (talked_about(x.dialog(), &wake_phrase)
+                        || misheard && self.ear.lock().unwrap().voice() && not_named(x.dialog(), &wake_phrase)) {
                         x.dialog().mute();
                         not_called_flag.store(true, Ordering::SeqCst);
                     }
@@ -4699,11 +4740,17 @@ impl Engine {
                 events.listening("interrupt", None);
             }
             if not_called_flag.load(Ordering::SeqCst) {
-                log::info!("Джарвис: говорили о нём, а не с ним — молчу (внутри фразы: {in_phrase}, по тексту: {first_said:?})");
                 self.player.stop(true);
                 self.player.wait_released(Duration::from_millis(1500));
-                events.ended("false_wake");
-                x.dialog().annotate("ложное срабатывание", "");
+                if answered {
+                    log::info!("Джарвис: люди говорят между собой — заканчиваю разговор молча");
+                    events.ended("idle");
+                } else {
+                    log::info!("Джарвис: {} — молчу (внутри фразы: {in_phrase}, по тексту: {first_said:?})",
+                        if misheard { "имя послышалось" } else { "говорили о нём, а не с ним" });
+                    events.ended("false_wake");
+                    x.dialog().annotate("ложное срабатывание", "");
+                }
                 x.dialog().finish_turn("");
                 close(&sess);
                 return None;
@@ -4843,7 +4890,7 @@ impl Engine {
                     finished: turn.user_finalized || turn.turn_complete,
                     since,
                     lasts: began.elapsed(),
-                    in_phrase,
+                    in_phrase: in_phrase || misheard,
                     moved_on: turn.user_turns > 1,
                     acting: speaking || whispering || x.dialog().acted() || x.dialog().delegations() > 0,
                 };
@@ -4854,6 +4901,14 @@ impl Engine {
                 if first_said == Said::About {
                     continue; // «я сказал Джарвису включить свет» — не команда
                 }
+            }
+            let acting = speaking || whispering || working || x.dialog().awaiting_tool_reply();
+            if answered && aside.over(Instant::now(), (id, text.len()), acting)
+                && said(&text, &wake_phrase) != Said::Called && !crate::multiroom::house::dictating(&text)
+            {
+                x.dialog().mute();
+                not_called_flag.store(true, Ordering::SeqCst);
+                continue;
             }
             if id != 0 && (id != checked || text != checked_text) && !x.handles_commands() {
                 let command = fastcmd::command_for_phrase(&text, &wake_phrase);
@@ -7263,6 +7318,26 @@ mod tests {
         assert_eq!(engine.hand_over("main", &failure), None, "уже позвали другого");
         engine.host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_talk_between_people_ends_the_conversation() {
+        let (start, s) = (std::time::Instant::now(), std::time::Duration::from_secs);
+        // Ответили, дальше говорят люди: реплики идут, модель молчит.
+        let mut aside = super::Aside::default();
+        assert!(!aside.over(start, (1, 20), true), "ещё отвечает");
+        assert!(!aside.over(start + s(20), (1, 20), false), "тишина, а не разговор");
+        for (at, turn) in [(21, (2, 10)), (27, (2, 40)), (33, (3, 15))] {
+            assert!(!aside.over(start + s(at), turn, false), "{at}");
+        }
+        assert!(!aside.over(start + s(40), (3, 15), false), "замолчали: разговор кончится по тишине");
+        assert!(aside.over(start + s(41), (3, 60), false));
+        // Ответ посередине начинает отсчёт заново.
+        let mut aside = super::Aside::default();
+        aside.over(start, (1, 10), false);
+        aside.over(start + s(10), (1, 10), true);
+        assert!(!aside.over(start + s(16), (2, 10), false));
+        assert!(aside.over(start + s(31), (3, 10), false));
     }
 
     #[test]

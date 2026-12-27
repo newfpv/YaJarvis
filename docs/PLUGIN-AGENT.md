@@ -369,8 +369,8 @@ strip = true
 - **Аудиомост (`provides: ["audio_bridge"]`, `permissions: ["audio.bridge"]`, только Rust `api: 2`, `0.11.9+`):** позволяет плагину открыть приватный UNIX-сокет (в каталоге `0700`) для обмена PCM-потоками и управляющими событиями с внешними узлами, не вмешиваясь в работу локального ALSA/Bluetooth/мультирума при отсутствии подключённого плагина.
   - `host.audio_bridge_open().await` -> `Ok(socket_path)` (RPC `audio.bridge.open`);
   - `host.audio_bridge_close().await` -> `Ok(())` (RPC `audio.bridge.close`; при падении/закрытии сессии ядро само возвращает маршруты на локальный динамик и удаляет каталог сокета);
-  - Кадры сокета: `[u32_le len][u8 msg_type][payload]`, где `msg_type = 0x01` (аудио: 8-байтный заголовок `[kind, flags, channels, 0, rate_le:u16, seq_le:u16]` + PCM16 LE, при `flags & 0x02` добавляется `at_us:i64` после заголовка) или `0x02` (JSON-управление: `defaults`, `mic_route`, `session_music`, `clock_ping`/`clock_pong`, `trigger`, `cancel`, `media` (`play_pause`/`next`/`prev`), `house_refresh`, `house_action`).
-  - Ядро -> плагин (опциональные RPC с таймаутом 3 с): `audio.outputs`, `audio.set_virtual`.
+  - Кадры сокета: `[u32_le len][u8 msg_type][payload]`, где `msg_type = 0x01` (аудио: 8-байтный заголовок `[kind, flags, channels, 0, rate_le:u16, seq_le:u16]` + PCM16 LE, при `flags & 0x02` добавляется `at_us:i64` после заголовка) или `0x02` (JSON-управление: `defaults` с `voice`, опциональным `cue` для системных сигналов и `music`, `mic_route`, `session_music`, `clock_ping`/`clock_pong`, `trigger`, `cancel`, `media` (`play_pause`/`next`/`prev`), `house_refresh`, `house_action`).
+  - Одновременно активен только один `audio_bridge`-провайдер; ядро -> плагин (опциональные RPC с таймаутом 3 с): `audio.outputs`, `audio.set_virtual`.
 
 ### Эталонный шаблон `src/main.rs`
 

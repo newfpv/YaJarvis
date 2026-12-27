@@ -37,6 +37,7 @@ struct State {
     owner_session: u64,
     tx: Option<mpsc::Sender<WireMsg>>,
     default_voice: RoutePlan,
+    default_cue: Option<RoutePlan>,
     default_music: RoutePlan,
     mic_origin: Option<RoutePlan>,
     dialog_voice: Option<RoutePlan>,
@@ -50,6 +51,7 @@ impl Default for State {
             owner_session: 0,
             tx: None,
             default_voice: RoutePlan::default(),
+            default_cue: None,
             default_music: RoutePlan::default(),
             mic_origin: None,
             dialog_voice: None,
@@ -62,6 +64,7 @@ impl State {
     fn reset_routes(&mut self) {
         self.tx = None;
         self.default_voice = RoutePlan::default();
+        self.default_cue = None;
         self.default_music = RoutePlan::default();
         self.mic_origin = None;
         self.dialog_voice = None;
@@ -134,7 +137,7 @@ fn send_control(value: &Value) {
     }
 }
 
-pub fn resolve_voice_route(_role: AudioRole) -> RoutePlan {
+pub fn resolve_voice_route(role: AudioRole) -> RoutePlan {
     if !ACTIVE.load(Ordering::Acquire) {
         return RoutePlan::default();
     }
@@ -142,7 +145,11 @@ pub fn resolve_voice_route(_role: AudioRole) -> RoutePlan {
     if g.tx.is_none() {
         return RoutePlan::default();
     }
-    g.dialog_voice.unwrap_or(g.default_voice)
+    let voice = g.dialog_voice.unwrap_or(g.default_voice);
+    match role {
+        AudioRole::Cue | AudioRole::SystemSound => g.default_cue.unwrap_or(voice),
+        AudioRole::Voice | AudioRole::Music => voice,
+    }
 }
 
 pub fn resolve_music_route() -> RoutePlan {
@@ -412,13 +419,16 @@ fn handle_inbound_control(
         return;
     };
     match msg {
-        InboundControl::Defaults { sync_buffer_ms, voice, music } => {
+        InboundControl::Defaults { sync_buffer_ms, voice, cue, music } => {
             if let Some(ms) = sync_buffer_ms {
                 SYNC_BUFFER_US.store((ms.min(600) as i64) * 1000, Ordering::Release);
             }
             let mut g = write_state();
             if let Some(voice) = voice {
                 g.default_voice = voice;
+            }
+            if cue.is_some() {
+                g.default_cue = cue;
             }
             if let Some(music) = music {
                 g.default_music = music;
@@ -1047,11 +1057,40 @@ mod tests {
         assert_eq!(resolve_voice_route(AudioRole::Voice), RoutePlan::default());
         assert_eq!(resolve_music_route(), RoutePlan::default());
 
+        // 7) Cue/SystemSound follow voice when unset, and obey explicit "cue" route independently.
+        handle_inbound_control(
+            br#"{"type":"mic_route","voice":{"local":false,"bridge":true}}"#,
+            &noop,
+        );
+        on_dialog_start("удалённый микрофон");
+        let remote_only = RoutePlan { play_local: false, send_bridge: true, sync_timed: false };
+        assert_eq!(resolve_voice_route(AudioRole::Voice), remote_only);
+        assert_eq!(resolve_voice_route(AudioRole::Cue), remote_only);
+        assert_eq!(resolve_voice_route(AudioRole::SystemSound), remote_only);
+
+        handle_inbound_control(
+            br#"{"type":"defaults","cue":{"local":true,"bridge":false}}"#,
+            &noop,
+        );
+        assert_eq!(resolve_voice_route(AudioRole::Voice), remote_only);
+        assert_eq!(resolve_voice_route(AudioRole::Cue), RoutePlan::default());
+        assert_eq!(resolve_voice_route(AudioRole::SystemSound), RoutePlan::default());
+        on_dialog_end();
+
+        handle_inbound_control(
+            br#"{"type":"defaults","voice":{"local":true,"bridge":false},"cue":{"local":false,"bridge":true}}"#,
+            &noop,
+        );
+        assert_eq!(resolve_voice_route(AudioRole::Voice), RoutePlan::default());
+        assert_eq!(resolve_voice_route(AudioRole::Cue), remote_only);
+        assert_eq!(resolve_voice_route(AudioRole::SystemSound), remote_only);
+
         let mut g = write_state();
         g.owner = None;
         g.owner_session = 0;
         g.reset_routes();
         clear_stream_flags();
+        assert_eq!(resolve_voice_route(AudioRole::Cue), RoutePlan::default());
     }
 
     #[test]

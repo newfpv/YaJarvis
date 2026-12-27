@@ -62,6 +62,7 @@ pub(super) enum InboundControl {
     Defaults {
         sync_buffer_ms: Option<u64>,
         voice: Option<RoutePlan>,
+        cue: Option<RoutePlan>,
         music: Option<RoutePlan>,
     },
     MicRoute {
@@ -147,6 +148,7 @@ pub(super) fn parse_inbound_control(payload: &[u8]) -> Option<InboundControl> {
         "defaults" => Some(InboundControl::Defaults {
             sync_buffer_ms: v.get("sync_buffer_ms").and_then(Value::as_u64),
             voice: v.get("voice").and_then(RoutePlan::from_json),
+            cue: v.get("cue").and_then(RoutePlan::from_json),
             music: v.get("music").and_then(RoutePlan::from_json),
         }),
         "mic_route" => {

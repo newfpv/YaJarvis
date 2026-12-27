@@ -317,6 +317,30 @@ struct FirstPhrase {
     acting: bool,
 }
 
+/// После ответа люди говорят между собой, а модель молчит. Шум этот разговор продлевал бы без конца.
+#[derive(Default)]
+struct Aside {
+    since: Option<Instant>,
+    heard: (i64, usize),
+}
+
+impl Aside {
+    /// Дольше одной просьбы к нам: на неё модель ответила бы в первой же паузе.
+    const LONG: Duration = Duration::from_secs(15);
+
+    /// `turn` — реплика и длина её расшифровки, `acting` — модель отвечает или работает инструмент.
+    fn over(&mut self, now: Instant, turn: (i64, usize), acting: bool) -> bool {
+        let more = turn != self.heard && turn.1 > 0;
+        self.heard = turn;
+        if acting {
+            self.since = None;
+        } else if more {
+            return now.saturating_duration_since(*self.since.get_or_insert(now)) >= Self::LONG;
+        }
+        false
+    }
+}
+
 /// Пора закончить разговор молча: звали не нас.
 fn talk_is_over(p: &FirstPhrase) -> bool {
     match p.said {
@@ -3284,6 +3308,7 @@ impl Engine {
 
     /// Открыть разговор с моделью с явным словом активации.
     fn new_session_with_wake(&self, s: &Settings, p: &Profile, phrase: &str, speaker: Option<crate::bio::Speaker>) -> Arc<dyn Session> {
+        let hints = rules::addressing(phrase) + if self.st.lock().unwrap().in_phrase.is_some() { rules::MENTIONED } else { "" };
         if p.is_classic() {
             return crate::classic_voice::Classic::open_with(
                 &self.rt,
@@ -3292,7 +3317,7 @@ impl Engine {
                 self.journal.clone(),
                 s.clone(),
                 p.clone(),
-                self.instructions_with_wake(s, p, phrase) + &rules::addressing(phrase),
+                self.instructions_with_wake(s, p, phrase) + &hints,
                 phrase.to_owned(),
                 Some(self.gemini_pool.clone()),
                 Some(self.proxy.clone()),
@@ -3322,7 +3347,7 @@ impl Engine {
                 self.journal.clone(),
                 s.clone(),
                 p.clone(),
-                self.instructions_with_wake(s, p, phrase) + &rules::addressing(phrase),
+                self.instructions_with_wake(s, p, phrase) + &hints,
                 crate::cloud_voice::VoiceOptions {
                     gemini_pool: Some(self.gemini_pool.clone()),
                     store: Some(self.store.clone()),
@@ -3341,7 +3366,7 @@ impl Engine {
                     plugin: p.engine.clone(),
                     tools: self.tools.clone(),
                     journal: self.journal.clone(),
-                    instructions: self.instructions_with_wake(s, p, phrase) + &rules::addressing(phrase),
+                    instructions: self.instructions_with_wake(s, p, phrase) + &hints,
                     voice: p.voice.clone(),
                     model: p.live_model.clone(),
                     language: "ru".into(),
@@ -3358,7 +3383,7 @@ impl Engine {
                 host: self.host.clone(),
                 voice: p.voice.clone(),
                 thread: if dot { serde_json::Value::Null } else { self.chat_thread(s.memory.separate.then_some(p.id.as_str())).into() },
-                instructions: if dot { String::new() } else { self.voice_instructions_with_wake(s, p, phrase) + &rules::addressing(phrase) },
+                instructions: if dot { String::new() } else { self.voice_instructions_with_wake(s, p, phrase) + &hints },
                 brain: (!dot).then(|| self.brain(p)),
                 journal: self.journal.clone(),
                 memory: self.tools.memory.as_ref().map(|m| m.scoped(s.memory.separate.then_some(p.id.as_str()))),
@@ -4138,6 +4163,7 @@ impl Engine {
         let mut user_spoke = !by_word;
         let mut first_heard: Option<Instant> = None;
         let mut first_said = Said::Unclear;
+        let mut aside = Aside::default();
         let mut checked = 0i64;
         let mut checked_text = String::new();
         let mut pre_checked = 0i64;
@@ -4241,7 +4267,7 @@ impl Engine {
                 Arc::new(move || {
                     let Some(s) = active.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade) else { return false };
                     let turn = s.dialog().user_turn_snapshot();
-                    if turn.user_turns > 1 || said(&turn.text, &wake_phrase) == Said::Called {
+                    if said(&turn.text, &wake_phrase) == Said::Called {
                         return false;
                     }
                     s.dialog().mute();
@@ -4552,11 +4578,16 @@ impl Engine {
                 events.listening("interrupt", None);
             }
             if not_called_flag.load(Ordering::SeqCst) {
-                log::info!("Джарвис: говорили о нём, а не с ним — молчу (внутри фразы: {in_phrase}, по тексту: {first_said:?})");
                 self.player.stop(true);
                 self.player.wait_released(Duration::from_millis(1500));
-                events.ended("false_wake");
-                x.dialog().annotate("ложное срабатывание", "");
+                if answered {
+                    log::info!("Джарвис: люди говорят между собой — заканчиваю разговор молча");
+                    events.ended("idle");
+                } else {
+                    log::info!("Джарвис: говорили о нём, а не с ним — молчу (внутри фразы: {in_phrase}, по тексту: {first_said:?})");
+                    events.ended("false_wake");
+                    x.dialog().annotate("ложное срабатывание", "");
+                }
                 x.dialog().finish_turn("");
                 close(&sess);
                 return None;
@@ -4707,6 +4738,14 @@ impl Engine {
                 if first_said == Said::About {
                     continue; // «я сказал Джарвису включить свет» — не команда
                 }
+            }
+            let acting = speaking || working || x.dialog().awaiting_tool_reply();
+            if answered && aside.over(Instant::now(), (id, text.len()), acting)
+                && said(&text, &wake_phrase) != Said::Called && !crate::multiroom::house::dictating(&text)
+            {
+                x.dialog().mute();
+                not_called_flag.store(true, Ordering::SeqCst);
+                continue;
             }
             if id != 0 && (id != checked || text != checked_text) && !x.handles_commands() {
                 let command = fastcmd::command_for_phrase(&text, &wake_phrase);
@@ -7116,6 +7155,26 @@ mod tests {
         assert_eq!(engine.hand_over("main", &failure), None, "уже позвали другого");
         engine.host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_talk_between_people_ends_the_conversation() {
+        let (start, s) = (std::time::Instant::now(), std::time::Duration::from_secs);
+        // Ответили, дальше говорят люди: реплики идут, модель молчит.
+        let mut aside = super::Aside::default();
+        assert!(!aside.over(start, (1, 20), true), "ещё отвечает");
+        assert!(!aside.over(start + s(20), (1, 20), false), "тишина, а не разговор");
+        for (at, turn) in [(21, (2, 10)), (27, (2, 40)), (33, (3, 15))] {
+            assert!(!aside.over(start + s(at), turn, false), "{at}");
+        }
+        assert!(!aside.over(start + s(40), (3, 15), false), "замолчали: разговор кончится по тишине");
+        assert!(aside.over(start + s(41), (3, 60), false));
+        // Ответ посередине начинает отсчёт заново.
+        let mut aside = super::Aside::default();
+        aside.over(start, (1, 10), false);
+        aside.over(start + s(10), (1, 10), true);
+        assert!(!aside.over(start + s(16), (2, 10), false));
+        assert!(aside.over(start + s(31), (3, 10), false));
     }
 
     #[test]

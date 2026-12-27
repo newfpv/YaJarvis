@@ -123,9 +123,9 @@ static LIVE_VOL: LazyLock<Mutex<Option<(f64, Instant)>>> = LazyLock::new(Mutex::
 const VOICE_GRACE: Duration = Duration::from_millis(400);
 const VOICE_LOOKBACK_MS: i64 = 350;
 // Она услышала, но громкость ещё не меняла: на это уходит 0,6–0,8 с, а после имени, когда она
-// ещё дослушивает фразу, около 2 с. Ждём дольше и смотрим в журнал чаще.
+// ещё дослушивает фразу, 2–4 с. Ждём дольше и смотрим в журнал чаще.
 const NATIVE_WAIT_MS: i64 = 2_000;
-const NAME_WAIT_MS: i64 = 4_000;
+const NAME_WAIT_MS: i64 = 6_000;
 const NATIVE_POLL: Duration = Duration::from_millis(100);
 const NAME_LOOKBACK_MS: i64 = 3_000;
 const NATIVE_LOGS: [&str; 4] = [
@@ -2079,8 +2079,9 @@ mod voice_step_tests {
         let hit = ms("2026-12-27T16:00:07.900Z");
         let log = format!("{name}{step}");
         assert_eq!(waited(&log, 1, hit, &Mutex::default()), (true, 2_000));
-        // Отвечает медленно: до 4 с её шаг ещё впереди.
-        assert_eq!(waited(&log, 1, hit - 1_200, &Mutex::default()), (true, 3_200));
+        // Отвечает медленно: на Мини 2 от имени до громкости бывало и 4,8 с.
+        let slow = format!("{name}{}", step.replace("16:00:09.859", "16:00:11.413"));
+        assert_eq!(waited(&slow, 1, hit, &Mutex::default()), (true, 3_600));
         assert_eq!(waited(name, 1, hit, &Mutex::default()), (false, NAME_WAIT_MS));
         // Готовый уровень, который поставили мы сами, её шагом не считается.
         let ours = log.replace("vins=native", "vins=jarvis-1");

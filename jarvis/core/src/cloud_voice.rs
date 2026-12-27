@@ -89,16 +89,16 @@ pub struct Voice {
     mic_level: Mutex<MicLevel>,
 }
 
-/// Усиление тихого микрофона для ElevenLabs. Конец фразы там ищет сервер, и на тихой записи он слышит
+/// Усиление тихого микрофона для ElevenLabs и ChatGPT. Конец фразы там ищет сервер, и на тихой записи он слышит
 /// только её начало: разговор молча висит до тайм-аута. Мерка — первый голос в записи, обычно само слово активации.
 #[derive(Default)]
-struct MicLevel {
+pub(crate) struct MicLevel {
     heard: Vec<i16>,
     gain: Option<f32>,
 }
 
 impl MicLevel {
-    fn gain(&mut self, pcm: &[i16]) -> f32 {
+    pub(crate) fn gain(&mut self, who: &str, pcm: &[i16]) -> f32 {
         if let Some(gain) = self.gain {
             return gain;
         }
@@ -109,11 +109,15 @@ impl MicLevel {
         if let Some(gain) = self.gain {
             self.heard = Vec::new();
             if gain > 1.0 {
-                log::info!("elevenlabs: микрофон тихий, усиливаю в {gain:.1} раза");
+                log::info!("{who}: микрофон тихий, нужно усиление в {gain:.1} раза");
             }
         }
         self.gain.unwrap_or(1.0)
     }
+}
+
+pub(crate) fn louder(pcm: &[i16], gain: f32) -> Vec<i16> {
+    pcm.iter().map(|&v| jarvis_dsp::audio::soft_clip_f32(f32::from(v) * gain)).collect()
 }
 
 /// None — голоса ещё не было, усиливать пока нечего: поднялся бы только шум комнаты.
@@ -1554,11 +1558,11 @@ mod tests {
         // Без начала записи (играл отклик) мерка — первая фраза; найденное усиление больше не меняется.
         let mut level = MicLevel::default();
         let quiet = record(2.0, 250.0);
-        assert_eq!(level.gain(&quiet[..32_000]), 1.0);
-        for chunk in quiet[32_000..].chunks(320) { level.gain(chunk); }
-        let gain = level.gain(&[0; 320]);
+        assert_eq!(level.gain("test", &quiet[..32_000]), 1.0);
+        for chunk in quiet[32_000..].chunks(320) { level.gain("test", chunk); }
+        let gain = level.gain("test", &[0; 320]);
         assert!(gain > 8.0, "{gain}");
-        assert_eq!(level.gain(&record(80.0, 4000.0)), gain);
+        assert_eq!(level.gain("test", &record(80.0, 4000.0)), gain);
     }
 
     #[test]
@@ -1737,13 +1741,12 @@ impl Session for Voice {
     }
     fn feed(&self, pcm: &[i16]) {
         let gain = if self.id == "elevenlabs" {
-            self.mic_level.lock().unwrap().gain(pcm)
+            self.mic_level.lock().unwrap().gain(&self.id, pcm)
         } else {
             1.0
         };
         if gain > 1.0 {
-            let louder: Vec<i16> = pcm.iter().map(|&v| jarvis_dsp::audio::soft_clip_f32(f32::from(v) * gain)).collect();
-            queue_mic(&mut self.pending.lock().unwrap(), &louder);
+            queue_mic(&mut self.pending.lock().unwrap(), &louder(pcm, gain));
         } else {
             queue_mic(&mut self.pending.lock().unwrap(), pcm);
         }

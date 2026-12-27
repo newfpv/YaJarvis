@@ -499,6 +499,12 @@ impl Dialog {
         (st.turn, st.turn_user.trim().into(), st.user_end.map(|e| e.elapsed()).unwrap_or_default())
     }
 
+    /// Только сказанное моделью, без итогов инструментов: текст растёт с конца, пока реплика не сменится.
+    pub fn spoken(&self) -> (i64, String) {
+        let st = self.st.lock().unwrap();
+        (st.turn, st.turn_bot.clone())
+    }
+
     pub fn bot_turn_snapshot(&self) -> (i64, String) {
         let st = self.st.lock().unwrap();
         if st.turn == 0 {

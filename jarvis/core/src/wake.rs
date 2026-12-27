@@ -57,6 +57,18 @@ impl Detector {
         self.last_prob
     }
 
+    /// Срабатывание основного слова, которое решили засчитать ниже обычного порога.
+    pub fn default_hit(&self, prob: f32) -> Option<WakeHit> {
+        let slots = self.multi_oww.iter().flat_map(|(_, slots)| slots).chain(self.extra_kws.iter().map(|(_, slot)| slot));
+        slots.into_iter().find(|slot| slot.is_default).map(|slot| WakeHit {
+            key: slot.key.clone(),
+            phrase: slot.phrase.clone(),
+            profile_id: slot.profile_id.clone(),
+            prob,
+            is_default: true,
+        })
+    }
+
     pub fn default_prob(&self) -> f32 {
         self.default_prob
     }

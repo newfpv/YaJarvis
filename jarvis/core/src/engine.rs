@@ -76,6 +76,8 @@ struct St {
     preroll_clean: Vec<i16>,
     /// Имя прозвучало внутри фразы: столько звука до срабатывания она занимает.
     in_phrase: Option<usize>,
+    /// Имя сказали шёпотом: отклик не звучит, ответ тоже шёпотом.
+    whispered: bool,
     hold_echo: usize, // столько отсчётов с начала hold мог звучать отклик («Да?»)
     phrase_claimed: bool,
     local_turn: LocalTurn,
@@ -690,6 +692,8 @@ pub struct Engine {
     /// пока Джарвис говорит, отличает голос хозяина от остатка эха и открывает шлюз перебивания раньше.
     human_vad: std::sync::OnceLock<crate::cmdspot::CmdSpotter>,
     intonation: std::sync::OnceLock<crate::cmdspot::CmdSpotter>,
+    /// Последняя реплика человека: шёпот или голос.
+    whisper: Mutex<crate::whisper::Meter>,
     human_until: Mutex<Option<Instant>>,
     /// Ассистент последнего разговора — чат на главной показывает его.
     last_profile: Mutex<Option<String>>,
@@ -1316,7 +1320,7 @@ impl Engine {
             recording_word: AtomicBool::new(false), training_active: AtomicBool::new(false), training_until: Mutex::new(None),
             alice_interaction: Default::default(),
             speech_epoch: AtomicU64::new(0), speech_notify: tokio::sync::Notify::new(), saying: AtomicBool::new(false), previews: Default::default(),
-            wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(), human_vad: Default::default(), intonation: Default::default(), human_until: Mutex::new(None), last_profile: Mutex::new(None), pauses: Default::default(),
+            wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(), human_vad: Default::default(), intonation: Default::default(), whisper: Default::default(), human_until: Mutex::new(None), last_profile: Mutex::new(None), pauses: Default::default(),
             phrase_spot: Default::default(), phrases: Default::default(),
             last_error_notice: Mutex::default(), last_music_cmd: Mutex::default(), error_speaking: AtomicBool::new(false),
             alarm_preview: AtomicBool::new(false),
@@ -1722,6 +1726,7 @@ impl Engine {
                 let bnr_wake = !e.data.join("no-bnr-wake").exists();
                 let mut det_bnr: Option<crate::wake::Detector> = None;
                 let mut wake_trace = crate::wake::WakeTrace::default();
+                let mut whispered_name = crate::whisper::Name::default();
                 let mut reported_input = false;
                 if e.mic.is_muted() {
                     log::info!("слово активации: при запуске микрофон выключен");
@@ -1826,6 +1831,14 @@ impl Engine {
                     } else {
                         &raw
                     };
+                    if live.is_some() || holding {
+                        let mut whisper = e.whisper.lock().unwrap();
+                        if muted_input || playing_voice || mic_muted {
+                            whisper.playing();
+                        } else {
+                            whisper.feed(&raw);
+                        }
+                    }
                     let heard = !muted_input && !input_locked && !activity_pcm.is_empty() && activity.observe(activity_pcm, busy, boost_db);
                     e.input_bg_bits.store(activity.background().to_bits(), Ordering::Relaxed);
                     if heard {
@@ -1949,6 +1962,19 @@ impl Engine {
                         }
                         (hit, _) => hit,
                     };
+                    // Шёпотом то же имя звучит для модели слова непривычно: у шёпота порог ниже.
+                    let mut hit = hit;
+                    if ready && enabled && !mic_muted && !busy && live.is_none() && !e.music_playing() {
+                        let now = Instant::now();
+                        let prob = det.default_prob().max(bnr.and_then(|_| det_bnr.as_ref()).map_or(0.0, |d| d.default_prob()));
+                        let whispered = || crate::whisper::whispered(e.st.lock().unwrap().ring.make_contiguous());
+                        if hit.is_none() && whispered_name.heard(now, prob) && whispered() {
+                            hit = det.default_hit(prob);
+                        }
+                        if let Some(best) = whispered_name.missed(now, prob, hit.is_some()) && whispered() {
+                            log::info!("слово активации: похоже на имя шёпотом, уверенность {best:.2} ниже порога");
+                        }
+                    }
                     if hit.is_some()
                         && let Some(d) = det_bnr.as_mut()
                     {
@@ -2961,6 +2987,7 @@ impl Engine {
             st.hold_clean.clear();
             st.preroll_clean.clear();
             st.in_phrase = None;
+            st.whispered = false;
             st.hold_echo = 0;
             st.holding = true;
             // Reserve the epoch with the turn so mute can cancel it before the worker starts.
@@ -2980,6 +3007,13 @@ impl Engine {
         // Музыка из колонки звучит без пауз и сошла бы за речь.
         if by_word && !self.music_playing() {
             self.st.lock().unwrap().in_phrase = crate::addressed::phrase_before(&clip);
+        }
+        *self.whisper.lock().unwrap() = Default::default();
+        if by_word {
+            let name = crate::whisper::name(&clip);
+            let whispered = name.whispering(false) == Some(true);
+            log::info!("Джарвис: позвали {} (звонких отрезков {})", if whispered { "шёпотом — отвечу так же" } else { "голосом" }, crate::whisper::percent(name.voiced()));
+            self.st.lock().unwrap().whispered = whispered;
         }
         // хвост перед срабатыванием: фразу часто начинают говорить сразу за «Джарвис»
         if by_word && source == "слово" && !self.store.with(|s| s.standalone_no_alice) {
@@ -3276,6 +3310,30 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// Чем шептать ответ: синтез Gemini тем же голосом. У других движков голос свой, и чужим шёпотом
+    /// он не заменяется.
+    fn whisper_synth(&self, s: &Settings, p: &Profile) -> Option<crate::hushed::Synth> {
+        if p.engine != "gemini" || p.is_classic() || crate::gemini_pool::effective_keys(&s.gemini_keys, &s.gemini_key).is_empty() {
+            return None;
+        }
+        let shared = Arc::new((self.host.clone(), s.clone(), self.gemini_pool.clone(), self.proxy.clone(), p.voice.clone(),
+            crate::gemini::voice_for_model("", &p.voice, &p.voice_fallback).to_owned()));
+        Some(Arc::new(move |text| {
+            let shared = shared.clone();
+            Box::pin(async move {
+                let (host, settings, pool, proxy, voice, spare) = &*shared;
+                let mut why = String::new();
+                for model in crate::classic_voice::WHISPER_MODELS {
+                    match crate::classic_voice::whisper(host, settings, Some(pool), Some(proxy), model, &[voice, spare], &text).await {
+                        Ok(pcm) => return Ok(pcm),
+                        Err(err) => why = err,
+                    }
+                }
+                Err(why)
+            })
+        }))
+    }
+
     /// Открыть разговор с моделью тем движком, который выбран у ассистента.
     #[allow(dead_code)]
     fn new_session(&self, s: &Settings, p: &Profile) -> Arc<dyn Session> {
@@ -3284,6 +3342,8 @@ impl Engine {
 
     /// Открыть разговор с моделью с явным словом активации.
     fn new_session_with_wake(&self, s: &Settings, p: &Profile, phrase: &str, speaker: Option<crate::bio::Speaker>) -> Arc<dyn Session> {
+        let hints = rules::addressing(phrase) + rules::WHISPER_RULES
+            + if self.st.lock().unwrap().whispered { rules::WHISPER_NOW } else { "" };
         if p.is_classic() {
             return crate::classic_voice::Classic::open_with(
                 &self.rt,
@@ -3292,7 +3352,7 @@ impl Engine {
                 self.journal.clone(),
                 s.clone(),
                 p.clone(),
-                self.instructions_with_wake(s, p, phrase) + &rules::addressing(phrase),
+                self.instructions_with_wake(s, p, phrase) + &hints,
                 phrase.to_owned(),
                 Some(self.gemini_pool.clone()),
                 Some(self.proxy.clone()),
@@ -3322,7 +3382,7 @@ impl Engine {
                 self.journal.clone(),
                 s.clone(),
                 p.clone(),
-                self.instructions_with_wake(s, p, phrase) + &rules::addressing(phrase),
+                self.instructions_with_wake(s, p, phrase) + &hints,
                 crate::cloud_voice::VoiceOptions {
                     gemini_pool: Some(self.gemini_pool.clone()),
                     store: Some(self.store.clone()),
@@ -3341,7 +3401,7 @@ impl Engine {
                     plugin: p.engine.clone(),
                     tools: self.tools.clone(),
                     journal: self.journal.clone(),
-                    instructions: self.instructions_with_wake(s, p, phrase) + &rules::addressing(phrase),
+                    instructions: self.instructions_with_wake(s, p, phrase) + &hints,
                     voice: p.voice.clone(),
                     model: p.live_model.clone(),
                     language: "ru".into(),
@@ -3358,7 +3418,7 @@ impl Engine {
                 host: self.host.clone(),
                 voice: p.voice.clone(),
                 thread: if dot { serde_json::Value::Null } else { self.chat_thread(s.memory.separate.then_some(p.id.as_str())).into() },
-                instructions: if dot { String::new() } else { self.voice_instructions_with_wake(s, p, phrase) + &rules::addressing(phrase) },
+                instructions: if dot { String::new() } else { self.voice_instructions_with_wake(s, p, phrase) + &hints },
                 brain: (!dot).then(|| self.brain(p)),
                 journal: self.journal.clone(),
                 memory: self.tools.memory.as_ref().map(|m| m.scoped(s.memory.separate.then_some(p.id.as_str()))),
@@ -4151,7 +4211,13 @@ impl Engine {
         let close_after_flag = Arc::new(AtomicBool::new(false));
         let stop_session_flag = Arc::new(AtomicBool::new(false));
         let not_called_flag = Arc::new(AtomicBool::new(false));
-        let in_phrase = self.st.lock().unwrap().in_phrase.is_some();
+        let (in_phrase, whispered) = {
+            let st = self.st.lock().unwrap();
+            (st.in_phrase.is_some(), st.whispered)
+        };
+        let mut hushed = whispered; // последнюю реплику сказали шёпотом
+        let mut whisper: Option<crate::hushed::Reply> = None; // ответ, который шепчет синтез
+        let mut said_before = (0i64, 0usize); // сколько текста этой реплики уже прозвучало
         let active_session: Arc<Mutex<Option<std::sync::Weak<dyn Session>>>> = Arc::default();
         let wake_ctx = (by_word
             && source == "слово"
@@ -4268,8 +4334,8 @@ impl Engine {
             // окна быстрых фраз Vosk (раньше это стоило 0.7 с). Слитную фразу не перебиваем.
             let mut reply_played = cue_played;
             // «Мгновенно» — звук вместе с кольцом, даже если фраза слитная.
-            // Посреди чужого разговора отклик мешает: сначала поймём, звали ли нас.
-            if by_word && sure && !cue_played && !in_phrase && s.wake_reply_enabled
+            // Посреди чужого разговора отклик мешает: сначала поймём, звали ли нас. На шёпот не звеним.
+            if by_word && sure && !cue_played && !in_phrase && !whispered && s.wake_reply_enabled
                 && let Some(cue) = self.wake_cue(&s, &p)
                 && if s.wake_reply_instant {
                     !self.st.lock().unwrap().aborted
@@ -4392,6 +4458,14 @@ impl Engine {
         let mut output_error = false;
         loop {
             let received = out.recv_timeout(Duration::from_millis(20));
+            let received = match (whisper.as_mut(), received) {
+                (Some(reply), Ok(pcm)) => {
+                    reply.keep(pcm);
+                    reply.next().ok_or(RecvTimeoutError::Timeout)
+                }
+                (Some(reply), Err(RecvTimeoutError::Timeout)) => reply.next().ok_or(RecvTimeoutError::Timeout),
+                (_, received) => received,
+            };
             let waiting_for_audio = matches!(&received, Err(RecvTimeoutError::Timeout));
             if x.dialog().take_stop_all() {
                 self.stop_voice("голосовая команда «стоп»");
@@ -4454,8 +4528,26 @@ impl Engine {
                         x.dialog().mute();
                         not_called_flag.store(true, Ordering::SeqCst);
                     }
+                    if whisper.is_none() && !speaking && !x.dialog().muted() && loud(&pcm) {
+                        let voiced = {
+                            let heard = self.whisper.lock().unwrap();
+                            hushed = heard.whispering(hushed).unwrap_or(hushed);
+                            heard.voiced()
+                        };
+                        log::info!("Джарвис: отвечаю {} (звонких отрезков в вопросе {})", if hushed { "шёпотом" } else { "голосом" }, crate::whisper::percent(voiced));
+                        if hushed {
+                            let turn = x.dialog().spoken().0;
+                            let given = if said_before.0 == turn { said_before.1 } else { 0 };
+                            let mut reply = crate::hushed::Reply::new(&self.rt, self.whisper_synth(&s, &p), turn, given, x.dialog().is_turn_complete());
+                            reply.keep(pcm);
+                            whisper = Some(reply);
+                            self.leds.set(Mode::Thinking);
+                            continue;
+                        }
+                    }
                     if !x.dialog().muted() {
-                        let is_loud = loud(&pcm);
+                        // Шёпот и тихий голос до обычного порога громкости не дотягивают.
+                        let is_loud = if whisper.is_some() { peak(&pcm) > 60.0 } else { loud(&pcm) };
                         if !self.player.playing() && is_loud {
                             let _ = self.start_voice(&*x); // после перебивания плеер был остановлен
                         }
@@ -4529,7 +4621,23 @@ impl Engine {
                     }
                 }
             }
+            let whispering = whisper.as_mut().is_some_and(|reply| {
+                let (turn, text) = x.dialog().spoken();
+                if turn == reply.turn() {
+                    let more = reply.text(&text, x.dialog().is_turn_complete());
+                    said_before = (turn, text.len());
+                    more || reply.busy()
+                } else {
+                    reply.busy()
+                }
+            });
+            if whispering {
+                x.dialog().touch(); // синтез работает: это не тишина
+            } else if !speaking {
+                whisper = None;
+            }
             if x.interrupted() {
+                whisper = None;
                 if speaking {
                     let muted = self.st.lock().unwrap().echo.muted(Instant::now());
                     log::info!(
@@ -4577,7 +4685,7 @@ impl Engine {
                 close(&sess);
                 return None;
             }
-            if close_after_flag.load(Ordering::SeqCst) || x.dialog().close_after_reply_requested() {
+            if !whispering && (close_after_flag.load(Ordering::SeqCst) || x.dialog().close_after_reply_requested()) {
                 let armed = *close_armed_at.get_or_insert_with(Instant::now);
                 let wait = if x.dialog().is_turn_complete() {
                     Duration::from_millis(300)
@@ -4654,7 +4762,7 @@ impl Engine {
             if session_stuck_silent(
                 by_word,
                 answered,
-                speaking,
+                speaking || whispering,
                 x.dialog().delegations(),
                 x.dialog().user_turns(),
                 ready_at.elapsed(),
@@ -4698,7 +4806,7 @@ impl Engine {
                     lasts: began.elapsed(),
                     in_phrase,
                     moved_on: turn.user_turns > 1,
-                    acting: speaking || x.dialog().acted() || x.dialog().delegations() > 0,
+                    acting: speaking || whispering || x.dialog().acted() || x.dialog().delegations() > 0,
                 };
                 if talk_is_over(&phrase) {
                     not_called_flag.store(true, Ordering::SeqCst);
@@ -4906,10 +5014,10 @@ impl Engine {
             }
             // Gemini and Classic signal turn completion. Some other engines only supply audio.
             let reply_finished = reply_complete || (p.engine != "gemini" && !p.is_classic());
-            let single_reply_finished = p.single_reply && reply_finished && waiting_for_audio && !speaking && !working
+            let single_reply_finished = p.single_reply && reply_finished && waiting_for_audio && !speaking && !whispering && !working
                 && !x.dialog().awaiting_tool_reply()
                 && single_reply_drained(reply_complete, last_voice.map(|at| at.elapsed()));
-            if single_reply_finished || (!speaking && x.dialog().idle(idle)) {
+            if single_reply_finished || (!speaking && !whispering && x.dialog().idle(idle)) {
                 self.player.finish(Duration::from_secs(3));
                 // Older external players use this log line as their release signal.
                 if !self.player.wait_released(Duration::from_millis(1500)) || self.player.playing() {

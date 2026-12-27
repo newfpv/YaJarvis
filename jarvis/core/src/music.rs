@@ -2601,8 +2601,9 @@ fn amount(w: &str) -> Option<f64> {
 }
 
 pub const MUSIC_MAX_GAIN: f64 = 0.95;
-pub const MUSIC_DUCK_RATIO: f64 = 0.22;
-pub const MUSIC_DUCK_MAX_GAIN: f64 = 0.18;
+/// В разговоре музыка почти не слышна: микрофон колонки её не вычитает, и она мешает расслышать вопрос.
+pub const MUSIC_DUCK_RATIO: f64 = 0.08;
+pub const MUSIC_DUCK_MAX_GAIN: f64 = 0.065;
 
 pub fn music_gain(percent: i64, duck: bool) -> f64 {
     let base = MUSIC_MAX_GAIN * (percent.clamp(10, 100) as f64 / 100.0);

@@ -115,8 +115,8 @@ pub(crate) struct MicLevel {
 
 impl MicLevel {
     /// Уже найденное усиление; нового звука не слушает.
-    fn known(&self) -> f32 {
-        self.gain.unwrap_or(1.0)
+    fn known(&self) -> Option<f32> {
+        self.gain
     }
     pub(crate) fn gain(&mut self, who: &str, pcm: &[i16]) -> f32 {
         if let Some(gain) = self.gain {
@@ -1696,11 +1696,11 @@ mod tests {
 
         let voice = test_voice("gemini");
         voice.feed_over_reply(&wake);
-        assert_eq!(voice.mic_gain(), 1.0, "по остатку ответа громкость не меряется");
+        assert_eq!(voice.mic_gain(), None, "по остатку ответа громкость не меряется");
         voice.pending.lock().unwrap().clear();
         voice.calibrate_mic(&wake);
         assert!(voice.pending.lock().unwrap().is_empty(), "слово активации модели не уходит");
-        assert_eq!(voice.mic_gain(), GEMINI_MIC_GAIN);
+        assert!(voice.mic_gain().is_some_and(|gain| gain > GEMINI_MIC_GAIN));
         voice.feed_over_reply(&phrase);
         assert!((sent(&voice) / rms(&phrase) - GEMINI_GAIN_OVER_REPLY).abs() < 0.1);
         voice.feed(&phrase);
@@ -1895,7 +1895,7 @@ impl Session for Voice {
     fn feed_over_reply(&self, pcm: &[i16]) {
         if self.id == "gemini" {
             // Громкость здесь не мерим: в звуке может быть остаток нашего же ответа.
-            self.queue(pcm, self.mic_gain().min(GEMINI_GAIN_OVER_REPLY));
+            self.queue(pcm, self.mic_gain().unwrap_or(1.0).min(GEMINI_GAIN_OVER_REPLY));
         } else {
             self.feed(pcm);
         }
@@ -1905,8 +1905,8 @@ impl Session for Voice {
             self.mic_level.lock().unwrap().gain("Gemini", wake);
         }
     }
-    fn mic_gain(&self) -> f32 {
-        if self.id == "gemini" { self.mic_level.lock().unwrap().known().min(GEMINI_MIC_GAIN) } else { 1.0 }
+    fn mic_gain(&self) -> Option<f32> {
+        if self.id == "gemini" { self.mic_level.lock().unwrap().known() } else { None }
     }
     fn take_audio(&self) -> Option<Receiver<Vec<i16>>> {
         self.audio.lock().unwrap().take()

@@ -688,9 +688,9 @@ const PLAYBACK_TAIL_GRACE: Duration = Duration::from_millis(250);
 // Поднимаем уровень только на начале встречной реплики и в пределах штатного
 // диапазона микрофона. Сигнал для AEC и слова активации остаётся прежним.
 // Если сессия сама усиливает тихий голос, добавляем только недостающее.
-fn barge_gain(db: i64, until: Option<Instant>, mic_gain: f32) -> i64 {
+fn barge_gain(db: i64, until: Option<Instant>, mic_gain: Option<f32>) -> i64 {
     if until.is_some_and(|end| Instant::now() < end) {
-        let extra = (12.0 - 20.0 * mic_gain.max(1.0).log10()).max(0.0).round() as i64;
+        let extra = (12.0 - 20.0 * mic_gain.unwrap_or(1.0).max(1.0).log10()).max(0.0).round() as i64;
         (db + extra).min(crate::settings::MIC_BOOST_DB.1)
     } else {
         db
@@ -2053,7 +2053,7 @@ impl Engine {
                                     // Ограничиваем усиление детектора, чтобы не поднять остаточное эхо.
                                     gained = crate::cloud_voice::louder(
                                         &boost(&clean, boost_db.min(12)),
-                                        live.mic_gain().min(crate::cloud_voice::GEMINI_GAIN_OVER_REPLY),
+                                        voice_input::detector_gain(live.mic_gain(), e.music_playing()),
                                     );
                                     &gained[..]
                                 } else {
@@ -7460,12 +7460,12 @@ mod tests {
     fn barge_gain_only_applies_to_the_start_of_a_new_phrase() {
         use super::{Duration, Instant, barge_gain};
         let active = Some(Instant::now() + Duration::from_secs(2));
-        assert_eq!(barge_gain(12, None, 1.0), 12);
-        assert_eq!(barge_gain(12, active, 1.0), 24);
-        assert_eq!(barge_gain(20, active, 1.0), 24);
-        assert_eq!(barge_gain(12, active, 2.0), 18, "сессия уже подняла голос вдвое");
-        assert_eq!(barge_gain(12, active, 10.0), 12, "сессия уже подняла голос достаточно");
-        assert_eq!(barge_gain(12, Some(Instant::now()), 1.0), 12);
+        assert_eq!(barge_gain(12, None, None), 12);
+        assert_eq!(barge_gain(12, active, None), 24);
+        assert_eq!(barge_gain(20, active, None), 24);
+        assert_eq!(barge_gain(12, active, Some(2.0)), 18, "сессия уже подняла голос вдвое");
+        assert_eq!(barge_gain(12, active, Some(10.0)), 12, "сессия уже подняла голос достаточно");
+        assert_eq!(barge_gain(12, Some(Instant::now()), None), 12);
     }
 
     #[test]

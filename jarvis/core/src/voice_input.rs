@@ -52,6 +52,18 @@ pub(super) fn voiced(pcm: &[i16]) -> bool {
     false
 }
 
+/// Усиление звука для детектора поверх «Усиления микрофона для ИИ» (`mic_gain` — во сколько раз голос хозяина тише нужного).
+/// Приглушённая музыка не входит в опорный сигнал AEC, поэтому с ней порог привязан к громкости
+/// самого хозяина, около трети: рядом с колонкой музыка намного тише его голоса.
+pub(super) fn detector_gain(mic_gain: Option<f32>, music: bool) -> f32 {
+    const MAX: f32 = crate::cloud_voice::GEMINI_GAIN_OVER_REPLY;
+    match mic_gain {
+        Some(gain) if music => (gain * 0.085).clamp(0.25, MAX),
+        Some(gain) => gain.clamp(1.0, MAX),
+        None => 1.0,
+    }
+}
+
 /// Детектор встречной речи (double-talk) на очищенном после AEC3+NS сигнале.
 /// Не режет поток во время пауз и работает только для мгновенного сброса хвоста ответа при перебивании.
 pub(super) struct DoubleTalkDetector {
@@ -283,6 +295,28 @@ mod tests {
         }
         let at = found.expect("distant speech must stop the reply");
         assert!((60..75).contains(&at), "{at}");
+    }
+
+    #[test]
+    fn ducked_music_does_not_interrupt_a_near_voice_but_a_distant_voice_still_does() {
+        // Живая Станция Лайт 2: (нужное усиление голоса, RMS очищенного звука при срабатывании).
+        let triggers = |gain: f32, level: f32, music: bool| {
+            let mut det = DoubleTalkDetector::default();
+            (0..60).any(|i| {
+                let frame: Vec<_> = (i * 160..(i + 1) * 160).map(|n| speech(n, level / 0.457)).collect();
+                let near = super::super::boost(&frame, 12);
+                let pcm = crate::cloud_voice::louder(&near, detector_gain(Some(gain), music));
+                det.observe(&pcm, true, converged_stats(90., level))
+            })
+        };
+        for (gain, level) in [(4.4, 20.), (4.1, 37.), (4.1, 26.), (4.1, 17.), (4.1, 35.)] {
+            assert!(!triggers(gain, level, true), "music near x{gain} {level}");
+        }
+        for (gain, level) in [(20.0, 17.), (20.0, 28.), (16.1, 25.), (11.9, 46.), (4.4, 143.), (3.3, 190.), (1.0, 625.)] {
+            assert!(triggers(gain, level, true), "voice x{gain} {level}");
+        }
+        assert!(triggers(4.1, 37., false), "без музыки порог прежний");
+        assert_eq!(detector_gain(None, true), 1.0);
     }
 
     #[test]

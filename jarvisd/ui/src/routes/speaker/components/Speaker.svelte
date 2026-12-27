@@ -466,7 +466,7 @@
     </div>
     {@render toggle("Мгновенный отклик", "wake_reply_instant", !!settings.wake_reply_instant,
       (value) => saveToggle("wake_reply_instant", value, "Отклик сразу вместе с кольцом", "Отклик после короткой паузы"),
-      "Звук сразу, вместе с кольцом. Выключено — ждёт 0,15 с и не перебивает слитную фразу.")}
+      "Звук сразу, вместе с кольцом. Выключено — ждёт четверть секунды и не перебивает слитную фразу.")}
   {/if}
   {@render toggle("Озвучивать ошибки Алисой", "voice_error_alice", settings.voice_error_alice !== false,
     (value) => saveToggle("voice_error_alice", value, "Алиса сообщит, если голосовой ИИ не ответит", "Голосовые уведомления об ошибках выключены"),

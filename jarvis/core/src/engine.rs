@@ -370,7 +370,10 @@ fn handoff_initial_audio(
     }
 
     let heard_input = st.input_at.is_some_and(|at| at >= opening_at);
-    let play_reply = has_candidate_reply && !heard_input;
+    // Отклик уже прозвучал: имя модели нужно, только если вместе с ним попало начало команды.
+    // Иначе она слышит одно «Джарвис» и отвечает «Слушаю» поверх отклика.
+    let opening = &st.hold[..st.hold.len().min(RATE * wake_reply::FOLLOW_ON_GAP.as_millis() as usize / 1000)];
+    let play_reply = has_candidate_reply && !(heard_input && wake_reply::continues(preroll, opening));
 
     // Если играем локальный отклик («Да?», «Слушаю.»), не пересылаем старый preroll с самим
     // словом активации, но ВСЕ накопленные после активации кадры из st.hold обязательно отдаём модели.
@@ -4207,7 +4210,7 @@ impl Engine {
                 && if s.wake_reply_instant {
                     !self.st.lock().unwrap().aborted
                 } else {
-                    self.quiet_after_wake(opening_at, wake_reply::FOLLOW_ON_GAP)
+                    self.quiet_after_wake(opening_at, wake_reply::FOLLOW_ON_GAP, &preroll)
                 }
             {
                 let cue_at = opening_at.elapsed();
@@ -6070,16 +6073,22 @@ impl Engine {
     /// Ждём, только пока хозяин говорит: если после слова тишина, быстрой фразы нет и ждать нечего —
     /// сразу играет быстрый отклик и открывается разговор (раньше тишина стоила 3 с и глушила отклик).
     /// Тишина сразу после слова активации: хозяин не продолжил фразу и не отменил разговор.
-    fn quiet_after_wake(&self, wake_at: Instant, gap: Duration) -> bool {
+    fn quiet_after_wake(&self, wake_at: Instant, gap: Duration, before: &[i16]) -> bool {
         loop {
             {
-                let st = self.st.lock().unwrap();
-                if st.aborted || st.input_at.is_some_and(|at| at >= wake_at) {
+                let mut st = self.st.lock().unwrap();
+                if st.aborted {
                     return false;
                 }
-            }
-            if wake_at.elapsed() >= gap {
-                return true;
+                if wake_reply::continues(before, &st.hold) {
+                    log::info!("отклик не звучит: команда идёт сразу за именем");
+                    return false;
+                }
+                if wake_at.elapsed() >= gap {
+                    // Громче фона было только эхо самого слова: человек ещё не заговорил.
+                    st.input_at = st.input_at.filter(|at| *at < wake_at);
+                    return true;
+                }
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -7182,16 +7191,18 @@ mod tests {
     fn handoff_marks_wake_tail_and_reply_as_not_a_phrase() {
         let opening_at = std::time::Instant::now();
         let preroll = vec![77i16; super::RATE];
-        // (отклик, человек заговорил, сколько отсчётов не считать фразой)
-        for (hold_echo, heard, expected) in [
-            (0, false, super::RATE / 4),
-            (0, true, 0),
-            (8000, false, 8000),
-            (8000, true, super::RATE / 4 + 8000),
+        // (отклик, человек заговорил, громкость сразу после слова, сколько отсчётов не считать фразой)
+        for (hold_echo, heard, level, expected) in [
+            (0, false, 20, super::RATE / 4),
+            (0, true, 20, 0),
+            (8000, false, 20, 8000),
+            // Заговорил позже, поверх отклика: вся команда уже после слова, само имя ни к чему.
+            (8000, true, 20, 8000),
+            (8000, true, 900, super::RATE / 4 + 8000),
         ] {
             let mut st = super::St {
                 holding: true,
-                hold: vec![20; 6000],
+                hold: vec![level; 6000],
                 hold_echo,
                 input_at: heard.then_some(opening_at),
                 ..Default::default()

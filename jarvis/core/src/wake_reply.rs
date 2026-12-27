@@ -24,14 +24,14 @@ pub(super) const PHRASES: &[&str] = &[
     "Хм?",
     "М?",
 ];
-/// Сколько тишины после слова ждать перед откликом: микрофон отдаёт кадры по 80 мс,
-/// за это время слитное «Джарвис, выключи свет» успевает показать, что фраза продолжается.
 pub(super) enum WakeCue {
     Voice(voice_preview::Sample),
     Alice,
 }
 
-pub(super) const FOLLOW_ON_GAP: Duration = Duration::from_millis(150);
+/// Сколько после слова слушать перед откликом: микрофон отдаёт кадры по 80 мс, за три кадра
+/// слитное «Джарвис, выключи свет» успевает показать, что фраза продолжается.
+pub(super) const FOLLOW_ON_GAP: Duration = Duration::from_millis(240);
 const MAX_REPLY: Duration = Duration::from_millis(1400);
 const CACHE_BUDGET: u64 = 4 << 20;
 
@@ -608,6 +608,32 @@ impl Engine {
     }
 }
 
+/// Продолжил ли человек фразу сразу после слова. Одной громкости мало: хвост «…вис» и эхо
+/// комнаты тоже громче фона, но они только затихают, а команда начинается с нарастания.
+pub(super) fn continues(before: &[i16], after: &[i16]) -> bool {
+    const FRAME: usize = super::RATE / 50;
+    const NAME_FRAMES: usize = 50;
+    const LOOK_BACK: usize = 12;
+    let level = |f: &[i16]| f.iter().map(|v| f32::from(v.unsigned_abs())).sum::<f32>() / f.len() as f32;
+    let mut levels: Vec<f32> = before.rchunks_exact(FRAME).take(NAME_FRAMES).map(level).collect();
+    levels.reverse();
+    let start = levels.len();
+    let mut name = levels.clone();
+    name.sort_by(f32::total_cmp);
+    let at = |share: usize| name.get(start * share / 10).copied().unwrap_or(0.0);
+    let floor = (at(1) * 1.8).max(at(9) * 0.15).max(16.0);
+    levels.extend(after.chunks_exact(FRAME).map(level));
+    let mut run = 0;
+    for i in start.max(1)..levels.len() {
+        let low = levels[i.saturating_sub(LOOK_BACK)..i].iter().copied().fold(f32::MAX, f32::min);
+        run = if levels[i] > floor && levels[i] > low * 1.5 { run + 1 } else { 0 };
+        if run == 2 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Голоса моделей начинают запись с тишины (до 0.3 с): отрезаем её, оставляя 10 мс до звука.
 fn trim_lead(pcm: &[i16], rate: usize) -> &[i16] {
     let peak = pcm.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0);
@@ -625,6 +651,55 @@ fn short_enough(sample: &voice_preview::Sample) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Звук по кадрам 20 мс с заданной громкостью.
+    fn sound(levels: impl IntoIterator<Item = f32>) -> Vec<i16> {
+        levels.into_iter().flat_map(|level| {
+            (0..super::super::RATE / 50).map(move |i| if i % 2 == 0 { level as i16 } else { -(level as i16) })
+        }).collect()
+    }
+
+    /// Тихая комната и «Джарвис»: слоги, в конце глухое «с».
+    fn name(loud: f32) -> Vec<i16> {
+        let mut levels = vec![4.0; 30];
+        levels.extend([0.4, 0.9, 1.0, 0.8, 0.5, 0.3, 0.6, 0.9, 0.8, 0.5, 0.35, 0.3].map(|k| k * loud));
+        sound(levels)
+    }
+
+    #[test]
+    fn room_echo_after_the_name_is_not_a_command() {
+        for loud in [80.0, 200.0, 600.0] {
+            // За сколько секунд эхо затихает на 60 дБ: от мягкой спальни до пустой кухни.
+            for echo in [0.1f32, 0.3, 0.5, 0.8, 1.2] {
+                let tail = sound((1..=12).map(|i| (0.3 * loud * 10f32.powf(-3.0 * i as f32 * 0.02 / echo)).max(4.0)));
+                assert!(!continues(&name(loud), &tail), "громкость {loud}, эхо {echo}");
+            }
+        }
+        assert!(!continues(&name(200.0), &sound([4.0; 12])));
+        assert!(!continues(&name(200.0), &[]));
+        // Щелчок или стук короче двух кадров речью не считается.
+        let mut click = [5.0; 12];
+        click[6] = 300.0;
+        assert!(!continues(&name(200.0), &sound(click)));
+    }
+
+    #[test]
+    fn command_right_after_the_name_is_heard_through_the_echo() {
+        for loud in [80.0f32, 200.0, 600.0] {
+            for echo in [0.1f32, 0.3, 0.5] {
+                // «Джарвис, включи…»: согласные тише эха, гласная снова громкая.
+                let speech = [0.05, 0.05, 0.1, 0.15, 0.5, 0.9, 0.9, 0.7, 0.4, 0.2, 0.6, 0.8];
+                let after = sound(speech.iter().enumerate().map(|(i, k)| {
+                    (k * loud).max(0.3 * loud * 10f32.powf(-3.0 * (i + 1) as f32 * 0.02 / echo))
+                }));
+                assert!(continues(&name(loud), &after), "громкость {loud}, эхо {echo}");
+            }
+        }
+        // Слово узнали поздно, и начало команды уже попало в звук до него.
+        let mut late = name(200.0);
+        late.extend(sound([12.0, 15.0, 90.0]));
+        assert!(continues(&late, &sound([170.0, 180.0, 160.0, 90.0])));
+    }
 
     #[test]
     fn wake_replies_are_separate_for_each_voice_and_model_and_stable_across_versions() {

@@ -2332,6 +2332,14 @@ fn deferred_stop(text: &str) -> bool {
         || after(&["после"], &|w| ["песн", "трек", "серии", "серию", "видео", "ролик", "этой", "этого"].iter().any(|p| w.starts_with(p)))
 }
 
+/// «Переключи музыку на Spotify» просит другой источник, а не следующий трек: такую просьбу
+/// выполняет плагин. «На следующую», «на другую» и «на ютубе» — по-прежнему про трек.
+fn onto_source(t: &str) -> bool {
+    ["переключи музыку на ", "переключить музыку на "].iter().find_map(|p| t.strip_prefix(p))
+        .and_then(|to| to.split_whitespace().next())
+        .is_some_and(|to| !to.starts_with("следующ") && !to.starts_with("друг") && !to.ends_with('е'))
+}
+
 pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
     let lowered = text
         .to_lowercase()
@@ -2460,6 +2468,9 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
         "не повторяй",
     ]) {
         return Some(("repeat", json!({"on": false}), "Повтор выключен."));
+    }
+    if onto_source(&t) {
+        return None;
     }
     if matches!(
         t.as_str(),
@@ -3622,8 +3633,17 @@ mod tests {
     fn parses_controls_without_catching_questions() {
         assert!(command("расскажи как перемотать фильм").is_none());
         // Источник звука меняет плагин колонки, а не команда «следующий трек».
-        for text in ["переключись на Spotify", "Джарвис, переключись на Алису"] {
+        for text in [
+            "Джарвис, переключи музыку на Spotify", "переключить музыку на спотифай", "переключи музыку на Яндекс Музыку",
+            "переключи музыку на Алису", "переключись на Spotify", "режим Спотифай", "режим Яндекс",
+            "музыку на Спотифай", "музыку на Яндекс", "вернись на Алису",
+        ] {
             assert!(command(text).is_none() && parse_play_intent(text).is_none(), "{text}");
+            assert!(!crate::multiroom::house::matches(text) && crate::led::lamp_voice(text).is_none(), "{text}");
+        }
+        for text in ["переключи музыку", "переключи музыку на следующую", "переключи музыку на другую",
+            "переключи музыку на ютубе", "переключи трек", "переключи песню на Spotify"] {
+            assert_eq!(command(text).unwrap().0, "next", "{text}");
         }
         assert_eq!(
             command("Джарвис, перемотай назад на 2 минуты 15 секунд")

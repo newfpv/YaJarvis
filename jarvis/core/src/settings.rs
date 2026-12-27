@@ -825,6 +825,9 @@ pub struct Settings {
     /// Повторять невыключенный будильник ещё три раза; сильно опоздавший — не звонить, а сообщить.
     #[serde(default)]
     pub alarm_repeat: bool,
+    /// Говорить напоминание дважды: второй раз через 5 секунд, если его не выключили.
+    #[serde(default = "default_true")]
+    pub reminder_repeat: bool,
     /// Ночное обслуживание: копия настроек на колонке, самопроверка, подъём упавших плагинов.
     #[serde(default)]
     pub maintenance: bool,
@@ -980,6 +983,7 @@ impl Default for Settings {
             native_timers: true,
             alarm_button_only: false,
             alarm_repeat: false,
+            reminder_repeat: true,
             maintenance: false,
             watchdog: false,
             music_source: String::new(),
@@ -1760,6 +1764,13 @@ mod tests {
         let mut s: Settings = serde_json::from_str(r#"{"volume":80,"profiles":[{"id":"p1","volume":60}],"active":"p1","night":{"voice":20}}"#).unwrap();
         assert!(migrate(&mut s));
         assert_eq!((s.volume, s.profiles[0].volume, s.night.voice, s.vol_scale, s.music_volume), (40, 30, 10, 2, 50));
+    }
+
+    #[test]
+    fn reminders_repeat_until_switched_off() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.reminder_repeat && Settings::default().reminder_repeat, "в старых настройках всё как раньше");
+        assert!(!serde_json::from_str::<Settings>(r#"{"reminder_repeat":false}"#).unwrap().reminder_repeat);
     }
 
     #[test]

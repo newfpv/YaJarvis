@@ -1452,7 +1452,8 @@ impl Engine {
         }
         let text = self.store.with(|s| crate::timers::reminder_speech(&item.label, &s.language));
         self.leds.set(Mode::Alarm);
-        for round in 0..2 {
+        let rounds = if self.store.with(|s| s.reminder_repeat) { 2 } else { 1 };
+        for round in 0..rounds {
             if !self.timers.is_ringing() {
                 break;
             }
@@ -7768,6 +7769,26 @@ mod tests {
         assert!(!super::note_settled(false, ms(950), ms(1200)));
         assert!(super::note_settled(true, ms(950), ms(1200)));
         assert!(super::note_settled(false, ms(1500), ms(1500)));
+    }
+
+    /// Второй раз напоминание звучит через 5 секунд. С выключенным повтором этой паузы нет.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn reminder_is_said_once_when_repeats_are_off() {
+        let dir = std::env::temp_dir().join(format!("jarvis-remind-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        engine.store.update(|s| -> Result<(), std::io::Error> { s.reminder_repeat = false; Ok(()) }).unwrap();
+        let zoned = engine.store.now();
+        let now = zoned.timestamp().as_second();
+        engine.timers.handle_tool(&serde_json::json!({"action":"set_reminder","seconds":60,"label":"Чай"}), &zoned);
+        let item = engine.timers.check_due(now + 61, &zoned).unwrap();
+        assert!(engine.timers.is_ringing());
+        let started = std::time::Instant::now();
+        let same = engine.clone();
+        tokio::task::spawn_blocking(move || same.remind(&item)).await.unwrap();
+        assert!(!engine.timers.is_ringing());
+        assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

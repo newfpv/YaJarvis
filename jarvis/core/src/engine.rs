@@ -1736,6 +1736,7 @@ impl Engine {
                 let mut whispered_name = crate::whisper::Name::default();
                 // Шёпот издалека слышно только в усиленном микрофоне, и только в тихой комнате.
                 let mut far: Option<(crate::wake::Detector, crate::faint::Lift)> = None;
+                let mut far_paused = false;
                 let mut reported_input = false;
                 if e.mic.is_muted() {
                     log::info!("слово активации: при запуске микрофон выключен");
@@ -1896,7 +1897,7 @@ impl Engine {
                         if let Some(d) = det_bnr.as_mut() {
                             d.reset();
                         }
-                        far = None;
+                        far_paused = true;
                     }
                     let (want_alice_spotter, want_yandex_spotter) = e.store.with(|s| (
                         s.has_profile_wake("alice"),
@@ -1983,11 +1984,14 @@ impl Engine {
                         let prob = match multi.as_deref().filter(|_| quiet) {
                             Some(m) => {
                                 let (det, lift) = far.get_or_insert_with(|| (crate::wake::load_detector(&e.data, &e.store, training_enabled), Default::default()));
+                                if std::mem::take(&mut far_paused) {
+                                    det.reset();
+                                }
                                 det.feed_secondary(&lift.feed(m.iter().map(|f| f[2])), None, true);
                                 crate::whisper::Name::sure(prob, det.default_prob())
                             }
                             None => {
-                                far = None;
+                                far_paused = true;
                                 prob
                             }
                         };
@@ -3344,14 +3348,14 @@ impl Engine {
         }
         let shared = Arc::new((self.host.clone(), s.clone(), self.gemini_pool.clone(), self.proxy.clone(), p.voice.clone(),
             crate::gemini::voice_for_model("", &p.voice, &p.voice_fallback).to_owned()));
-        Some(Arc::new(move |text| {
+        Some(Arc::new(move |text, sound| {
             let shared = shared.clone();
             Box::pin(async move {
                 let (host, settings, pool, proxy, voice, spare) = &*shared;
                 let mut why = String::new();
                 for model in crate::classic_voice::WHISPER_MODELS {
-                    match crate::classic_voice::whisper(host, settings, Some(pool), Some(proxy), model, &[voice, spare], &text).await {
-                        Ok(pcm) => return Ok(pcm),
+                    match crate::classic_voice::whisper(host, settings, Some(pool), Some(proxy), model, &[voice, spare], &text, &sound).await {
+                        Ok(()) => return Ok(()),
                         Err(err) => why = err,
                     }
                 }

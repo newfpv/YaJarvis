@@ -936,6 +936,13 @@ impl Runtime {
             Self::Lua(_)=>Err("Lua-плагин не является провайдером подключения".into()),
         }
     }
+    /// Речь Gemini по мере готовности. Умеет только встроенный провайдер.
+    pub async fn speak(&self, params: Value, timeout: Duration, sound: impl FnMut(Vec<u8>) + Send) -> Result<(), String> {
+        match self {
+            Self::Builtin(b) => b.speak(params, timeout, sound).await,
+            _ => Err("Провайдер не отдаёт речь потоком".into()),
+        }
+    }
     pub async fn notify(&self, method:&str, params:Value)->Result<(),String> {
         match self {
             _=>self.request(method,params,Duration::from_secs(3)).await.map(|_|()),

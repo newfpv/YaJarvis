@@ -10,6 +10,7 @@
     WEEKDAY_LABELS,
     deviceActionsFor,
     domain,
+    effectsOf,
     formatConditionRu,
     formatStepRu,
     formatTriggerRu,
@@ -1562,7 +1563,7 @@
                     {/if}
 
                     {#if st.data?.effect}
-                      {@const effectList = Array.isArray(ent?.attributes?.effect_list) ? ent.attributes.effect_list : []}
+                      {@const effectList = effectsOf(ent)}
                       <div class="le-row">
                         <span class="le-lbl">Эффект</span>
                         <select

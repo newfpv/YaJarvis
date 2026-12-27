@@ -15,6 +15,7 @@ mod chatgpt_accounts;
 mod live_stats;
 mod buttons;
 mod sounds;
+mod speech_parts;
 mod speakervol;
 mod cmdspot;
 mod counter;

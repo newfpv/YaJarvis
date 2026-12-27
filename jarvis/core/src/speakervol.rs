@@ -122,6 +122,11 @@ static LIVE_VOL: LazyLock<Mutex<Option<(f64, Instant)>>> = LazyLock::new(Mutex::
 // или позже spotcmd. Даём ему закончить, прежде чем отправлять свой запрос.
 const VOICE_GRACE: Duration = Duration::from_millis(400);
 const VOICE_LOOKBACK_MS: i64 = 350;
+// Она услышала, но громкость ещё не меняла: на Миди на это уходит 0,6 с, а после имени
+// она ещё дослушивает фразу. Ждём дольше и смотрим в журнал чаще.
+const NATIVE_WAIT_MS: i64 = 2_000;
+const NATIVE_POLL: Duration = Duration::from_millis(100);
+const NAME_LOOKBACK_MS: i64 = 3_000;
 const NATIVE_LOGS: [&str; 4] = [
     "/data/quasar/daemons_logs/maind.log",
     "/data/quasar/daemons_logs/maind.log.1",
@@ -138,8 +143,35 @@ struct NativeStep {
 // Не засчитываем одно штатное событие за два быстрых голосовых запроса.
 static USED_NATIVE: LazyLock<Mutex<VecDeque<(i64, String)>>> = LazyLock::new(Mutex::default);
 
+/// Время строки журнала quasar. На Linux-станциях он пишет его в системном часовом поясе:
+/// TZ устройства не зависит от выбранного в панели часового пояса Джарвиса.
+fn line_ms(line: &str, tz: &jiff::tz::TimeZone) -> Option<i64> {
+    let stamp = line
+        .split('[')
+        .filter_map(|s| s.split_once(']').map(|p| p.0))
+        .find(|s| s.len() >= 19 && s.as_bytes()[4] == b'-' && s.as_bytes()[10] == b' ')?;
+    let dt = stamp.parse::<jiff::civil::DateTime>().ok()?;
+    Some(dt.to_zoned(tz.clone()).ok()?.timestamp().as_millisecond())
+}
+
+/// Алиса уже услышала эту команду сама или её только что позвали по имени.
+fn native_coming(log: &str, dir: i64, hit_ms: i64, end_ms: i64, tz: &jiff::tz::TimeZone) -> bool {
+    let word = if dir < 0 { "тише" } else { "громче" };
+    log.lines().any(|line| {
+        let back = if line.split_once("Command phrase spotted: ").is_some_and(|(_, said)| said.contains(word)) {
+            VOICE_LOOKBACK_MS
+        } else if line.contains("onPhraseSpotted: ") {
+            NAME_LOOKBACK_MS
+        } else {
+            return false;
+        };
+        line_ms(line, tz).is_some_and(|at| at >= hit_ms.saturating_sub(back) && at <= end_ms)
+    })
+}
+
 fn native_steps(log: &str, dir: i64, hit_ms: i64, end_ms: i64, tz: &jiff::tz::TimeZone) -> Vec<NativeStep> {
-    let marker = if dir < 0 { "sound_quiter.command" } else { "sound_louder.command" };
+    // «sound_quiter.command» — короткая команда без имени, «sound_quiter» — ответ на полную фразу.
+    let marker = if dir < 0 { "sound_quiter" } else { "sound_louder" };
     log.lines()
         .filter_map(|line| {
             // Именно штатная команда, не наш TEXT_INPUT и не другое изменение громкости.
@@ -150,14 +182,7 @@ fn native_steps(log: &str, dir: i64, hit_ms: i64, end_ms: i64, tz: &jiff::tz::Ti
             if request.starts_with("jarvis-") || request.is_empty() {
                 return None;
             }
-            let stamp = line
-                .split('[')
-                .filter_map(|s| s.split_once(']').map(|p| p.0))
-                .find(|s| s.len() >= 19 && s.as_bytes()[4] == b'-' && s.as_bytes()[10] == b' ')?;
-            // На Linux-станциях quasar пишет время в системном часовом поясе.
-            // TZ устройства не зависит от выбранного в панели часового пояса Джарвиса.
-            let dt = stamp.parse::<jiff::civil::DateTime>().ok()?;
-            let at_ms = dt.to_zoned(tz.clone()).ok()?.timestamp().as_millisecond();
+            let at_ms = line_ms(line, tz)?;
             if at_ms < hit_ms.saturating_sub(VOICE_LOOKBACK_MS) || at_ms > end_ms {
                 return None;
             }
@@ -177,10 +202,29 @@ fn claim_native(mut steps: Vec<NativeStep>, hit_ms: i64, used: &mut VecDeque<(i6
     }
 }
 
-fn native_handled(dir: i64, hit_ms: i64) -> bool {
-    let end_ms = jiff::Timestamp::now().as_millisecond();
-    let mut steps = Vec::new();
-    let tz = jiff::tz::TimeZone::system();
+/// Сделала ли этот шаг сама Алиса. `look` ждёт указанное время и отдаёт журнал и текущее время.
+fn native_handled(
+    dir: i64,
+    hit_ms: i64,
+    tz: &jiff::tz::TimeZone,
+    used: &Mutex<VecDeque<(i64, String)>>,
+    mut look: impl FnMut(Duration) -> (String, i64),
+) -> bool {
+    let mut wait = VOICE_GRACE;
+    loop {
+        let (log, now) = look(wait);
+        if claim_native(native_steps(&log, dir, hit_ms, now, tz), hit_ms, &mut used.lock().unwrap()) {
+            return true;
+        }
+        if now - hit_ms >= NATIVE_WAIT_MS || !native_coming(&log, dir, hit_ms, now, tz) {
+            return false;
+        }
+        wait = NATIVE_POLL;
+    }
+}
+
+fn native_logs() -> String {
+    let mut out = String::new();
     for path in NATIVE_LOGS {
         if let Ok(mut f) = std::fs::File::open(path) {
             let size = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -188,11 +232,12 @@ fn native_handled(dir: i64, hit_ms: i64) -> bool {
             if f.seek(SeekFrom::Start(size.saturating_sub(64 << 10))).is_ok()
                 && f.take(128 << 10).read_to_end(&mut buf).is_ok()
             {
-                steps.extend(native_steps(&String::from_utf8_lossy(&buf), dir, hit_ms, end_ms, &tz));
+                out.push_str(&String::from_utf8_lossy(&buf));
+                out.push('\n');
             }
         }
     }
-    claim_native(steps, hit_ms, &mut USED_NATIVE.lock().unwrap())
+    out
 }
 
 /// Только для коротких команд распознавателя при музыке. Команды из панели,
@@ -204,9 +249,12 @@ pub fn voice_step(dir: i64) {
     }
     let hit_ms = jiff::Timestamp::now().as_millisecond();
     std::thread::spawn(move || {
-        std::thread::sleep(VOICE_GRACE);
         let word = if dir < 0 { "тише" } else { "громче" };
-        if native_handled(dir, hit_ms) {
+        let native = native_handled(dir, hit_ms, &jiff::tz::TimeZone::system(), &USED_NATIVE, |wait| {
+            std::thread::sleep(wait);
+            (native_logs(), jiff::Timestamp::now().as_millisecond())
+        });
+        if native {
             let mut v = VOL.lock().unwrap();
             if !v.busy {
                 v.set = None;
@@ -1979,5 +2027,51 @@ mod voice_step_tests {
         assert!(!claim_native(events(&log, -1, hit + 200), hit + 200, &mut used));
         let next = line("13:48:07.300", "sound_quiter.command", "native-2");
         assert!(claim_native(events(&(log + &next), -1, hit + 200), hit + 200, &mut used));
+    }
+
+    /// Чем кончилось ожидание и сколько оно длилось.
+    fn waited(log: &str, dir: i64, hit: i64, used: &Mutex<VecDeque<(i64, String)>>) -> (bool, i64) {
+        let mut now = hit;
+        let native = native_handled(dir, hit, &jiff::tz::TimeZone::UTC, used, |wait| {
+            now += wait.as_millis() as i64;
+            (log.to_owned(), now)
+        });
+        (native, now - hit)
+    }
+
+    #[test]
+    fn waits_for_alice_when_she_heard_the_command_too() {
+        // Журнал Миди из #300: «тише» услышали оба, громкость Алиса меняет через 0,6 с.
+        let heard = "[2026-12-26 21:20:20.632] [sdk] [info] [command_spotter_capability.cpp:309] Command phrase spotted: тише\n\
+            [2026-12-26 21:20:20.636] [sdk] [info] [directive_sequencer.cpp:758] routeDirective (xx99f06981)alice_request.TEXT_INPUT via AliceCapability, vins=c10bae8b\n\
+            [2026-12-26 21:20:20.645] [info] [fast_command_classifier.cpp:97] Parsed frames=[personal_assistant.scenarios.sound.quiter]\n";
+        let step = "[2026-12-26 21:20:21.241] [sdk] [info] [directive_sequencer.cpp:758] routeDirective (xx4f51345e)sound_quiter.command via VolumeCapability, vins=c10bae8b\n";
+        let hit = ms("2026-12-26T21:20:20.729Z");
+        let used = Mutex::default();
+        let log = format!("{heard}{step}");
+        assert_eq!(waited(&log, -1, hit, &used), (true, 600));
+        // Услышала, но ничего не сделала: шаг наш, хоть и позже.
+        assert_eq!(waited(heard, -1, hit, &used), (false, NATIVE_WAIT_MS));
+        // Не слышала совсем, просили другое или это было давно: ждать нечего.
+        assert_eq!(waited("", -1, hit, &used), (false, 400));
+        assert_eq!(waited(heard, 1, hit, &used), (false, 400));
+        assert_eq!(waited(heard, -1, hit + 5_000, &used), (false, 400));
+        // Второе «тише» подряд: прошлый шаг Алисы за него не считается.
+        let again = hit + 900;
+        let next = "[2026-12-26 21:20:21.540] [sdk] [info] Command phrase spotted: тише\n\
+            [2026-12-26 21:20:22.150] [sdk] [info] routeDirective (xx1)sound_quiter.command via VolumeCapability, vins=c10bae8c\n";
+        assert_eq!(waited(&format!("{log}{next}"), -1, again, &used), (true, 600));
+        assert_eq!(waited(&log, -1, again, &used), (false, 400));
+    }
+
+    #[test]
+    fn alice_called_by_name_finishes_listening_first() {
+        // «Алиса, громче»: распознаватель слышит слово раньше, чем она дослушала фразу.
+        let log = "[2026-12-26 21:20:19.900] [sdk] [info] [alice_capability.cpp:604] onPhraseSpotted: алиса {}\n\
+            [2026-12-26 21:20:22.050] [sdk] [info] routeDirective (xx1)sound_louder via VolumeCapability, vins=native\n";
+        let hit = ms("2026-12-26T21:20:20.700Z");
+        assert_eq!(waited(log, 1, hit, &Mutex::default()), (true, 1_400));
+        // Имя звучало давно и к этому «громче» не относится.
+        assert_eq!(waited(log, 1, hit + 10_000, &Mutex::default()), (false, 400));
     }
 }

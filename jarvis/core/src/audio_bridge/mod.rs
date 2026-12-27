@@ -5,74 +5,27 @@
 //! чтение, локальный ALSA / Bluetooth / мультирум работают на 100% штатно.
 //! Весь WebSocket-сервер, токены, узлы и UI-действия живут снаружи в плагине.
 
+mod proto;
+
+pub use proto::*;
+
 use crate::bluetooth::AudioRole;
+use proto::{InboundControl, decode_mic_pcm, parse_inbound_control, role_stream_name};
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
     sync::{
-        Arc, OnceLock, RwLock,
-        atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering},
+        Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
 
-pub const HEADER_LEN: usize = 8;
-pub const TS_HEADER_LEN: usize = 16;
-pub const MAX_FRAME_PAYLOAD: usize = 32768;
-pub const MAX_WIRE_LEN: usize = 65536;
 const BRIDGE_QUEUE_CAP: usize = 96;
 const DEFAULT_SYNC_BUFFER_US: i64 = 260_000;
 const MIC_ORIGIN_TTL: Duration = Duration::from_millis(1500);
-
-pub const KIND_VOICE: u8 = 0x01;
-pub const KIND_MUSIC: u8 = 0x02;
-pub const KIND_CUE: u8 = 0x03;
-pub const KIND_MIC: u8 = 0x10;
-
-pub const FLAG_STREAM_START: u8 = 0x01;
-pub const FLAG_TIMESTAMPED: u8 = 0x02;
-
-pub const MSG_AUDIO: u8 = 0x01;
-pub const MSG_CONTROL: u8 = 0x02;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ControlAction {
-    Trigger(String),
-    Cancel(String),
-    Media(String), // "play_pause" | "next" | "prev"
-    HouseAction { node_id: String, payload: Value },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RoutePlan {
-    pub play_local: bool,
-    pub send_bridge: bool,
-    pub sync_timed: bool,
-}
-
-impl Default for RoutePlan {
-    fn default() -> Self {
-        Self { play_local: true, send_bridge: false, sync_timed: false }
-    }
-}
-
-impl RoutePlan {
-    fn from_flags(local: bool, bridge: bool, sync_timed: bool) -> Self {
-        if !local && !bridge {
-            Self::default()
-        } else {
-            Self { play_local: local, send_bridge: bridge, sync_timed }
-        }
-    }
-
-    fn from_json(v: &Value) -> Option<Self> {
-        let local = v.get("local").and_then(Value::as_bool)?;
-        let bridge = v.get("bridge").and_then(Value::as_bool)?;
-        let sync_timed = v.get("sync_timed").and_then(Value::as_bool).unwrap_or(false);
-        Some(Self::from_flags(local, bridge, sync_timed))
-    }
-}
+const PCM_STEREO_48K_BPS: i64 = 192_000;
 
 #[derive(Clone, Debug)]
 struct WireMsg {
@@ -126,12 +79,19 @@ impl State {
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static VOICE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static NEXT_VOICE_GEN: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_VOICE_GEN: AtomicU64 = AtomicU64::new(0);
 static MUSIC_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MUSIC_PLAYING: AtomicBool = AtomicBool::new(false);
 static VOICE_SEQ: AtomicU16 = AtomicU16::new(1);
 static MUSIC_SEQ: AtomicU16 = AtomicU16::new(1);
 static SYNC_BUFFER_US: AtomicI64 = AtomicI64::new(DEFAULT_SYNC_BUFFER_US);
+
+fn clear_stream_flags() {
+    ACTIVE.store(false, Ordering::Release);
+    ACTIVE_VOICE_GEN.store(0, Ordering::Release);
+    MUSIC_ACTIVE.store(false, Ordering::Release);
+}
 
 pub fn music_sync_buffer_us() -> i64 {
     if !ACTIVE.load(Ordering::Acquire) {
@@ -157,69 +117,16 @@ fn state() -> &'static RwLock<State> {
     STATE.get_or_init(|| RwLock::new(State::default()))
 }
 
-pub fn encode_audio_frame(kind: u8, flags: u8, channels: u8, rate: u16, seq: u16, pcm: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEADER_LEN + pcm.len());
-    out.push(kind);
-    out.push(flags);
-    out.push(channels);
-    out.push(0u8);
-    out.extend_from_slice(&rate.to_le_bytes());
-    out.extend_from_slice(&seq.to_le_bytes());
-    out.extend_from_slice(pcm);
-    out
+fn read_state() -> RwLockReadGuard<'static, State> {
+    state().read().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub fn encode_audio_frame_at(
-    kind: u8,
-    flags: u8,
-    channels: u8,
-    rate: u16,
-    seq: u16,
-    at_us: i64,
-    pcm: &[u8],
-) -> Vec<u8> {
-    if at_us <= 0 {
-        return encode_audio_frame(kind, flags & !FLAG_TIMESTAMPED, channels, rate, seq, pcm);
-    }
-    let mut out = Vec::with_capacity(TS_HEADER_LEN + pcm.len());
-    out.push(kind);
-    out.push(flags | FLAG_TIMESTAMPED);
-    out.push(channels);
-    out.push(0u8);
-    out.extend_from_slice(&rate.to_le_bytes());
-    out.extend_from_slice(&seq.to_le_bytes());
-    out.extend_from_slice(&at_us.to_le_bytes());
-    out.extend_from_slice(pcm);
-    out
-}
-
-fn decode_mic_pcm(raw: &[u8]) -> Option<Vec<i16>> {
-    if raw.len() <= HEADER_LEN {
-        return None;
-    }
-    let kind = raw[0];
-    let channels = raw[2];
-    let rate = u16::from_le_bytes([raw[4], raw[5]]);
-    if kind != KIND_MIC || channels != 1 || rate != 16000 {
-        return None;
-    }
-    let pcm = &raw[HEADER_LEN..];
-    if pcm.is_empty() || pcm.len() > MAX_FRAME_PAYLOAD || pcm.len() % 2 != 0 {
-        return None;
-    }
-    Some(pcm.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect())
-}
-
-fn role_stream_name(role: AudioRole) -> (&'static str, u8) {
-    match role {
-        AudioRole::Voice => ("voice", KIND_VOICE),
-        AudioRole::SystemSound | AudioRole::Cue => ("cue", KIND_CUE),
-        AudioRole::Music => ("music", KIND_MUSIC),
-    }
+fn write_state() -> RwLockWriteGuard<'static, State> {
+    state().write().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn send_wire(msg_type: u8, payload: Vec<u8>) {
-    let tx = state().read().unwrap().tx.clone();
+    let tx = read_state().tx.clone();
     if let Some(tx) = tx {
         let _ = tx.try_send(WireMsg { msg_type, payload });
     }
@@ -238,7 +145,7 @@ pub fn resolve_voice_route(_role: AudioRole) -> RoutePlan {
     if !ACTIVE.load(Ordering::Acquire) {
         return RoutePlan::default();
     }
-    let g = state().read().unwrap();
+    let g = read_state();
     if g.tx.is_none() {
         return RoutePlan::default();
     }
@@ -249,7 +156,7 @@ pub fn resolve_music_route() -> RoutePlan {
     if !ACTIVE.load(Ordering::Acquire) {
         return RoutePlan::default();
     }
-    let g = state().read().unwrap();
+    let g = read_state();
     if g.tx.is_none() {
         return RoutePlan::default();
     }
@@ -261,7 +168,7 @@ pub fn on_dialog_start(source: &str) {
         return;
     }
     {
-        let mut g = state().write().unwrap();
+        let mut g = write_state();
         let origin = g.mic_origin.as_ref().and_then(|m| {
             if m.at.elapsed() <= MIC_ORIGIN_TTL || source == "удалённый микрофон" {
                 Some((m.voice, m.music))
@@ -292,7 +199,7 @@ pub fn on_dialog_end() {
         return;
     }
     {
-        let mut g = state().write().unwrap();
+        let mut g = write_state();
         g.dialog_voice = None;
         g.dialog_music = None;
     }
@@ -326,11 +233,15 @@ pub fn send_house_error(node_id: &str, message: &str) {
     }));
 }
 
-pub fn send_voice_start(role: AudioRole, rate: usize) {
+/// Открывает голосовой поток и возвращает его поколение.
+/// Поколение передаётся в [`send_voice_stop`], чтобы позднее завершение
+/// прерванного потока не могло закрыть уже начатый следующий ответ.
+pub fn send_voice_start(role: AudioRole, rate: usize) -> u64 {
     if !ACTIVE.load(Ordering::Acquire) {
-        return;
+        return 0;
     }
-    VOICE_ACTIVE.store(true, Ordering::Release);
+    let generation = NEXT_VOICE_GEN.fetch_add(1, Ordering::Relaxed);
+    ACTIVE_VOICE_GEN.store(generation, Ordering::Release);
     let (stream, _) = role_stream_name(role);
     send_control(&json!({
         "type": "stream_start",
@@ -338,6 +249,7 @@ pub fn send_voice_start(role: AudioRole, rate: usize) {
         "rate": rate,
         "channels": 1,
     }));
+    generation
 }
 
 pub fn send_voice_pcm(role: AudioRole, rate: usize, pcm_le: &[u8]) {
@@ -352,8 +264,12 @@ pub fn send_voice_pcm(role: AudioRole, rate: usize, pcm_le: &[u8]) {
     }
 }
 
-pub fn send_voice_stop(role: AudioRole) {
-    if !VOICE_ACTIVE.swap(false, Ordering::AcqRel) {
+pub fn send_voice_stop(role: AudioRole, generation: u64) {
+    if generation == 0
+        || ACTIVE_VOICE_GEN
+            .compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+    {
         return;
     }
     let (stream, _) = role_stream_name(role);
@@ -380,7 +296,7 @@ pub fn send_music_pcm_at(pcm_stereo_48k_le: &[u8], at_us: i64) {
         let flags = if first { FLAG_STREAM_START } else { 0 };
         first = false;
         let chunk_at = if at_us > 0 {
-            at_us.saturating_add((offset as i64 * 1_000_000) / 192_000)
+            at_us.saturating_add((offset as i64 * 1_000_000) / PCM_STEREO_48K_BPS)
         } else {
             0
         };
@@ -417,6 +333,14 @@ impl MusicSyncPacer {
         self.queue.is_empty()
     }
 
+    async fn pace_slot(&mut self, byte_len: usize) -> (i64, i64) {
+        let buf = music_sync_buffer_us().clamp(0, 600_000);
+        let at = self.next.max(crate::multiroom::us() + buf - 60_000);
+        self.next = at + (byte_len as i64 * 1_000_000) / PCM_STEREO_48K_BPS;
+        crate::multiroom::wait_until(at - buf).await;
+        (at, buf)
+    }
+
     pub async fn push(
         &mut self,
         bytes: &[u8],
@@ -425,10 +349,7 @@ impl MusicSyncPacer {
         send_vqe_ref: bool,
         writer: &mut (impl tokio::io::AsyncWrite + Unpin),
     ) -> std::io::Result<()> {
-        let buf = music_sync_buffer_us().clamp(0, 600_000);
-        let at = self.next.max(crate::multiroom::us() + buf - 60_000);
-        self.next = at + (bytes.len() as i64 * 1_000_000) / 192_000;
-        crate::multiroom::wait_until(at - buf).await;
+        let (at, buf) = self.pace_slot(bytes.len()).await;
         let route = resolve_music_route();
         if route.send_bridge {
             send_music_pcm_at(bytes, at);
@@ -463,10 +384,7 @@ impl MusicSyncPacer {
     }
 
     pub async fn push_remote_only(&mut self, bytes: &[u8]) {
-        let buf = music_sync_buffer_us().clamp(0, 600_000);
-        let at = self.next.max(crate::multiroom::us() + buf - 60_000);
-        self.next = at + (bytes.len() as i64 * 1_000_000) / 192_000;
-        crate::multiroom::wait_until(at - buf).await;
+        let (at, _) = self.pace_slot(bytes.len()).await;
         if resolve_music_route().send_bridge {
             send_music_pcm_at(bytes, at);
         }
@@ -498,90 +416,57 @@ fn handle_inbound_control(
     payload: &[u8],
     action: &Arc<dyn Fn(ControlAction) + Send + Sync>,
 ) {
-    let Ok(v) = serde_json::from_slice::<Value>(payload) else {
+    let Some(msg) = parse_inbound_control(payload) else {
         return;
     };
-    match v["type"].as_str().unwrap_or("") {
-        "defaults" => {
-            if let Some(ms) = v.get("sync_buffer_ms").and_then(Value::as_u64) {
+    match msg {
+        InboundControl::Defaults { sync_buffer_ms, voice, music } => {
+            if let Some(ms) = sync_buffer_ms {
                 SYNC_BUFFER_US.store((ms.min(600) as i64) * 1000, Ordering::Release);
             }
-            let mut g = state().write().unwrap();
-            if let Some(voice) = v.get("voice").and_then(RoutePlan::from_json) {
+            let mut g = write_state();
+            if let Some(voice) = voice {
                 g.default_voice = voice;
             }
-            if let Some(music) = v.get("music").and_then(RoutePlan::from_json) {
+            if let Some(music) = music {
                 g.default_music = music;
             }
         }
-        "mic_route" => {
-            let voice = v.get("voice").and_then(RoutePlan::from_json).unwrap_or_default();
-            let music = v.get("music").and_then(RoutePlan::from_json).unwrap_or(voice);
-            state().write().unwrap().mic_origin = Some(MicOrigin {
+        InboundControl::MicRoute { voice, music } => {
+            write_state().mic_origin = Some(MicOrigin {
                 voice,
                 music,
                 at: Instant::now(),
             });
         }
-        "session_music" => {
-            if let Some(ms) = v.get("sync_buffer_ms").and_then(Value::as_u64) {
+        InboundControl::SessionMusic { sync_buffer_ms, auto, music } => {
+            if let Some(ms) = sync_buffer_ms {
                 SYNC_BUFFER_US.store((ms.min(600) as i64) * 1000, Ordering::Release);
             }
-            let mut g = state().write().unwrap();
-            if v["auto"] == true {
+            let mut g = write_state();
+            if auto {
                 g.session_music = None;
-            } else if let Some(music) = RoutePlan::from_json(&v) {
+            } else if let Some(music) = music {
                 g.session_music = Some(music);
             }
         }
-        "clock_ping" => {
-            let id = v.get("id").cloned().unwrap_or(Value::Null);
+        InboundControl::ClockPing { id } => {
             send_control(&json!({
                 "type": "clock_pong",
                 "id": id,
                 "core_us": crate::multiroom::us(),
             }));
         }
-        "trigger" => {
-            let source = v["source"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("удалённый микрофон")
-                .to_string();
-            action(ControlAction::Trigger(source));
-        }
-        "cancel" => {
-            let reason = v["reason"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("удалённая кнопка")
-                .to_string();
-            action(ControlAction::Cancel(reason));
-        }
-        "media" => {
-            if let Some(op) = v["action"].as_str()
-                && matches!(op, "play_pause" | "next" | "prev")
-            {
-                action(ControlAction::Media(op.to_string()));
-            }
-        }
-        "house_refresh" => {
+        InboundControl::HouseRefresh => {
             on_house_outputs(&crate::multiroom::house::physical_snapshot());
         }
-        "house_action" => {
-            let node_id = v["node_id"].as_str().unwrap_or("").to_string();
-            let payload = v.get("payload").cloned().unwrap_or(Value::Null);
-            action(ControlAction::HouseAction { node_id, payload });
-        }
-        _ => {}
+        InboundControl::Action(act) => action(act),
     }
 }
 
 pub struct Session {
     plugin_id: String,
-    sock_path: PathBuf,
+    sock_dir: PathBuf,
     cancel: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -592,16 +477,32 @@ impl Drop for Session {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        let mut g = state().write().unwrap();
+        let mut g = write_state();
         if g.owner.as_deref() == Some(self.plugin_id.as_str()) {
             g.owner = None;
             g.reset_routes();
-            ACTIVE.store(false, Ordering::Release);
-            VOICE_ACTIVE.store(false, Ordering::Release);
-            MUSIC_ACTIVE.store(false, Ordering::Release);
+            clear_stream_flags();
         }
-        let _ = std::fs::remove_file(&self.sock_path);
+        drop(g);
+        let _ = std::fs::remove_dir_all(&self.sock_dir);
     }
+}
+
+#[cfg(unix)]
+fn create_private_socket_dir() -> Result<PathBuf, String> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("jarvis-ab-{}", crate::settings::rand_hex(8)));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("Не удалось создать каталог сокета аудиомоста: {e}"))?;
+    let meta = std::fs::symlink_metadata(&dir)
+        .map_err(|e| format!("Не удалось проверить каталог сокета аудиомоста: {e}"))?;
+    if !meta.file_type().is_dir() || (meta.permissions().mode() & 0o077) != 0 {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("Небезопасные права каталога сокета аудиомоста".into());
+    }
+    Ok(dir)
 }
 
 pub fn open(
@@ -622,22 +523,26 @@ pub fn open(
             net::UnixListener,
         };
 
-        let mut g = state().write().unwrap();
+        let mut g = write_state();
         if let Some(existing) = g.owner.as_deref()
             && existing != plugin_id
         {
             return Err(format!("Аудиомост уже занят плагином «{existing}»"));
         }
-        let sock_path = std::env::temp_dir().join(format!("jarvis-ab-{}.sock", crate::settings::rand_hex(6)));
-        let _ = std::fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path)
-            .map_err(|e| format!("Не удалось открыть сокет аудиомоста: {e}"))?;
+        // Каталог с правами 0700 создаётся атомарно до bind(), исключая окно TOCTOU.
+        let sock_dir = create_private_socket_dir()?;
+        let sock_path = sock_dir.join("bridge.sock");
+        let listener = match UnixListener::bind(&sock_path) {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&sock_dir);
+                return Err(format!("Не удалось открыть сокет аудиомоста: {e}"));
+            }
+        };
         let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
         g.owner = Some(plugin_id.to_string());
         g.reset_routes();
-        ACTIVE.store(false, Ordering::Release);
-        VOICE_ACTIVE.store(false, Ordering::Release);
-        MUSIC_ACTIVE.store(false, Ordering::Release);
+        clear_stream_flags();
         drop(g);
 
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -656,7 +561,7 @@ pub fn open(
                 let (mut reader, mut writer) = stream.into_split();
                 let (tx, mut rx) = mpsc::channel::<WireMsg>(BRIDGE_QUEUE_CAP);
                 {
-                    let mut g = state().write().unwrap();
+                    let mut g = write_state();
                     if g.owner.as_deref() != Some(owner_id.as_str()) {
                         break;
                     }
@@ -750,12 +655,10 @@ pub fn open(
 
                 house_watch_task.abort();
                 write_task.abort();
-                let mut g = state().write().unwrap();
+                let mut g = write_state();
                 if g.owner.as_deref() == Some(owner_id.as_str()) {
                     g.reset_routes();
-                    ACTIVE.store(false, Ordering::Release);
-                    VOICE_ACTIVE.store(false, Ordering::Release);
-                    MUSIC_ACTIVE.store(false, Ordering::Release);
+                    clear_stream_flags();
                 }
                 if *cancel_rx.borrow() {
                     break;
@@ -766,7 +669,7 @@ pub fn open(
         Ok((
             Session {
                 plugin_id: plugin_id.to_string(),
-                sock_path,
+                sock_dir,
                 cancel: cancel_tx,
                 task: Some(task),
             },
@@ -790,10 +693,13 @@ mod tests {
     #[test]
     fn route_defaults_source_aware_and_session_drop_restores_local() {
         let _guard = lock_tests();
-        assert_eq!(resolve_voice_route(AudioRole::Voice), RoutePlan { play_local: true, send_bridge: false, sync_timed: false });
+        assert_eq!(
+            resolve_voice_route(AudioRole::Voice),
+            RoutePlan { play_local: true, send_bridge: false, sync_timed: false }
+        );
         let (tx, mut rx) = mpsc::channel(BRIDGE_QUEUE_CAP);
         {
-            let mut g = state().write().unwrap();
+            let mut g = write_state();
             g.owner = Some("t-bridge".into());
             g.reset_routes();
             g.tx = Some(tx);
@@ -808,7 +714,10 @@ mod tests {
         assert_eq!(music_sync_buffer_us(), 300_000);
         // Station mic -> local only.
         on_dialog_start("слово");
-        assert_eq!(resolve_voice_route(AudioRole::Voice), RoutePlan { play_local: true, send_bridge: false, sync_timed: false });
+        assert_eq!(
+            resolve_voice_route(AudioRole::Voice),
+            RoutePlan { play_local: true, send_bridge: false, sync_timed: false }
+        );
         on_dialog_end();
 
         // Remote mic -> remote voice reply; music follows explicit defaults/session_music only.
@@ -817,13 +726,22 @@ mod tests {
             &noop,
         );
         on_dialog_start("удалённый микрофон");
-        assert_eq!(resolve_voice_route(AudioRole::Voice), RoutePlan { play_local: false, send_bridge: true, sync_timed: false });
-        assert_eq!(resolve_music_route(), RoutePlan { play_local: true, send_bridge: false, sync_timed: false });
+        assert_eq!(
+            resolve_voice_route(AudioRole::Voice),
+            RoutePlan { play_local: false, send_bridge: true, sync_timed: false }
+        );
+        assert_eq!(
+            resolve_music_route(),
+            RoutePlan { play_local: true, send_bridge: false, sync_timed: false }
+        );
         handle_inbound_control(
             br#"{"type":"session_music","local":false,"bridge":true,"sync_timed":true}"#,
             &noop,
         );
-        assert_eq!(resolve_music_route(), RoutePlan { play_local: false, send_bridge: true, sync_timed: true });
+        assert_eq!(
+            resolve_music_route(),
+            RoutePlan { play_local: false, send_bridge: true, sync_timed: true }
+        );
         on_dialog_end();
 
         // Clock ping produces clock_pong immediately.
@@ -836,25 +754,42 @@ mod tests {
         assert_eq!(pong["id"], 42);
         assert!(pong["core_us"].as_i64().unwrap_or(0) >= 0);
 
-        // Timestamped frame encoding roundtrip.
-        let ts_frame = encode_audio_frame_at(KIND_MUSIC, FLAG_STREAM_START, 2, 48000, 9, 1_234_567, &[1, 2, 3, 4]);
-        assert_eq!(ts_frame.len(), TS_HEADER_LEN + 4);
-        assert_eq!(ts_frame[1], FLAG_STREAM_START | FLAG_TIMESTAMPED);
-        assert_eq!(i64::from_le_bytes(ts_frame[8..16].try_into().unwrap()), 1_234_567);
-
-        let plain_frame = encode_audio_frame_at(KIND_MUSIC, FLAG_STREAM_START, 2, 48000, 9, 0, &[1, 2, 3, 4]);
-        assert_eq!(plain_frame.len(), HEADER_LEN + 4);
-        assert_eq!(plain_frame[1], FLAG_STREAM_START);
+        // Stale voice stop cannot close a newer voice stream.
+        while rx.try_recv().is_ok() {}
+        let g1 = send_voice_start(AudioRole::Voice, 48000);
+        let g2 = send_voice_start(AudioRole::Voice, 48000);
+        assert!(g1 > 0 && g2 > g1);
+        send_voice_stop(AudioRole::Voice, g1);
+        let mut saw_stop = false;
+        while let Ok(msg) = rx.try_recv() {
+            if msg.msg_type == MSG_CONTROL {
+                let ev: Value = serde_json::from_slice(&msg.payload).unwrap();
+                if ev["type"] == "stream_stop" {
+                    saw_stop = true;
+                }
+            }
+        }
+        assert!(!saw_stop);
+        send_voice_stop(AudioRole::Voice, g2);
+        let stop_msg = rx.try_recv().unwrap();
+        let stop_ev: Value = serde_json::from_slice(&stop_msg.payload).unwrap();
+        assert_eq!(stop_ev["type"], "stream_stop");
 
         // Drop clears everything cleanly back to local.
         {
-            let mut g = state().write().unwrap();
+            let mut g = write_state();
             g.owner = None;
             g.reset_routes();
-            ACTIVE.store(false, Ordering::Release);
+            clear_stream_flags();
         }
-        assert_eq!(resolve_voice_route(AudioRole::Voice), RoutePlan { play_local: true, send_bridge: false, sync_timed: false });
-        assert_eq!(resolve_music_route(), RoutePlan { play_local: true, send_bridge: false, sync_timed: false });
+        assert_eq!(
+            resolve_voice_route(AudioRole::Voice),
+            RoutePlan { play_local: true, send_bridge: false, sync_timed: false }
+        );
+        assert_eq!(
+            resolve_music_route(),
+            RoutePlan { play_local: true, send_bridge: false, sync_timed: false }
+        );
         assert_eq!(music_sync_buffer_us(), DEFAULT_SYNC_BUFFER_US);
     }
 
@@ -892,13 +827,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn unix_socket_roundtrip_mic_trigger_audio_and_drop() {
+        use std::os::unix::fs::PermissionsExt;
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
             net::UnixStream,
         };
 
         let _guard = TEST_LOCK.lock().await;
-        // Test-only clean state after acquiring async lock.
         MUSIC_PLAYING.store(false, Ordering::Release);
         let mic_frames = Arc::new(Mutex::new(Vec::<Vec<i16>>::new()));
         let triggers = Arc::new(Mutex::new(Vec::<ControlAction>::new()));
@@ -912,8 +847,12 @@ mod tests {
         )
         .unwrap();
 
+        let sock_path = std::path::Path::new(&path);
+        let parent_dir = sock_path.parent().unwrap().to_path_buf();
+        let dir_mode = std::fs::symlink_metadata(&parent_dir).unwrap().permissions().mode();
+        assert_eq!(dir_mode & 0o077, 0, "socket parent dir must be private (0700)");
+
         let mut sock = UnixStream::connect(&path).await.unwrap();
-        // Wait for server accept to mark ACTIVE.
         for _ in 0..40 {
             if ACTIVE.load(Ordering::Acquire) {
                 break;
@@ -942,11 +881,9 @@ mod tests {
             panic!("did not receive control event {wanted}");
         }
 
-        // Initial music_state arrives on connect.
         let ev0 = recv_control_type(&mut sock, "music_state").await;
         assert_eq!(ev0["playing"], false);
 
-        // Send mic PCM frame + trigger control frame.
         let pcm: Vec<u8> = (0i16..160).flat_map(|s| s.to_le_bytes()).collect();
         let frame = encode_audio_frame(KIND_MIC, 0x01, 1, 16000, 1, &pcm);
         sock.write_u32_le((1 + frame.len()) as u32).await.unwrap();
@@ -972,10 +909,9 @@ mod tests {
             &[ControlAction::Trigger("pc-test".to_string())]
         );
 
-        // Outbound voice PCM arrives cleanly over Unix socket.
-        send_voice_start(AudioRole::Cue, 48000);
+        let voice_gen = send_voice_start(AudioRole::Cue, 48000);
         send_voice_pcm(AudioRole::Cue, 48000, &pcm);
-        send_voice_stop(AudioRole::Cue);
+        send_voice_stop(AudioRole::Cue, voice_gen);
 
         let _ev1 = recv_control_type(&mut sock, "stream_start").await;
 
@@ -998,6 +934,7 @@ mod tests {
 
         drop(session);
         assert!(!ACTIVE.load(Ordering::Acquire));
-        assert!(!std::path::Path::new(&path).exists());
+        assert!(!sock_path.exists());
+        assert!(!parent_dir.exists());
     }
 }

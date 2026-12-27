@@ -394,7 +394,7 @@ struct Playing {
     pump: Option<thread::JoinHandle<std::io::Result<()>>>,
     exited: Arc<AtomicBool>,
     low_latency: bool,
-    send_bridge: bool,
+    bridge_gen: u64,
     role: crate::bluetooth::AudioRole,
     lim: Limiter,
     up: Option<Upsampler>,
@@ -431,8 +431,8 @@ impl Drop for Playing {
             interrupt(child);
             let _ = wait_child_after_interrupt(child);
         }
-        if self.send_bridge {
-            crate::audio_bridge::send_voice_stop(self.role);
+        if self.bridge_gen != 0 {
+            crate::audio_bridge::send_voice_stop(self.role, self.bridge_gen);
         }
     }
 }
@@ -541,9 +541,12 @@ impl Player {
         let generation = self.generation.load(Ordering::Acquire);
         let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
         let bridge = crate::audio_bridge::resolve_voice_route(role);
-        if bridge.send_bridge {
-            crate::audio_bridge::send_voice_start(role, out);
-        }
+        let bridge_gen = if bridge.send_bridge {
+            crate::audio_bridge::send_voice_start(role, out)
+        } else {
+            0
+        };
+        let mut start_guard = RemoteStopGuard(bridge_gen, role);
         if !bridge.play_local {
             let (tx, rx) = sync_channel::<Vec<u8>>(PLAY_QUEUE_CHUNKS);
             let queued = Arc::new(AtomicUsize::new(0));
@@ -553,20 +556,21 @@ impl Player {
             let pump = thread::Builder::new()
                 .name("bridge-pump".into())
                 .stack_size(128 * 1024)
-                .spawn(move || pump_remote(rx, pump_queued, pump_exited, out, role))?;
+                .spawn(move || pump_remote(rx, pump_queued, pump_exited, out, role, bridge_gen))?;
             let mut current = self.cur.lock().unwrap();
             if self.generation.load(Ordering::Acquire) != generation {
+                exited.store(true, Ordering::Release);
                 drop(tx);
-                crate::audio_bridge::send_voice_stop(role);
                 return Err(std::io::ErrorKind::Interrupted.into());
             }
+            start_guard.0 = 0;
             *current = Some(Playing {
                 child: None,
                 queue: Some(tx),
                 pump: Some(pump),
                 exited,
                 low_latency: false,
-                send_bridge: true,
+                bridge_gen,
                 role,
                 lim: Limiter::new(rate),
                 up,
@@ -638,17 +642,14 @@ impl Player {
         let pump_queued = queued.clone();
         let pump_exited = exited.clone();
         let send_ref = bt_pcm.is_none() && (self.mini1_pcm.is_none() || out != OUT_RATE);
-        let send_bridge = bridge.send_bridge;
         let pump = thread::Builder::new()
             .name("aplay-pump".into())
             .stack_size(128 * 1024)
-            .spawn(move || pump(stdin, rx, pump_queued, pump_exited, send_ref.then_some(out), pump_reference, out, low_latency, send_bridge, role))?;
+            .spawn(move || pump(stdin, rx, pump_queued, pump_exited, send_ref.then_some(out), pump_reference, out, low_latency, bridge_gen, role))?;
         let mut current = self.cur.lock().unwrap();
         if self.generation.load(Ordering::Acquire) != generation {
+            exited.store(true, Ordering::Release);
             drop(tx);
-            if send_bridge {
-                crate::audio_bridge::send_voice_stop(role);
-            }
             {
                 let (lock, _) = &*self.closing;
                 *lock.lock().unwrap() += 1;
@@ -661,13 +662,14 @@ impl Player {
             });
             return Err(std::io::ErrorKind::Interrupted.into());
         }
+        start_guard.0 = 0;
         *current = Some(Playing {
             child: Some(child),
             queue: Some(tx),
             pump: Some(pump),
             exited,
             low_latency,
-            send_bridge,
+            bridge_gen,
             role,
             lim: Limiter::new(rate),
             up,
@@ -864,8 +866,8 @@ impl Player {
                     reap_interrupted(&mut child);
                 });
             }
-            if p.send_bridge {
-                crate::audio_bridge::send_voice_stop(p.role);
+            if p.bridge_gen != 0 {
+                crate::audio_bridge::send_voice_stop(p.role, p.bridge_gen);
             }
         }
     }
@@ -904,8 +906,8 @@ impl Player {
                 let _ = wait_child(&mut child, Duration::from_secs(2), || false);
             }
         }
-        if p.send_bridge {
-            crate::audio_bridge::send_voice_stop(p.role);
+        if p.bridge_gen != 0 {
+            crate::audio_bridge::send_voice_stop(p.role, p.bridge_gen);
         }
     }
 }
@@ -1021,11 +1023,11 @@ impl PlaybackReference {
     }
 }
 
-struct RemoteStopGuard(bool, crate::bluetooth::AudioRole);
+struct RemoteStopGuard(u64, crate::bluetooth::AudioRole);
 impl Drop for RemoteStopGuard {
     fn drop(&mut self) {
-        if self.0 {
-            crate::audio_bridge::send_voice_stop(self.1);
+        if self.0 != 0 {
+            crate::audio_bridge::send_voice_stop(self.1, self.0);
         }
     }
 }
@@ -1036,6 +1038,7 @@ fn pump_remote(
     exited: Arc<AtomicBool>,
     output_rate: usize,
     role: crate::bluetooth::AudioRole,
+    bridge_gen: u64,
 ) -> std::io::Result<()> {
     struct ExitFlag(Arc<AtomicBool>);
     impl Drop for ExitFlag {
@@ -1044,7 +1047,7 @@ fn pump_remote(
         }
     }
     let _exit_guard = ExitFlag(exited.clone());
-    let _remote_stop = RemoteStopGuard(true, role);
+    let _remote_stop = RemoteStopGuard(bridge_gen, role);
     let period_bytes = (output_rate / 50).max(1) * 2;
     let bps = (output_rate.max(1) * 2) as f64;
     let mut next_at = Instant::now();
@@ -1081,7 +1084,7 @@ fn pump(
     reference: Option<(Arc<Mutex<PlaybackReference>>, u64)>,
     output_rate: usize,
     low_latency: bool,
-    send_bridge: bool,
+    bridge_gen: u64,
     role: crate::bluetooth::AudioRole,
 ) -> std::io::Result<()> {
     struct ExitFlag(Arc<AtomicBool>);
@@ -1091,7 +1094,7 @@ fn pump(
         }
     }
     let _exit_guard = ExitFlag(exited);
-    let _remote_stop = RemoteStopGuard(send_bridge, role);
+    let _remote_stop = RemoteStopGuard(bridge_gen, role);
     use std::io::Write;
     let mut chunks_written = 0usize;
     // Limit the distance between the VQE reference and the AEC3 reference
@@ -1102,7 +1105,7 @@ fn pump(
             if let Some(rate) = ref_rate {
                 send_vqe_ref_mono(b, rate);
             }
-            if send_bridge {
+            if bridge_gen != 0 {
                 crate::audio_bridge::send_voice_pcm(role, output_rate, b);
             }
             if let Err(err) = stdin.write_all(b) {

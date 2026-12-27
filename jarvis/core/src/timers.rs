@@ -172,16 +172,32 @@ pub struct Timers {
     repeat_alarms: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
-/// Что Джарвис скажет, когда придёт время напоминания.
-pub fn reminder_speech(label: &str) -> String {
+/// Что Джарвис скажет, когда придёт время напоминания, на языке общения (`Settings::language`).
+/// Язык не выбран — говорим на том, на котором записано само напоминание.
+pub fn reminder_speech(label: &str, language: &str) -> String {
     let label = label.trim().trim_end_matches(['.', '!']);
+    let has = |letters: std::ops::RangeInclusive<char>| label.chars().any(|c| letters.contains(&c));
+    let language = match language {
+        "ru" | "en" | "uk" => language,
+        _ if label.contains(['і', 'ї', 'є', 'ґ', 'І', 'Ї', 'Є', 'Ґ']) => "uk",
+        _ if has('a'..='z') && !has('а'..='я') => "en",
+        _ => "ru",
+    };
+    let (start, empty) = match language {
+        "en" => ("Reminder", "it's time, you asked me to remind you"),
+        "uk" => ("Нагадую", "час настав, ви просили нагадати"),
+        _ => ("Напоминаю", "пора, вы просили напомнить"),
+    };
     if label.is_empty() {
-        "Напоминаю: пора, вы просили напомнить.".into()
-    } else {
-        let mut chars = label.chars();
-        let first = chars.next().map(|c| c.to_lowercase().collect::<String>()).unwrap_or_default();
-        format!("Напоминаю: {first}{}.", chars.as_str())
+        return format!("{start}: {empty}.");
     }
+    let mut chars = label.chars();
+    let first = chars.next().map(|c| c.to_lowercase().collect::<String>()).unwrap_or_default();
+    // «TV» и английское «I» с маленькой буквы читаются неверно.
+    if chars.clone().next().is_some_and(char::is_uppercase) || label.starts_with("I ") || label.starts_with("I'") {
+        return format!("{start}: {label}.");
+    }
+    format!("{start}: {first}{}.", chars.as_str())
 }
 
 pub const ALARM_BUTTON_ONLY_REPLY: &str = "Будильник выключается только кнопкой паузы на колонке.";
@@ -2090,6 +2106,21 @@ mod tests {
         assert!(t.handle_tool(&json!({"action":"set_reminder","in_minutes":7,"label":"Чай"}), &z).contains("10:07"));
         assert_eq!(t.preview().unwrap().kind, Kind::Reminder);
         let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
+    fn reminder_is_spoken_in_the_chosen_language() {
+        assert_eq!(reminder_speech("Выключить плиту.", "ru"), "Напоминаю: выключить плиту.");
+        assert_eq!(reminder_speech("Check the fridge", "en"), "Reminder: check the fridge.");
+        assert_eq!(reminder_speech("Вимкнути плиту", "uk"), "Нагадую: вимкнути плиту.");
+        assert_eq!(reminder_speech(" ", "en"), "Reminder: it's time, you asked me to remind you.");
+        // Язык не выбран: по самому напоминанию.
+        assert_eq!(reminder_speech("Check the fridge", ""), "Reminder: check the fridge.");
+        assert_eq!(reminder_speech("Полити квіти", ""), "Нагадую: полити квіти.");
+        assert_eq!(reminder_speech("Позвонить в IKEA", ""), "Напоминаю: позвонить в IKEA.");
+        assert_eq!(reminder_speech("", ""), "Напоминаю: пора, вы просили напомнить.");
+        assert_eq!(reminder_speech("TV repair", "en"), "Reminder: TV repair.");
+        assert_eq!(reminder_speech("I need milk", "en"), "Reminder: I need milk.");
     }
 
     #[test]

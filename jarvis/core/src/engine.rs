@@ -1414,7 +1414,7 @@ impl Engine {
     /// Заранее озвучить текст напоминания голосом активного ассистента и положить в кеш.
     /// Ждём, пока закончится разговор: бесплатный ElevenLabs держит одну сессию за раз.
     pub fn prepare_reminder(&self, item: &crate::timers::Item) {
-        let text = crate::timers::reminder_speech(&item.label);
+        let text = self.store.with(|s| crate::timers::reminder_speech(&item.label, &s.language));
         let deadline = Instant::now() + Duration::from_secs(600);
         while (self.talking() || self.player.playing()) && Instant::now() < deadline {
             if !self.timers.is_pending(&item.id) {
@@ -1450,7 +1450,7 @@ impl Engine {
         if !self.timers.is_ringing() {
             return;
         }
-        let text = crate::timers::reminder_speech(&item.label);
+        let text = self.store.with(|s| crate::timers::reminder_speech(&item.label, &s.language));
         self.leds.set(Mode::Alarm);
         for round in 0..2 {
             if !self.timers.is_ringing() {

@@ -27,6 +27,10 @@ const LIVE_MODEL: &str = "GPT-Live по подписке";
 pub static LIMITED_UNTIL: AtomicI64 = AtomicI64::new(0);
 /// Сколько звука микрофона (16 кГц) уходит плагину за такт 20 мс.
 const FEED_MAX: usize = 3200;
+/// Пределы усиления тихого микрофона. Выше 10 шум комнаты перерастает порог тишины в MicClock,
+/// и очередь после подключения не догоняется. Во время ответа меньше, чтобы не поднять остаток эха.
+const MIC_GAIN_MAX: f32 = 10.0;
+const MIC_GAIN_OVER_REPLY: f32 = 3.0;
 fn unix() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
@@ -96,6 +100,7 @@ pub struct ChatGptSession {
     /// Тайминги текущей реплики: конец фразы хозяина, первый текст ответа, был ли уже голос.
     turn:Mutex<TurnTiming>,
     last_input: Mutex<Option<Instant>>,
+    mic_level: Mutex<crate::cloud_voice::MicLevel>,
     proxy: Option<Arc<crate::vpn::Proxy>>,
     last_failure: Mutex<Option<crate::voice_error::VoiceFailure>>,
 }
@@ -152,6 +157,7 @@ impl ChatGptSession {
             wake: tokio::sync::Notify::new(),
             done: (Mutex::new(false), Condvar::new()),
             created:Instant::now(),first_audio:AtomicBool::new(false),turn:Mutex::default(),last_input:Mutex::default(),
+            mic_level: Mutex::default(),
             proxy: o.proxy,
             last_failure: Mutex::new(None),
         });
@@ -271,6 +277,27 @@ impl ChatGptSession {
         }
     }
 
+    fn queue(&self, pcm: &[i16], max_gain: f32) {
+        let gain = self.mic_level.lock().unwrap().gain("ChatGPT", pcm).min(max_gain);
+        let raised;
+        let pcm = if gain > 1.0 {
+            raised = crate::cloud_voice::louder(pcm, gain);
+            &raised[..]
+        } else {
+            pcm
+        };
+        if !self.first_audio.load(Ordering::Relaxed)
+            && pcm.chunks(320).any(|frame| frame.iter().filter(|v| v.unsigned_abs() > 220).count() >= 24)
+        {
+            *self.last_input.lock().unwrap() = Some(Instant::now());
+        }
+        let mut pending = self.pending.lock().unwrap();
+        let previous = pending.len();
+        queue_mic(&mut pending, pcm);
+        let dropped = pcm.len() - (pending.len() - previous);
+        if dropped > 0 { self.overflow_samples.fetch_add(dropped, Ordering::Relaxed); }
+    }
+
     fn finish(&self) {
         self.out_tx.lock().unwrap().take();
         *self.done.0.lock().unwrap() = true;
@@ -315,16 +342,13 @@ impl Session for ChatGptSession {
         self.interrupted.swap(false, Ordering::AcqRel)
     }
     fn feed(&self, pcm: &[i16]) {
-        if !self.first_audio.load(Ordering::Relaxed)
-            && pcm.chunks(320).any(|frame| frame.iter().filter(|v| v.unsigned_abs() > 220).count() >= 24)
-        {
-            *self.last_input.lock().unwrap() = Some(Instant::now());
-        }
-        let mut pending = self.pending.lock().unwrap();
-        let previous = pending.len();
-        queue_mic(&mut pending, pcm);
-        let dropped = pcm.len() - (pending.len() - previous);
-        if dropped > 0 { self.overflow_samples.fetch_add(dropped, Ordering::Relaxed); }
+        self.queue(pcm, MIC_GAIN_MAX);
+    }
+    fn feed_over_reply(&self, pcm: &[i16]) {
+        self.queue(pcm, MIC_GAIN_OVER_REPLY);
+    }
+    fn calibrate_mic(&self, wake: &[i16]) {
+        self.mic_level.lock().unwrap().gain("ChatGPT", wake);
     }
     fn take_audio(&self) -> Option<Receiver<Vec<i16>>> {
         self.out_rx.lock().unwrap().take()
@@ -836,11 +860,10 @@ mod tests {
         assert_eq!(choices, super::VOICES);
     }
 
-    #[test]
-    fn pre_connect_queue_preserves_quiet_input() {
+    fn with_session(name: &str, check: impl FnOnce(&super::ChatGptSession)) {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let sess = rt.block_on(async {
-            let dir = std::env::temp_dir().join(format!("jarvis-cgpt-{}", std::process::id()));
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("jarvis-cgpt-{name}-{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let host = super::Host::new(dir.clone(), crate::plugins::Hooks::default());
             let s = super::ChatGptSession::open(
@@ -858,16 +881,62 @@ mod tests {
                     proxy: None,
                 },
             );
-            super::Session::feed(&*s, &vec![50i16; 16_000]);
-            assert_eq!(s.pending.lock().unwrap().len(), 16_000);
-            s.dialog.heard_input(std::time::Instant::now());
-            super::Session::feed(&*s, &vec![2_000i16; 8_000]);
-            assert_eq!(s.pending.lock().unwrap().len(), 16_000 + 8_000);
+            check(&s);
             super::Session::close(&*s);
             let _ = std::fs::remove_dir_all(dir);
         });
-        let _ = sess;
+    }
 
+    #[test]
+    fn pre_connect_queue_preserves_quiet_input() {
+        with_session("queue", |s| {
+            super::Session::feed(s, &vec![50i16; 16_000]);
+            assert_eq!(s.pending.lock().unwrap().len(), 16_000);
+            s.dialog.heard_input(std::time::Instant::now());
+            super::Session::feed(s, &vec![2_000i16; 8_000]);
+            assert_eq!(s.pending.lock().unwrap().len(), 16_000 + 8_000);
+        });
+    }
+
+    fn tone(samples: usize, rms: f32) -> Vec<i16> {
+        (0..samples).map(|i| ((i as f32 * 0.07).sin() * rms * std::f32::consts::SQRT_2) as i16).collect()
+    }
+
+    fn rms(pcm: &[i16]) -> f32 {
+        (pcm.iter().map(|v| f32::from(*v).powi(2)).sum::<f32>() / pcm.len() as f32).sqrt()
+    }
+
+    fn wake(room: f32, voice: f32) -> Vec<i16> {
+        [tone(32_000, room), tone(11_200, voice)].concat()
+    }
+
+    #[test]
+    fn quiet_question_is_raised_by_the_wake_word_that_is_not_sent() {
+        with_session("quiet", |s| {
+            super::Session::calibrate_mic(s, &wake(2.0, 250.0));
+            assert!(s.pending.lock().unwrap().is_empty(), "мерка не уходит модели");
+            // Вопрос тише слова активации и ниже порога, с которого мерка нашла бы голос сама.
+            super::Session::feed(s, &tone(16_000, 35.0));
+            let sent = std::mem::take(&mut *s.pending.lock().unwrap());
+            assert_eq!(sent.len(), 16_000);
+            assert!((rms(&sent) - 350.0).abs() < 15.0, "{}", rms(&sent));
+            assert!(s.last_input.lock().unwrap().is_some());
+            // Во время ответа усиление меньше: в микрофоне остаток эха.
+            super::Session::feed_over_reply(s, &tone(16_000, 35.0));
+            assert!((rms(&s.pending.lock().unwrap()) - 105.0).abs() < 6.0);
+        });
+    }
+
+    #[test]
+    fn mic_gain_is_limited_and_loud_mic_is_untouched() {
+        for (name, room, voice, expected) in [("limit", 2.0, 60.0, 350.0), ("loud", 80.0, 4000.0, 35.0)] {
+            with_session(name, |s| {
+                super::Session::calibrate_mic(s, &wake(room, voice));
+                super::Session::feed(s, &tone(16_000, 35.0));
+                let got = rms(&s.pending.lock().unwrap());
+                assert!((got - expected).abs() < 15.0, "{name}: {got}");
+            });
+        }
     }
 
     #[test]

@@ -393,6 +393,10 @@ fn handoff_initial_audio(
     } else {
         preroll_slice
     };
+    if !preroll.is_empty() {
+        let wake = if ready(&st.preroll_clean, preroll) { &st.preroll_clean[..] } else { preroll };
+        session.calibrate_mic(&boost(wake, mic_boost_db));
+    }
     let mut first = Vec::with_capacity(before.len() + hold.len());
     first.extend_from_slice(before);
     first.extend_from_slice(hold);
@@ -2034,7 +2038,9 @@ impl Engine {
                                 }
                                 // The detector can interrupt playback, but waiting for it
                                 // must not erase the first consonant of a short command.
-                                feed_voice(&*live, &clean, boost_db);
+                                if !clean.is_empty() {
+                                    live.feed_over_reply(&boost(&clean, boost_db));
+                                }
                             } else {
                                 if let Some(s) = double_talk.reset() {
                                     log::info!(
@@ -6837,6 +6843,7 @@ mod tests {
         fed: std::sync::Mutex<Vec<Vec<i16>>>,
         heard_before_first_feed: std::sync::Mutex<Option<bool>>,
         echo: std::sync::atomic::AtomicUsize,
+        wake: std::sync::Mutex<Vec<i16>>,
         opened_at: std::time::Instant,
     }
 
@@ -6848,6 +6855,7 @@ mod tests {
                 fed: std::sync::Mutex::default(),
                 heard_before_first_feed: std::sync::Mutex::new(None),
                 echo: Default::default(),
+                wake: Default::default(),
                 opened_at,
             })
         }
@@ -6866,6 +6874,10 @@ mod tests {
             self.fed.lock().unwrap().push(pcm.to_vec());
         }
         fn expect_reply_echo(&self, samples: usize) { self.echo.store(samples, std::sync::atomic::Ordering::SeqCst); }
+        fn calibrate_mic(&self, wake: &[i16]) {
+            assert!(self.fed.lock().unwrap().is_empty(), "мерка нужна до первого звука");
+            *self.wake.lock().unwrap() = wake.to_vec();
+        }
         fn take_audio(&self) -> Option<std::sync::mpsc::Receiver<Vec<i16>>> { None }
         fn rate(&self) -> usize { super::RATE }
         fn ready(&self, _timeout: std::time::Duration) -> Result<(), String> { Ok(()) }
@@ -6910,6 +6922,7 @@ mod tests {
         assert_eq!(stats.dropped_preroll_samples, preroll.len());
         assert_eq!(stats.dropped_hold_samples, 0);
         assert_eq!(spy.all_samples(), super::boost(&quiet_hold, 6));
+        assert_eq!(*spy.wake.lock().unwrap(), super::boost(&preroll, 6), "громкость меряем по всему слову, хотя модель его не получает");
         assert!(st.hold.is_empty());
         assert!(!st.holding);
         assert!(st.live.is_some());

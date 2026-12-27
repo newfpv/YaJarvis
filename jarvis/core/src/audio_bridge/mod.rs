@@ -18,13 +18,12 @@ use std::{
         Arc, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::sync::{mpsc, watch};
 
 const BRIDGE_QUEUE_CAP: usize = 96;
 const DEFAULT_SYNC_BUFFER_US: i64 = 260_000;
-const MIC_ORIGIN_TTL: Duration = Duration::from_millis(1500);
 const PCM_STEREO_48K_BPS: i64 = 192_000;
 
 #[derive(Clone, Debug)]
@@ -33,20 +32,14 @@ struct WireMsg {
     payload: Vec<u8>,
 }
 
-struct MicOrigin {
-    voice: RoutePlan,
-    music: RoutePlan,
-    at: Instant,
-}
-
 struct State {
     owner: Option<String>,
+    owner_session: u64,
     tx: Option<mpsc::Sender<WireMsg>>,
     default_voice: RoutePlan,
     default_music: RoutePlan,
-    mic_origin: Option<MicOrigin>,
+    mic_origin: Option<RoutePlan>,
     dialog_voice: Option<RoutePlan>,
-    dialog_music: Option<RoutePlan>,
     session_music: Option<RoutePlan>,
 }
 
@@ -54,12 +47,12 @@ impl Default for State {
     fn default() -> Self {
         Self {
             owner: None,
+            owner_session: 0,
             tx: None,
             default_voice: RoutePlan::default(),
             default_music: RoutePlan::default(),
             mic_origin: None,
             dialog_voice: None,
-            dialog_music: None,
             session_music: None,
         }
     }
@@ -72,13 +65,13 @@ impl State {
         self.default_music = RoutePlan::default();
         self.mic_origin = None;
         self.dialog_voice = None;
-        self.dialog_music = None;
         self.session_music = None;
         SYNC_BUFFER_US.store(DEFAULT_SYNC_BUFFER_US, Ordering::Release);
     }
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_VOICE_GEN: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_VOICE_GEN: AtomicU64 = AtomicU64::new(0);
 static MUSIC_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -174,19 +167,12 @@ pub fn on_dialog_start(source: &str) {
     {
         let mut g = write_state();
         if !is_dialog_continuation(source) {
-            let origin = g.mic_origin.as_ref().and_then(|m| {
-                if m.at.elapsed() <= MIC_ORIGIN_TTL || source == "удалённый микрофон" {
-                    Some((m.voice, m.music))
-                } else {
-                    None
-                }
-            });
-            if let Some((voice, music)) = origin {
-                g.dialog_voice = Some(voice);
-                g.dialog_music = Some(music);
+            if source == "удалённый микрофон" {
+                g.dialog_voice = g.mic_origin.take();
             } else {
+                // Локальная активация никогда не должна наследовать маршрут от удалённого микрофона.
+                g.mic_origin = None;
                 g.dialog_voice = None;
-                g.dialog_music = None;
             }
         }
     }
@@ -206,8 +192,8 @@ pub fn on_dialog_end() {
     }
     {
         let mut g = write_state();
+        g.mic_origin = None;
         g.dialog_voice = None;
-        g.dialog_music = None;
     }
     send_control(&json!({"type": "dialog", "state": "ended"}));
 }
@@ -438,12 +424,8 @@ fn handle_inbound_control(
                 g.default_music = music;
             }
         }
-        InboundControl::MicRoute { voice, music } => {
-            write_state().mic_origin = Some(MicOrigin {
-                voice,
-                music,
-                at: Instant::now(),
-            });
+        InboundControl::MicRoute { voice, music: _ } => {
+            write_state().mic_origin = Some(voice);
         }
         InboundControl::SessionMusic { sync_buffer_ms, auto, music } => {
             if let Some(ms) = sync_buffer_ms {
@@ -471,6 +453,7 @@ fn handle_inbound_control(
 }
 
 pub struct Session {
+    session_id: u64,
     plugin_id: String,
     sock_dir: PathBuf,
     cancel: watch::Sender<bool>,
@@ -484,8 +467,9 @@ impl Drop for Session {
             task.abort();
         }
         let mut g = write_state();
-        if g.owner.as_deref() == Some(self.plugin_id.as_str()) {
+        if g.owner_session == self.session_id && g.owner.as_deref() == Some(self.plugin_id.as_str()) {
             g.owner = None;
+            g.owner_session = 0;
             g.reset_routes();
             clear_stream_flags();
         }
@@ -546,7 +530,9 @@ pub fn open(
             }
         };
         let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+        let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         g.owner = Some(plugin_id.to_string());
+        g.owner_session = session_id;
         g.reset_routes();
         clear_stream_flags();
         drop(g);
@@ -568,7 +554,7 @@ pub fn open(
                 let (tx, mut rx) = mpsc::channel::<WireMsg>(BRIDGE_QUEUE_CAP);
                 {
                     let mut g = write_state();
-                    if g.owner.as_deref() != Some(owner_id.as_str()) {
+                    if g.owner_session != session_id || g.owner.as_deref() != Some(owner_id.as_str()) {
                         break;
                     }
                     g.reset_routes();
@@ -662,7 +648,7 @@ pub fn open(
                 house_watch_task.abort();
                 write_task.abort();
                 let mut g = write_state();
-                if g.owner.as_deref() == Some(owner_id.as_str()) {
+                if g.owner_session == session_id && g.owner.as_deref() == Some(owner_id.as_str()) {
                     g.reset_routes();
                     clear_stream_flags();
                 }
@@ -674,6 +660,7 @@ pub fn open(
 
         Ok((
             Session {
+                session_id,
                 plugin_id: plugin_id.to_string(),
                 sock_dir,
                 cancel: cancel_tx,
@@ -968,5 +955,229 @@ mod tests {
         assert!(!ACTIVE.load(Ordering::Acquire));
         assert!(!sock_path.exists());
         assert!(!parent_dir.exists());
+    }
+
+    #[test]
+    fn matrix_stale_mic_origin_cannot_leak_after_end_or_local_wake() {
+        let _guard = lock_tests();
+        let (tx, _rx) = mpsc::channel(BRIDGE_QUEUE_CAP);
+        {
+            let mut g = write_state();
+            g.owner = Some("t-matrix".into());
+            g.owner_session = 100;
+            g.reset_routes();
+            g.tx = Some(tx);
+            ACTIVE.store(true, Ordering::Release);
+        }
+        let noop: Arc<dyn Fn(ControlAction) + Send + Sync> = Arc::new(|_| {});
+
+        // 1) Remote mic_route followed by local wake ("слово" / panel button) drops mic_origin.
+        handle_inbound_control(
+            br#"{"type":"mic_route","voice":{"local":false,"bridge":true}}"#,
+            &noop,
+        );
+        on_dialog_start("слово");
+        assert_eq!(resolve_voice_route(AudioRole::Voice), RoutePlan::default());
+        assert!(read_state().mic_origin.is_none());
+        on_dialog_end();
+
+        // 2) Remote mic_route followed by dialog_end without start drops mic_origin.
+        handle_inbound_control(
+            br#"{"type":"mic_route","voice":{"local":false,"bridge":true}}"#,
+            &noop,
+        );
+        on_dialog_end();
+        assert!(read_state().mic_origin.is_none());
+        on_dialog_start("кнопка в настройках");
+        assert_eq!(resolve_voice_route(AudioRole::Voice), RoutePlan::default());
+        on_dialog_end();
+
+        // 3) Remote mic_route is consumed once on "удалённый микрофон".
+        handle_inbound_control(
+            br#"{"type":"mic_route","voice":{"local":false,"bridge":true}}"#,
+            &noop,
+        );
+        on_dialog_start("удалённый микрофон");
+        assert_eq!(
+            resolve_voice_route(AudioRole::Voice),
+            RoutePlan { play_local: false, send_bridge: true, sync_timed: false }
+        );
+        assert!(read_state().mic_origin.is_none());
+        on_dialog_end();
+        // Second remote dialog without a new mic_route falls back to default (local).
+        on_dialog_start("удалённый микрофон");
+        assert_eq!(resolve_voice_route(AudioRole::Voice), RoutePlan::default());
+        on_dialog_end();
+
+        // 4) Sync buffer clamping for music and multiroom lead.
+        handle_inbound_control(br#"{"type":"defaults","sync_buffer_ms":9999}"#, &noop);
+        assert_eq!(music_sync_buffer_us(), 600_000);
+        assert_eq!(lead_sync_buffer_us(), 600_000);
+        handle_inbound_control(br#"{"type":"defaults","sync_buffer_ms":0}"#, &noop);
+        assert_eq!(music_sync_buffer_us(), 0);
+        assert_eq!(lead_sync_buffer_us(), DEFAULT_SYNC_BUFFER_US);
+        handle_inbound_control(br#"{"type":"defaults","sync_buffer_ms":50}"#, &noop);
+        assert_eq!(music_sync_buffer_us(), 50_000);
+        assert_eq!(lead_sync_buffer_us(), 120_000);
+
+        // 5) session_music override and auto reset.
+        handle_inbound_control(
+            br#"{"type":"defaults","music":{"local":true,"bridge":true,"sync_timed":false}}"#,
+            &noop,
+        );
+        handle_inbound_control(
+            br#"{"type":"session_music","local":false,"bridge":true,"sync_timed":true}"#,
+            &noop,
+        );
+        assert_eq!(
+            resolve_music_route(),
+            RoutePlan { play_local: false, send_bridge: true, sync_timed: true }
+        );
+        handle_inbound_control(br#"{"type":"session_music","auto":true}"#, &noop);
+        assert_eq!(
+            resolve_music_route(),
+            RoutePlan { play_local: true, send_bridge: true, sync_timed: false }
+        );
+
+        // 6) Rejecting both outputs off never blackholes audio.
+        handle_inbound_control(
+            br#"{"type":"defaults","voice":{"local":false,"bridge":false},"music":{"local":false,"bridge":false}}"#,
+            &noop,
+        );
+        assert_eq!(resolve_voice_route(AudioRole::Voice), RoutePlan::default());
+        assert_eq!(resolve_music_route(), RoutePlan::default());
+
+        let mut g = write_state();
+        g.owner = None;
+        g.owner_session = 0;
+        g.reset_routes();
+        clear_stream_flags();
+    }
+
+    #[test]
+    fn matrix_music_framing_and_voice_stop_idempotency() {
+        let _guard = lock_tests();
+        let (tx, mut rx) = mpsc::channel(BRIDGE_QUEUE_CAP);
+        {
+            let mut g = write_state();
+            g.owner = Some("t-framing".into());
+            g.owner_session = 101;
+            g.reset_routes();
+            g.tx = Some(tx);
+            ACTIVE.store(true, Ordering::Release);
+            MUSIC_ACTIVE.store(false, Ordering::Release);
+        }
+
+        // First music chunk emits stream_start + FLAG_STREAM_START + timestamp.
+        let chunk = vec![0u8; 4096];
+        send_music_pcm_at(&chunk, 500_000);
+        let ev_start = rx.try_recv().unwrap();
+        assert_eq!(ev_start.msg_type, MSG_CONTROL);
+        let v_start: Value = serde_json::from_slice(&ev_start.payload).unwrap();
+        assert_eq!(v_start["type"], "stream_start");
+        assert_eq!(v_start["stream"], "music");
+        let f1 = rx.try_recv().unwrap();
+        assert_eq!(f1.msg_type, MSG_AUDIO);
+        assert_eq!(f1.payload[0], KIND_MUSIC);
+        assert_eq!(f1.payload[1], FLAG_STREAM_START | FLAG_TIMESTAMPED);
+        assert_eq!(i64::from_le_bytes(f1.payload[8..16].try_into().unwrap()), 500_000);
+
+        // Second chunk drops FLAG_STREAM_START; zero timestamp drops FLAG_TIMESTAMPED.
+        send_music_pcm_at(&chunk, 0);
+        let f2 = rx.try_recv().unwrap();
+        assert_eq!(f2.payload[1], 0);
+        assert_eq!(f2.payload.len(), HEADER_LEN + chunk.len());
+
+        // Duplicate send_music_stop emits exactly one stream_stop.
+        send_music_stop();
+        send_music_stop();
+        let ev_stop = rx.try_recv().unwrap();
+        let v_stop: Value = serde_json::from_slice(&ev_stop.payload).unwrap();
+        assert_eq!(v_stop["type"], "stream_stop");
+        assert_eq!(v_stop["stream"], "music");
+        assert!(rx.try_recv().is_err());
+
+        // Generation 0 and duplicate stops are no-ops.
+        send_voice_stop(AudioRole::Voice, 0);
+        assert!(rx.try_recv().is_err());
+        let g1 = send_voice_start(AudioRole::Voice, 24000);
+        let _ = rx.try_recv().unwrap();
+        send_voice_stop(AudioRole::Voice, g1);
+        send_voice_stop(AudioRole::Voice, g1);
+        let v_ev = rx.try_recv().unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&v_ev.payload).unwrap()["type"], "stream_stop");
+        assert!(rx.try_recv().is_err());
+
+        let mut g = write_state();
+        g.owner = None;
+        g.owner_session = 0;
+        g.reset_routes();
+        clear_stream_flags();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn matrix_session_ownership_replacement_and_reconnect() {
+        use tokio::{io::AsyncWriteExt, net::UnixStream};
+
+        let _guard = TEST_LOCK.lock().await;
+        let noop_mic: Arc<dyn Fn(Vec<i16>) + Send + Sync> = Arc::new(|_| {});
+        let noop_act: Arc<dyn Fn(ControlAction) + Send + Sync> = Arc::new(|_| {});
+
+        let (s1, p1) = open("owner-a", noop_mic.clone(), noop_act.clone()).unwrap();
+        // Another plugin cannot hijack an active session.
+        assert!(open("owner-b", noop_mic.clone(), noop_act.clone()).is_err());
+
+        // Same plugin reopening gets a new session_id; dropping s1 must NOT clobber s2.
+        let (s2, p2) = open("owner-a", noop_mic.clone(), noop_act.clone()).unwrap();
+        assert_ne!(p1, p2);
+        let sock2 = UnixStream::connect(&p2).await.unwrap();
+        for _ in 0..40 {
+            if ACTIVE.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ACTIVE.load(Ordering::Acquire));
+
+        drop(s1);
+        assert!(!std::path::Path::new(&p1).exists());
+        assert!(std::path::Path::new(&p2).exists());
+        assert!(ACTIVE.load(Ordering::Acquire));
+
+        // Disconnecting client resets ACTIVE and routes but keeps socket alive for reconnect.
+        drop(sock2);
+        for _ in 0..40 {
+            if !ACTIVE.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!ACTIVE.load(Ordering::Acquire));
+        assert!(std::path::Path::new(&p2).exists());
+
+        // Reconnect works cleanly.
+        let mut sock2_re = UnixStream::connect(&p2).await.unwrap();
+        for _ in 0..40 {
+            if ACTIVE.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ACTIVE.load(Ordering::Acquire));
+
+        // Oversized invalid frame cleanly closes connection without panicking.
+        sock2_re.write_u32_le((MAX_WIRE_LEN + 1) as u32).await.unwrap();
+        sock2_re.flush().await.unwrap();
+        for _ in 0..40 {
+            if !ACTIVE.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!ACTIVE.load(Ordering::Acquire));
+
+        drop(s2);
+        assert!(!std::path::Path::new(&p2).exists());
     }
 }

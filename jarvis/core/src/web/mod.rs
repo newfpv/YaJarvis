@@ -1032,4 +1032,75 @@ mod tests {
         assert_eq!(merged_none["has_virtual"], false);
         assert_eq!(merged_none["outputs"].as_array().unwrap().len(), 1);
     }
+
+    #[test]
+    fn plan_merged_selection_covers_all_speaker_combinations() {
+        let house = json!({
+            "local_active": true,
+            "active_peers": ["p1"],
+            "peers": [
+                { "id": "p1", "name": "Спальня", "online": true, "active": true },
+                { "id": "p2", "name": "Кухня", "online": false, "active": false }
+            ]
+        });
+        let virt = json!({
+            "active_local": true,
+            "active_node_ids": ["pc1"],
+            "outputs": [
+                { "id": "node:pc1", "node_id": "pc1", "kind": "node", "group": "virtual", "label": "ПК", "online": true },
+                { "id": "node:ph1", "node_id": "ph1", "kind": "node", "group": "virtual", "label": "Телефон", "online": false }
+            ]
+        });
+
+        // All online outputs: station + p1 + pc1 (offline p2 and ph1 excluded).
+        assert_eq!(
+            plan_merged_selection(&house, Some(&virt), &json!({"target": "all"})).unwrap(),
+            (true, vec!["p1".into()], vec!["pc1".into()])
+        );
+        // Single station, single house peer, single virtual node.
+        assert_eq!(
+            plan_merged_selection(&house, Some(&virt), &json!({"target": "station"})).unwrap(),
+            (true, vec![], vec![])
+        );
+        assert_eq!(
+            plan_merged_selection(&house, Some(&virt), &json!({"target": "house:p1"})).unwrap(),
+            (false, vec!["p1".into()], vec![])
+        );
+        assert_eq!(
+            plan_merged_selection(&house, Some(&virt), &json!({"target": "node:pc1"})).unwrap(),
+            (false, vec![], vec!["pc1".into()])
+        );
+        // Offline targets are rejected.
+        assert!(plan_merged_selection(&house, Some(&virt), &json!({"target": "house:p2"})).is_err());
+        assert!(plan_merged_selection(&house, Some(&virt), &json!({"target": "node:ph1"})).is_err());
+        assert!(plan_merged_selection(&house, Some(&virt), &json!({"target": "unknown"})).is_err());
+
+        // Toggle station off while p1 and pc1 remain active.
+        assert_eq!(
+            plan_merged_selection(&house, Some(&virt), &json!({"toggle": "station"})).unwrap(),
+            (false, vec!["p1".into()], vec!["pc1".into()])
+        );
+        // Toggle virtual node off while station and p1 remain active.
+        assert_eq!(
+            plan_merged_selection(&house, Some(&virt), &json!({"toggle": "node:pc1"})).unwrap(),
+            (true, vec!["p1".into()], vec![])
+        );
+        // Cannot toggle off the last remaining active output.
+        let only_pc = json!({ "local_active": false, "active_peers": [], "peers": [] });
+        let only_pc_virt = json!({
+            "active_local": false,
+            "active_node_ids": ["pc1"],
+            "outputs": [
+                { "id": "node:pc1", "node_id": "pc1", "kind": "node", "group": "virtual", "label": "ПК", "online": true }
+            ]
+        });
+        assert!(plan_merged_selection(&only_pc, Some(&only_pc_virt), &json!({"toggle": "node:pc1"})).is_err());
+
+        // Explicit targets array deduplicates and ignores offline entries; empty result rejected.
+        assert_eq!(
+            plan_merged_selection(&house, Some(&virt), &json!({"targets": ["station", "house:p1", "house:p1", "house:p2", "node:pc1", "node:ph1"]})).unwrap(),
+            (true, vec!["p1".into()], vec!["pc1".into()])
+        );
+        assert!(plan_merged_selection(&house, Some(&virt), &json!({"targets": ["house:p2", "node:ph1"]})).is_err());
+    }
 }

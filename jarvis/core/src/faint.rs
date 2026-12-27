@@ -80,8 +80,8 @@ pub struct Ear {
 }
 
 impl Ear {
-    /// `own` — в микрофоне звук самой колонки или микрофон выключен.
-    pub fn hear(&mut self, pcm: &[i16], own: bool, holding: bool, live: bool) -> Heard {
+    /// `own` — в микрофоне звук самой колонки или микрофон выключен, `music` — колонка играет музыку.
+    pub fn hear(&mut self, pcm: &[i16], own: bool, music: bool, holding: bool, live: bool) -> Heard {
         self.recent.extend(pcm);
         let extra = self.recent.len().saturating_sub(RATE * 3);
         self.recent.drain(..extra);
@@ -102,8 +102,9 @@ impl Ear {
         }
         self.meter.feed(pcm);
         match self.meter.whispering(self.level.is_some()) {
-            // Среди шороха и воды шёпот не отличить: посреди разговора верим ему только в тихой комнате.
-            Some(true) if self.level.is_none() && !self.quiet_room() => {}
+            // Среди шороха, воды и остатков своей музыки шёпот не отличить: посреди разговора верим ему
+            // только в тихой комнате.
+            Some(true) if self.level.is_none() && (music || !self.quiet_room()) => {}
             Some(true) => self.level = self.meter.level(),
             Some(false) => self.level = None,
             None => {}
@@ -183,7 +184,7 @@ mod tests {
     }
 
     fn hear(ear: &mut Ear, pcm: &[i16], holding: bool, live: bool) -> Vec<i16> {
-        pcm.chunks(320).filter_map(|c| ear.hear(c, false, holding, live).whisper).flatten().collect()
+        pcm.chunks(320).filter_map(|c| ear.hear(c, false, false, holding, live).whisper).flatten().collect()
     }
 
     #[test]
@@ -206,10 +207,10 @@ mod tests {
         hear(&mut ear, &whisper(60.0), false, false);
         ear.wake(true);
         for c in vec![9000i16; RATE].chunks(320) {
-            assert!(ear.hear(c, true, true, false).whisper.is_none());
+            assert!(ear.hear(c, true, false, true, false).whisper.is_none());
         }
         assert_eq!(rms(&ear.first(0).unwrap()), 0.0, "отклик колонки модель не слышит");
-        assert!(ear.hear(&[9000; 320], true, false, true).whisper.is_none());
+        assert!(ear.hear(&[9000; 320], true, false, false, true).whisper.is_none());
     }
 
     #[test]
@@ -238,6 +239,20 @@ mod tests {
         hear(&mut ear, &splash, false, true);
         assert_eq!(ear.meter.whispering(false), Some(true), "сам по себе плеск неотличим от шёпота");
         assert_eq!(ear.level(), None);
+    }
+
+    /// Музыка колонки очищена не до конца, и её остаток шуршит, как шёпот.
+    #[test]
+    fn leftovers_of_music_do_not_start_a_whisper() {
+        for (music, name, expected) in [(true, false, false), (false, false, true), (true, true, true)] {
+            let mut ear = Ear::default();
+            hear(&mut ear, &whisper(60.0), false, false);
+            ear.wake(name);
+            for c in whisper(60.0).chunks(320) {
+                ear.hear(c, false, music, false, true);
+            }
+            assert_eq!(ear.level().is_some(), expected, "музыка {music}, имя шёпотом {name}");
+        }
     }
 
     #[test]

@@ -1843,10 +1843,11 @@ impl Engine {
                         &raw
                     };
                     // Под музыку колонки необработанный микрофон слышит в основном её.
-                    let bare: Option<Vec<i16>> = multi.as_deref().filter(|_| !e.music_playing()).map(|m| m.iter().map(|f| f[2]).collect());
+                    let music = e.music_playing();
+                    let bare: Option<Vec<i16>> = multi.as_deref().filter(|_| !music).map(|m| m.iter().map(|f| f[2]).collect());
                     // Плеер открыт весь разговор и в паузах молчит, а до разговора открыт, только пока звучит отклик.
                     let own = mic_muted || muted_input || playing_voice && (holding || peak(&render_chunk) > 60.0);
-                    let faint = e.ear.lock().unwrap().hear(bare.as_deref().unwrap_or(&raw), own, holding, live.is_some());
+                    let faint = e.ear.lock().unwrap().hear(bare.as_deref().unwrap_or(&raw), own, music, holding, live.is_some());
                     let heard = !muted_input && !input_locked && !activity_pcm.is_empty()
                         && (activity.observe(activity_pcm, busy, boost_db) || faint.speaking);
                     e.input_bg_bits.store(activity.background().to_bits(), Ordering::Relaxed);

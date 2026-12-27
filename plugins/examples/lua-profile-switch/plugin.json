@@ -1,0 +1,91 @@
+{
+  "id": "assistant-profile-switch",
+  "name": "Переключение ассистента",
+  "version": "1.1.0",
+  "description": "Выбор голосового профиля после общей фразы активации через локальный мост YaJarvis.",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "category": "assistant",
+  "icon": "refresh",
+  "provides": [
+    "commands"
+  ],
+  "permissions": [
+    "commands",
+    "network"
+  ],
+  "network_allow": [
+    "http://127.0.0.1:8080"
+  ],
+  "min_core": "0.11.7",
+  "reboot_on_update": false,
+  "command_prefixes": [
+    "на себя",
+    "на вижена",
+    "на вижен",
+    "на альтрона",
+    "на алтрона",
+    "на альтрон",
+    "на vision",
+    "на altron",
+    "джарвис переключись на",
+    "джарвис переключи на",
+    "джарвис переключи ассистента на",
+    "джарвис на",
+    "джавис переключись на",
+    "джавис переключи на",
+    "джавис переключи ассистента на",
+    "джавис на",
+    "жарвис переключись на",
+    "жарвис переключи на",
+    "жарвис переключи ассистента на",
+    "жарвис на",
+    "jarvis переключись на",
+    "jarvis переключи на",
+    "jarvis переключи ассистента на",
+    "jarvis на",
+    "переключись на",
+    "переключи на",
+    "переключи ассистента на"
+  ],
+  "settings": [
+    {
+      "key": "bridge_token",
+      "label": "Токен моста YaJarvis",
+      "type": "password",
+      "hint": "Умный дом → Home Assistant → Мост. Используйте токен моста YaJarvis.",
+      "default": "",
+      "required": false
+    },
+    {
+      "key": "return_profile",
+      "type": "text",
+      "label": "Профиль для «на себя»",
+      "default": "Jarvis",
+      "hint": "Точное имя или ID профиля в YaJarvis."
+    },
+    {
+      "key": "vision_profile",
+      "type": "text",
+      "label": "Профиль для «на Вижена»",
+      "default": "Vision",
+      "hint": "Точное имя или ID профиля в YaJarvis."
+    },
+    {
+      "key": "altron_profile",
+      "type": "text",
+      "label": "Профиль для «на Альтрона»",
+      "default": "Altron",
+      "hint": "Точное имя или ID профиля в YaJarvis."
+    }
+  ],
+  "actions": [
+    {
+      "id": "test-connection",
+      "label": "Проверить связь"
+    }
+  ],
+  "author": "umk0",
+  "homepage": "https://github.com/umk0/yajarvis-plugin-assistant-profile-switch"
+}

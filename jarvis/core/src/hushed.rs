@@ -10,7 +10,7 @@ const FIRST: Duration = Duration::from_secs(7);
 /// Столько текст не растёт — эта часть реплики закончена, даже если модель молчит об этом.
 const SETTLED: Duration = Duration::from_millis(700);
 const SILENT: Duration = Duration::from_millis(2500);
-/// Средняя громкость шёпота до усиления плеера: на слух тише обычного ответа примерно на 15 дБ.
+/// Средняя громкость шёпота рядом до усиления плеера: на слух тише обычного ответа примерно на 15 дБ.
 const LEVEL: f64 = 280.0;
 /// Во столько раз тише играет сам голос модели.
 const QUIET: f64 = 0.08;
@@ -33,12 +33,12 @@ fn sentences(text: &str) -> usize {
 }
 
 /// Ровная громкость для любого голоса: синтез шепчет то громче, то тише.
-fn even(pcm: &mut [i16]) {
+fn even(pcm: &mut [i16], level: f64) {
     let frames: Vec<f64> = pcm.chunks(480).map(|f| f.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / f.len() as f64).collect();
     let loudest = frames.iter().copied().fold(0.0, f64::max);
     let said: Vec<f64> = frames.into_iter().filter(|&p| p > loudest * 0.01).collect();
     if loudest > 0.0 {
-        scale(pcm, LEVEL / (said.iter().sum::<f64>() / said.len() as f64).sqrt());
+        scale(pcm, level / (said.iter().sum::<f64>() / said.len() as f64).sqrt());
     }
 }
 
@@ -66,6 +66,8 @@ pub struct Reply {
     asked: bool,
     played: bool,
     quiet: bool,
+    /// Во сколько раз громче, чем человеку рядом.
+    loud: f64,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -77,8 +79,8 @@ impl Drop for Reply {
 
 impl Reply {
     /// `turn` и `given` — реплика модели и сколько её текста уже прозвучало раньше, `stale` — она уже
-    /// отмечена законченной.
-    pub fn new(rt: &tokio::runtime::Handle, synth: Option<Synth>, turn: i64, given: usize, stale: bool) -> Self {
+    /// отмечена законченной, `loud` — во сколько раз громче отвечать тому, кто далеко.
+    pub fn new(rt: &tokio::runtime::Handle, synth: Option<Synth>, turn: i64, given: usize, stale: bool, loud: f64) -> Self {
         let (texts, mut inbox) = tokio::sync::mpsc::unbounded_channel::<String>();
         let (out, sounds) = mpsc::channel();
         let quiet = synth.is_none();
@@ -98,7 +100,7 @@ impl Reply {
         });
         Self {
             turn, given, texts, sounds, waiting: 0, queue: VecDeque::new(), original: vec![],
-            started: Instant::now(), stale, seen: given, grown: Instant::now(), asked: false, played: false, quiet, task,
+            started: Instant::now(), stale, seen: given, grown: Instant::now(), asked: false, played: false, quiet, loud, task,
         }
     }
 
@@ -136,7 +138,7 @@ impl Reply {
     /// Очередной кусок голоса самой модели.
     pub fn keep(&mut self, mut pcm: Vec<i16>) {
         if self.quiet {
-            scale(&mut pcm, QUIET);
+            scale(&mut pcm, QUIET * self.loud);
             self.queue.push_back(pcm);
         } else if !self.played {
             self.original.push(pcm);
@@ -154,7 +156,7 @@ impl Reply {
                     }
                     self.played = true;
                     self.original = vec![];
-                    even(&mut pcm);
+                    even(&mut pcm, LEVEL * self.loud);
                     self.queue.extend(pcm.chunks(960).map(<[i16]>::to_vec));
                 }
                 Ok(_) => {}
@@ -231,7 +233,7 @@ mod tests {
     #[tokio::test]
     async fn words_are_whispered_once_and_in_order() {
         let asked = Arc::default();
-        let mut reply = Reply::new(&tokio::runtime::Handle::current(), synth(&asked), 7, "Секунду. ".len(), false);
+        let mut reply = Reply::new(&tokio::runtime::Handle::current(), synth(&asked), 7, "Секунду. ".len(), false, 1.0);
         reply.keep(vec![9000; 480]);
         reply.text("Секунду. Завтра минус пять, к вечеру снег. Одев", false);
         let first = drain(&mut reply).await;
@@ -249,7 +251,7 @@ mod tests {
     async fn silent_synthesis_gives_way_to_a_quiet_voice() {
         let asked = Arc::default();
         for synth in [synth(&asked), None] {
-            let mut reply = Reply::new(&tokio::runtime::Handle::current(), synth, 1, 0, false);
+            let mut reply = Reply::new(&tokio::runtime::Handle::current(), synth, 1, 0, false, 1.0);
             reply.keep([10_000i16, -10_000].repeat(240));
             reply.text("Тут будет сбой.", true);
             let sound = drain(&mut reply).await;
@@ -264,7 +266,7 @@ mod tests {
     async fn words_after_a_tool_are_not_torn() {
         let asked = Arc::default();
         // Реплика уже отмечена законченной («Секунду.»), а модель продолжает её после инструмента.
-        let mut reply = Reply::new(&tokio::runtime::Handle::current(), synth(&asked), 1, 0, true);
+        let mut reply = Reply::new(&tokio::runtime::Handle::current(), synth(&asked), 1, 0, true, 1.0);
         assert!(reply.text("Включ", true));
         assert!(reply.text("Включил", true));
         tokio::time::sleep(SETTLED).await;
@@ -276,7 +278,7 @@ mod tests {
     #[tokio::test]
     async fn answer_without_text_is_still_heard() {
         let asked = Arc::default();
-        let mut reply = Reply::new(&tokio::runtime::Handle::current(), synth(&asked), 1, 0, false);
+        let mut reply = Reply::new(&tokio::runtime::Handle::current(), synth(&asked), 1, 0, false, 1.0);
         reply.keep([10_000i16, -10_000].repeat(240));
         assert!(!reply.text("", true));
         assert_eq!(drain(&mut reply).await.len(), 480);
@@ -285,7 +287,7 @@ mod tests {
     #[tokio::test]
     async fn failure_in_the_middle_does_not_start_the_answer_again() {
         let asked = Arc::default();
-        let mut reply = Reply::new(&tokio::runtime::Handle::current(), synth(&asked), 1, 0, false);
+        let mut reply = Reply::new(&tokio::runtime::Handle::current(), synth(&asked), 1, 0, false, 1.0);
         reply.keep(vec![9000; 480]);
         reply.text("Первое предложение прозвучало. ", false);
         assert!(!drain(&mut reply).await.is_empty());

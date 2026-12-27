@@ -1,0 +1,269 @@
+//! Тихая и далёкая речь. Прошивка принимает шёпот за шум и глушит его в основном канале, поэтому
+//! рядом слушаем необработанный микрофон: срезаем гул комнаты и усиливаем.
+use crate::{audio::MIC_RATE, whisper::{Meter, name}};
+use std::collections::VecDeque;
+
+const RATE: usize = MIC_RATE as usize;
+/// Срез гула ниже 150 Гц.
+const HUM: f32 = 0.94;
+/// До такого пика тянем тихую речь для детектора имени, но не больше чем на 24 дБ.
+const PEAK: f32 = 3300.0;
+const MOST: f32 = 16.0;
+/// До такой громкости усиливаем шёпот для модели.
+const SPEECH: f32 = 1000.0;
+/// Шёпот рядом со Станцией. Кого слышно тише, тот дальше, и ему отвечаем громче, но не больше чем на 10 дБ.
+const NEAR: f32 = 40.0;
+const LOUDER: f64 = 3.2;
+/// Тише этого в комнате ничего не играет и не шумит.
+const QUIET_ROOM: f32 = 30.0;
+
+/// Во сколько раз громче обычного шёпота отвечать тому, чей шёпот слышен с громкостью `level`.
+pub fn loudness(level: Option<f32>) -> f64 {
+    level.map_or(LOUDER, |level| f64::from(NEAR / level.max(1.0)).clamp(1.0, LOUDER))
+}
+
+#[derive(Default)]
+struct Hum {
+    prev: f32,
+    high: f32,
+}
+
+impl Hum {
+    fn cut(&mut self, x: i16) -> f32 {
+        let x = f32::from(x);
+        self.high = x - self.prev + HUM * self.high;
+        self.prev = x;
+        self.high
+    }
+}
+
+/// Звук для второго детектора имени: тихое громче, отпускает за полсекунды.
+#[derive(Default)]
+pub struct Lift {
+    hum: Hum,
+    peak: f32,
+}
+
+impl Lift {
+    pub fn feed(&mut self, pcm: impl Iterator<Item = i16>) -> Vec<i16> {
+        pcm.map(|x| {
+            let x = self.hum.cut(x);
+            self.peak = x.abs().max(self.peak * 0.999875);
+            (x * (PEAK / self.peak.max(PEAK / MOST)).max(1.0)) as i16
+        }).collect()
+    }
+}
+
+/// Что услышали в очередном куске.
+#[derive(Default)]
+pub struct Heard {
+    /// Усиленный шёпот для модели вместо очищенного канала.
+    pub whisper: Option<Vec<i16>>,
+    pub speaking: bool,
+}
+
+/// Необработанный микрофон рядом с основным каналом.
+#[derive(Default)]
+pub struct Ear {
+    /// Последние 3 с; они же до срабатывания имени; всё, что сказали, пока открывался разговор.
+    recent: VecDeque<i16>,
+    before: Vec<i16>,
+    held: Vec<i16>,
+    /// Последняя реплика человека.
+    pub meter: Meter,
+    /// Говорят шёпотом, и слышно его с такой громкостью.
+    level: Option<f32>,
+    hum: Hum,
+    /// Громкость комнаты за 3 с.
+    room: VecDeque<f32>,
+    quiet_room: bool,
+}
+
+impl Ear {
+    /// `own` — в микрофоне звук самой колонки или микрофон выключен.
+    pub fn hear(&mut self, pcm: &[i16], own: bool, holding: bool, live: bool) -> Heard {
+        self.recent.extend(pcm);
+        let extra = self.recent.len().saturating_sub(RATE * 3);
+        self.recent.drain(..extra);
+        let high: Vec<f32> = pcm.iter().map(|&x| self.hum.cut(x)).collect();
+        self.room.push_back((high.iter().map(|v| v * v).sum::<f32>() / high.len().max(1) as f32).sqrt());
+        if self.room.len() > 150 {
+            self.room.pop_front();
+        }
+        if holding && self.held.len() < RATE * 20 {
+            if own { self.held.resize(self.held.len() + pcm.len(), 0) } else { self.held.extend(pcm) }
+        }
+        if !holding && !live {
+            return Heard::default();
+        }
+        if own {
+            self.meter.playing();
+            return Heard::default();
+        }
+        self.meter.feed(pcm);
+        match self.meter.whispering(self.level.is_some()) {
+            // Среди шороха и воды шёпот не отличить: посреди разговора верим ему только в тихой комнате.
+            Some(true) if self.level.is_none() && !self.quiet_room() => {}
+            Some(true) => self.level = self.meter.level(),
+            Some(false) => self.level = None,
+            None => {}
+        }
+        let gain = self.level.map(gain);
+        Heard {
+            whisper: gain.filter(|_| live).map(|gain| high.iter().map(|v| (v * gain) as i16).collect()),
+            speaking: gain.is_some() && self.meter.speaking(),
+        }
+    }
+
+    /// В комнате тихо: в паузах речи почти ничего не слышно.
+    pub fn quiet_room(&mut self) -> bool {
+        let mut levels: Vec<f32> = self.room.iter().copied().collect();
+        levels.sort_by(f32::total_cmp);
+        let limit = if self.quiet_room { QUIET_ROOM * 1.5 } else { QUIET_ROOM };
+        self.quiet_room = levels.len() >= 50 && levels[levels.len() / 4] < limit;
+        self.quiet_room
+    }
+
+    /// Последним сказали имя, и сказали его шёпотом.
+    pub fn whispered(&mut self) -> bool {
+        name(self.recent.make_contiguous()).whispering(false) == Some(true)
+    }
+
+    /// Начинается разговор. Вернёт, как сказали имя; `by_word` — его действительно сказали.
+    pub fn wake(&mut self, by_word: bool) -> Option<Meter> {
+        self.held.clear();
+        self.before = self.recent.iter().copied().collect();
+        self.meter = Meter::default();
+        self.level = None;
+        let name = by_word.then(|| name(self.recent.make_contiguous()))?;
+        if name.whispering(false) == Some(true) {
+            self.level = name.level();
+        }
+        Some(name)
+    }
+
+    /// Начало разговора шёпотом: `before` отсчётов до срабатывания имени и всё, что после.
+    pub fn first(&mut self, before: usize) -> Option<Vec<i16>> {
+        let (held, all) = (std::mem::take(&mut self.held), std::mem::take(&mut self.before));
+        let gain = gain(self.level?);
+        let mut hum = Hum::default();
+        Some(all[all.len().saturating_sub(before)..].iter().chain(&held).map(|&x| (hum.cut(x) * gain) as i16).collect())
+    }
+
+    pub fn level(&self) -> Option<f32> {
+        self.level
+    }
+}
+
+fn gain(level: f32) -> f32 {
+    (SPEECH / level.max(1.0)).clamp(1.0, MOST)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noise(seed: &mut u32) -> f32 {
+        *seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        ((*seed >> 16) as i32 % 2001 - 1000) as f32 / 1000.0
+    }
+
+    /// Секунда тишины и секунда шёпота громкостью `level`; гул 50 Гц громче самого шёпота.
+    fn whisper(level: f32) -> Vec<i16> {
+        let mut seed = 5;
+        (0..RATE * 2).map(|i| {
+            let hum = (i as f32 / RATE as f32 * std::f32::consts::TAU * 50.0).sin() * 25.0;
+            let on = i > RATE && i % (RATE * 3 / 10) < RATE / 5;
+            (hum + noise(&mut seed) * 3.0 + if on { noise(&mut seed) * level } else { 0.0 }) as i16
+        }).collect()
+    }
+
+    fn rms(pcm: &[i16]) -> f32 {
+        (pcm.iter().map(|&v| f32::from(v).powi(2)).sum::<f32>() / pcm.len().max(1) as f32).sqrt()
+    }
+
+    fn hear(ear: &mut Ear, pcm: &[i16], holding: bool, live: bool) -> Vec<i16> {
+        pcm.chunks(320).filter_map(|c| ear.hear(c, false, holding, live).whisper).flatten().collect()
+    }
+
+    #[test]
+    fn far_whisper_reaches_the_model_loud_and_whole() {
+        let clip = whisper(60.0);
+        let mut ear = Ear::default();
+        hear(&mut ear, &clip, false, false);
+        let name = ear.wake(true).unwrap();
+        assert_eq!(name.whispering(false), Some(true), "{}", name.describe());
+        hear(&mut ear, &clip, true, false);
+        let first = ear.first(RATE).unwrap();
+        assert_eq!(first.len(), RATE + clip.len(), "имя и всё, что сказали, пока открывался разговор");
+        assert!(rms(&first[RATE * 2..]) > rms(&clip[RATE..]) * 6.0, "{} {}", rms(&first[RATE * 2..]), rms(&clip[RATE..]));
+        assert!(rms(&hear(&mut ear, &clip, false, true)[RATE..]) > 300.0);
+    }
+
+    #[test]
+    fn own_sound_is_not_sent_or_taken_for_a_whisper() {
+        let mut ear = Ear::default();
+        hear(&mut ear, &whisper(60.0), false, false);
+        ear.wake(true);
+        for c in vec![9000i16; RATE].chunks(320) {
+            assert!(ear.hear(c, true, true, false).whisper.is_none());
+        }
+        assert_eq!(rms(&ear.first(0).unwrap()), 0.0, "отклик колонки модель не слышит");
+        assert!(ear.hear(&[9000; 320], true, false, true).whisper.is_none());
+    }
+
+    #[test]
+    fn a_voice_goes_the_usual_way() {
+        let voice: Vec<i16> = (0..RATE * 2).map(|i| {
+            let t = i as f32 / RATE as f32 * std::f32::consts::TAU * 130.0;
+            if i > RATE && i % (RATE * 3 / 10) < RATE / 5 { ((1..12).map(|k| (t * k as f32).sin() / k as f32).sum::<f32>() * 300.0) as i16 } else { 0 }
+        }).collect();
+        let mut ear = Ear::default();
+        hear(&mut ear, &whisper(60.0), false, false);
+        ear.wake(true);
+        assert!(ear.level().is_some());
+        hear(&mut ear, &voice, false, true);
+        assert_eq!(ear.level(), None, "заговорили в голос");
+        assert!(ear.first(0).is_none());
+        assert!(ear.wake(false).is_none(), "разговор начали кнопкой");
+    }
+
+    #[test]
+    fn a_noisy_kitchen_does_not_start_a_whisper() {
+        let mut ear = Ear::default();
+        let water: Vec<i16> = (0..RATE * 4).map({ let mut seed = 5; move |_| (noise(&mut seed) * 300.0) as i16 }).collect();
+        hear(&mut ear, &water, false, false);
+        ear.wake(false);
+        let splash: Vec<i16> = whisper(900.0).iter().zip(&water).map(|(a, b)| a + b).collect();
+        hear(&mut ear, &splash, false, true);
+        assert_eq!(ear.meter.whispering(false), Some(true), "сам по себе плеск неотличим от шёпота");
+        assert_eq!(ear.level(), None);
+    }
+
+    #[test]
+    fn farther_people_are_answered_louder() {
+        assert_eq!(loudness(Some(NEAR * 2.0)), 1.0);
+        assert!((loudness(Some(NEAR / 2.0)) - 2.0).abs() < 1e-6);
+        assert_eq!(loudness(Some(1.0)), LOUDER);
+        assert_eq!(loudness(None), LOUDER, "шёпот едва слышен");
+    }
+
+    #[test]
+    fn music_keeps_the_noise_reduced_channel() {
+        let mut ear = Ear::default();
+        assert!(!ear.quiet_room(), "комнату ещё не слышали");
+        hear(&mut ear, &whisper(60.0), false, false);
+        assert!(ear.quiet_room(), "слово в тишине комнату шумной не делает");
+        hear(&mut ear, &whisper(0.0).iter().zip([600, -600].iter().cycle()).map(|(a, b)| a + b).cycle().take(RATE * 3).collect::<Vec<_>>(), false, false);
+        assert!(!ear.quiet_room());
+    }
+
+    #[test]
+    fn lift_raises_a_whisper_and_leaves_a_voice() {
+        let quiet = whisper(60.0);
+        assert!(rms(&Lift::default().feed(quiet.iter().copied())[RATE..]) > rms(&quiet[RATE..]) * 5.0);
+        let loud = [12000i16, -12000].repeat(RATE / 2);
+        let out = Lift::default().feed(loud.iter().copied());
+        assert!(out.iter().all(|v| v.unsigned_abs() < 25000));
+    }
+}

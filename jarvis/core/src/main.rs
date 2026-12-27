@@ -26,6 +26,7 @@ mod multiroom;
 mod acoustics;
 mod addressed;
 mod whisper;
+mod faint;
 mod hushed;
 mod engine;
 mod fallback;

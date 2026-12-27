@@ -747,10 +747,18 @@ impl Music {
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(120))
     }
 
-    fn use_alice(&self) -> bool {
-        let youtube = self.state.lock().unwrap();
+    /// Слушается ли команд плеер Алисы, а не плагин. Главный тот, кто играет,
+    /// а когда на паузе оба — тот, кого остановили последним.
+    pub(crate) fn use_alice(&self) -> bool {
+        let own = self.state.lock().unwrap();
+        let own_paused = *self.paused_at.lock().unwrap();
         let alice = self.alice.lock().unwrap();
-        !youtube.playing && alice.active() && (alice.playing() || !youtube.active)
+        if own.playing || alice.playing() {
+            return !own.playing;
+        }
+        let Some(alice_paused) = alice.paused_since() else { return false };
+        // «Дальше» после предложенного плагином трека — ответ плагину.
+        !own.active || (!own.proposal && own_paused.is_some_and(|at| alice_paused > at))
     }
 
     pub async fn alice_control(&self, op: &str, args: &Value) -> Result<(), String> {
@@ -822,7 +830,9 @@ impl Music {
         let other_paused = self.active_provider_id().is_some_and(|id| id != preferred)
             && host.music_providers().iter().any(|p| p.id == preferred);
         if (self.state().paused && !other_paused) || self.use_alice() {
-            return self.transport_with_source(host, None, "resume", Value::Null).await;
+            // Основной источник продолжаем, даже если Алису остановили позже него.
+            let main = self.active_provider_id().filter(|id| *id == preferred && self.state().paused);
+            return self.transport_with_source(host, main.as_deref(), "resume", Value::Null).await;
         }
         if preferred == "alice" {
             tokio::task::spawn_blocking(|| crate::alice::text("включи музыку", true))
@@ -3611,6 +3621,10 @@ mod tests {
     #[test]
     fn parses_controls_without_catching_questions() {
         assert!(command("расскажи как перемотать фильм").is_none());
+        // Источник звука меняет плагин колонки, а не команда «следующий трек».
+        for text in ["переключись на Spotify", "Джарвис, переключись на Алису"] {
+            assert!(command(text).is_none() && parse_play_intent(text).is_none(), "{text}");
+        }
         assert_eq!(
             command("Джарвис, перемотай назад на 2 минуты 15 секунд")
                 .unwrap()
@@ -3642,8 +3656,112 @@ mod tests {
         assert!(!m.use_alice());
         m.event("music.state", json!({"paused":true,"active":true}));
         assert!(m.use_alice());
+        // Алису остановили последней: «продолжи» и «дальше» достаются ей, а не старой паузе плагина.
+        tick();
         m.alice.lock().unwrap().media_log("[audio stream=42] pause (position 2000)");
+        assert!(m.use_alice());
+        // Предложенный плагином трек ждёт ответа «да» или «дальше».
+        m.event("music.state", json!({"paused":true,"active":true,"proposal":true}));
         assert!(!m.use_alice());
+    }
+
+    /// Часы Windows не различают соседние мгновения.
+    fn tick() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    #[test]
+    fn last_paused_player_gets_the_commands() {
+        let play = r#"event=track_start, payload={"id":"42"}"#;
+        let pause = "[audio stream=42] pause (position 2000)";
+        let m = Music::default();
+        let own = |v: Value| m.event("music.state", v);
+        let alice = |line: &str| {
+            let mut a = m.alice.lock().unwrap();
+            a.main_log(line);
+            a.media_log(line);
+        };
+        // Сначала остановили Алису, потом плагин.
+        alice(play);
+        alice(pause);
+        tick();
+        own(json!({"playing":true,"active":true}));
+        own(json!({"paused":true,"active":true}));
+        assert!(!m.use_alice());
+        // Повторы о старых паузах порядок не меняют, чьи бы они ни были.
+        tick();
+        alice("[audio stream=42] Notification: Paused");
+        alice(r#"event=track_finished, payload={"id":"42","reason":"cancel"}"#);
+        assert!(!m.use_alice());
+        // Теперь наоборот: последней замолчала Алиса.
+        alice(play);
+        assert!(m.use_alice());
+        alice(pause);
+        assert!(m.use_alice());
+        tick();
+        own(json!({"paused":true,"active":true,"pos":5}));
+        assert!(m.use_alice());
+        // Плагин ещё готовит трек: он главнее чужой паузы.
+        own(json!({"active":true}));
+        assert!(!m.use_alice());
+        own(json!({}));
+        assert!(m.use_alice());
+    }
+
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn continue_leaves_the_plugin_alone_when_alice_was_paused_last() {
+        let dir = std::env::temp_dir().join(format!("jarvis-last-{}", crate::settings::rand_hex(6)));
+        let pdir = dir.join("plugins/spotify");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("plugin.json"),
+            json!({"id":"spotify","name":"Spotify","version":"0.1.0","kind":"lua","category":"media",
+                "main":"main.lua","provides":["music"]}).to_string(),
+        ).unwrap();
+        std::fs::write(pdir.join("main.lua"), r#"
+            local s = {active=true, paused=true, cur={ID="1", Title="Трек"}}
+            return { music = function(req)
+                if req.op == "resume" then s.playing = true; s.paused = false
+                elseif req.op == "pause" then s.playing = false; s.paused = true end
+                return {state=s}
+            end }
+        "#).unwrap();
+        std::fs::write(dir.join("plugins.json"), r#"{"spotify":{"enabled":true}}"#).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        let m = Music::default();
+        m.call(&host, "pause", Value::Null).await.unwrap();
+        assert!(m.state().paused);
+        tick();
+        {
+            let mut alice = m.alice.lock().unwrap();
+            alice.main_log(r#"event=track_start, payload={"id":"42"}"#);
+            alice.media_log("[audio stream=42] pause (position 2000)");
+        }
+        // Алисы рядом с тестами нет, поэтому сам ответ не важен: плагин должен молчать.
+        for op in ["resume", "next", "prev"] {
+            let _ = m.transport(&host, op, Value::Null).await;
+            assert!(m.state().paused && !m.state().playing, "{op}");
+        }
+        for text in ["Джарвис, продолжи", "продолжить", "продолжить музыку", "дальше", "предыдущий трек"] {
+            assert!(m.control(&host, text).await.is_some(), "{text}");
+            assert!(m.state().paused && !m.state().playing, "{text}");
+        }
+        assert_eq!(m.control(&host, "что играет").await.unwrap(), "На паузе Яндекс Музыка.");
+        // Плагин остановили позже: теперь продолжает он.
+        m.call(&host, "resume", Value::Null).await.unwrap();
+        tick();
+        m.call(&host, "pause", Value::Null).await.unwrap();
+        for text in ["Джарвис, продолжи", "продолжить"] {
+            assert_eq!(m.control(&host, text).await.as_deref(), Some("Продолжаю."), "{text}");
+            assert!(m.state().playing, "{text}");
+            m.call(&host, "pause", Value::Null).await.unwrap();
+        }
+        m.transport(&host, "resume", Value::Null).await.unwrap();
+        assert!(m.state().playing);
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

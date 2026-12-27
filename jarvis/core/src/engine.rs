@@ -2595,6 +2595,12 @@ impl Engine {
                     );
                     return;
                 }
+                if op == "resume" && self.music.use_alice()
+                    && self.alice_interaction.lock().unwrap().resumes(Instant::now())
+                {
+                    log::info!("команды: «{phrase}» сказали Алисе — свою музыку она продолжит сама");
+                    return;
+                }
                 if !self.claim_voice_music_transport(op) {
                     log::info!("команды: «{phrase}» ({op}) уже выполнена — пропускаю дубль");
                     return;
@@ -6342,8 +6348,7 @@ impl Engine {
                         .is_some_and(|t| t.elapsed() < ALICE_SELF_REQ_WINDOW);
                     if !from_jarvis && !e.music.phone.selected() && !(e.alarm_blocks_voice() && e.is_alarm_streaming()) {
                         let st = e.music.state();
-                        let alice_playing = e.music.alice.lock().unwrap().playing();
-                        if should_handle_alice_player_op(op, st.playing, st.paused, alice_playing) {
+                        if should_handle_alice_player_op(op, st.playing, st.paused, e.music.use_alice()) {
                             if !e.claim_voice_music_transport(op) {
                                 log::info!("Джарвис: команда плеера Алисы ({op}) уже выполнена — пропускаю дубль");
                             } else {
@@ -6388,11 +6393,18 @@ impl Engine {
 #[derive(Default)]
 struct AliceInteraction {
     until: Option<Instant>,
+    resumed: Option<Instant>,
 }
 
 impl AliceInteraction {
     fn active(&self, now: Instant) -> bool {
         self.until.is_some_and(|until| now < until)
+    }
+
+    /// «Продолжи» досталось Алисе: её позвали и слушают либо просьбу она уже разобрала.
+    fn resumes(&self, now: Instant) -> bool {
+        self.active(now)
+            || self.resumed.is_some_and(|at| now.saturating_duration_since(at) < ALICE_SELF_REQ_WINDOW)
     }
 
     fn observe(&mut self, line: &str, now: Instant) -> bool {
@@ -6410,7 +6422,9 @@ impl AliceInteraction {
         if self.active(now) && line.contains("Parsed frames=[") && !is_jarvis_alice_log(line) {
             // Allow time for the spoken acknowledgement. Player commands
             // have their own transport path below.
-            self.until = if parse_alice_player_frame(line).is_some() { None }
+            let op = parse_alice_player_frame(line);
+            self.resumed = (op == Some("resume")).then_some(now);
+            self.until = if op.is_some() { None }
                 else { Some(now + Duration::from_secs(2)) };
         }
         false
@@ -6448,11 +6462,11 @@ fn is_jarvis_alice_log(line: &str) -> bool {
     line.contains("vins=jarvis-") || line.contains("requestId=jarvis-")
 }
 
-fn should_handle_alice_player_op(op: &str, plugin_playing: bool, plugin_paused: bool, alice_playing: bool) -> bool {
+fn should_handle_alice_player_op(op: &str, plugin_playing: bool, plugin_paused: bool, alice_player: bool) -> bool {
     match op {
         "pause" => plugin_playing,
-        "next" | "prev" | "like" | "dislike" => plugin_playing || (plugin_paused && !alice_playing),
-        "resume" => plugin_paused && !alice_playing,
+        "next" | "prev" | "like" | "dislike" => plugin_playing || (plugin_paused && !alice_player),
+        "resume" => plugin_paused && !alice_player,
         _ => false,
     }
 }
@@ -8272,6 +8286,43 @@ mod tests {
         assert!(focus.observe(wake, now));
         focus.observe("Parsed frames=[personal_assistant.scenarios.player.pause]", now);
         assert!(!focus.active(now));
+    }
+
+    #[tokio::test]
+    async fn alice_continue_is_not_repeated_by_the_command_spotter() {
+        let dir = std::env::temp_dir().join(format!("jarvis-continue-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        let claimed = || engine.last_music_cmd.lock().unwrap().take().map(|(op, _)| op);
+        engine.music.event("music.state", serde_json::json!({"paused":true,"active":true}));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        {
+            let mut alice = engine.music.alice.lock().unwrap();
+            alice.main_log(r#"event=track_start, payload={"id":"42"}"#);
+            alice.media_log("[audio stream=42] pause (position 2000)");
+        }
+        let now = std::time::Instant::now();
+        let wake = "[alice_capability] onPhraseSpotted";
+        let frame = "Parsed frames=[personal_assistant.scenarios.player.continue]";
+        // «Алиса, продолжи»: она ещё слушает.
+        engine.observe_alice_interaction(wake, now);
+        for phrase in ["продолжи", "продолжить"] {
+            engine.on_command(phrase);
+            assert_eq!(claimed(), None, "{phrase}");
+        }
+        // Она уже поняла просьбу, но музыка ещё не пошла.
+        engine.observe_alice_interaction(frame, now);
+        engine.on_command("продолжи");
+        assert_eq!(claimed(), None);
+        assert!(!engine.alice_interaction.lock().unwrap().resumes(now + super::ALICE_SELF_REQ_WINDOW));
+        // «Алиса, пауза», а «продолжи» сказали уже без имени: передать просьбу некому, кроме нас.
+        engine.observe_alice_interaction(wake, now);
+        engine.observe_alice_interaction("Parsed frames=[personal_assistant.scenarios.player.pause]", now);
+        for phrase in ["продолжи", "продолжить"] {
+            engine.on_command(phrase);
+            assert_eq!(claimed(), Some("resume"), "{phrase}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

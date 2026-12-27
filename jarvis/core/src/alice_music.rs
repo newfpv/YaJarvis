@@ -130,8 +130,8 @@ impl AliceMusic {
                 .next()
                 .and_then(|n| n.parse::<u64>().ok())
             {
+                self.pause();
                 self.pos = ms as f64 / 1000.0;
-                self.playback = Some(Playback::Paused(Instant::now()));
             }
         } else if let Some((_, status)) = line.split_once("Notification: ") {
             match status.split(|c: char| !c.is_ascii_alphabetic()).next() {
@@ -146,10 +146,12 @@ impl AliceMusic {
         false
     }
 
+    /// О паузе журнал сообщает не один раз: временем паузы остаётся первое сообщение.
     fn pause(&mut self) {
-        if self.playing() {
-            self.pos = self.position();
+        if matches!(self.playback, Some(Playback::Paused(_))) {
+            return;
         }
+        self.pos = self.position();
         self.playback = Some(Playback::Paused(Instant::now()));
     }
 

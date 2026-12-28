@@ -7,6 +7,7 @@ mod plugin_wake;
 mod voice_input;
 
 use jarvis_dsp::echo::{CaptureStats, VoiceProcessor};
+use crate::cmdspot::Ear;
 use crate::{
     alice,
     audio::{Mic, Player},
@@ -1602,9 +1603,9 @@ impl Engine {
         let w = Arc::downgrade(self);
         if let Some(c) = crate::cmdspot::CmdSpotter::new(
             &self.data,
-            Arc::new(move |p: String, conf: Option<f32>| {
+            Arc::new(move |p: String, conf: Option<f32>, ear| {
                 if let Some(e) = w.upgrade() {
-                    e.on_command(&p, conf);
+                    e.on_command(&p, conf, ear);
                 }
             }),
         ) {
@@ -1617,7 +1618,7 @@ impl Engine {
                 &self.data,
                 alice_models,
                 "активация «Алиса»",
-                Arc::new(move |heard: String, _| {
+                Arc::new(move |heard: String, _, _| {
                     if let Some(e) = w.upgrade() {
                         if named_spotter_phrase_allowed("alice", &heard) {
                             e.on_named_spotter_wake("alice", "алиса", "Алиса");
@@ -1639,7 +1640,7 @@ impl Engine {
                 &self.data,
                 yandex_models,
                 "активация «Яндекс»",
-                Arc::new(move |heard: String, _| {
+                Arc::new(move |heard: String, _, _| {
                     if let Some(e) = w.upgrade() {
                         if named_spotter_phrase_allowed("yandex", &heard) {
                             e.on_named_spotter_wake("yandex", "яндекс", "Яндекс");
@@ -1661,7 +1662,7 @@ impl Engine {
                 &self.data,
                 vec![vad_model],
                 "детектор речи",
-                Arc::new(move |event: String, _| {
+                Arc::new(move |event: String, _, _| {
                     if let Some(e) = w.upgrade() {
                         e.on_human_vad(&event);
                     }
@@ -1677,7 +1678,7 @@ impl Engine {
                 &self.data,
                 vec![intonation_model],
                 "интонация перебивания",
-                Arc::new(move |_event: String, _| {
+                Arc::new(move |_event: String, _, _| {
                     if let Some(e) = w.upgrade() {
                         log::info!("перебивание: интонация перебивания");
                         e.on_human_vad("started");
@@ -1904,7 +1905,9 @@ impl Engine {
                                 multi.is_some(),
                             );
                             if !spot_pcm.is_empty() {
-                                c.feed(&spot_pcm);
+                                // С имени, а не с открытия разговора: иначе модель запускалась бы дважды подряд.
+                                let talking = busy || live.is_some() || e.saying.load(Ordering::Relaxed);
+                                c.feed(&spot_pcm, Ear::now(talking, e.timers.is_ringing(), || e.music_playing()));
                             }
                         } else {
                             c.idle();
@@ -2622,7 +2625,7 @@ impl Engine {
     }
 
     /// Встроенный распознаватель услышал команду, пока Джарвис занят или звенит таймер/играет музыка.
-    fn on_command(self: &Arc<Self>, phrase: &str, conf: Option<f32>) {
+    fn on_command(self: &Arc<Self>, phrase: &str, conf: Option<f32>, ear: Ear) {
         if self.mic.is_muted() { return; }
         if self.alarm_requires_button() {
             log::info!("команды: игнорирую «{phrase}» — будильник выключается только кнопкой паузы на колонке");
@@ -2632,7 +2635,9 @@ impl Engine {
         let active_talk = talking || self.player.playing() || self.saying.load(Ordering::Relaxed);
         let timer_ringing = self.timers.is_ringing();
         let music_playing = self.music_playing();
-        if !spot_stop_accepted(phrase, conf, active_talk, timer_ringing, music_playing) {
+        // Модель сообщает о «стоп» с 0,30. Пока звенит таймер, разговора нет, и второго шанса у тихого «стоп» не будет.
+        let alarm = timer_ringing && !talking && phrase == "стоп" && conf.is_some_and(|c| c >= 0.30);
+        if !alarm && !spot_stop_accepted(phrase, conf, ear, active_talk || timer_ringing, music_playing) {
             if let Some(c) = conf {
                 log::info!(
                     "команды: пропустил «{phrase}» с низкой уверенностью ({c:.2}; разговор={active_talk}, таймер={timer_ringing}, музыка={music_playing})"
@@ -6638,18 +6643,19 @@ fn cmd_spot_input<'a>(
     std::borrow::Cow::Borrowed(raw)
 }
 
-fn spot_stop_accepted(
-    phrase: &str,
-    conf: Option<f32>,
-    active_talk: bool,
-    timer_ringing: bool,
-    music_playing: bool,
-) -> bool {
+/// `ear` — с какими порогами модель это услышала. Если они не мягче нужных сейчас, её решения достаточно:
+/// уверенность всегда чуть выше порога, и вторая планка отсекала почти каждое «стоп» и «пауза» (#409).
+fn spot_stop_accepted(phrase: &str, conf: Option<f32>, ear: Ear, urgent: bool, music_playing: bool) -> bool {
     let Some(c) = conf else { return true; };
     if !c.is_finite() { return false; }
-    let min = match fastcmd::norm_text(phrase).as_str() {
-        "стоп" => if active_talk || timer_ringing { 0.34 } else if music_playing { 0.55 } else { 0.75 },
-        "пауза" => if active_talk || timer_ringing { 0.45 } else if music_playing { 0.55 } else { 0.75 },
+    let needed = if urgent { Ear::Keen } else if music_playing { Ear::Music } else { Ear::Factory };
+    if ear > Ear::Keen && ear >= needed { return true; }
+    let min = match (fastcmd::norm_text(phrase).as_str(), needed) {
+        ("стоп", Ear::Keen) => 0.34,
+        // На Мини 2 у «пауза» и заводской порог ниже: 0,429.
+        ("пауза", Ear::Keen) => 0.42,
+        ("стоп" | "пауза", Ear::Music) => 0.55,
+        ("стоп" | "пауза", Ear::Factory) => 0.75,
         _ => return true,
     };
     c >= min
@@ -7717,7 +7723,7 @@ end}"#).unwrap();
         let engine = new_test_engine(&dir);
         let say = |engine: &std::sync::Arc<super::Engine>| {
             let e = engine.clone();
-            std::thread::spawn(move || e.on_command("включи свет", Some(0.96))).join().unwrap();
+            std::thread::spawn(move || e.on_command("включи свет", Some(0.96), super::Ear::Keen)).join().unwrap();
         };
         engine.store.update(|s| { s.standalone_no_alice = true; Ok::<_, std::io::Error>(()) }).unwrap();
         say(&engine);
@@ -7859,8 +7865,8 @@ end}"#).unwrap();
         assert!(engine.alarm_blocks_voice());
         assert!(!engine.alarm_blocks_button());
         assert!(!engine.dismiss_timer("стоп"));
-        engine.on_command("стоп", None);
-        engine.on_command("джарвис стоп", None);
+        engine.on_command("стоп", None, super::Ear::Keen);
+        engine.on_command("джарвис стоп", None, super::Ear::Keen);
         engine.stop_voice("Джарвис, стоп");
         engine.begin_wake("слово", 0.99, None, None);
         engine.end_chat("стоп");
@@ -8649,19 +8655,19 @@ end}"#).unwrap();
         // «Алиса, продолжи»: она ещё слушает.
         engine.observe_alice_interaction(wake, now);
         for phrase in ["продолжи", "продолжить"] {
-            engine.on_command(phrase, None);
+            engine.on_command(phrase, None, super::Ear::Keen);
             assert_eq!(claimed(), None, "{phrase}");
         }
         // Она уже поняла просьбу, но музыка ещё не пошла.
         engine.observe_alice_interaction(frame, now);
-        engine.on_command("продолжи", None);
+        engine.on_command("продолжи", None, super::Ear::Keen);
         assert_eq!(claimed(), None);
         assert!(!engine.alice_interaction.lock().unwrap().resumes(now + super::ALICE_SELF_REQ_WINDOW));
         // «Алиса, пауза», а «продолжи» сказали уже без имени: передать просьбу некому, кроме нас.
         engine.observe_alice_interaction(wake, now);
         engine.observe_alice_interaction("Parsed frames=[personal_assistant.scenarios.player.pause]", now);
         for phrase in ["продолжи", "продолжить"] {
-            engine.on_command(phrase, None);
+            engine.on_command(phrase, None, super::Ear::Keen);
             assert_eq!(claimed(), Some("resume"), "{phrase}");
         }
         let _ = std::fs::remove_dir_all(dir);
@@ -8820,28 +8826,50 @@ end}"#).unwrap();
         assert_eq!(super::cmd_spot_input(&raw, &clean, false, 12, false, true).as_ref(), &raw);
     }
 
+    /// Звенит таймер: модель сообщает о «стоп» с 0,30, и отбрасывать 0,31 нельзя. Без звонка то же «стоп» не в счёт.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quiet_stop_silences_a_ringing_timer() {
+        let dir = std::env::temp_dir().join(format!("jarvis-ring-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        let now = engine.store.with(|st| st.now());
+        engine.timers.add(crate::timers::Kind::Timer, now.timestamp().as_second() - 1, 5, "".into(), vec![]);
+        assert!(engine.timers.check_due(now.timestamp().as_second(), &now).is_some());
+        assert!(engine.timers.is_ringing());
+        let e = engine.clone();
+        tokio::task::spawn_blocking(move || {
+            e.on_command("стоп", Some(0.2), super::Ear::Keen);
+            assert!(e.timers.is_ringing());
+            e.on_command("стоп", Some(0.31), super::Ear::Keen);
+            assert!(!e.timers.is_ringing());
+        }).await.unwrap();
+        assert!(!super::spot_stop_accepted("стоп", Some(0.31), super::Ear::Keen, false, true));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn spot_stop_accepted_applies_context_thresholds() {
-        assert!(super::spot_stop_accepted("стоп", Some(0.358), true, false, false));
-        assert!(super::spot_stop_accepted("стоп", Some(0.34), true, false, false));
-        assert!(!super::spot_stop_accepted("стоп", Some(0.30), true, false, false));
-        assert!(super::spot_stop_accepted("стоп", Some(0.35), false, true, false));
-        assert!(!super::spot_stop_accepted("стоп", Some(0.30), false, true, false));
-        assert!(!super::spot_stop_accepted("стоп", Some(0.50), false, false, true));
-        assert!(super::spot_stop_accepted("стоп", Some(0.55), false, false, true));
-        assert!(!super::spot_stop_accepted("стоп", Some(0.65), false, false, false));
-        assert!(super::spot_stop_accepted("стоп", Some(0.75), false, false, false));
+        use super::{Ear, spot_stop_accepted as ok};
+        // Разговор или звонок таймера: модель слушает чутко.
+        assert!(ok("стоп", Some(0.34), Ear::Keen, true, false) && !ok("стоп", Some(0.30), Ear::Keen, true, false));
+        assert!(ok("пауза", Some(0.43), Ear::Keen, true, false) && !ok("пауза", Some(0.40), Ear::Keen, true, false));
+        // Музыка: из отчёта с Мини 2 (заводской порог «пауза» 0,429), раньше не проходило ни одно слово.
+        for heard in [0.43, 0.44, 0.45, 0.46, 0.47, 0.49, 0.50] {
+            assert!(ok("пауза", Some(heard), Ear::Music, false, true), "{heard}");
+        }
+        assert!(ok("стоп", Some(0.56), Ear::Music, false, true));
+        // Тишина: со Станции Лайт из #409, заводской порог «стоп» 0,7.
+        assert!(ok("стоп", Some(0.72), Ear::Factory, false, false));
+        // Разговор только что кончился, а модель ещё чуткая: шорох музыку не выключит.
+        assert!(!ok("стоп", Some(0.38), Ear::Keen, false, true) && ok("стоп", Some(0.55), Ear::Keen, false, true));
+        assert!(!ok("пауза", Some(0.70), Ear::Keen, false, false));
+        // Музыка смолкла раньше, чем модель перезапустилась.
+        assert!(!ok("стоп", Some(0.56), Ear::Music, false, false));
+        // Строгая модель услышала в разговоре — тем более верим.
+        assert!(ok("стоп", Some(0.72), Ear::Factory, true, false));
 
-        assert!(super::spot_stop_accepted("пауза", Some(0.45), true, false, false));
-        assert!(!super::spot_stop_accepted("пауза", Some(0.40), true, false, false));
-        assert!(super::spot_stop_accepted("пауза", Some(0.55), false, false, true));
-        assert!(!super::spot_stop_accepted("пауза", Some(0.50), false, false, true));
-        assert!(super::spot_stop_accepted("пауза", Some(0.75), false, false, false));
-        assert!(!super::spot_stop_accepted("пауза", Some(0.70), false, false, false));
-
-        assert!(super::spot_stop_accepted("стоп", None, false, false, false));
-        assert!(super::spot_stop_accepted("громче", Some(0.20), true, false, false));
-        assert!(super::spot_stop_accepted("хватит", Some(0.20), true, false, false));
+        assert!(ok("стоп", None, Ear::Keen, false, false) && !ok("стоп", Some(f32::NAN), Ear::Factory, false, false));
+        assert!(ok("громче", Some(0.20), Ear::Keen, true, false) && ok("хватит", Some(0.20), Ear::Music, false, true));
     }
 
     #[test]

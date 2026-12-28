@@ -11,15 +11,20 @@
   let assistant = $state("");
   let busy = $state("");
   let result = $state(null);
+  // Штатный движок биометрии: 66–100 %. Движок с другой шкалой объявляет её сам (/api/bio).
+  let thresholdMin = $state(66);
+  let thresholdDefault = $state(81.5);
 
   let checkId = $derived(assistants.some((a) => a.id === assistant) ? assistant : active);
-  let threshold = $derived(settings.bio_thresholds?.[checkId] ?? 81.5);
+  let threshold = $derived(settings.bio_thresholds?.[checkId] ?? thresholdDefault);
   const percent = (value) => (value * 100).toLocaleString("ru-RU", { maximumFractionDigits: 1 }) + "%";
 
   async function load() {
     const data = await api("GET", "/api/bio");
     people = data.voiceprints || [];
     max = data.max_samples || max;
+    thresholdMin = data.threshold_min ?? thresholdMin;
+    thresholdDefault = data.threshold_default ?? thresholdDefault;
   }
   onMount(() => { load().catch((error) => toast(error.message, true)); });
 
@@ -118,7 +123,7 @@
 {#key checkId}
   <div class="f">
     <label for="voice-threshold">Порог узнавания</label>
-    <SettingRange id="voice-threshold" label="Порог узнавания" min={66} max={100} step={0.5} value={threshold}
+    <SettingRange id="voice-threshold" label="Порог узнавания" min={thresholdMin} max={100} step={0.5} value={threshold}
       format={(value) => `${Number(value).toLocaleString("ru-RU")}%`} disabled={pending.has("bio_thresholds")}
       onchange={(value) => save("bio_thresholds", () => ({ bio_thresholds: { [checkId]: value } }), "Порог сохранён")} />
     <small>Свой у каждого ассистента. Ниже — узнаёт чаще, но может перепутать похожие голоса.</small>

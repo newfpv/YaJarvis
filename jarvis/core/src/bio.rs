@@ -20,6 +20,89 @@ pub const MAX_SAMPLES: usize = 5;
 /// Сколько открытие разговора ждёт имя. Не успели — разговор идёт без имени.
 pub(crate) const NAME_WAIT: std::time::Duration = std::time::Duration::from_millis(450);
 
+/// Шкала сходства движка биометрии. Штатный `jarvis-bio` узнаёт «свой» голос только выше
+/// 0.66–0.82; другой движок с тем же протоколом `--bio`/`--ca` (например, ECAPA-TDNN) даёт
+/// тому же человеку 0.30–0.55. Такой движок объявляет свою шкалу: `jarvis-bio --thresholds`
+/// печатает `{"guest": 0.30, "confidence": 0.50, "name_wait_ms": 1600}`. Движок без ответа
+/// (штатный печатает подсказку и выходит) оставляет встроенные константы.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EngineScale {
+    /// Ниже — чужой голос; в процентах — нижняя граница порога в настройках.
+    pub guest: f32,
+    /// Порог уверенного узнавания по умолчанию.
+    pub confidence: f32,
+    /// Сколько открытие разговора ждёт имя: медленный движок успевает позже 450 мс.
+    pub name_wait: std::time::Duration,
+}
+
+const DEFAULT_ENGINE_SCALE: EngineScale = EngineScale {
+    guest: GUEST_THRESHOLD,
+    confidence: CONFIDENCE_THRESHOLD,
+    name_wait: NAME_WAIT,
+};
+
+static ENGINE_SCALE: std::sync::RwLock<EngineScale> = std::sync::RwLock::new(DEFAULT_ENGINE_SCALE);
+
+pub fn engine_scale() -> EngineScale {
+    *ENGINE_SCALE.read().unwrap()
+}
+
+/// Нижняя граница порога узнавания в настройках, в процентах.
+pub fn threshold_min() -> f64 {
+    threshold_min_for(engine_scale())
+}
+
+fn threshold_min_for(scale: EngineScale) -> f64 {
+    (f64::from(scale.guest) * 100.0).floor()
+}
+
+impl EngineScale {
+    /// Ответ движка; неполный или бессмысленный — не шкала.
+    fn from_declared(v: &Value) -> Option<EngineScale> {
+        let guest = v.get("guest")?.as_f64()? as f32;
+        let confidence = v.get("confidence")?.as_f64()? as f32;
+        let name_wait_ms = v.get("name_wait_ms").and_then(Value::as_f64).unwrap_or(NAME_WAIT.as_millis() as f64);
+        (0.0 < guest && guest < confidence && confidence <= 1.0 && (0.0..=5000.0).contains(&name_wait_ms))
+            .then_some(EngineScale {
+                guest,
+                confidence,
+                name_wait: std::time::Duration::from_millis(name_wait_ms as u64),
+            })
+    }
+}
+
+/// Спрашивает шкалу у движка. Движок, который такого аргумента не знает, печатает подсказку
+/// и выходит; если он всё же ушёл в работу — не ждём дольше секунды.
+fn probe_engine_scale(bin: &Path) -> Option<EngineScale> {
+    let mut child = Command::new(bin)
+        .arg("--thresholds")
+        .env(
+            "LD_LIBRARY_PATH",
+            crate::cmdspot::quasar_ld_library_path(std::env::var("LD_LIBRARY_PATH").ok().as_deref()),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let out = child.wait_with_output().ok()?;
+    EngineScale::from_declared(&serde_json::from_slice(&out.stdout).ok()?)
+}
+
 /// Кто говорит, по слову активации. Анализ идёт рядом с открытием разговора.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Heard {
@@ -35,7 +118,7 @@ pub type Speaker = tokio::sync::watch::Receiver<Heard>;
 /// Строка для инструкций голосового ИИ. Пустая, если биометрия выключена или не успела.
 pub async fn speaker_note(speaker: Option<Speaker>) -> String {
     let Some(mut rx) = speaker else { return String::new() };
-    let heard = match tokio::time::timeout(NAME_WAIT, rx.wait_for(|h| *h != Heard::Pending)).await {
+    let heard = match tokio::time::timeout(engine_scale().name_wait, rx.wait_for(|h| *h != Heard::Pending)).await {
         Ok(Ok(h)) => h.clone(),
         _ => {
             log::info!("биометрия: имя не успело к началу разговора");
@@ -63,9 +146,13 @@ fn valid_name(name: &str) -> bool {
 
 /// Порог уверенности ассистента в долях: в настройках лежат проценты.
 pub fn profile_threshold(s: &crate::settings::Settings, profile_id: &str) -> f32 {
+    profile_threshold_for(engine_scale(), s, profile_id)
+}
+
+fn profile_threshold_for(scale: EngineScale, s: &crate::settings::Settings, profile_id: &str) -> f32 {
     s.bio_thresholds
         .get(profile_id)
-        .map_or(CONFIDENCE_THRESHOLD, |v| (v.clamp(66.0, 100.0) / 100.0) as f32)
+        .map_or(scale.confidence, |v| (v.clamp(threshold_min_for(scale), 100.0) / 100.0) as f32)
 }
 
 /// Ассистент, которого нужно выбрать по голосу в начале разговора.
@@ -195,6 +282,16 @@ impl BioStore {
         for p in &mut prints {
             p.sample_ids.resize_with(p.embeddings.len(), || rand_hex(6));
         }
+        *ENGINE_SCALE.write().unwrap() = DEFAULT_ENGINE_SCALE;
+        if let Some(declared) = probe_engine_scale(&bin) {
+            log::info!(
+                "биометрия: движок объявил шкалу (гость {:.2}, уверенно {:.2}, ожидание имени {} мс)",
+                declared.guest,
+                declared.confidence,
+                declared.name_wait.as_millis()
+            );
+            *ENGINE_SCALE.write().unwrap() = declared;
+        }
         Self { bin, path, prints: Mutex::new(prints) }
     }
 
@@ -223,7 +320,13 @@ impl BioStore {
             .iter()
             .map(|p| json!({"id": p.id, "name": p.name, "profile_id": p.profile_id, "samples": p.embeddings.len(), "sample_ids": p.sample_ids}))
             .collect();
-        json!({"available": self.available(), "max_samples": MAX_SAMPLES, "voiceprints": list})
+        json!({
+            "available": self.available(),
+            "max_samples": MAX_SAMPLES,
+            "threshold_min": threshold_min(),
+            "threshold_default": engine_scale().confidence * 100.0,
+            "voiceprints": list
+        })
     }
 
     /// Можно ли записать образец: проверка до записи звука.
@@ -452,11 +555,15 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 }
 
 pub fn match_embedding(prints: &[Voiceprint], emb: &[f32], threshold: f32) -> Option<SpeakerMatch> {
+    match_embedding_for(engine_scale().guest, prints, emb, threshold)
+}
+
+fn match_embedding_for(guest: f32, prints: &[Voiceprint], emb: &[f32], threshold: f32) -> Option<SpeakerMatch> {
     let mut scored: Vec<(&Voiceprint, f32)> = prints
         .iter()
         .filter_map(|p| {
             let best = best_score(p, emb);
-            (best >= GUEST_THRESHOLD).then_some((p, best))
+            (best >= guest).then_some((p, best))
         })
         .collect();
     if scored.is_empty() {
@@ -511,6 +618,71 @@ mod tests {
         assert!(!ambig.confident);
         assert!(is_child(0.65));
         assert!(!is_child(0.4));
+    }
+
+    /// Движок с другой шкалой объявляет её сам: пороги и ожидание имени берутся из объявления,
+    /// без объявления остаются штатные.
+    #[test]
+    fn declared_engine_scale_replaces_the_builtin_thresholds() {
+        let ecapa = EngineScale::from_declared(&json!({"guest": 0.30, "confidence": 0.50, "name_wait_ms": 1600})).unwrap();
+        assert_eq!(ecapa.name_wait, std::time::Duration::from_millis(1600));
+        // Без name_wait_ms — штатные 450 мс.
+        assert_eq!(EngineScale::from_declared(&json!({"guest": 0.3, "confidence": 0.5})).unwrap().name_wait, NAME_WAIT);
+        // Неполный или бессмысленный ответ — не шкала.
+        for bad in [
+            json!({}),
+            json!({"guest": 0.3}),
+            json!({"guest": 0.5, "confidence": 0.4}),
+            json!({"guest": 0.0, "confidence": 0.5}),
+            json!({"guest": 0.3, "confidence": 1.5}),
+            json!({"guest": 0.3, "confidence": 0.5, "name_wait_ms": 9000}),
+            json!("usage: jarvis-bio [--bio | --ca]"),
+        ] {
+            assert!(EngineScale::from_declared(&bad).is_none(), "{bad}");
+        }
+        assert_eq!(threshold_min_for(ecapa), 30.0);
+        assert_eq!(threshold_min_for(DEFAULT_ENGINE_SCALE), 66.0);
+
+        let mut s = crate::settings::Settings::default();
+        assert_eq!(profile_threshold_for(ecapa, &s, "p"), 0.5);
+        s.bio_thresholds.insert("p".into(), 20.0);
+        assert_eq!(profile_threshold_for(ecapa, &s, "p"), 0.3, "ниже гостевого порога настройка не опускается");
+        s.bio_thresholds.insert("p".into(), 35.0);
+        assert!((profile_threshold_for(ecapa, &s, "p") - 0.35).abs() < 1e-6);
+        assert_eq!(profile_threshold_for(DEFAULT_ENGINE_SCALE, &s, "p"), GUEST_THRESHOLD);
+
+        // Сходство 0.4 с единственным образом: для ECAPA — знакомый, для штатного движка — чужой.
+        let prints = vec![Voiceprint { id: "1".into(), name: "Иван".into(), embeddings: vec![vec![1.0, 0.0]], ..Default::default() }];
+        let emb = [0.4, 0.916_5];
+        let m = match_embedding_for(ecapa.guest, &prints, &emb, 0.5).unwrap();
+        assert_eq!(m.name, "Иван");
+        assert!(!m.confident, "0.4 ниже уверенных 0.5");
+        assert!(match_embedding_for(GUEST_THRESHOLD, &prints, &emb, 0.5).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_is_asked_for_its_scale_with_a_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("jarvis-bio-{}", rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = |name: &str, script: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let ecapa = engine("ecapa", r#"echo '{"guest":0.3,"confidence":0.5,"name_wait_ms":1600}'"#);
+        assert_eq!(
+            probe_engine_scale(&ecapa),
+            Some(EngineScale { guest: 0.3, confidence: 0.5, name_wait: std::time::Duration::from_millis(1600) })
+        );
+        // Штатный движок такого аргумента не знает: подсказка и ненулевой выход.
+        let stock = engine("stock", r#"echo 'usage: jarvis-bio [--bio | --ca]' >&2; exit 1"#);
+        assert!(probe_engine_scale(&stock).is_none());
+        // Движок ушёл в работу вместо ответа — не ждём дольше секунды.
+        assert!(probe_engine_scale(&engine("stuck", "sleep 5")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn store() -> (PathBuf, BioStore) {

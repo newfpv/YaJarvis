@@ -4111,7 +4111,7 @@ impl Engine {
         // Голос выбирает ассистента один раз, до открытия разговора. Если голос не уверен
         // или не успел, остаётся исходный профиль.
         if allow_voice_switch && s.bio_auto_profile && s.bio_enabled {
-            let matched = self.rt.block_on(speaker_slot.wait(crate::bio::NAME_WAIT));
+            let matched = self.rt.block_on(speaker_slot.wait(crate::bio::engine_scale().name_wait));
             if profile.switch_by_voice(&s, matched.as_ref()) {
                 let next = profile.current.clone();
                 log::info!("биометрия: по голосу выбран ассистент «{}»", next.name);

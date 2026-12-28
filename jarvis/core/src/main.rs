@@ -496,8 +496,17 @@ async fn run(f: Flags, store: settings::Store) {
                     if manifest.provides("youtube") || manifest.provides("music") {
                         let was_playing = music.state().playing;
                         let next = (name == "music.related_end").then(|| data.as_str().map(str::to_owned)).flatten();
-                        music.event_from(&manifest.id, name, data);
+                        let displaced = music.event_from(&manifest.id, name, data);
                         if let Some(e) = engine.get().and_then(std::sync::Weak::upgrade) {
+                            if let Some(old) = displaced {
+                                log::info!("музыка: заиграл «{}», останавливаю «{old}»", manifest.id);
+                                let host = e.host.clone();
+                                tokio::spawn(async move {
+                                    let Some(old) = host.music_provider(&old) else { return };
+                                    let _ = old.runtime.request("music", json!({"op": "stop", "args": Value::Null}),
+                                        std::time::Duration::from_secs(3)).await;
+                                });
+                            }
                             if let Some(id) = next {
                                 tokio::spawn(e.offer_next(id));
                             } else if !was_playing && music.state().playing && music.alice.lock().unwrap().playing() {

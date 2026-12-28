@@ -192,6 +192,8 @@ pub struct Home {
     /// Когда записать накопленные показания.
     dirty: Mutex<Option<Instant>>,
     frozen: AtomicBool,
+    /// Пишем по одному: временный файл у всех общий, и две записи сразу испортили бы список устройств.
+    saving: Mutex<()>,
     me: OnceLock<Weak<Home>>,
 }
 
@@ -211,6 +213,7 @@ pub fn save_now() {
 /// Колонку готовят к продаже: стёртые устройства не должны записаться снова.
 pub fn stop_saving() {
     if let Some(h) = HOME.get() {
+        let _one = h.saving.lock().unwrap(); // начатая запись пусть закончится до стирания
         h.frozen.store(true, Ordering::SeqCst);
     }
 }
@@ -262,6 +265,7 @@ impl Home {
             signals: Mutex::new(None),
             dirty: Mutex::new(None),
             frozen: AtomicBool::new(false),
+            saving: Mutex::new(()),
             me: OnceLock::new(),
         });
         let _ = h.me.set(Arc::downgrade(&h));
@@ -357,6 +361,7 @@ impl Home {
     }
 
     fn save_devices(&self) {
+        let _one = self.saving.lock().unwrap();
         *self.dirty.lock().unwrap() = None;
         if self.frozen.load(Ordering::SeqCst) { return; }
         let store = Store { devices: self.devices.lock().unwrap().clone() };
@@ -374,6 +379,8 @@ impl Home {
     }
 
     pub(crate) fn save_scenarios(&self) {
+        let _one = self.saving.lock().unwrap();
+        if self.frozen.load(Ordering::SeqCst) { return; }
         let list = self.scenarios.lock().unwrap().clone();
         if let Ok(b) = serde_json::to_vec_pretty(&list) {
             let _ = write_atomic(&self.dir.join("home-scenarios.json"), &b, 0o600);
@@ -805,6 +812,30 @@ mod tests {
         assert_eq!(infer_kind(&d), "sensor");
         d.kind = "sensor".into();
         assert_eq!(default_name(&d), "Датчик климата");
+    }
+
+    /// Сохраняют сразу из нескольких потоков, а список устройств каждый раз разной длины.
+    #[test]
+    fn devices_file_survives_saves_from_many_threads() {
+        let dir = std::env::temp_dir().join(format!("jarvis-home-save-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = Home::open(dir.clone());
+        std::thread::scope(|s| {
+            for t in 0..6 {
+                let h = &h;
+                s.spawn(move || for i in 0..20 {
+                    let id = format!("zb:{t}");
+                    let mut ds = h.devices.lock().unwrap();
+                    if i % 2 == 0 { ds.insert(id.clone(), Device { id, name: "Лампа ".repeat(200), ..Default::default() }); } else { ds.remove(&id); }
+                    drop(ds);
+                    h.save_devices();
+                    let _one = h.saving.lock().unwrap();
+                    let text = std::fs::read(h.dir.join("home-devices.json")).unwrap();
+                    assert!(serde_json::from_slice::<Store>(&text).is_ok(), "файл испорчен");
+                });
+            }
+        });
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Мощность розетки может подождать, а открытую дверь и выключенный свет записываем скоро.

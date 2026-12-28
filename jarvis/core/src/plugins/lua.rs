@@ -1612,7 +1612,7 @@ mod tests {
         let mut st_map = BTreeMap::new();
         st_map.insert("yandexhome", super::super::PluginState {
             official: true,
-            source: crate::DEFAULT_REPO.into(),
+            source: crate::PLUGINS_REPO.into(),
             ..Default::default()
         });
         std::fs::write(dir.join("plugins.json"), serde_json::to_vec(&st_map).unwrap()).unwrap();
@@ -2418,7 +2418,7 @@ mod tests {
                 "yandex-music": {
                     "enabled": true,
                     "official": true,
-                    "source": crate::DEFAULT_REPO,
+                    "source": crate::PLUGINS_REPO,
                     "installed_at": "2026-12-08T12:00:00Z"
                 }
             }))
@@ -2475,7 +2475,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("plugins.json"),
-            json!({"yandex-music": {"enabled": true, "official": true, "source": crate::DEFAULT_REPO, "installed_at": "2026-12-22T10:00:00Z"}}).to_string(),
+            json!({"yandex-music": {"enabled": true, "official": true, "source": crate::PLUGINS_REPO, "installed_at": "2026-12-22T10:00:00Z"}}).to_string(),
         )
         .unwrap();
         let host = Host::new(dir.clone(), Hooks::default());
@@ -2511,7 +2511,7 @@ mod tests {
                 "yandex-music": {
                     "enabled": true,
                     "official": true,
-                    "source": crate::DEFAULT_REPO,
+                    "source": crate::PLUGINS_REPO,
                     "installed_at": "2026-12-22T10:00:00Z"
                 }
             }))

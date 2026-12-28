@@ -650,6 +650,10 @@ impl Voice {
                         search = false;
                         continue;
                     }
+                    // код языка не подошёл модели: тот же ключ и модель, но без него
+                    if crate::gemini::is_language_error(&err_msg) && crate::gemini::relax_language(&cand.model, &settings.language) {
+                        continue;
+                    }
                     let failure = classify("gemini", Stage::Connect, &err_msg, ws_code, vpn_blocked());
                     if let Some(pool) = &opts.gemini_pool
                         && let Some(ev) = pool.record_failure(

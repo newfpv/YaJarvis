@@ -237,7 +237,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     }
     let mut next: Settings = serde_json::from_value(out)?;
     timezone(&next.timezone)?;
-    if !["", "ru", "en", "uk"].contains(&next.language.as_str()) {
+    if !["", "ru", "en", "uk", "kk"].contains(&next.language.as_str()) {
         return Err(invalid("Неизвестный язык"));
     }
     if !["voice", "alice"].contains(&next.wake_reply_sound.as_str()) {

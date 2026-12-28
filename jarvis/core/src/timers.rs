@@ -178,7 +178,9 @@ pub fn reminder_speech(label: &str, language: &str) -> String {
     let label = label.trim().trim_end_matches(['.', '!']);
     let has = |letters: std::ops::RangeInclusive<char>| label.chars().any(|c| letters.contains(&c));
     let language = match language {
-        "ru" | "en" | "uk" => language,
+        "ru" | "en" | "uk" | "kk" => language,
+        // Раньше украинского: буква «і» есть и в казахском.
+        _ if label.to_lowercase().contains(['ә', 'ғ', 'қ', 'ң', 'ө', 'ұ', 'ү', 'һ']) => "kk",
         _ if label.contains(['і', 'ї', 'є', 'ґ', 'І', 'Ї', 'Є', 'Ґ']) => "uk",
         _ if has('a'..='z') && !has('а'..='я') => "en",
         _ => "ru",
@@ -186,6 +188,7 @@ pub fn reminder_speech(label: &str, language: &str) -> String {
     let (start, empty) = match language {
         "en" => ("Reminder", "it's time, you asked me to remind you"),
         "uk" => ("Нагадую", "час настав, ви просили нагадати"),
+        "kk" => ("Еске саламын", "уақыты болды, еске салуды сұраған едіңіз"),
         _ => ("Напоминаю", "пора, вы просили напомнить"),
     };
     if label.is_empty() {
@@ -2118,10 +2121,14 @@ mod tests {
         assert_eq!(reminder_speech("Выключить плиту.", "ru"), "Напоминаю: выключить плиту.");
         assert_eq!(reminder_speech("Check the fridge", "en"), "Reminder: check the fridge.");
         assert_eq!(reminder_speech("Вимкнути плиту", "uk"), "Нагадую: вимкнути плиту.");
+        assert_eq!(reminder_speech("Дәрі ішу", "kk"), "Еске саламын: дәрі ішу.");
+        assert_eq!(reminder_speech("", "kk"), "Еске саламын: уақыты болды, еске салуды сұраған едіңіз.");
         assert_eq!(reminder_speech(" ", "en"), "Reminder: it's time, you asked me to remind you.");
         // Язык не выбран: по самому напоминанию.
         assert_eq!(reminder_speech("Check the fridge", ""), "Reminder: check the fridge.");
         assert_eq!(reminder_speech("Полити квіти", ""), "Нагадую: полити квіти.");
+        assert_eq!(reminder_speech("Гүлге су құю", ""), "Еске саламын: гүлге су құю.");
+        assert_eq!(reminder_speech("Дәрі ішу", ""), "Еске саламын: дәрі ішу.");
         assert_eq!(reminder_speech("Позвонить в IKEA", ""), "Напоминаю: позвонить в IKEA.");
         assert_eq!(reminder_speech("", ""), "Напоминаю: пора, вы просили напомнить.");
         assert_eq!(reminder_speech("TV repair", "en"), "Reminder: TV repair.");

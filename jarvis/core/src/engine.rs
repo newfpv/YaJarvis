@@ -1312,7 +1312,7 @@ impl Engine {
         if audible < RATE / 2 {
             return Err("Слишком тихо: говорите 2–3 секунды ближе к колонке".into());
         }
-        self.bio.analyze(&pcm).ok_or_else(|| "Не удалось разобрать голос, попробуйте ещё раз".into())
+        self.bio.analyze(&pcm)
     }
 
     pub fn set_background_training(&self, minutes: Option<u32>) {
@@ -4082,22 +4082,22 @@ impl Engine {
             return None;
         }
         let mut speaker = None;
-        let speaker_slot = if by_word && s.bio_enabled && self.bio.available() && clip.len() >= 16000 {
+        // Сравнивать не с чем или программа недавно не смогла — не запускаем её на каждое имя.
+        let speaker_slot = if by_word && s.bio_enabled && self.bio.available() && clip.len() >= 16000
+            && self.bio.has_prints() && !self.bio.resting() {
             let slot = crate::bio::SpeakerSlot::pending();
             let slot_tx = slot.clone();
             let bio = self.bio.clone();
             let bio_clip = clip.clone();
             let threshold = crate::bio::profile_threshold(&s, &profile.current.id);
             let (tx, rx) = tokio::sync::watch::channel(crate::bio::Heard::Pending);
-            if bio.has_prints() {
-                speaker = Some(rx);
-            }
+            speaker = Some(rx);
             std::thread::spawn(move || {
-                let Some(a) = bio.analyze(&bio_clip) else {
+                let Ok(a) = bio.analyze(&bio_clip) else {
                     slot_tx.finish(None);
                     return;
                 };
-                let (found, heard) = bio.hear(&a.emb, threshold);
+                let (found, heard) = bio.hear(&a, threshold);
                 if found.is_none() && crate::bio::is_child(a.age) {
                     log::info!("биометрия: детский голос (age {:.2})", a.age);
                 }

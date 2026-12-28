@@ -107,6 +107,8 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "delayed.json",
     "timers-missed.json",
     "voiceprints.json",
+    "libtflite.so",
+    "bio_lingware",
     "music-recent.json",
     "counter.json",
     "restore-plugins.json",

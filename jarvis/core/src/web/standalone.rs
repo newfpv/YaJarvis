@@ -1081,7 +1081,7 @@ pub async fn bio_enroll(State(app): State<App>, Json(v): Json<Value>) -> Respons
     }
     let res = tokio::task::spawn_blocking(move || {
         let analysis = app.engine.capture_voice()?;
-        app.bio.enroll(&name, &profile_id, analysis.emb, replace.as_deref())
+        app.bio.enroll(&name, &profile_id, analysis, replace.as_deref())
     })
     .await;
     match res {
@@ -1099,7 +1099,7 @@ pub async fn bio_check(State(app): State<App>, Json(v): Json<Value>) -> Response
     }
     let res = tokio::task::spawn_blocking(move || {
         let analysis = app.engine.capture_voice()?;
-        app.bio.check(&analysis.emb, threshold)
+        app.bio.check(&analysis, threshold)
     })
     .await;
     match res {

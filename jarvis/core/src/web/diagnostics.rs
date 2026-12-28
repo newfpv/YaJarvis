@@ -1290,6 +1290,13 @@ pub async fn report(State(app): State<App>) -> Response {
         "environment".to_string(),
         tokio::task::spawn_blocking(move || environment_section(&env_dir)).await.unwrap_or_default(),
     ));
+    let voices = if app.engine.talking() {
+        "идёт разговор, проверка пропущена".to_string()
+    } else {
+        let bio = app.bio.clone();
+        tokio::task::spawn_blocking(move || bio.report()).await.unwrap_or_default()
+    };
+    sections.push(("voice_id (узнавание по голосу)".to_string(), voices));
     sections.push(("journal (последние реплики, без текста)".to_string(), journal_section(&app, &tz)));
 
     let data_dir = app.data_dir.clone();

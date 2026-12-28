@@ -614,11 +614,24 @@ fi"#).await?;
         self.job.lock().unwrap().lines.push(text.into());
     }
     async fn push(&self, target: SocketAddrV4, path: &Path, remote_path: &str) -> Result<(), String> {
+        let size = std::fs::metadata(path).map_or(0, |m| m.len());
         let path = path.to_str().ok_or("Недопустимый путь к файлу")?;
-        self.adb(&["-s", &target.to_string(), "push", path, remote_path], 120)
+        self.adb(&["-s", &target.to_string(), "push", path, remote_path], push_seconds(size))
             .await?;
         Ok(())
     }
+}
+
+/// Первая Мини принимает файл со скоростью около 50 КБ/с, и ядро копируется почти четыре минуты.
+fn push_seconds(size: u64) -> u64 {
+    (size / 20_000).max(120)
+}
+
+#[test]
+fn a_slow_station_has_time_to_receive_the_core() {
+    assert_eq!(push_seconds(1500), 120);
+    let core = 14_000_000;
+    assert!(push_seconds(core) >= 2 * core / 50_000);
 }
 
 fn adb_device_targets(devices: &str) -> (BTreeSet<Ipv4Addr>, Vec<SocketAddrV4>) {

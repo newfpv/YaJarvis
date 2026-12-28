@@ -775,7 +775,7 @@ impl Voice {
                     }
                     music_turn.observe_tool(&name, &args, &outcome);
                     if tasks.is_empty() && self.dialog.user_turns()==1
-                        && matches!(name.as_str(),"set_lamp" | "set_speaker_volume" | "bluetooth" | "schedule" | "delayed_action" | "smart_home" | "alice_command")
+                        && matches!(name.as_str(),"set_lamp" | "set_speaker_volume" | "get_speaker_volume" | "bluetooth" | "schedule" | "delayed_action" | "smart_home" | "alice_command")
                         && !outcome.starts_with("Команду обрабатывает") && !outcome.ends_with('?')
                         && !crate::music::wants_keep_talking(&self.dialog.utterance().1)
                     {

@@ -639,6 +639,26 @@ impl Classic {
                 )
                 .await;
         }
+        // У Gemini лимит считается по запросам, и он небольшой: там ответ просим целиком.
+        let parts=if provider=="gemini"{vec![text.to_owned()]}else{crate::speech_parts::split(text)};
+        // Ответ считается звучащим и между частями: перебить его можно в любой момент.
+        let (asked,sounding)=(AtomicU64::new(0),std::sync::OnceLock::new());
+        crate::speech_parts::speak(parts,|part|{
+            let start=asked.fetch_add(1,Ordering::SeqCst)==0;
+            async move{
+                let sound=self.synthesize(context,&part).await;
+                // Начало ответа уже звучит: это не сбой, из-за которого закрывают разговор.
+                if sound.is_err()&&!start{*self.last_failure.lock().unwrap()=None;}
+                sound
+            }
+        },|samples|{
+            sounding.get_or_init(||{crate::lat::mark("TTS: синтез готов, отдаю в плеер");Sounding::new(&self.sounding)});
+            self.play_samples(samples,generation)
+        }).await
+    }
+    /// Озвучить текст выбранным синтезом: 24 кГц моно.
+    async fn synthesize(&self,context:&Context,text:&str)->Result<Vec<i16>,String>{
+        let provider=context.profile.effective_tts_engine();
         let voice=if !context.profile.tts_voice.is_empty(){context.profile.tts_voice.as_str()}else if provider=="gemini"{crate::settings::GEMINI_TTS_DEFAULT_VOICE}else if !context.profile.voice.is_empty(){context.profile.voice.as_str()}else if provider=="openai"{"alloy"}else{""};
         let result=match provider {
             "openai"=>{
@@ -670,19 +690,20 @@ impl Classic {
                 Err(e) => { self.record_failure(context, id, crate::voice_error::Stage::Connect, &e); return Err(e); }
             },
         };
-        let samples=tts_samples(&result)?;
-        crate::lat::mark("TTS: синтез готов, отдаю в плеер");
-        let _sounding=Sounding::new(&self.sounding);
+        tts_samples(&result)
+    }
+    /// Отдать звук в плеер. `None` — ответ перебили или разговор закрыт.
+    async fn play_samples(&self,samples:Vec<i16>,generation:u64)->Result<Option<Duration>,String>{
         for chunk in samples.chunks(1200){
             let mut pcm=chunk.to_vec();
             loop {
-                if self.closed.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst)!=generation{return Ok(());}
+                if self.closed.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst)!=generation{return Ok(None);}
                 let tx=self.out.lock().unwrap().clone().ok_or("Разговор закрыт")?;
-                match tx.try_send(pcm){Ok(())=>break,Err(std::sync::mpsc::TrySendError::Full(data))=>pcm=data,Err(_)=>return Ok(())}
+                match tx.try_send(pcm){Ok(())=>break,Err(std::sync::mpsc::TrySendError::Full(data))=>pcm=data,Err(_)=>return Ok(None)}
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
-        Ok(())
+        Ok(Some(Duration::from_secs_f64(samples.len() as f64/24000.0)))
     }
 }
 impl Session for Classic {
@@ -785,8 +806,10 @@ impl Capture {
         Some((&self.speech, self.silence))
     }
 
-    pub(crate) fn seed_local(&mut self, tail: &[i16]) {
-        self.preroll.extend_from_slice(&tail[tail.len().saturating_sub(1600)..]);
+    /// Имя целиком: останется в записи, если команда сказана слитно с ним, и уйдёт после первой паузы.
+    pub(crate) fn seed_local(&mut self, name: &[i16]) {
+        self.preroll.extend_from_slice(name);
+        self.quiet = 0;
     }
 
     pub(crate) fn feed_chunks(&mut self, pcm: &[i16]) -> (bool, Vec<Vec<i16>>) {
@@ -896,6 +919,34 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         sess.close();host.stop_all().await;std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Плагин озвучки отвечает звуком, по которому видно номер запроса; третий запрос не удаётся.
+    #[cfg(feature="lua")]
+    #[tokio::test]
+    async fn long_answer_is_spoken_in_parts(){
+        let dir=std::env::temp_dir().join(format!("jarvis-classic-parts-{}",crate::settings::rand_hex(6)));
+        let pdir=dir.join("plugins/my-tts");std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("plugin.json"),json!({"id":"my-tts","name":"my-tts","version":"1","kind":"lua","category":"assistant","main":"main.lua","provides":["tts"]}).to_string()).unwrap();
+        let sound=|n:i16|B64.encode(n.to_le_bytes().repeat(2400));
+        std::fs::write(pdir.join("main.lua"),format!(r#"local n=0;local sounds={{'{}','{}'}};return {{speak=function(req) n=n+1;assert(#req.text<600);if n>2 then error('лимит') end;return {{audio=sounds[n],rate=24000}} end}}"#,sound(1),sound(2))).unwrap();
+        let host=Host::new(dir.clone(),crate::plugins::Hooks::default());host.load().await;
+        let store=crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let tools=Arc::new(Tools::new(host.clone(),store));
+        let profile=Profile{mode:"classic".into(),engine:"classic".into(),tts_engine:"my-tts".into(),..Default::default()};
+        let sess=Classic::open(&tokio::runtime::Handle::current(),host.clone(),tools.clone(),Arc::new(Journal::default()),Settings::default(),profile.clone(),"inst".into(),"Джарвис".into());
+        let rx=sess.take_audio().unwrap();
+        let ctx=Context{host:host.clone(),tools,settings:Settings::default(),profile,instructions:"inst".into(),phrase:"Джарвис".into(),speaker:None,history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None};
+        let text="Завтра в Москве облачно и прохладно. ".to_owned()+&"Днём около минус пяти градусов, к вечеру пойдёт снег. ".repeat(8);
+        sess.speak(&ctx,&text,0).await.unwrap();
+        let mut heard=vec![];while let Ok(pcm)=rx.try_recv(){heard.extend(pcm);}
+        assert_eq!(heard,[vec![1i16;2400],vec![2;2400]].concat(),"две части по порядку");
+        assert!(!sess.sounding.load(Ordering::SeqCst),"ответ кончился");
+        assert!(sess.last_failure().is_none(),"конец не озвучен, но разговор продолжается");
+        // Начало не озвучилось совсем — это сбой, как и раньше.
+        assert!(sess.speak(&ctx,"Привет.",0).await.is_err());
+        assert!(sess.last_failure().is_some());
+        sess.close();host.stop_all().await;std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn sine_wave(samples: usize, amp: i16) -> Vec<i16> {
         (0..samples)
             .map(|i| ((i as f64 * 2.0 * std::f64::consts::PI * 300.0 / 16000.0).sin() * amp as f64).round() as i16)
@@ -911,7 +962,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         assert!(capture.feed_chunks(&[0; 2880]).1.is_empty());
         let (prefix, gap) = capture.local_audio().unwrap();
         assert_eq!(gap, 2880);
-        assert!(prefix.starts_with(&[3; 1600]));
+        assert!(prefix.starts_with(&[3; 2400]));
         let first = prefix.to_vec();
         capture.feed_chunks(&sine_wave(6400, 800));
         assert_eq!(capture.local_audio().unwrap().1, 0);
@@ -919,6 +970,24 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         assert_eq!(full.len(), 1);
         assert!(full[0].starts_with(&first));
         assert!(capture.local_audio().is_none());
+    }
+
+    /// Слитная фраза: распознаватель на колонке получает имя целиком. От хвоста «…вис» он слышал
+    /// «включи» вместо «выключи», а в шуме терял глагол.
+    #[test]
+    fn local_capture_keeps_the_whole_name_of_a_joined_command() {
+        let name = sine_wave(16_000, 900);
+        let mut joined = Capture::local(0.55, 24., 0);
+        joined.seed_local(&name);
+        joined.feed_chunks(&[3; 1280]); // 80 мс между словами: всё ещё одна фраза
+        joined.feed_chunks(&sine_wave(6400, 800));
+        assert!(joined.local_audio().unwrap().0.starts_with(&name));
+        // После имени пауза: распознаватель получает только саму команду.
+        let mut paused = Capture::local(0.55, 24., 0);
+        paused.seed_local(&name);
+        paused.feed_chunks(&[3; 6400]);
+        paused.feed_chunks(&sine_wave(6400, 800));
+        assert_eq!(paused.local_audio().unwrap().0.len(), 1600 + 6400);
     }
 
     #[test]

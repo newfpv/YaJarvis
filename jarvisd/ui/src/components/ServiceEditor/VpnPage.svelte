@@ -152,6 +152,14 @@
         <VpnSwitch id={serviceId} {label} state={snapshot} {action} describe={false} />
       {/each}
     </div>
+    {#if snapshot.vpn_plugins?.length}
+      <h3 class="vpn-sub-h">Отдельные плагины</h3>
+      <div class="vpn-list">
+        {#each snapshot.vpn_plugins as p (p.id)}
+          <VpnSwitch id={`plugin:${p.id}`} label={p.name} state={snapshot} {action} describe={false} />
+        {/each}
+      </div>
+    {/if}
   </div>
 </section>
 
@@ -165,7 +173,7 @@
       <small>Запрос к каждому сервису, включая установку соединения.</small>
     </div>
     {#if network?.pending}
-      <div class="vpn-net" id="net-res"><div class="nr"><span class="spin"></span>Проверяю…</div></div>
+      <div class="vpn-net" id="net-res"><div class="nr pending"><span class="spin"></span>Проверяю…</div></div>
     {:else if network}
       <div class="vpn-net" id="net-res">
         {#each Object.entries(network.results) as [name, result] (name)}
@@ -178,6 +186,7 @@
 
 <style>
   .vpn-file { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+  .vpn-sub-h { margin: 18px 0 8px; font-size: 13px; font-weight: 600; color: var(--muted); }
   .btn.disabled { opacity: .5; pointer-events: none; }
   .vpn-ok::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--ok, #3ccf7a); vertical-align: 1px; }
   .vpn-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
@@ -185,8 +194,10 @@
   .vpn-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); column-gap: 32px; }
   .vpn-list :global(.vpn-sw) { min-height: 44px; }
   .vpn-net { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 0 32px; }
-  .vpn-net .nr { display: flex; justify-content: space-between; gap: 12px; padding: 9px 0; border-bottom: 1px solid var(--soft-line); font-size: 13.5px; }
-  .vpn-net .nr span { color: var(--fg2); font-variant-numeric: tabular-nums; }
+  .vpn-net .nr { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; min-height: 0; padding: 9px 0; border: 0; border-bottom: 1px solid var(--soft-line); border-radius: 0; background: none; font-size: 13.5px; }
+  .vpn-net .nr.pending { align-items: center; justify-content: flex-start; border-bottom: 0; }
+  .vpn-net .nr b { min-width: 0; }
+  .vpn-net .nr span { color: var(--fg2); font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
   .vpn-net .nr.ok span { color: var(--ok, #3ccf7a); }
   .vpn-net .nr.bad span { color: var(--err, #ff6b6b); }
   .vpn-subs { padding-block: 16px !important; }

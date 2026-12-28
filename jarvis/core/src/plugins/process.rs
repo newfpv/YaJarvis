@@ -49,6 +49,11 @@ impl Group {
         #[cfg(unix)]
         if let Some(pid) = _pid.filter(|pid| *pid > 1) {
             unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+            // Вместе с плагином мог погибнуть его плеер.
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_millis(300));
+                crate::dmix::free_abandoned();
+            });
         }
     }
 }

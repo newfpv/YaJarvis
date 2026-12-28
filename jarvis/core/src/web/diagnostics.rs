@@ -113,7 +113,7 @@ pub async fn hardware(State(app): State<App>) -> Response {
             "talking":eng.talking(), "playing":eng.music.playing(), "paused":eng.music.paused_recently(),
             "lights":{"brightness":s.led.brightness, "auto":s.led.auto_brightness,
                       "clock":s.modes.clock, "clock_brightness":s.modes.brightness,
-                      "music_mode":s.led.music_mode, "music_display":s.led.music_display, "music_display_chapter":s.led.music_display_chapter, "music_brightness":s.led.music_brightness,
+                      "music_mode":s.led.music_mode, "music_display":s.led.music_display, "music_brightness":s.led.music_brightness,
                       "night":s.is_night(),"quiet":s.dnd(), "hardware":eng.leds.hardware_status(),
                       "sysfs_leds":sysfs_led_names(), "framebuffers":sysfs_framebuffers()},
             "volume":crate::speakervol::hardware_status()
@@ -147,7 +147,7 @@ pub async fn logs(State(app): State<App>, Query(query): Query<HashMap<String, St
     }
 }
 
-fn tail(path: &Path, n: usize, filter: &str) -> std::io::Result<Vec<String>> {
+pub(crate) fn tail(path: &Path, n: usize, filter: &str) -> std::io::Result<Vec<String>> {
     let mut file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();
     let window = if filter.is_empty() {
@@ -1024,6 +1024,7 @@ pub(crate) struct ReportData {
     pub wake_model_ready: bool,
     pub speaker_volume: i64,
     pub free_data_mb: u64,
+    pub firmware: String,
     pub profiles_count: usize,
     pub active_engine: String,
     pub active_model: String,
@@ -1068,6 +1069,22 @@ pub(crate) struct ReportData {
     pub private_words: Vec<String>,
 }
 
+/// Сборка прошивки из /etc/os-release: по ней видно, что у двух одинаковых колонок разные версии Алисы.
+pub(crate) fn firmware_build(os_release: &str) -> String {
+    let field = |name: &str| {
+        os_release.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            .map(|v| v.trim().trim_matches(['"', '\'']))
+            .filter(|v| !v.is_empty())
+    };
+    let system = [field("PRETTY_NAME"), field("BUILD_TYPE")].into_iter().flatten().collect::<Vec<_>>().join(", ");
+    match field("BUILD_ID") {
+        Some(build) if system.is_empty() => build.into(),
+        Some(build) => format!("{build} ({system})"),
+        None => system,
+    }
+}
+
 pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# YaJarvis diagnostic report");
@@ -1082,6 +1099,9 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
     let _ = writeln!(out, "version: {}", data.version);
     let _ = writeln!(out, "arch: {}", data.arch);
     let _ = writeln!(out, "model: {} ({})", data.model_name, data.model_id);
+    if !data.firmware.is_empty() {
+        let _ = writeln!(out, "firmware: {}", redact_secrets(&data.firmware, extra_secrets));
+    }
     let _ = writeln!(out, "uptime_s: {}", data.uptime_s);
     let _ = writeln!(out, "no_alice: {}", data.no_alice);
     let _ = writeln!(out, "mic_online: {}", data.mic_online);
@@ -1317,6 +1337,7 @@ pub async fn report(State(app): State<App>) -> Response {
             .load(std::sync::atomic::Ordering::Relaxed),
         speaker_volume,
         free_data_mb,
+        firmware: firmware_build(&std::fs::read_to_string("/etc/os-release").unwrap_or_default()),
         profiles_count: s.profiles.len(),
         active_engine: active.engine.clone(),
         active_model,
@@ -1381,6 +1402,14 @@ pub async fn report(State(app): State<App>) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_names_the_firmware_build() {
+        let midi = "NAME=Buildroot\nVERSION=-g32038a65\nID=buildroot\nVERSION_ID=2023.11.1\nPRETTY_NAME=\"Buildroot 2023.11.1\"\nBUILD_ID=4923786594\nBUILD_TYPE=user\n";
+        assert_eq!(firmware_build(midi), "4923786594 (Buildroot 2023.11.1, user)");
+        assert_eq!(firmware_build("PRETTY_NAME='Buildroot 2020'\n"), "Buildroot 2020");
+        assert_eq!(firmware_build(""), "");
+    }
 
     #[test]
     fn log_tail_filters_caps_bytes_and_preserves_utf8() {
@@ -1576,6 +1605,7 @@ mod tests {
             wake_model_ready: true,
             speaker_volume: 5,
             free_data_mb: 120,
+            firmware: "4923786594 (Buildroot 2023.11.1, user)".into(),
             profiles_count: 1,
             active_engine: "gemini".into(),
             active_model: "gemini-3.8-live".into(),
@@ -1619,6 +1649,7 @@ mod tests {
         };
         let report_text = render_report(&payload, &extras);
         assert!(report_text.contains("[system]"));
+        assert!(report_text.contains("firmware: 4923786594 (Buildroot 2023.11.1, user)"));
         assert!(report_text.contains("[settings]"));
         assert!(report_text.contains("vpn_subscriptions_count: 1"));
         assert!(report_text.contains("[initial_audio]"));
@@ -1654,6 +1685,7 @@ openai: [REDACTED]"));
             wake_model_ready: true,
             speaker_volume: 5,
             free_data_mb: 120,
+            firmware: "4923786594 (Buildroot 2023.11.1, user)".into(),
             profiles_count: 1,
             active_engine: "gemini".into(),
             active_model: "gemini-live".into(),

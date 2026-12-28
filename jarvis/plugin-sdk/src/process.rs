@@ -120,6 +120,10 @@ impl HostLink {
     pub async fn spectrum(&self) -> Result<Value, String> {
         self.call("music.spectrum", Value::Null, std::time::Duration::from_secs(2)).await
     }
+    /// Маршрутизация сети для «Плагины» (право `network`): `{}` напрямую, `{socks,user,pass}` через VPN, `{error}`.
+    pub async fn network(&self) -> Result<Value, String> {
+        self.call("network", Value::Null, std::time::Duration::from_secs(3)).await
+    }
     /// Событие Realtime-разговора (`provides: ["realtime"]`).
     pub async fn realtime_event(&self, id: &str, kind: &str, value: Value, last: bool) -> Result<(), String> {
         self.call("realtime.event", json!({"id": id, "kind": kind, "value": value, "final": last}), std::time::Duration::from_secs(5))

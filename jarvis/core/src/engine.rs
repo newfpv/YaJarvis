@@ -2635,9 +2635,12 @@ impl Engine {
         let active_talk = talking || self.player.playing() || self.saying.load(Ordering::Relaxed);
         let timer_ringing = self.timers.is_ringing();
         let music_playing = self.music_playing();
-        // Модель сообщает о «стоп» с 0,30. Пока звенит таймер, разговора нет, и второго шанса у тихого «стоп» не будет.
-        let alarm = timer_ringing && !talking && phrase == "стоп" && conf.is_some_and(|c| c >= 0.30);
-        if !alarm && !spot_stop_accepted(phrase, conf, ear, active_talk || timer_ringing, music_playing) {
+        // Модель сообщает о «стоп» с 0,30. Пока звенит таймер, разговора нет, и второго шанса у тихого «стоп»
+        // не будет. То же, когда микрофон для модели закрыт до конца ответа: сама она «стоп» не услышит.
+        let only_ear = timer_ringing && !talking
+            || talking && self.st.lock().unwrap().live.as_ref().is_some_and(|live| live.dialog().followups_blocked());
+        let quiet_stop = only_ear && phrase == "стоп" && conf.is_some_and(|c| c >= 0.30);
+        if !quiet_stop && !spot_stop_accepted(phrase, conf, ear, active_talk || timer_ringing, music_playing) {
             if let Some(c) = conf {
                 log::info!(
                     "команды: пропустил «{phrase}» с низкой уверенностью ({c:.2}; разговор={active_talk}, таймер={timer_ringing}, музыка={music_playing})"
@@ -8844,6 +8847,31 @@ end}"#).unwrap();
             assert!(!e.timers.is_ringing());
         }).await.unwrap();
         assert!(!super::spot_stop_accepted("стоп", Some(0.31), super::Ear::Keen, false, true));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Модель слышит «стоп» сама, пока микрофон для неё открыт. Закрыт — верим и тихому «стоп» распознавателя.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quiet_stop_ends_the_answer_when_the_model_cannot_hear() {
+        let dir = std::env::temp_dir().join(format!("jarvis-stop-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        use crate::session::Session;
+        let engine = new_test_engine(&dir);
+        let spy = SpySession::new(std::time::Instant::now());
+        {
+            let mut st = engine.st.lock().unwrap();
+            st.live = Some(spy.clone());
+            st.busy = true;
+        }
+        let stopped = || { let st = engine.st.lock().unwrap(); st.aborted || st.live.is_none() || spy.dialog().stop_requested() };
+        assert!(engine.talking());
+        engine.on_command("стоп", Some(0.32), super::Ear::Keen);
+        assert!(!stopped());
+        spy.dialog().block_followups();
+        engine.on_command("стоп", Some(0.2), super::Ear::Keen);
+        assert!(!stopped());
+        engine.on_command("стоп", Some(0.32), super::Ear::Keen);
+        assert!(stopped());
         let _ = std::fs::remove_dir_all(dir);
     }
 

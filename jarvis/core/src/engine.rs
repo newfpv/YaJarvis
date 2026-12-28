@@ -103,6 +103,7 @@ struct St {
     live: Option<Arc<dyn Session>>,
     busy: bool,
     holding: bool,   // разговора с моделью ещё нет — звук с момента слова копится в hold
+    wake_cue: bool,  // играет отклик на слово («Да?»): распознавателю команд это не речь
     hold: Vec<i16>,  // уйдёт модели целиком, когда разговор откроется
     /// То же, что в `hold`, и звук до слова, но уже без эха отклика и шума: это слышит модель.
     hold_clean: Vec<i16>,
@@ -497,6 +498,17 @@ fn handoff_initial_audio(
 
 /// Сколько тишины после слова активации значит «фразы не будет»: не ждём быстрых фраз Vosk.
 const LOCAL_PHRASE_SILENCE: Duration = Duration::from_millis(700);
+
+/// Сколько распознаватель команд ждёт начала речи. С сетью недолго: всё это время модель не слышит человека.
+/// Без сети его больше некому услышать, и можно подождать, пока он дослушает «Да?» (#426).
+fn command_start_wait(alarm: bool, offline: bool) -> Duration {
+    Duration::from_millis(if alarm { 2500 } else if offline { 3000 } else { 850 })
+}
+
+/// Сколько модель ждёт решения распознавателя, пока он слушает.
+fn local_listen_limit(offline: bool) -> Duration {
+    Duration::from_secs(if offline { 9 } else { 3 })
+}
 
 #[derive(Default)]
 struct EchoWindow {
@@ -2443,15 +2455,16 @@ impl Engine {
     }
 
     /// Перед тем как отдать звук модели: дождаться решения распознавателя (не дольше 3 с от слова,
-    /// пока он слушает; выполнение уже распознанной команды дожидаемся).
+    /// пока он слушает, без сети — 9 с; выполнение уже распознанной команды дожидаемся).
     fn wait_for_local_turn(&self, wake_at: Instant) {
+        let limit = local_listen_limit(!crate::net::ready());
         loop {
             {
                 let mut st = self.st.lock().unwrap();
                 match st.local_turn {
                     LocalTurn::Idle | LocalTurn::Cut => break,
                     _ if st.aborted => { st.local_turn = LocalTurn::Cut; break; }
-                    LocalTurn::Listening if wake_at.elapsed() >= Duration::from_secs(3) => {
+                    LocalTurn::Listening if wake_at.elapsed() >= limit => {
                         st.local_turn = LocalTurn::Cut;
                         break;
                     }
@@ -2479,16 +2492,22 @@ impl Engine {
         let mut stream = None;
         let mut candidate: Option<(usize, String)> = None;
         let mut retried = false;
+        let offline = !alarm && !crate::net::ready();
+        let mut quiet_from = start; // без сети тишину считаем с конца отклика
         let text = loop {
             if cancelled() { return !parallel; }
             if start.elapsed()>Duration::from_secs(9)
-                || (!capture.in_speech() && start.elapsed()>Duration::from_millis(if alarm {2500} else {850})) { return false; }
-            let samples = {
+                || (!capture.in_speech() && quiet_from.elapsed()>command_start_wait(alarm, offline)) { return false; }
+            let (samples, cue) = {
                 let st = self.st.lock().unwrap();
                 let new = st.hold.get(pos..).unwrap_or_default().to_vec();
                 pos = st.hold.len();
-                new
+                (new, st.wake_cue)
             };
+            if cue && offline {
+                capture.expect_echo(samples.len() + RATE * ECHO_TAIL.as_millis() as usize / 1000);
+                quiet_from = Instant::now();
+            }
             if samples.is_empty() {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
@@ -2992,6 +3011,7 @@ impl Engine {
             st.aborted = false;
             st.phrase_claimed = false;
             st.local_turn = LocalTurn::Idle;
+            st.wake_cue = false;
             st.hold.clear();
             st.hold_clean.clear();
             st.preroll_clean.clear();
@@ -4301,10 +4321,12 @@ impl Engine {
                         (cue_at - session_done).as_secs_f64()
                     );
                 }
+                self.st.lock().unwrap().wake_cue = true;
                 self.play_wake_cue(&cue, &p.engine, opening_at);
                 reply_played = true;
                 // Отклик доиграл; остался его хвост в комнате и в буферах микрофона.
                 let mut st = self.st.lock().unwrap();
+                st.wake_cue = false;
                 st.hold_echo = st.hold.len() + RATE * ECHO_TAIL.as_millis() as usize / 1000;
             }
             if by_word {
@@ -8094,6 +8116,14 @@ end}"#).unwrap();
             bio,
             raw_mic,
         )
+    }
+
+    #[test]
+    fn command_window_grows_only_without_network() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!((super::command_start_wait(false, false), super::local_listen_limit(false)), (ms(850), ms(3000)), "с сетью модель ждёт столько же");
+        assert_eq!((super::command_start_wait(true, true), super::command_start_wait(true, false)), (ms(2500), ms(2500)));
+        assert!(super::command_start_wait(false, true) > ms(2500) && super::local_listen_limit(true) > super::local_listen_limit(false));
     }
 
     #[test]

@@ -704,7 +704,7 @@ impl Capture {
 
     /// Фраза не начнётся, пока звучит отклик. Сам звук сохраняется: если человек заговорил
     /// поверх «Да?» и продолжает, начало его фразы не потеряется.
-    fn expect_echo(&mut self, samples: usize) {
+    pub(crate) fn expect_echo(&mut self, samples: usize) {
         if samples > 0 {
             self.echo = samples;
             self.quiet = 0;

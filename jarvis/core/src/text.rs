@@ -506,6 +506,29 @@ async fn stt_cloud(
     }
 }
 
+/// Чем расшифровать запись. Модель не выбрана — та же, что в своём пайплайне, а за ней текстовые: прежние
+/// 2.5 новым ключам уже не отвечают (#423).
+fn stt_gemini_models(configured: &str) -> Vec<String> {
+    use crate::{llm::{GEMINI_TEXT_FALLBACK, GEMINI_TEXT_MODEL}, settings::GEMINI_STT_DEFAULT_MODEL};
+    let mut models: Vec<String> = match configured.trim() {
+        "" => [GEMINI_STT_DEFAULT_MODEL, GEMINI_TEXT_FALLBACK, GEMINI_TEXT_MODEL].map(String::from).into(),
+        chosen => [chosen, GEMINI_STT_DEFAULT_MODEL, "gemini-transcribe-1"].map(String::from).into(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    models.retain(|m| seen.insert(m.clone()));
+    models
+}
+
+#[test]
+fn voice_messages_use_models_that_still_answer() {
+    let models = stt_gemini_models("");
+    assert_eq!(models[0], crate::settings::GEMINI_STT_DEFAULT_MODEL);
+    assert!(models.len() == 3 && models.iter().all(|m| !m.contains("2.5")), "{models:?}");
+    assert_eq!(stt_gemini_models(" my-model ")[0], "my-model");
+    assert_eq!(stt_gemini_models(crate::settings::GEMINI_STT_DEFAULT_MODEL).len(), 2, "без повторов");
+    assert_eq!(stt_gemini_models("gemini-transcribe-1").len(), 2);
+}
+
 async fn stt_gemini(
     host: &crate::plugins::Host,
     pool: &crate::gemini_pool::GeminiPool,
@@ -516,22 +539,7 @@ async fn stt_gemini(
     language: Option<&str>,
     configured_model: &str,
 ) -> Result<String, String> {
-    let mut models = Vec::new();
-    let configured = configured_model.trim();
-    if configured.is_empty() {
-        models.extend([
-            "gemini-2.5-flash".to_string(),
-            crate::llm::GEMINI_TEXT_MODEL.to_string(),
-            "gemini-2.5-flash-lite".to_string(),
-        ]);
-    } else {
-        models.push(configured.to_string());
-        for fallback in [crate::settings::GEMINI_STT_DEFAULT_MODEL, "gemini-transcribe-1"] {
-            if !models.iter().any(|m| m == fallback) {
-                models.push(fallback.to_string());
-            }
-        }
-    }
+    let models = stt_gemini_models(configured_model);
     let prompt = match language {
         Some(lang) => format!(
             "Дословно расшифруй речь из этого аудио (подсказка языка: {lang}, но сохраняй язык оригинала). Верни ТОЛЬКО расшифрованный текст без кавычек и пояснений."
@@ -586,6 +594,7 @@ async fn stt_gemini(
                 };
             }
             Err(err) => {
+                log::warn!("STT (gemini): {} — {err}", cand.model);
                 last_err = Some(err.clone());
                 let overloaded = err.contains("503")
                     || err.contains("UNAVAILABLE")

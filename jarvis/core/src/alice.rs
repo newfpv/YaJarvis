@@ -355,6 +355,30 @@ fn vocalize_on(
     Ok(())
 }
 
+/// Что Алиса показывает на дисплее: Some(true) — свой таймер (отсчёт или звонок), Some(false) — ничего важного.
+/// None — строка не про это.
+pub(crate) fn display_timer(line: &str) -> Option<bool> {
+    // Play animations: [ кольцо ] [ дисплей ] [ кнопка ] source=…
+    let mut parts = line.split_once("Play animations:")?.1.split(']');
+    let display = parts.nth(1)?;
+    parts.next()?;
+    Some(["timer_countdown", "ringing"].iter().any(|name| display.contains(name)))
+}
+
+/// Что Алиса показывала на дисплее последним: после перезапуска Джарвиса её таймер уже идёт.
+pub(crate) fn last_display_timer() -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let tail = || {
+        let mut file = std::fs::File::open(MAIND_LOG).ok()?;
+        let size = file.metadata().ok()?.len();
+        file.seek(SeekFrom::Start(size.saturating_sub(64 * 1024))).ok()?;
+        let mut raw = Vec::new();
+        file.take(64 * 1024).read_to_end(&mut raw).ok()?;
+        String::from_utf8_lossy(&raw).lines().rev().find_map(display_timer)
+    };
+    present() && tail().unwrap_or(false)
+}
+
 pub const MAIND_LOG: &str = "/data/quasar/daemons_logs/maind.log";
 
 /// Читать новые строки журнала (переживает ротацию): каждая строка — в on_line. Общий поток.
@@ -599,6 +623,18 @@ pub(crate) fn voice_daemon_running() -> bool {
     voice_daemon_processes().next().is_some()
 }
 
+/// Запущена ли Алиса. Список процессов читаем не чаще раза в две секунды.
+pub(crate) fn present() -> bool {
+    static CACHE: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap();
+    if let Some((at, running)) = *cache && at.elapsed() < Duration::from_secs(2) {
+        return running;
+    }
+    let running = voice_daemon_running();
+    *cache = Some((Instant::now(), running));
+    running
+}
+
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn is_factory_midi_running() -> bool {
     voice_daemon_processes().any(|(_, factory)| factory)
@@ -614,7 +650,7 @@ fn firmware_clock_on(raw: &str) -> bool {
 
 /// Есть ли запущенная Алиса, чьи часы ещё активны по настройкам прошивки.
 pub(crate) fn alice_owns_clock() -> bool {
-    voice_daemon_running() && std::fs::read_to_string(CLOCK_SETTINGS).map_or(true, |raw| firmware_clock_on(&raw))
+    present() && std::fs::read_to_string(CLOCK_SETTINGS).map_or(true, |raw| firmware_clock_on(&raw))
 }
 
 /// Кольцо рисует сама Алиса (настройка «Стандартные анимации»). Читает подсветка музыки.
@@ -640,7 +676,7 @@ pub(crate) fn clock_belongs_to_alice(take_over: bool) -> bool {
     if let Some((at, alice)) = *cache && at.elapsed() < Duration::from_secs(2) {
         return alice;
     }
-    let alice = if take_over { alice_owns_clock() } else { voice_daemon_running() };
+    let alice = if take_over { alice_owns_clock() } else { present() };
     *cache = Some((Instant::now(), alice));
     drop(cache);
     if alice && take_over {
@@ -799,6 +835,22 @@ mod tests {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+
+    #[test]
+    fn alices_own_timer_on_the_display_is_seen_in_her_log() {
+        // Строки настоящего журнала Миди (прошивка 4923786594).
+        let counting = "Play animations: [ timer_countdown ] [ timer_countdown ] [ idle.led ] source=onSDKState";
+        let ringing = "Play animations: [ /system/vendor/quasar/ledpatterns/ring//timer.led ] \
+            [ /system/vendor/quasar/ledpatterns/clock/ringing.binscled.zst ] [ /system/vendor/quasar/ledpatterns/logo/idle.led ]";
+        let idle = "Play animations: [ idle.led ] [ idle.scled ] [ idle.led ] source=onSDKState";
+        assert_eq!(display_timer(counting), Some(true));
+        assert_eq!(display_timer(ringing), Some(true));
+        assert_eq!(display_timer(idle), Some(false));
+        // Таймер только на кольце, дисплей свободен.
+        assert_eq!(display_timer("Play animations: [ timer_countdown ] [ idle.scled ] [ idle.led ]"), Some(false));
+        assert_eq!(display_timer("Toggle play/pause"), None);
+        assert_eq!(display_timer("Play animations: [ timer_countdown"), None);
+    }
 
     #[test]
     fn firmware_clock_state_follows_both_flags() {

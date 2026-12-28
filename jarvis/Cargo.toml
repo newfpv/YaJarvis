@@ -7,7 +7,7 @@ default-members = ["core", "dsp"]
 exclude = ["vendor/reality-tls"]
 
 [workspace.package]
-version = "0.11.7"
+version = "0.11.8"
 edition = "2024"
 license = "MIT"
 

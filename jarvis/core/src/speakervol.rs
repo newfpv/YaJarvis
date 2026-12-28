@@ -119,14 +119,17 @@ static VOL: LazyLock<Mutex<Vol>> = LazyLock::new(Mutex::default);
 static LIVE_VOL: LazyLock<Mutex<Option<(f64, Instant)>>> = LazyLock::new(Mutex::default);
 
 // Штатный распознаватель Алисы может услышать то же «тише»/«громче» чуть раньше
-// или позже spotcmd. Даём ему закончить, прежде чем отправлять свой запрос.
-const VOICE_GRACE: Duration = Duration::from_millis(400);
+// или позже spotcmd. Ждём его след в журнале, прежде чем отправлять свой запрос:
+// от фразы до самого шага у неё проходит до 0,6 с (#300).
+const VOICE_GRACE_MS: i64 = 800;
+const VOICE_POLL: Duration = Duration::from_millis(100);
+/// Запрос Алисы записан сразу за услышанной фразой. Дальше это уже другой запрос.
+const SPOTTED_REQUEST_MS: i64 = 1_000;
 const VOICE_LOOKBACK_MS: i64 = 350;
 // Она услышала, но громкость ещё не меняла: на это уходит 0,6–0,8 с, а после имени, когда она
-// ещё дослушивает фразу, 2–4 с. Ждём дольше и смотрим в журнал чаще.
+// ещё дослушивает фразу, 2–4 с. Ждём дольше.
 const NATIVE_WAIT_MS: i64 = 2_000;
 const NAME_WAIT_MS: i64 = 6_000;
-const NATIVE_POLL: Duration = Duration::from_millis(100);
 const NAME_LOOKBACK_MS: i64 = 3_000;
 const NATIVE_LOGS: [&str; 4] = [
     "/data/quasar/daemons_logs/maind.log",
@@ -176,26 +179,38 @@ fn native_coming(log: &str, dir: i64, hit_ms: i64, end_ms: i64, tz: &jiff::tz::T
 fn native_steps(log: &str, dir: i64, hit_ms: i64, end_ms: i64, tz: &jiff::tz::TimeZone) -> Vec<NativeStep> {
     // «sound_quiter.command» — короткая команда без имени. На «Алиса, тише» она сразу ставит
     // готовый уровень: «sound_set_level.activation».
-    let marker = if dir < 0 { "sound_quiter" } else { "sound_louder" };
-    log.lines()
-        .filter_map(|line| {
+    let (marker, word) = if dir < 0 { ("sound_quiter", "тише") } else { ("sound_louder", "громче") };
+    // Запросы самого Джарвиса Алисе за её собственные не считаем.
+    let request = |line: &str| {
+        let id = line.split_once("vins=")?.1.split_whitespace().next()?;
+        (!id.starts_with("jarvis-")).then(|| id.to_owned())
+    };
+    // Алиса услышала фразу, но её запрос (а с ним и номер) в журнале строкой ниже.
+    let mut spotted = None;
+    let mut steps = Vec::new();
+    for line in log.lines() {
+        if let Some((_, phrase)) = line.split_once("Command phrase spotted: ") {
+            spotted = if phrase.trim() == word { line_ms(line, tz) } else { None };
+        } else if line.contains("routeDirective") {
             // Именно штатная команда, не наш TEXT_INPUT и не другое изменение громкости.
-            if !line.contains("routeDirective") || !line.contains("via VolumeCapability")
-                || !(line.contains(marker) || line.contains("sound_set_level"))
+            let when = if line.contains("via VolumeCapability") && (line.contains(marker) || line.contains("sound_set_level")) {
+                line_ms(line, tz)
+            } else if spotted.is_some() && line.contains("alice_request.TEXT_INPUT via AliceCapability") {
+                let heard = spotted.take();
+                heard.zip(line_ms(line, tz)).filter(|(heard, sent)| sent - heard <= SPOTTED_REQUEST_MS).map(|(heard, _)| heard)
+            } else {
+                None
+            };
+            if let Some(at_ms) = when
+                && at_ms >= hit_ms.saturating_sub(VOICE_LOOKBACK_MS)
+                && at_ms <= end_ms
+                && let Some(request) = request(line)
             {
-                return None;
+                steps.push(NativeStep { at_ms, request });
             }
-            let request = line.split_once("vins=")?.1.split_whitespace().next()?;
-            if request.starts_with("jarvis-") || request.is_empty() {
-                return None;
-            }
-            let at_ms = line_ms(line, tz)?;
-            if at_ms < hit_ms.saturating_sub(VOICE_LOOKBACK_MS) || at_ms > end_ms {
-                return None;
-            }
-            Some(NativeStep { at_ms, request: request.to_owned() })
-        })
-        .collect()
+        }
+    }
+    steps
 }
 
 fn claim_native(mut steps: Vec<NativeStep>, hit_ms: i64, used: &mut VecDeque<(i64, String)>) -> bool {
@@ -217,16 +232,15 @@ fn native_handled(
     used: &Mutex<VecDeque<(i64, String)>>,
     mut look: impl FnMut(Duration) -> (String, i64),
 ) -> bool {
-    let mut wait = VOICE_GRACE;
     loop {
-        let (log, now) = look(wait);
+        let (log, now) = look(VOICE_POLL);
         if claim_native(native_steps(&log, dir, hit_ms, now, tz), hit_ms, &mut used.lock().unwrap()) {
             return true;
         }
-        if native_coming(&log, dir, hit_ms, now, tz).is_none_or(|limit| now - hit_ms >= limit) {
+        let limit = native_coming(&log, dir, hit_ms, now, tz).unwrap_or(0).max(VOICE_GRACE_MS);
+        if now - hit_ms >= limit {
             return false;
         }
-        wait = NATIVE_POLL;
     }
 }
 
@@ -2013,6 +2027,40 @@ mod voice_step_tests {
         let hit = ms("2026-11-27T13:48:07.071Z");
         assert_eq!(events(&earlier, -1, hit).len(), 1);
     }
+    // Настоящий журнал Миди из #300: шаг Алисы записан через 609 мс после фразы.
+    const SPOTTED: &str = "\
+[2026-12-26 21:20:20.632] [sdk] [info] [command_spotter_capability.cpp:309] Command phrase spotted: тише
+[2026-12-26 21:20:20.636] [sdk] [info] [directive_sequencer.cpp:758] routeDirective (xx99f06981)alice_request.TEXT_INPUT via AliceCapability, vins=c10bae8b-0649
+[2026-12-26 21:20:20.645] [info] [fast_command_classifier.cpp:97] Parsed frames=[personal_assistant.scenarios.sound.quiter]
+";
+    const STEPPED: &str = "\
+[2026-12-26 21:20:21.241] [sdk] [info] [directive_sequencer.cpp:758] routeDirective (xx4f51345e)sound_quiter.command via VolumeCapability, vins=c10bae8b-0649
+[2026-12-26 21:20:21.246] [sdk] [info] [directive_sequencer.cpp:758] routeDirective (xx0af054c9)alice_request.TEXT_INPUT via AliceCapability, vins=jarvis-1798320021129780809
+";
+    #[test]
+    fn phrase_spotted_by_alice_counts_before_her_volume_step() {
+        let hit = ms("2026-12-26T21:20:20.729Z");
+        assert_eq!(events(SPOTTED, -1, hit), [NativeStep { at_ms: ms("2026-12-26T21:20:20.632Z"), request: "c10bae8b-0649".into() }]);
+        // Не та команда, и запрос самого Джарвиса Алиса не «услышала».
+        assert!(events(SPOTTED, 1, hit).is_empty());
+        let ours = SPOTTED.replace("c10bae8b-0649", "jarvis-1");
+        assert!(events(&ours, -1, hit).is_empty());
+        // Запрос ещё не записан: решаем на следующей проверке.
+        assert!(events(SPOTTED.lines().next().unwrap(), -1, hit).is_empty());
+        // «Сделай потише» через секунду после обычного разговора не приклеивается к чужому запросу.
+        let far = SPOTTED.replace("21:20:20.636", "21:20:22.900");
+        assert!(native_steps(&far, -1, hit, hit + 5_000, &jiff::tz::TimeZone::UTC).is_empty());
+    }
+    #[test]
+    fn one_phrase_in_both_log_lines_is_one_step() {
+        let log = format!("{SPOTTED}{STEPPED}");
+        let hit = ms("2026-12-26T21:20:20.729Z");
+        let steps = || native_steps(&log, -1, hit, hit + 900, &jiff::tz::TimeZone::UTC);
+        assert_eq!(steps().len(), 2);
+        let mut used = VecDeque::new();
+        assert!(claim_native(steps(), hit, &mut used));
+        assert!(!claim_native(steps(), hit + 100, &mut used));
+    }
     #[test]
     fn ignores_jarvis_wrong_direction_and_stale_events() {
         let hit = ms("2026-11-27T13:48:07.100Z");
@@ -2056,19 +2104,21 @@ mod voice_step_tests {
         let hit = ms("2026-12-26T21:20:20.729Z");
         let used = Mutex::default();
         let log = format!("{heard}{step}");
-        assert_eq!(waited(&log, -1, hit, &used), (true, 600));
-        // Услышала, но ничего не сделала: шаг наш, хоть и позже.
-        assert_eq!(waited(heard, -1, hit, &used), (false, NATIVE_WAIT_MS));
+        // Её запрос уже ушёл: шаг за ней, самой громкости ждать не нужно.
+        assert_eq!(waited(&log, -1, hit, &used), (true, 100));
+        // Услышала, но ни о чём не попросила: шаг наш, хоть и позже.
+        let silent: String = heard.lines().filter(|l| !l.contains("TEXT_INPUT")).map(|l| format!("{l}\n")).collect();
+        assert_eq!(waited(&silent, -1, hit, &used), (false, NATIVE_WAIT_MS));
         // Не слышала совсем, просили другое или это было давно: ждать нечего.
-        assert_eq!(waited("", -1, hit, &used), (false, 400));
-        assert_eq!(waited(heard, 1, hit, &used), (false, 400));
-        assert_eq!(waited(heard, -1, hit + 5_000, &used), (false, 400));
+        assert_eq!(waited("", -1, hit, &used), (false, VOICE_GRACE_MS));
+        assert_eq!(waited(heard, 1, hit, &used), (false, VOICE_GRACE_MS));
+        assert_eq!(waited(heard, -1, hit + 5_000, &used), (false, VOICE_GRACE_MS));
         // Второе «тише» подряд: прошлый шаг Алисы за него не считается.
         let again = hit + 900;
         let next = "[2026-12-26 21:20:21.540] [sdk] [info] Command phrase spotted: тише\n\
             [2026-12-26 21:20:22.150] [sdk] [info] routeDirective (xx1)sound_quiter.command via VolumeCapability, vins=c10bae8c\n";
         assert_eq!(waited(&format!("{log}{next}"), -1, again, &used), (true, 600));
-        assert_eq!(waited(&log, -1, again, &used), (false, 400));
+        assert_eq!(waited(&log, -1, again, &used), (false, VOICE_GRACE_MS));
     }
 
     #[test]
@@ -2087,6 +2137,6 @@ mod voice_step_tests {
         let ours = log.replace("vins=native", "vins=jarvis-1");
         assert_eq!(waited(&ours, 1, hit, &Mutex::default()), (false, NAME_WAIT_MS));
         // Имя звучало давно и к этому «громче» не относится.
-        assert_eq!(waited(&log, 1, hit + 10_000, &Mutex::default()), (false, 400));
+        assert_eq!(waited(&log, 1, hit + 10_000, &Mutex::default()), (false, VOICE_GRACE_MS));
     }
 }

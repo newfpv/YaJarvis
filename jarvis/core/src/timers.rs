@@ -172,16 +172,32 @@ pub struct Timers {
     repeat_alarms: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
 }
 
-/// Что Джарвис скажет, когда придёт время напоминания.
-pub fn reminder_speech(label: &str) -> String {
+/// Что Джарвис скажет, когда придёт время напоминания, на языке общения (`Settings::language`).
+/// Язык не выбран — говорим на том, на котором записано само напоминание.
+pub fn reminder_speech(label: &str, language: &str) -> String {
     let label = label.trim().trim_end_matches(['.', '!']);
+    let has = |letters: std::ops::RangeInclusive<char>| label.chars().any(|c| letters.contains(&c));
+    let language = match language {
+        "ru" | "en" | "uk" => language,
+        _ if label.contains(['і', 'ї', 'є', 'ґ', 'І', 'Ї', 'Є', 'Ґ']) => "uk",
+        _ if has('a'..='z') && !has('а'..='я') => "en",
+        _ => "ru",
+    };
+    let (start, empty) = match language {
+        "en" => ("Reminder", "it's time, you asked me to remind you"),
+        "uk" => ("Нагадую", "час настав, ви просили нагадати"),
+        _ => ("Напоминаю", "пора, вы просили напомнить"),
+    };
     if label.is_empty() {
-        "Напоминаю: пора, вы просили напомнить.".into()
-    } else {
-        let mut chars = label.chars();
-        let first = chars.next().map(|c| c.to_lowercase().collect::<String>()).unwrap_or_default();
-        format!("Напоминаю: {first}{}.", chars.as_str())
+        return format!("{start}: {empty}.");
     }
+    let mut chars = label.chars();
+    let first = chars.next().map(|c| c.to_lowercase().collect::<String>()).unwrap_or_default();
+    // «TV» и английское «I» с маленькой буквы читаются неверно.
+    if chars.clone().next().is_some_and(char::is_uppercase) || label.starts_with("I ") || label.starts_with("I'") {
+        return format!("{start}: {label}.");
+    }
+    format!("{start}: {first}{}.", chars.as_str())
 }
 
 pub const ALARM_BUTTON_ONLY_REPLY: &str = "Будильник выключается только кнопкой паузы на колонке.";
@@ -1166,15 +1182,20 @@ fn reminder_day(now: &jiff::Zoned, target: &jiff::Zoned) -> String {
     else { target.strftime("%d.%m.%Y").to_string() }
 }
 
+/// Поле от модели: пустая строка — то же, что его нет.
+pub(crate) fn given<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
+    args.get(key).filter(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+}
+
 pub(crate) fn reminder_fire(now: &jiff::Zoned, args: &Value) -> Result<i64, &'static str> {
     let current = now.timestamp().as_second();
-    if args["time"].is_null() && ["in_minutes", "minutes", "seconds", "hours"].iter().any(|key| !args[*key].is_null()) {
+    if given(args, "time").is_none() && ["in_minutes", "minutes", "seconds", "hours"].iter().any(|key| !args[*key].is_null()) {
         let secs = duration_arg(args);
         if !(1..=31_536_000).contains(&secs) { return Err("Укажите задержку от секунды до года"); }
         return Ok(current + secs);
     }
     let (h,m) = args["time"].as_str().and_then(parse_hhmm).ok_or("Укажите время напоминания")?;
-    let Some(date) = args.get("date").filter(|v| !v.is_null()) else {
+    let Some(date) = given(args, "date") else {
         return next_clock_fire(now, h, m, &[]).ok_or("Не удалось вычислить время напоминания");
     };
     let date = date.as_str().and_then(|d| d.parse::<jiff::civil::Date>().ok())
@@ -2093,6 +2114,21 @@ mod tests {
     }
 
     #[test]
+    fn reminder_is_spoken_in_the_chosen_language() {
+        assert_eq!(reminder_speech("Выключить плиту.", "ru"), "Напоминаю: выключить плиту.");
+        assert_eq!(reminder_speech("Check the fridge", "en"), "Reminder: check the fridge.");
+        assert_eq!(reminder_speech("Вимкнути плиту", "uk"), "Нагадую: вимкнути плиту.");
+        assert_eq!(reminder_speech(" ", "en"), "Reminder: it's time, you asked me to remind you.");
+        // Язык не выбран: по самому напоминанию.
+        assert_eq!(reminder_speech("Check the fridge", ""), "Reminder: check the fridge.");
+        assert_eq!(reminder_speech("Полити квіти", ""), "Нагадую: полити квіти.");
+        assert_eq!(reminder_speech("Позвонить в IKEA", ""), "Напоминаю: позвонить в IKEA.");
+        assert_eq!(reminder_speech("", ""), "Напоминаю: пора, вы просили напомнить.");
+        assert_eq!(reminder_speech("TV repair", "en"), "Reminder: TV repair.");
+        assert_eq!(reminder_speech("I need milk", "en"), "Reminder: I need milk.");
+    }
+
+    #[test]
     fn reminder_uses_speaker_date_and_keeps_text_before_or_after_time() {
         let z = test_now();
         let fire_at = z.timestamp().as_second() + 26 * 3600;
@@ -2103,6 +2139,22 @@ mod tests {
         assert!(reminder_fire(&z, &json!({"date":"2026-11-28","time":"08:00"})).is_err());
         assert!(reminder_fire(&z, &json!({"date":"2026-11-31","time":"12:00"})).is_err());
         assert!(reminder_fire(&z, &json!({"in_minutes":i64::MAX})).is_err());
+    }
+
+    /// ChatGPT по подписке заполняет все поля: чего нет, то пустая строка и нули (#350).
+    #[test]
+    fn empty_time_and_date_mean_not_given() {
+        let z = test_now();
+        let now = z.timestamp().as_second();
+        let full = |seconds: i64, minutes: i64, time: &str, date: &str| json!({"seconds":seconds,"minutes":minutes,"hours":0,"time":time,"date":date,"id":"","all":false});
+        assert_eq!(reminder_fire(&z, &full(60, 0, "", "")), Ok(now + 60));
+        assert_eq!(reminder_fire(&z, &full(0, 1, "", "")), Ok(now + 60));
+        assert_eq!(reminder_fire(&z, &full(0, 1, " ", " ")), Ok(now + 60));
+        // Время назвали, а дату оставили пустой: ближайшее такое время.
+        assert_eq!(reminder_fire(&z, &full(0, 0, "12:00", "")), reminder_fire(&z, &json!({"time":"12:00"})));
+        // Не назвали ничего: по-прежнему просим время.
+        assert!(reminder_fire(&z, &full(0, 0, "", "")).is_err());
+        assert!(reminder_fire(&z, &full(0, 0, "", "2026-11-29")).is_err());
     }
 
     #[test]

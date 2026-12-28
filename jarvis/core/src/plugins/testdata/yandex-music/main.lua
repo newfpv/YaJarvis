@@ -274,6 +274,8 @@ local state = {
   wave_session = "",
   wave_played = {},
   liked_cache = nil,
+  -- очередь, в которую по мере загрузки добавляется остаток «Мне нравится»
+  liked_follow = nil,
   audio_gen = 0,
   consecutive_errors = 0,
   error = "",
@@ -385,6 +387,7 @@ local function reset_account_caches()
   state.wave_played = {}
   state.liked_ids = {}
   state.liked_cache = nil
+  state.liked_follow = nil
   state.related = {}
   state.queue = {}
   state.played = {}
@@ -1382,39 +1385,69 @@ end
 local LIKED_MAX = 3000
 local LIKED_TTL_MS = 5 * 60 * 1000
 
--- Весь раздел «Мне нравится» (до 3000 треков), подробности треков пачками по 100; кеш на 5 минут,
--- чтобы номер трека в панели совпадал с порядком при воспроизведении.
-local function api_liked_tracks(limit, refresh)
-  local cache = state.liked_cache
-  if not refresh and cache and jarvis.now() - cache.at < LIKED_TTL_MS then
-    if not limit or #cache.tracks <= limit then return cache.tracks end
-    local out = {}
-    for i = 1, limit do out[i] = cache.tracks[i] end
-    return out
+local LIKED_BATCH = 100
+-- Сколько частей грузить сразу, пока панель или голос ждут ответа.
+local LIKED_FIRST = 5
+local LIKED_WAIT_MS = 4000
+
+-- Следующая часть списка. Не вышло — та же часть ещё раз, после третьей неудачи пропуск.
+local function liked_step(load)
+  local slice = {}
+  local last = math.min(load.next + LIKED_BATCH - 1, load.count)
+  for j = load.next, last do slice[#slice + 1] = load.ids[j] end
+  local ok, res = pcall(api_request, "POST", "/tracks",
+    "track-ids=" .. jarvis.urlencode(table.concat(slice, ",")),
+    { ["Content-Type"] = "application/x-www-form-urlencoded" }, 12000)
+  if not ok then
+    load.tries = load.tries + 1
+    load.error = res
+    if load.tries < 3 then return {} end
+    jarvis.log("«Мне нравится»: пропущены треки " .. load.next .. "–" .. last .. ": " .. tostring(res))
   end
-  local ids = api_liked_ids()
-  local tracks = {}
-  local total = math.min(#ids, LIKED_MAX)
-  local i = 1
-  while i <= total do
-    local slice = {}
-    for j = i, math.min(i + 99, total) do slice[#slice + 1] = ids[j] end
-    local form = "track-ids=" .. jarvis.urlencode(table.concat(slice, ","))
-    local ok, res = pcall(api_request, "POST", "/tracks", form, {
-      ["Content-Type"] = "application/x-www-form-urlencoded",
-    }, 15000)
-    if ok then
-      for _, t in ipairs(parse_tracks_array(res)) do tracks[#tracks + 1] = t end
+  load.tries = 0
+  load.next = last + 1
+  local added = ok and parse_tracks_array(res) or {}
+  for _, t in ipairs(added) do load.tracks[#load.tracks + 1] = t end
+  if load.next > load.count then load.ids = nil end
+  return added
+end
+
+-- Остаток большого списка грузится по таймеру: ядро прерывает вызов плагина через 20 секунд.
+local function liked_rest(load)
+  if not load.ids then return end
+  jarvis.timers.after(load.tries > 0 and 1500 or 100, function()
+    local follow = state.liked_follow
+    if follow and follow.load ~= load then follow = nil end
+    if state.liked_cache ~= load and not follow then return end
+    local added = liked_step(load)
+    if follow and is_active() then
+      for _, t in ipairs(added) do
+        local at = #state.queue + 1
+        table.insert(state.queue, follow.shuffle and jarvis.random(1, at) or at, t)
+      end
     end
-    i = i + 100
+    liked_rest(load)
+  end)
+end
+
+-- Раздел «Мне нравится» (до 3000 треков); кеш на 5 минут, чтобы номер трека в панели совпадал
+-- с порядком при воспроизведении. Большой список сначала приходит не весь: `ids` в ответе
+-- остаётся, пока догружается остальное, а `tracks` растёт только с конца.
+local function api_liked_tracks(refresh)
+  local cache = state.liked_cache
+  if cache and (cache.ids or not refresh) and jarvis.now() - cache.at < LIKED_TTL_MS then return cache end
+  local from = jarvis.now()
+  local ids = api_liked_ids()
+  local load = { at = from, ids = ids, count = math.min(#ids, LIKED_MAX), next = 1, tries = 0, tracks = {} }
+  if load.count == 0 then load.ids = nil end
+  for _ = 1, LIKED_FIRST do
+    if not load.ids or jarvis.now() - from > LIKED_WAIT_MS then break end
+    liked_step(load)
   end
-  state.liked_cache = { at = jarvis.now(), tracks = tracks, count = #ids }
-  if limit and #tracks > limit then
-    local out = {}
-    for k = 1, limit do out[k] = tracks[k] end
-    return out
-  end
-  return tracks
+  if #load.tracks == 0 and load.error then error(load.error, 0) end
+  state.liked_cache = load
+  liked_rest(load)
+  return load
 end
 
 local function api_like_track(track_id, liked)
@@ -1780,6 +1813,7 @@ begin_batch = function(tracks, wave_mode, batch_id, replace_queue)
   if not first then error("Список треков пуст") end
   state.played = tracks.prefix or {}
   state.playlist = replace_queue
+  state.liked_follow = nil
   if not replace_queue then state.repeat_all = false end
   state.wave_batches = {}
   state.wave_fill_at = jarvis.now() + 1500
@@ -1943,7 +1977,8 @@ local function start_wave()
 end
 
 local function play_liked(shuffle, queue_only, index)
-  local all = api_liked_tracks(nil)
+  local load = api_liked_tracks()
+  local all = load.tracks
   if #all == 0 then
     error("В разделе «Мне нравится» пока нет треков")
   end
@@ -1957,9 +1992,11 @@ local function play_liked(shuffle, queue_only, index)
   if shuffle then shuffle_list(tracks) end
   if queue_only and is_active() then
     for _, t in ipairs(tracks) do state.queue[#state.queue + 1] = t end
+    state.liked_follow = load.ids and { load = load, shuffle = shuffle } or nil
     return { track = tracks[1], queued = true }
   end
   local first = begin_batch(tracks, false, "", true)
+  state.liked_follow = load.ids and { load = load, shuffle = shuffle } or nil
   return { track = first, playlist = "Мне нравится" }
 end
 
@@ -2534,6 +2571,7 @@ function music(req)
     if id == "" then error("Не указан id трека") end
     local tr = api_track_by_id(id)
     state.wave_mode, state.playlist, state.repeat_all = false, false, false
+    state.liked_follow = nil
     state.related, state.queue, state.played = {}, {}, {}
     state.wave_session, state.wave_batches = "", {}
     start_track(tr, 0)
@@ -2716,8 +2754,11 @@ function music(req)
     local acc = resolve_playback_account(args, "")
     activate_playback_account(acc)
     if trim(args.id) == "liked" then
-      local tracks = api_liked_tracks(nil, args.refresh == true)
-      return ok_reply({ items = arr(tracks), tracks = arr(tracks), title = "Мне нравится" })
+      local load = api_liked_tracks(args.refresh == true)
+      return ok_reply({
+        items = arr(load.tracks), tracks = arr(load.tracks), title = "Мне нравится",
+        total = load.count, partial = load.ids and true or nil,
+      })
     end
     local tracks, c_title = collection_tracks(args.id)
     if not tracks then error("Неверный id плейлиста") end
@@ -2760,6 +2801,7 @@ function music(req)
     end
     return ok_reply(build_snapshot())
   elseif op == "queue_clear" then
+    state.liked_follow = nil
     state.queue = {}
     state.related = {}
     return ok_reply(build_snapshot())

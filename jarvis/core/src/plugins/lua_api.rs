@@ -147,7 +147,7 @@ fn resolve_http_client(
             .block_on((host_arc.hooks.request)(plugin_id.to_owned(), "network".into(), Value::Null))
             .map_err(fail)?
     } else {
-        (host_arc.hooks.network)()
+        (host_arc.hooks.network)(plugin_id)
     };
     if is_service && !route.is_object() {
         return Err(fail("Хост не предоставил сетевой маршрут"));
@@ -565,6 +565,19 @@ pub fn install(
             })?,
         )?;
     }
+    if m.permissions.iter().any(|p| p == "station_diagnostics") {
+        let host = host.clone();
+        api.set(
+            "station_diagnostics",
+            lua.create_function(move |lua, (section, source, limit): (String, Option<String>, Option<u32>)| {
+                let host = host.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                match (host.hooks.station_diagnostics)(&section, source.as_deref(), limit) {
+                    Ok(value) => lua.to_value(&value),
+                    Err(error) => lua.to_value(&json!({"error": error})),
+                }
+            })?,
+        )?;
+    }
     if m.permissions.iter().any(|p| p == "spectrum") {
         let table = lua.create_table()?;
         table.set(
@@ -624,6 +637,7 @@ pub fn install(
         let play_host = host.clone();
         let play_rt = runtime.clone();
         let play_stop = stopped.clone();
+        let play_plugin_id = m.id.clone();
         table.set(
             "play",
             lua.create_function(move |lua, (url, options): (String, Option<Table>)| {
@@ -637,7 +651,7 @@ pub fn install(
                 let start_sec = opts["start_sec"].as_f64().unwrap_or(0.0);
                 let duration = opts["duration"].as_f64().unwrap_or(0.0);
                 let host_arc = play_host.upgrade().ok_or_else(|| fail("хост завершился"))?;
-                let route = (host_arc.hooks.network)();
+                let route = (host_arc.hooks.network)(&play_plugin_id);
                 let _enter = play_rt.enter();
                 let generation = p_play.play(&url, start_sec, duration, route).map_err(fail)?;
                 lua.to_value(&json!({"ok": true, "generation": generation}))

@@ -24,20 +24,16 @@
     ["bars", "Столбики"],
     ["eyes", "Глаза в такт музыке"],
     ["title", "Название трека"],
-    ["elapsed", "Прошло (глава / трек)"],
-    ["remaining", "Осталось (глава / трек)"],
-    ["total_elapsed", "Прошло (вся книга)"],
-    ["total_remaining", "Осталось (вся книга)"],
+    ["elapsed", "От начала трека"],
+    ["remaining", "До конца трека"],
     ["off", "Часы"],
   ];
   const clockDisplayStyles = [
     ["off", "Часы"],
-    ["elapsed", "Прошло (глава / трек)"],
-    ["remaining", "Осталось (глава / трек)"],
-    ["total_elapsed", "Прошло (вся книга)"],
-    ["total_remaining", "Осталось (вся книга)"],
+    ["elapsed", "От начала трека"],
+    ["remaining", "До конца трека"],
   ];
-  const progressStyles = new Set(["elapsed", "remaining", "total_elapsed", "total_remaining"]);
+  const progressStyles = new Set(["elapsed", "remaining"]);
   const eyeStyles = [
     ["small", "Человечек с ручками"],
     ["big", "Большие глаза"],
@@ -72,7 +68,6 @@
   let musicBrightness = $state(led.music_brightness || 100);
   let ringBrightness = $state(led.brightness || 45);
   let musicDisplay = $state(displayStyles.some(([id]) => id === led.music_display) ? led.music_display : "bars");
-  let musicDisplayChapter = $state(led.music_display_chapter !== false);
   let clockMusicDisplay = $derived(progressStyles.has(musicDisplay) ? musicDisplay : "off");
   let alicePreset = $state(led.alice_preset || "ball");
   let eyes = $state(led.eyes !== false);
@@ -183,16 +178,8 @@
             <label for="led-clock-music-display">Во время воспроизведения</label>
             <SettingSelect id="led-clock-music-display" label="Во время воспроизведения" options={clockDisplayStyles} value={clockMusicDisplay} disabled={!!saving}
               onchange={(id) => change("music_display", { music_display: id }, () => musicDisplay = id)} />
-            <small>Показывает прошедшее или оставшееся время трека, главы или всей книги вместо часов.</small>
+            <small>Показывает время от начала или до конца трека вместо часов. Плагины (например, аудиокниги) могут задавать свой режим.</small>
           </div>
-          {#if progressStyles.has(clockMusicDisplay)}
-            <div class="f">
-              <label for="led-clock-display-chapter">Показывать номер главы</label>
-              <SettingSelect id="led-clock-display-chapter" label="Показывать номер главы" value={musicDisplayChapter} disabled={!!saving}
-                onchange={(next) => toggle(next, "music_display_chapter", (v) => musicDisplayChapter = v)} />
-              <small>Чередует время с номером главы (например 2-16 или 2/16), если источник передаёт главы.</small>
-            </div>
-          {/if}
         {/if}
       </div>
     </section>
@@ -322,18 +309,7 @@
               <label for="led-music-display">Дисплей во время музыки</label>
               <SettingSelect id="led-music-display" label="Дисплей во время музыки" options={displayStyles} value={musicDisplay} disabled={!!saving}
                 onchange={(id) => change("music_display", { music_display: id }, () => musicDisplay = id)} />
-              {#if progressStyles.has(musicDisplay)}
-                <small>Для обычной музыки режимы «вся книга» автоматически показывают время текущего трека.</small>
-              {/if}
             </div>
-            {#if progressStyles.has(musicDisplay)}
-              <div class="f">
-                <label for="led-music-display-chapter">Показывать номер главы</label>
-                <SettingSelect id="led-music-display-chapter" label="Показывать номер главы" value={musicDisplayChapter} disabled={!!saving}
-                  onchange={(next) => toggle(next, "music_display_chapter", (v) => musicDisplayChapter = v)} />
-                <small>Чередует время с номером главы (например 2-16 или 2/16), если источник передаёт главы.</small>
-              </div>
-            {/if}
           {/if}
           <div class="f">
             <label for="led-lamp">Ночник</label>

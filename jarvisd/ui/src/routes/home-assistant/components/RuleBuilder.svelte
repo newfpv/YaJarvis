@@ -10,6 +10,7 @@
     WEEKDAY_LABELS,
     deviceActionsFor,
     domain,
+    effectsOf,
     formatConditionRu,
     formatStepRu,
     formatTriggerRu,
@@ -133,7 +134,7 @@
         kind: "service",
         service: st.service || "",
         entity_id: st.entity_id || "",
-        data: st.data ? structuredClone(st.data) : null,
+        data: st.data ? $state.snapshot(st.data) : null,
       };
     });
 
@@ -507,7 +508,7 @@
         kind: "service",
         service: "script.turn_on",
         entity_id: r.entity,
-        data: hasData ? { variables: structuredClone(r.service_data) } : null,
+        data: hasData ? { variables: $state.snapshot(r.service_data) } : null,
       };
     } else if (d === "notify") {
       step = {
@@ -612,7 +613,7 @@
   function patchStepData(idx, updater) {
     const cur = steps[idx];
     if (!cur) return;
-    const next = cur.data ? structuredClone(cur.data) : {};
+    const next = cur.data ? $state.snapshot(cur.data) : {};
     updater(next);
     for (const k of Object.keys(next)) {
       if (next[k] === undefined || next[k] === null || next[k] === "") {
@@ -711,7 +712,7 @@
   function toggleEffect(idx, enabled, ent) {
     patchStepData(idx, (next) => {
       if (enabled) {
-        next.effect = ent?.attributes?.effect || ent?.attributes?.effect_list?.[0] || "colorloop";
+        next.effect = ent?.attributes?.effect || effectsOf(ent)[0] || "colorloop";
       } else {
         delete next.effect;
       }
@@ -1562,7 +1563,7 @@
                     {/if}
 
                     {#if st.data?.effect}
-                      {@const effectList = Array.isArray(ent?.attributes?.effect_list) ? ent.attributes.effect_list : []}
+                      {@const effectList = effectsOf(ent)}
                       <div class="le-row">
                         <span class="le-lbl">Эффект</span>
                         <select

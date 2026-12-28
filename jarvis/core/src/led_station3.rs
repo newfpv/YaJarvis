@@ -251,6 +251,10 @@ impl Screen {
         self.render_mask(picture(&digits, sep, alarm), level);
     }
 
+    pub(super) fn custom(&mut self, digits: &[[bool; 7]; 4], alarm: bool, level: u8) {
+        self.render_mask(picture(digits, Separator::None, alarm), level);
+    }
+
     fn render_mask(&mut self, mask: Mask, level: u8) {
         let mut pixels = [0; W * H * 3];
         for (rgb, on) in pixels.chunks_exact_mut(3).zip(mask.as_flattened()) {

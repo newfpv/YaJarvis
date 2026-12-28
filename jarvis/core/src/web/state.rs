@@ -66,6 +66,9 @@ pub fn use_vpn(s: &Settings, svc: &str) -> bool {
     if svc == "yandex" {
         return s.proxy_yandex;
     }
+    if svc.starts_with("plugin:") {
+        return use_vpn(s, "plugins");
+    }
     NET_SERVICES.iter().find(|n| n.0 == svc).is_none_or(|n| n.2)
 }
 
@@ -244,7 +247,17 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         &catalog_gemini_models,
         &tz,
     );
-    let vpn: Map<String, Value> = NET_SERVICES.iter().map(|n| (n.0.to_string(), use_vpn(&s, n.0).into())).collect();
+    let mut vpn: Map<String, Value> = NET_SERVICES.iter().map(|n| (n.0.to_string(), use_vpn(&s, n.0).into())).collect();
+    let net_plugins = app.plugins.network_plugins();
+    for (pid, _) in &net_plugins {
+        let key = format!("plugin:{pid}");
+        vpn.insert(key.clone(), use_vpn(&s, &key).into());
+    }
+    for (k, &v) in &s.vpn {
+        if k.starts_with("plugin:") && !vpn.contains_key(k) {
+            vpn.insert(k.clone(), v.into());
+        }
+    }
     let mut night = s.night.clone();
     night.fill();
     let ha = &s.home_assistant;
@@ -327,10 +340,10 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
                      "timezone": s.timezone, "volume": s.volume, "music_volume": s.music_volume, "alice_duck": s.alice_duck, "alice_duck_db": s.alice_duck_db, "lan_only": s.lan_only, "home_via": s.home_via,
                      "home_use": s.home_use_state(), "speaker_room": s.speaker_room, "double_tap_scene": &s.double_tap_scene, "alarm_prep": &s.alarm_prep, "local_domain": &s.local_domain, "led": s.led, "train_mode": s.train_mode,
                      "language": s.language, "night": night, "modes": s.modes, "dnd_now": s.dnd(), "night_now": s.is_night(), "radio": !s.radio_off,
-                     "standalone_no_alice": s.standalone_no_alice, "native_timers": s.native_timers,
-                     "alarm_button_only": s.alarm_button_only, "alarm_repeat": s.alarm_repeat, "maintenance": s.maintenance, "watchdog": s.watchdog, "music_source": s.music_source,
+                     "standalone_no_alice": s.standalone_no_alice, "zigbee_enabled": s.zigbee_enabled, "native_timers": s.native_timers,
+                     "alarm_button_only": s.alarm_button_only, "alarm_repeat": s.alarm_repeat, "reminder_repeat": s.reminder_repeat, "maintenance": s.maintenance, "watchdog": s.watchdog, "music_source": s.music_source,
                      "offline_home_commands": s.offline_home_commands,
-                     "bio_enabled": s.bio_enabled, "bio_thresholds": &s.bio_thresholds, "gemini_voice_likes": &s.gemini_voice_likes, "counteractivation_enabled": s.counteractivation_enabled,
+                     "bio_enabled": s.bio_enabled, "bio_auto_profile": s.bio_auto_profile, "bio_thresholds": &s.bio_thresholds, "gemini_voice_likes": &s.gemini_voice_likes, "counteractivation_enabled": s.counteractivation_enabled,
                      "onboarded": s.onboarded, "plugins_warned": s.plugins_warned},
         "standalone": {"vqe_socket": vqe_active, "alice_running": alice_running,
                        "vqe_fallback_raw": vqe_st.as_ref().is_some_and(|st| st.fallback_raw),
@@ -349,6 +362,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "plugin_wakes": app.plugins.wake_choices(|phrase| app.engine.plugin_word_available(phrase)),
         "spotcmd_available": app.data_dir.join("spotcmd").is_file(),
         "plugins": app.plugins.summary(),
+        "vpn_plugins": net_plugins.iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>(),
         "providers": app.plugins.service_providers(),
         "music_providers": app.plugins.music_providers().iter().map(|p| json!({"id": p.id, "name": p.name, "ready": p.ready})).collect::<Vec<_>>(),
         "text_plugins": app.plugins.text_plugins(),

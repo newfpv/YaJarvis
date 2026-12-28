@@ -29,6 +29,8 @@ jobs:
           gcc -O2 -Wall -Wextra -Werror -o /tmp/flac-fix station/tests/flac_fix.c && /tmp/flac-fix /tmp/vqe_tap.so
           gcc -O2 -Wall -Wextra -Werror -o /tmp/jarvis-vqe station/jarvis_vqe.c -ldl -lm
           gcc -O2 -Wall -Wextra -Werror -o /tmp/jarvis-bio station/jarvis_bio.c -ldl -lm
+      - name: Mini 1 sound helper frees the device after a killed process
+        run: sh station/tests/mini1-pcm.sh
       - run: rustup update stable
       - uses: mlugg/setup-zig@v2
         with:

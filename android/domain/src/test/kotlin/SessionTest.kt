@@ -57,16 +57,39 @@ class SessionTest {
     @Test fun releaseFailureIsVisibleAndBoundToItsRun() {
         val done = reduce(active, Event.Done(active.id, Result.SIGNAL, released = false))
         assertEquals("YJ 0.1 · RELEASE_FAILED", done.state.summary)
+        assertTrue(done.state.blocked)
         val stop = reduce(active, Event.Interrupt(Stop.USER)).state
         assertEquals("YJ 0.1 · RELEASING", stop.summary)
         assertEquals(Step(stop), reduce(stop, Event.Done(active.id - 1, Result.SIGNAL, released = false)))
         val failed = reduce(stop, Event.Done(active.id, Result.SIGNAL, released = false)).state
         assertEquals("YJ 0.1 · RELEASE_FAILED", failed.summary)
-        assertTrue(failed.idle)
-        val next = reduce(failed, Event.Tone).state
-        val clean = reduce(next, Event.Done(next.id, Result.TONE_END)).state
-        assertEquals("YJ 0.1 · TONE_END", clean.summary)
-        assertEquals(Step(clean), reduce(clean, Event.Done(stop.id, Result.SIGNAL, released = false)))
+        assertTrue(failed.blocked)
+        assertFalse(failed.idle)
+        for (event in listOf(Event.Mic(true), Event.Mic(false), Event.Tone, Event.Permission(true),
+            Event.Interrupt(Stop.USER), Event.Done(failed.id, Result.SIGNAL), Event.Unreleased)) {
+            assertEquals(Step(failed), reduce(failed, event))
+        }
+    }
+
+    @Test fun gateRefusalBlocks() {
+        val refused = reduce(active, Event.Done(active.id, Result.RELEASE_FAILED, released = true)).state
+        assertTrue(refused.blocked)
+        assertEquals(Result.RELEASE_FAILED, refused.result)
+    }
+
+    @Test fun gateClosureBlocksEveryState() {
+        val stop = reduce(active, Event.Interrupt(Stop.USER)).state
+        for (state in listOf(idle, active, stop)) {
+            val step = reduce(state, Event.Unreleased)
+            assertEquals(if (state.operation != null) Effect.CLOSE else Effect.NONE, step.effect)
+            assertNull(step.state.operation)
+            assertTrue(step.state.blocked)
+            assertEquals(state.operation != null || state.releasing, step.state.releasing)
+            val end = if (step.state.releasing) reduce(step.state, Event.Done(state.id, Result.SIGNAL)).state else step.state
+            assertEquals("YJ 0.1 · RELEASE_FAILED", end.summary)
+            assertTrue(end.blocked)
+            assertEquals(Step(end), reduce(end, Event.Mic(true)))
+        }
     }
 
     @Test fun emptyIsNotMute() {

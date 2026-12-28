@@ -11,9 +11,11 @@ data class State(
     val result: Result = Result.READY,
     val id: Long = 0,
     /** The audio layer has not yet confirmed that run [id] released its resources. */
-    val releasing: Boolean = false
+    val releasing: Boolean = false,
+    /** A run in this process could not confirm release. Only the end of the process clears it. */
+    val blocked: Boolean = false
 ) {
-    val idle get() = operation == null && !releasing
+    val idle get() = operation == null && !releasing && !blocked
     val summary get() = "YJ 0.1 · ${operation?.name ?: if (releasing) "RELEASING" else result.name}"
 }
 
@@ -24,6 +26,8 @@ sealed interface Event {
     data class Interrupt(val reason: Stop) : Event
     /** Run [id] ended. [released] is false if a release step failed. */
     data class Done(val id: Long, val result: Result, val released: Boolean = true) : Event
+    /** The process-wide release gate closed. A run of any session could not confirm release. */
+    data object Unreleased : Event
 }
 
 enum class Effect { NONE, REQUEST, CAPTURE, TONE, CLOSE }
@@ -31,25 +35,31 @@ data class Step(val state: State, val effect: Effect = Effect.NONE)
 
 fun reduce(state: State, event: Event): Step {
     fun start(op: Operation, effect: Effect) = Step(State(op, id = state.id + 1), effect)
-    fun finish(result: Result, releasing: Boolean) =
-        Step(State(result = result, id = state.id, releasing = releasing), Effect.CLOSE)
+    fun settle(done: Event.Done, result: Result): State {
+        val failed = state.blocked || !done.released || done.result == Result.RELEASE_FAILED
+        return State(result = if (failed) Result.RELEASE_FAILED else result, id = state.id, blocked = failed)
+    }
+    if (event is Event.Unreleased) return if (state.operation != null) Step(
+        State(result = Result.RELEASE_FAILED, id = state.id, releasing = true, blocked = true), Effect.CLOSE
+    ) else Step(state.copy(result = Result.RELEASE_FAILED, blocked = true))
     if (state.operation != null) return when {
-        event is Event.Done && event.id == state.id ->
-            finish(if (event.released) event.result else Result.RELEASE_FAILED, false)
-        event is Event.Interrupt -> finish(when (event.reason) {
-            Stop.PERMISSION -> Result.DENIED
-            Stop.FOCUS -> Result.NO_FOCUS
-            else -> Result.STOPPED
-        }, true)
+        event is Event.Done && event.id == state.id -> Step(settle(event, event.result), Effect.CLOSE)
+        event is Event.Interrupt -> Step(State(
+            result = when (event.reason) {
+                Stop.PERMISSION -> Result.DENIED
+                Stop.FOCUS -> Result.NO_FOCUS
+                else -> Result.STOPPED
+            },
+            id = state.id,
+            releasing = true
+        ), Effect.CLOSE)
         else -> Step(state)
     }
     if (state.releasing) return when {
-        event is Event.Done && event.id == state.id -> Step(State(
-            result = if (event.released) state.result else Result.RELEASE_FAILED,
-            id = state.id
-        ))
+        event is Event.Done && event.id == state.id -> Step(settle(event, state.result))
         else -> Step(state)
     }
+    if (state.blocked) return Step(state)
     return when (event) {
         is Event.Mic -> if (event.allowed) start(Operation.MIC, Effect.CAPTURE)
             else Step(state, Effect.REQUEST)
@@ -59,12 +69,22 @@ fun reduce(state: State, event: Event): Step {
     }
 }
 
-interface ForegroundAudio : AutoCloseable {
-    /** Calls [report] exactly once, on the dispatch thread, after the run attempted every release step. */
+interface ForegroundAudio {
+    /** True after a run in this process could not confirm release. Only the end of the process clears it. */
+    val unreleased: Boolean
+
+    /**
+     * Calls [report] exactly once, on the dispatch thread, after the run attempted every release step.
+     * If [unreleased] is true, or becomes true before the run begins, the run touches no resource and
+     * reports [Result.RELEASE_FAILED].
+     */
     fun start(operation: Operation, report: (result: Result, released: Boolean) -> Unit)
 
     /** Cancels the current run. Does not block and does not release resources itself. */
-    override fun close()
+    fun cancel()
+
+    /** Calls [listener] on the dispatch thread when [unreleased] becomes true, or soon if it is true now. */
+    fun watch(listener: () -> Unit): AutoCloseable
 }
 
 class Meter {
@@ -82,13 +102,19 @@ class Meter {
     }
 }
 
+/** One per Activity. Reads the process-wide release state at creation, so recreation never clears it. */
 class Session(
     private val audio: ForegroundAudio,
     private val foreground: () -> Boolean,
     private val request: () -> Unit,
     private val render: (State) -> Unit
-) {
-    private var state = State()
+) : AutoCloseable {
+    private var state = if (audio.unreleased) State(result = Result.RELEASE_FAILED, blocked = true) else State()
+    private val watch = audio.watch { dispatch(Event.Unreleased) }
+
+    init {
+        render(state)
+    }
 
     fun dispatch(event: Event) {
         val step = reduce(state, event)
@@ -102,9 +128,15 @@ class Session(
                     dispatch(Event.Done(id, result, released))
                 }
             }
-            Effect.CLOSE -> audio.close()
+            Effect.CLOSE -> audio.cancel()
             Effect.NONE -> Unit
         }
         render(state)
+    }
+
+    /** Stops the current run and stops the watch of the release gate. */
+    override fun close() {
+        dispatch(Event.Interrupt(Stop.DESTROY))
+        watch.close()
     }
 }

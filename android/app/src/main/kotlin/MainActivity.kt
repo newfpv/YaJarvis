@@ -5,6 +5,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.Process
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -39,20 +40,12 @@ class MainActivity : ComponentActivity() {
     private fun allowed() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
         PackageManager.PERMISSION_GRANTED
 
+    private lateinit var session: Session
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent {
-            BackHandler(enabled = state.operation != null) { interrupt(Stop.BACK) }
-            AudioScreen(state, granted, ::dispatch) {
-                getSystemService(ClipboardManager::class.java)
-                    .setPrimaryClip(ClipData.newPlainText("YaJarvis", state.summary))
-                Toast.makeText(this, "Статус скопирован", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    private val session: Session by lazy {
-        Session(
+        // The session reads the process-wide release gate, so a recreated Activity shows a retained failure.
+        session = Session(
             audio = androidAudio(this),
             foreground = { resumed && hasWindowFocus() },
             request = { request.launch(Manifest.permission.RECORD_AUDIO) },
@@ -61,6 +54,23 @@ class MainActivity : ComponentActivity() {
                 granted = allowed()
             }
         )
+        setContent {
+            BackHandler(enabled = state.operation != null) { interrupt(Stop.BACK) }
+            AudioScreen(state, granted, ::dispatch, ::closeProcess) {
+                getSystemService(ClipboardManager::class.java)
+                    .setPrimaryClip(ClipData.newPlainText("YaJarvis", state.summary))
+                Toast.makeText(this, "Статус скопирован", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /**
+     * The only recovery after an unconfirmed release. The end of the process makes the platform
+     * drop the recorder, the tone and the audio focus of this app, and a new process starts with a clear gate.
+     */
+    private fun closeProcess() {
+        finishAndRemoveTask()
+        Process.killProcess(Process.myPid())
     }
 
     private fun dispatch(event: Event): Unit = session.dispatch(event)
@@ -92,13 +102,19 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        interrupt(Stop.DESTROY)
+        session.close()
         super.onDestroy()
     }
 }
 
 @Composable
-private fun AudioScreen(state: State, granted: Boolean, send: (Event) -> Unit, copy: () -> Unit) {
+private fun AudioScreen(
+    state: State,
+    granted: Boolean,
+    send: (Event) -> Unit,
+    exit: () -> Unit,
+    copy: () -> Unit
+) {
     val idle = state.idle
     val caption = when (state.operation) {
         Operation.MIC -> "Проверяю микрофон…"
@@ -134,8 +150,11 @@ private fun AudioScreen(state: State, granted: Boolean, send: (Event) -> Unit, c
                     Button({ send(Event.Interrupt(Stop.USER)) }, Modifier.heightIn(min = 56.dp)) {
                         Text("Стоп")
                     }
+                } else if (state.blocked && !state.releasing) {
+                    Text("Микрофон, тон или аудиофокус могли остаться занятыми. Новые проверки заблокированы до закрытия приложения.")
+                    Button(exit, Modifier.heightIn(min = 56.dp)) { Text("Закрыть приложение") }
                 }
-                TextButton(copy, enabled = idle) { Text("Скопировать статус · ${state.summary}") }
+                TextButton(copy, enabled = state.operation == null && !state.releasing) { Text("Скопировать статус · ${state.summary}") }
                 Text("Без сохранения звука. Распознавание речи и ядро YaJarvis не подключены.")
             }
         }

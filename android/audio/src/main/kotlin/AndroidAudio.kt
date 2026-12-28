@@ -14,6 +14,7 @@ import local.yajarvis.session.Beeper
 import local.yajarvis.session.ForegroundAudio
 import local.yajarvis.session.Microphone
 import local.yajarvis.session.Release
+import local.yajarvis.session.ReleaseGate
 
 /** Android adapter. All calls below run on the shared audio worker, never on the main thread. */
 private class AndroidDevice(private val context: Context) : AudioDevice {
@@ -72,11 +73,14 @@ private class AndroidDevice(private val context: Context) : AudioDevice {
 }
 
 /**
- * Creates the foreground audio runner. One process-wide worker serialises every run,
- * so a run from a recreated Activity starts only after the previous run released its resources.
+ * Creates the foreground audio runner of one Activity. The worker and the release gate are
+ * process-wide: a run from a recreated Activity starts only after the previous run released
+ * its resources, and a failed release blocks every later run until the process ends.
  */
 fun androidAudio(context: Context): ForegroundAudio =
-    AudioRunner(AndroidDevice(context.applicationContext), worker, context.mainExecutor)
+    AudioRunner(AndroidDevice(context.applicationContext), worker, context.mainExecutor, gate)
+
+private val gate = ReleaseGate()
 
 private val worker = ThreadPoolExecutor(1, 1, 5, TimeUnit.SECONDS, LinkedBlockingQueue()) { task ->
     Thread(task, "yajarvis-audio")

@@ -235,12 +235,56 @@ pub fn select(data: &Path, id: &str, store: &Store) -> Result<(), String> {
         let (_, bytes) = get(data, id)?;
         model(data, &bytes, store)?;
     }
+    let own = own_phrase(data, id);
     store
         .update(|s| -> std::io::Result<()> {
-            s.wake_profile = id.into();
+            let before = std::mem::replace(&mut s.wake_profile, id.into());
+            if before != id {
+                // Прежнюю «активную фразу» новая заменяет. Слова, которые человек добавил сам, не трогаем.
+                let (owner, key) = (std::mem::take(&mut s.wake_profile_owner), format!("profile:{before}"));
+                if let Some(p) = s.profiles.iter_mut().find(|p| p.id == owner) {
+                    p.wake_words.retain(|w| *w != key);
+                }
+            }
+            bind(s, own);
             Ok(())
         })
         .map_err(|e| e.to_string())
+}
+
+fn active(s: &mut crate::settings::Settings) -> Option<&mut crate::settings::Profile> {
+    let id = s.active.clone();
+    s.profiles.iter_mut().find(|p| p.id == id)
+}
+
+/// Ключ своего слова. «Джарвис», обученный заново, остаётся словом «jarvis».
+fn own_phrase(data: &Path, id: &str) -> Option<String> {
+    let (phrase, _) = get(data, id).ok()?;
+    (crate::fastcmd::norm_text(&phrase) != crate::fastcmd::norm_text(DEFAULT_PHRASE)).then(|| format!("profile:{id}"))
+}
+
+/// Своё слово принадлежит ассистенту, как и остальные: его видно в настройках, и там же его выключают.
+fn bind(s: &mut crate::settings::Settings, own: Option<String>) {
+    s.wake_profile_bound = true;
+    if let Some(key) = own.filter(|key| !s.has_profile_wake(key))
+        && let Some(p) = active(s)
+    {
+        p.wake_words.push(key);
+        s.wake_profile_owner = s.active.clone();
+    }
+}
+
+/// Один раз для старых настроек: слово, выбранное только в «Обучении слова», отдаём текущему ассистенту.
+pub fn bind_selected(data: &Path, store: &Store) -> std::io::Result<()> {
+    let (id, bound) = store.with(|s| (s.wake_profile.clone(), s.wake_profile_bound));
+    if bound || id.is_empty() {
+        return Ok(());
+    }
+    let own = own_phrase(data, &id);
+    store.update(|s| {
+        bind(s, own);
+        Ok(())
+    })
 }
 
 pub fn remove(data: &Path, id: &str, store: &Store) -> Result<(), String> {
@@ -301,10 +345,39 @@ mod tests {
         assert!(listener.take_reload(&root, &store, true).is_some());
         assert_eq!(listener.phrase(), "Привет Орион");
         assert!(remove(&root, &first.id, &store).is_err());
+        // Слово видно у ассистента. Выключили там — колонка на него не отзывается (#375).
+        assert!(store.with(|s| s.profiles[0].wake_words.contains(&bound_key)));
+        store.update(|s| {
+            s.profiles[0].wake_words.retain(|w| *w != bound_key);
+            Ok::<(), std::io::Error>(())
+        }).unwrap();
+        bind_selected(&root, &store).unwrap();
+        listener.request_reload();
+        assert!(listener.take_reload(&root, &store, true).is_some());
+        assert_eq!(listener.phrases(), vec![DEFAULT_PHRASE.to_string()]);
+        // Старые настройки: слово выбрано в плагине, а у ассистентов его нет.
+        store.update(|s| {
+            s.wake_profile_bound = false;
+            Ok::<(), std::io::Error>(())
+        }).unwrap();
+        bind_selected(&root, &store).unwrap();
+        listener.request_reload();
+        assert!(listener.take_reload(&root, &store, true).is_some());
+        assert!(listener.phrases().contains(&"Привет Орион".to_string()));
         select(&root, "", &store).unwrap();
+        assert!(!store.with(|s| s.has_profile_wake(&bound_key)));
         listener.request_reload();
         assert!(listener.take_reload(&root, &store, true).is_some());
         assert_eq!(listener.phrase(), DEFAULT_PHRASE);
+
+        // Слово, которое человек добавил ассистенту сам, смена «активной фразы» не убирает.
+        store.update(|s| {
+            s.profiles[0].wake_words.push(bound_key.clone());
+            Ok::<(), std::io::Error>(())
+        }).unwrap();
+        select(&root, &first.id, &store).unwrap();
+        select(&root, "", &store).unwrap();
+        assert!(store.with(|s| s.profiles[0].wake_words.contains(&bound_key)));
 
         assert_eq!(validate_wake_words(&root, &[" alice ".into(), bound_key.clone(), "alice".into()]).unwrap(), vec!["alice", bound_key.as_str()]);
         store.update(|s| {

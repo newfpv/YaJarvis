@@ -736,6 +736,10 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub voice_error_alice: bool,
     pub wake_profile: String,
+    /// Слово `wake_profile` уже назначено ассистенту (раньше оно срабатывало и без этого).
+    pub wake_profile_bound: bool,
+    /// Какому ассистенту его назначила колонка. Пусто — человек добавил слово сам, и смена «активной фразы» его не уберёт.
+    pub wake_profile_owner: String,
     pub wake_check: bool,
     pub wake_sensitivity: i64,
     /// Ноль означает общую чувствительность.
@@ -937,6 +941,8 @@ impl Default for Settings {
             wake_reply_sound: "voice".into(),
             voice_error_alice: true,
             wake_profile: String::new(),
+            wake_profile_bound: false,
+            wake_profile_owner: String::new(),
             wake_check: false,
             wake_sensitivity: 5,
             wake_sensitivity_music: 0,

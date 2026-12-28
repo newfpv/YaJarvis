@@ -567,6 +567,9 @@ async fn run(f: Flags, store: settings::Store) {
     }
     #[cfg(unix)]
     alice::watch_mic(mic.clone());
+    if let Err(e) = wake_profiles::bind_selected(&f.data, &store) {
+        log::warn!("Не удалось назначить слово активации ассистенту: {e}");
+    }
     let (listener, det) = wake::Listener::new(&f.data, &store, host.wake_training());
     mini1::setup(&f.data);
     let player = {

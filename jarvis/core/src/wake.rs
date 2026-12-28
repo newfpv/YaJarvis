@@ -257,20 +257,8 @@ fn load(data: &Path, store: &Store, training: bool) -> Loaded {
                         any_custom = true;
                         builtin_jarvis_loaded = true;
                     }
-                } else {
-                    primary_phrase = phrase.clone();
-                    if !bound_ids.contains(s.wake_profile.as_str()) {
-                        entries.push((
-                            WakeSlot {
-                                key: format!("profile:{}", s.wake_profile),
-                                phrase,
-                                profile_id: None,
-                                is_default: false,
-                            },
-                            bytes,
-                        ));
-                        any_custom = true;
-                    }
+                } else if bound_ids.contains(s.wake_profile.as_str()) {
+                    primary_phrase = phrase;
                 }
             }
             Err(error) => log::warn!("Слово активации: {error}. Загружаю штатную модель"),

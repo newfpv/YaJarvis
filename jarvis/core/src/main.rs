@@ -42,6 +42,7 @@ mod offline_voice;
 mod led;
 mod led_face;
 mod led_midi;
+mod led_mini2;
 mod led_pattern;
 mod led_scene;
 mod led_spectrum;

@@ -486,6 +486,7 @@ pub(crate) async fn execute_sale_prep(
                 stop_quasar_daemons().await;
             }
             let wpa_conf = crate::wifi::detect_wpa_conf_path();
+            crate::home::stop_saving();
             let report = tokio::task::spawn_blocking(move || {
                 run_sale_wipes(
                     &data_dir,

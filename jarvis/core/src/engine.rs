@@ -7244,8 +7244,9 @@ mod tests {
         assert!(whole >= super::RATE, "имя целиком: {whole}");
         for engine in ["chatgpt", "classic", "gemini"] {
             for joined in [true, false] {
+                // Команда начинается с нарастания: то, что только затихает, — эхо самого имени.
                 let mut st = super::St {
-                    holding: true, hold: vec![900; 1600], input_at: joined.then_some(now), ..Default::default()
+                    holding: true, hold: [vec![100; 640], vec![6000; 960]].concat(), input_at: joined.then_some(now), ..Default::default()
                 };
                 let spy = SpySession::new(now);
                 let sess: std::sync::Arc<dyn super::Session> = spy.clone();

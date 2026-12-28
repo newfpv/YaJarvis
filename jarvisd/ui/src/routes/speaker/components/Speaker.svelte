@@ -132,7 +132,8 @@
   let modes = $derived(settings.modes || {});
   let vqe = $state.raw(null);
   function patchMode(key,value) {
-    return save("modes",()=>({modes:{...state.settings.modes,[key]:value}}),"Настройки сохранены");
+    // Только изменённое: остальное с тех пор могли поменять голосом.
+    return save("modes."+key,()=>({modes:{[key]:value}}),"Настройки сохранены");
   }
   async function checkMics() {
     try { vqe = await api("GET","/api/hw/vqe",undefined,{signal}); }
@@ -156,7 +157,6 @@
   }
 
   function enqueue(key, write) {
-    if (pending.has(key)) return writes;
     pending.add(key);
     const operation = writes.then(write).catch((error) => {
       if (!signal.aborted) toast(error.message, true);
@@ -170,7 +170,9 @@
       const changes = getChanges();
       await api("PUT", "/api/settings", changes);
       const next = { ...settings, ...changes };
-      if (changes.home_use) next.home_use = { ...settings.home_use, ...changes.home_use };
+      for (const part of ["home_use", "modes", "night"]) {
+        if (changes[part]) next[part] = { ...settings[part], ...changes[part] };
+      }
       state = { ...state, settings: next };
       await refresh();
       if (!signal.aborted) toast(typeof message === "function" ? message(changes) : message);
@@ -283,7 +285,7 @@
   }
 
   function saveNight(key, value) {
-    return save("night." + key, () => ({ night: { ...night, [key]: value } }), ({ night }) =>
+    return save("night." + key, () => ({ night: { [key]: value } }), () =>
       night.enabled ? `Ночной режим: ${night.from}–${night.to}` : "Ночной режим выключен");
   }
 </script>
@@ -606,7 +608,7 @@
 {/snippet}
 
 {#snippet modeSwitch(key,title,help)}
-  {@render toggle(title,"modes",!!modes[key],v=>patchMode(key,v),help)}
+  {@render toggle(title,"modes."+key,!!modes[key],v=>patchMode(key,v),help)}
 {/snippet}
 
 {#snippet modeFields()}

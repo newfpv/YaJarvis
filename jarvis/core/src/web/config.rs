@@ -168,6 +168,12 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                 }
                 out[k][name] = on.clone();
             }
+        } else if ["modes", "night", "memory", "alarm_prep"].contains(&k.as_str()) && v.is_object() && out[k].is_object() {
+            // Меняем только присланное. Вкладка, открытая с утра, иначе вернула бы всё, что с тех пор
+            // поменяли голосом: «не беспокоить», ночной режим, яркость часов.
+            for (name, value) in v.as_object().into_iter().flatten() {
+                out[k][name] = value.clone();
+            }
         } else if k == "led" {
             let obj = v.as_object().ok_or_else(|| invalid("Ожидался объект led"))?;
             let mut updated = false;
@@ -670,6 +676,18 @@ mod tests {
             assert!(patch_settings(&mut s, &json!({"double_tap_scene": bad})).is_err(), "{bad}");
         }
         assert_eq!(s.double_tap_scene, "scene.evening");
+    }
+
+    /// Вкладка открыта с утра, а «не беспокоить» включили голосом: смена яркости часов его не выключает.
+    #[test]
+    fn one_mode_does_not_roll_back_the_others() {
+        let mut s = Settings::default();
+        s.modes.dnd = true;
+        s.night.enabled = true;
+        patch_settings(&mut s, &json!({"modes": {"brightness": 40}, "night": {"bright": 20}, "memory": {"separate": true}})).unwrap();
+        assert!(s.modes.dnd && s.night.enabled && s.memory.separate);
+        assert_eq!((s.modes.brightness, s.night.bright), (40, 20));
+        assert!(patch_settings(&mut s, &json!({"modes": 5})).is_err());
     }
 
     #[test]

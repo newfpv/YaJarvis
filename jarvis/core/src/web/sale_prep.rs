@@ -100,6 +100,7 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "settings.json.bak",
     "seed.json",
     "chatgpt-chat.json",
+    "chatgpt-chat.bak.json",
     "chatgpt-chat-archive.jsonl",
     "profile-memory",
     "gemini-quota.json",

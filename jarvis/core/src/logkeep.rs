@@ -184,7 +184,7 @@ fn private_values(value: &Value, secret: bool, out: &mut Vec<String>) {
 }
 
 /// Секреты и личные слова из настроек. Настройки только читаются.
-fn known_secrets(data_dir: &Path) -> (Vec<String>, Vec<String>) {
+pub(crate) fn known_secrets(data_dir: &Path) -> (Vec<String>, Vec<String>) {
     let json = |path: PathBuf| std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     let settings: crate::settings::Settings = json(data_dir.join("settings.json"))
         .and_then(|v| serde_json::from_value(v).ok())

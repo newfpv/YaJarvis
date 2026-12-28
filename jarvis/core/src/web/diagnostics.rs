@@ -1285,7 +1285,10 @@ fn read_tap_note(path: &Path) -> String {
 
 pub async fn report(State(app): State<App>) -> Response {
     let s = app.store.get();
-    let extra_secrets = collect_secrets(&s);
+    // И токены из настроек плагинов: плагин мог напечатать ссылку с ним в общий журнал.
+    let data_dir = app.data_dir.clone();
+    let extra_secrets = tokio::task::spawn_blocking(move || crate::logkeep::known_secrets(&data_dir).0).await
+        .unwrap_or_else(|_| collect_secrets(&s));
     let model = crate::hardware::station_model();
     let active = s.active_profile();
     let active_model = if !active.live_model.is_empty() {

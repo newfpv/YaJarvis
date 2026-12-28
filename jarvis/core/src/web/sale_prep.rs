@@ -110,6 +110,10 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "music-recent.json",
     "counter.json",
     "restore-plugins.json",
+    ".restore-transaction",
+    "home-devices.json",
+    "home-scenarios.json",
+    "zigbee-devices",
     "update-rust.json",
     "update-rust.error",
     "wake-profiles.json",
@@ -789,6 +793,22 @@ mod tests {
         assert!(errors2.is_empty());
         assert!(!root.join("plugins").exists());
         assert!(!root.join("plugins.json").exists());
+    }
+
+    #[test]
+    fn smart_home_and_leftovers_do_not_reach_the_new_owner() {
+        let dir = std::env::temp_dir().join(format!("jarvis-sale-home-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(dir.join("zigbee-devices")).unwrap();
+        std::fs::create_dir_all(dir.join(".restore-transaction")).unwrap();
+        for name in ["home-devices.json", "home-scenarios.json", "zigbee-devices/my.json", ".restore-transaction/old-0"] {
+            std::fs::write(dir.join(name), "личное").unwrap();
+        }
+        std::fs::write(dir.join("jarvisd"), "программа").unwrap();
+        let (_, errors) = wipe_jarvis_data(&dir, &SalePrepOptions { reset_alice: false, reset_wifi: false, remove_plugins: false });
+        assert!(errors.is_empty(), "{errors:?}");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert_eq!(left, ["jarvisd"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

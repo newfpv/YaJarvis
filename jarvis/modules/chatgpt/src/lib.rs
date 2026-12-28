@@ -223,7 +223,7 @@ impl ChatGpt {
                 let account=auth["account"].as_str().ok_or("Нет аккаунта ChatGPT")?;
                 let session=format!("{}-{}",auth["_local_id"].as_str().unwrap_or("legacy"),params["session"].as_str().unwrap_or("").chars().take(90).collect::<String>());
                 let client=self.client().await?;
-                let response=client.post(&self.codex).bearer_auth(access).header("chatgpt-account-id",account).header("Accept","text/event-stream").header("OpenAI-Beta","responses=experimental").header("originator","codex_cli_rs").header("session_id",session).json(&params["body"]).send().await.map_err(|e|net_error("Нет соединения с ChatGPT",&e))?;
+                let response=client.post(&self.codex).bearer_auth(access).header("chatgpt-account-id",account).header("Accept","text/event-stream").header("OpenAI-Beta","responses=experimental").header("originator","codex_cli_rs").header("session_id",session).timeout(Duration::from_secs(params["timeout"].as_u64().unwrap_or(60).clamp(1,120))).json(&params["body"]).send().await.map_err(|e|net_error("Нет соединения с ChatGPT",&e))?;
                 if response.status().is_success(){
                     let _=(self.services)("accounts.ok".into(),json!({"id":auth["_local_id"],"scope":"codex"})).await;
                     // Never replay a request after streamed output/tool calls have started.
@@ -386,6 +386,25 @@ async fn sse(mut response:reqwest::Response)->Result<Value,SseError>{
             if complete{events.push_str("data: {\"type\":\"response.completed\"}\n\n");}
             let server=tokio::spawn(async move{let (mut socket,_)=listener.accept().await.unwrap();let mut request=[0;1024];socket.read(&mut request).await.unwrap();socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",events.len()).as_bytes()).await.unwrap();for part in events.as_bytes().chunks(3){if socket.write_all(part).await.is_err(){break;}tokio::task::yield_now().await;}});
             let response=client(&json!({})).unwrap().get(url).send().await.unwrap();let result=sse(response).await.map_err(|e|e.message);if complete{assert_eq!(result.unwrap()["answer"],"Привет");}else{assert!(result.unwrap_err().contains("оборван"));}server.await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn codex_waits_as_long_as_the_caller_asked(){
+        for (limit,ok) in [(json!(1),false),(Value::Null,true)] {
+            let auth=Arc::new(Mutex::new(json!({"refresh":"r","account":"acc","access":"tok","expires":now()+3600,"_local_id":"a1"})));
+            let mut provider=ChatGpt::new(services(auth));
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            provider.codex=format!("http://{}/codex",listener.local_addr().unwrap());
+            let server=tokio::spawn(async move{
+                let (mut socket,_)=listener.accept().await.unwrap();
+                let mut req=[0;4096];let _=socket.read(&mut req).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1600)).await;
+                let body="data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Готово\"}]}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+                let _=socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await;
+            });
+            let result=provider.codex(json!({"session":"s1","timeout":limit,"body":{"input":[]}})).await;
+            if ok {assert_eq!(result.unwrap()["answer"],"Готово");} else {assert!(result.unwrap_err().contains("не ответил вовремя"));}
+            server.await.unwrap();
         }
     }
     #[tokio::test]

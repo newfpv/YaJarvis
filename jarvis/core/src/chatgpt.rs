@@ -677,7 +677,7 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
     let mut music_turn = crate::music::MusicTurnTracker::default();
     for _ in 0..5 {
         let step_timeout = if executed.is_empty() {
-            Duration::from_secs(60)
+            crate::llm::answer_limit()
         } else {
             let rem = Duration::from_secs(40).saturating_sub(started.elapsed());
             if rem < Duration::from_secs(3) {
@@ -703,7 +703,7 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
         };
         let body = json!({"model": model, "instructions": instructions, "input": input, "tools": defs, "tool_choice": "auto",
             "parallel_tool_calls": false, "reasoning": {"effort": effort}, "store": false, "stream": true, "include": []});
-        let r = match n.request("codex.request", json!({"auth": auth, "session": session, "body": body}), step_timeout).await {
+        let r = match n.request("codex.request", json!({"auth": auth, "session": session, "timeout": crate::llm::answer_limit().as_secs(), "body": body}), step_timeout).await {
             Ok(r) => r,
             Err(e) => {
                 if let Some(reply) = recover_after_tools(&executed, &music_turn) {
@@ -738,8 +738,13 @@ pub async fn ask_codex_with_history_detail(host: &Host, auth: Value, p: &Profile
         let mut direct_ok = true;
         for c in calls {
             let name = c.get("name").and_then(Value::as_str).unwrap_or("");
-            if !defs.iter().any(|d|d["name"]==name){return Err("Модель вызвала необъявленный инструмент".into());}
             let args = c.get("arguments").and_then(Value::as_str).unwrap_or("");
+            if !defs.iter().any(|d| d["name"] == name) {
+                direct_ok = false;
+                if full_output.is_none(){input.push(json!({"type": "function_call", "name": name, "arguments": args, "call_id": c["call_id"]}));}
+                input.push(json!({"type": "function_call_output", "call_id": c["call_id"], "output": crate::llm::no_such_tool(name)}));
+                continue;
+            }
             let limit = if name == "play_music" { 35 } else { 15 };
             // В классическом режиме локальный разбор уже отработал до модели.
             let taken = if p.is_classic() { None } else { tools.taken_by_speaker(name, args).await };

@@ -864,8 +864,10 @@ impl Capture {
         Some((&self.speech, self.silence))
     }
 
-    pub(crate) fn seed_local(&mut self, tail: &[i16]) {
-        self.preroll.extend_from_slice(&tail[tail.len().saturating_sub(1600)..]);
+    /// Имя целиком: останется в записи, если команда сказана слитно с ним, и уйдёт после первой паузы.
+    pub(crate) fn seed_local(&mut self, name: &[i16]) {
+        self.preroll.extend_from_slice(name);
+        self.quiet = 0;
     }
 
     pub(crate) fn feed_chunks(&mut self, pcm: &[i16]) -> (bool, Vec<Vec<i16>>) {
@@ -1068,7 +1070,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         assert!(capture.feed_chunks(&[0; 2880]).1.is_empty());
         let (prefix, gap) = capture.local_audio().unwrap();
         assert_eq!(gap, 2880);
-        assert!(prefix.starts_with(&[3; 1600]));
+        assert!(prefix.starts_with(&[3; 2400]));
         let first = prefix.to_vec();
         capture.feed_chunks(&sine_wave(6400, 800));
         assert_eq!(capture.local_audio().unwrap().1, 0);
@@ -1076,6 +1078,24 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         assert_eq!(full.len(), 1);
         assert!(full[0].starts_with(&first));
         assert!(capture.local_audio().is_none());
+    }
+
+    /// Слитная фраза: распознаватель на колонке получает имя целиком. От хвоста «…вис» он слышал
+    /// «включи» вместо «выключи», а в шуме терял глагол.
+    #[test]
+    fn local_capture_keeps_the_whole_name_of_a_joined_command() {
+        let name = sine_wave(16_000, 900);
+        let mut joined = Capture::local(0.55, 24., 0);
+        joined.seed_local(&name);
+        joined.feed_chunks(&[3; 1280]); // 80 мс между словами: всё ещё одна фраза
+        joined.feed_chunks(&sine_wave(6400, 800));
+        assert!(joined.local_audio().unwrap().0.starts_with(&name));
+        // После имени пауза: распознаватель получает только саму команду.
+        let mut paused = Capture::local(0.55, 24., 0);
+        paused.seed_local(&name);
+        paused.feed_chunks(&[3; 6400]);
+        paused.feed_chunks(&sine_wave(6400, 800));
+        assert_eq!(paused.local_audio().unwrap().0.len(), 1600 + 6400);
     }
 
     #[test]

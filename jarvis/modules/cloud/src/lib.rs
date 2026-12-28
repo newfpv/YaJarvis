@@ -179,10 +179,12 @@ impl Provider {
             #[cfg(feature = "openai")]
             ("openai", "text") => client
                 .post(self.base.join("v1/responses").unwrap())
+                .timeout(text_timeout(params))
                 .json(&params["body"]),
             #[cfg(feature = "grok")]
             ("grok", "text") => client
                 .post(self.base.join("v1/chat/completions").unwrap())
+                .timeout(text_timeout(params))
                 .json(&params["body"]),
             #[cfg(feature = "gemini")]
             ("gemini", "text" | "tts" | "stt") => {
@@ -649,6 +651,11 @@ fn wav_pcm(bytes: &[u8]) -> Result<(Vec<u8>, usize), String> {
     downmix_pcm(data, channels, rate)
 }
 
+/// Конспект памяти большая модель пишет дольше минуты; обычному ответу хватает её.
+#[cfg(any(feature = "openai", feature = "grok"))]
+fn text_timeout(params: &Value) -> Duration {
+    Duration::from_secs(params["timeout"].as_u64().unwrap_or(60).clamp(1, 120))
+}
 fn build_client(network: &Value, force_http1_fresh: bool) -> Result<reqwest::Client, String> {
     if let Some(error) = network["error"].as_str() {
         return Err(error.into());
@@ -1044,6 +1051,25 @@ mod gemini_tests {
         }).await.unwrap();
         assert!(!gemini_rejected_key(reqwest::StatusCode::BAD_REQUEST,
             br#"{"error":{"message":"Unknown name parameters"}}"#));
+    }
+
+    #[tokio::test]
+    async fn text_waits_as_long_as_the_caller_asked() {
+        for (limit, ok) in [(json!(1), false), (Value::Null, true)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut provider = Provider::new("openai").unwrap();
+            provider.base = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+            let server = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let _ = read_http_request(&mut socket).await;
+                    tokio::time::sleep(Duration::from_millis(1600)).await;
+                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"output\":[]}").await;
+                }
+            });
+            let result = provider.request(json!({"op":"text","key":"test-key","model":"gpt","timeout":limit,"body":{}}), json!({})).await;
+            assert_eq!(result.is_ok(), ok, "{result:?}");
+            server.abort();
+        }
     }
 
     #[test]

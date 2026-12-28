@@ -98,7 +98,7 @@ struct MicLevel {
 }
 
 impl MicLevel {
-    fn gain(&mut self, pcm: &[i16]) -> f32 {
+    fn gain(&mut self, engine: &str, pcm: &[i16]) -> f32 {
         if let Some(gain) = self.gain {
             return gain;
         }
@@ -109,11 +109,21 @@ impl MicLevel {
         if let Some(gain) = self.gain {
             self.heard = Vec::new();
             if gain > 1.0 {
-                log::info!("elevenlabs: микрофон тихий, усиливаю в {gain:.1} раза");
+                log::info!("{engine}: микрофон тихий, усиливаю в {gain:.1} раза");
             }
         }
         self.gain.unwrap_or(1.0)
     }
+}
+
+/// Эти сервисы сами решают, где началась речь, и на тихом микрофоне Мини 2 и Мини 3 её не слышат.
+fn boosts_quiet_mic(engine: &str) -> bool {
+    matches!(engine, "elevenlabs" | "grok")
+}
+
+/// Порог речи у xAI по умолчанию 0,85: с метра от колонки сервер не замечал, что с ним говорят.
+fn grok_session(instructions: &str, voice: &str, defs: &[Value]) -> Value {
+    json!({"type":"session.update","session":{"instructions":instructions,"voice":voice,"turn_detection":{"type":"server_vad","threshold":0.5},"audio":{"input":{"format":{"type":"audio/pcm","rate":24000}},"output":{"format":{"type":"audio/pcm","rate":24000}}},"tools":defs}})
 }
 
 /// None — голоса ещё не было, усиливать пока нечего: поднялся бы только шум комнаты.
@@ -310,7 +320,7 @@ impl Voice {
             &p.voice
         };
         let start = match self.id.as_str() {
-            "grok" => json!({"type":"session.update","session":{"instructions":format!("{instructions}\n{context}"),"voice":voice,"turn_detection":{"type":"server_vad"},"audio":{"input":{"format":{"type":"audio/pcm","rate":24000}},"output":{"format":{"type":"audio/pcm","rate":24000}}},"tools":defs}}),
+            "grok" => grok_session(&format!("{instructions}\n{context}"), voice, &defs),
             _ => {
                 let mut backend = defs.clone();
                 if p.web_search {
@@ -1554,11 +1564,11 @@ mod tests {
         // Без начала записи (играл отклик) мерка — первая фраза; найденное усиление больше не меняется.
         let mut level = MicLevel::default();
         let quiet = record(2.0, 250.0);
-        assert_eq!(level.gain(&quiet[..32_000]), 1.0);
-        for chunk in quiet[32_000..].chunks(320) { level.gain(chunk); }
-        let gain = level.gain(&[0; 320]);
+        assert_eq!(level.gain("ElevenLabs", &quiet[..32_000]), 1.0);
+        for chunk in quiet[32_000..].chunks(320) { level.gain("ElevenLabs", chunk); }
+        let gain = level.gain("ElevenLabs", &[0; 320]);
         assert!(gain > 8.0, "{gain}");
-        assert_eq!(level.gain(&record(80.0, 4000.0)), gain);
+        assert_eq!(level.gain("ElevenLabs", &record(80.0, 4000.0)), gain);
     }
 
     #[test]
@@ -1605,6 +1615,20 @@ mod tests {
         assert!(!voice.dialog.muted());
         voice.speech_onset();
         assert!(!voice.interrupted());
+    }
+
+    #[test]
+    fn grok_hears_a_quiet_microphone() {
+        // На тихом микрофоне Grok за всю сессию ни разу не прислал speech_started: порог по умолчанию 0,85.
+        assert!(boosts_quiet_mic("grok") && boosts_quiet_mic("elevenlabs"));
+        assert!(!boosts_quiet_mic("gemini") && !boosts_quiet_mic("openai"));
+        let start = grok_session("Ты Джарвис", "Ara", &[json!({"type":"function","name":"lights"})]);
+        let session = &start["session"];
+        assert_eq!(session["turn_detection"], json!({"type":"server_vad","threshold":0.5}));
+        assert_eq!(session["voice"], "Ara");
+        assert_eq!(session["instructions"], "Ты Джарвис");
+        assert_eq!(session["tools"][0]["name"], "lights");
+        assert_eq!(session["audio"]["input"]["format"]["rate"], 24000);
     }
 
     #[test]
@@ -1736,8 +1760,8 @@ impl Session for Voice {
         if self.id == "elevenlabs" { 0.35 } else { 1.0 }
     }
     fn feed(&self, pcm: &[i16]) {
-        let gain = if self.id == "elevenlabs" {
-            self.mic_level.lock().unwrap().gain(pcm)
+        let gain = if boosts_quiet_mic(&self.id) {
+            self.mic_level.lock().unwrap().gain(&self.id, pcm)
         } else {
             1.0
         };

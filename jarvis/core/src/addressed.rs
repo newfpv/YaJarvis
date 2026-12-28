@@ -125,6 +125,13 @@ fn form(word: &str, name: &str, jarvis: bool) -> Option<Form> {
         .then_some(Form::Other)
 }
 
+/// Есть ли в тексте имя, в любом падеже.
+pub fn named(text: &str, phrase: &str) -> bool {
+    let (text, name) = (norm_text(text), norm_text(phrase));
+    let jarvis = name == norm_text(crate::wake_profiles::DEFAULT_PHRASE);
+    name.contains(' ') || text.split_whitespace().any(|w| form(w, &name, jarvis).is_some())
+}
+
 /// Зовут ассистента с именем `phrase` или говорят о нём. Ошибиться в сторону «зовут» не страшно:
 /// `About` — только когда иначе прочитать фразу нельзя.
 pub fn said(text: &str, phrase: &str) -> Said {
@@ -177,6 +184,18 @@ pub fn said(text: &str, phrase: &str) -> Said {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn name_is_found_in_any_form() {
+        for text in ["Джарвис, какая погода", "спроси у Джарвиса", "ну джарвиз включи"] {
+            assert!(named(text, "Джарвис"), "{text}");
+        }
+        for text in ["а Серёжа что сказал?", "сервис закрыт", ""] {
+            assert!(!named(text, "Джарвис"), "{text}");
+        }
+        assert!(named("спроси Алису", "Алиса") && !named("алиса", "Пятница"));
+        assert!(named("что угодно", "Эй друг"), "имя из двух слов в тексте не ищем");
+    }
 
     #[test]
     fn calls_are_never_taken_for_talk_about_him() {

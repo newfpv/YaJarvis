@@ -184,11 +184,13 @@ pub struct Name {
 
 impl Name {
     /// В основном канале живой шёпот даёт 0,26–0,52. Другие слова шёпотом («барбарис», «кипарис»),
-    /// шум воды и шипение выше 0,17 не поднимаются.
-    const ENOUGH: f32 = 0.2;
+    /// шум воды и шипение выше 0,17 не поднимаются, а чужой разговор в комнате доходил до 0,22.
+    const ENOUGH: f32 = 0.26;
     const WORTH: f32 = 0.12;
     /// В усиленном канале уверенность выше у всех слов.
-    const LIFTED: f32 = 0.5;
+    const LIFTED: f32 = 0.6;
+    /// Ниже этого имя могло и послышаться.
+    pub const SURE: f32 = 0.5;
 
     /// Уверенность по двум каналам, приведённая к основному.
     pub fn sure(main: f32, lifted: f32) -> f32 {
@@ -315,11 +317,11 @@ mod tests {
     fn whispered_name_has_its_own_threshold() {
         let (t, ms) = (Instant::now(), Duration::from_millis);
         let mut name = Name::default();
-        assert!(!name.heard(t, 0.17));
+        assert!(!name.heard(t, 0.22), "чужой разговор в комнате");
         assert!(name.heard(t, 0.26));
         assert!(!name.heard(t + ms(50), 0.6), "запись проверяем не на каждом кадре");
-        assert!(!Name::default().heard(t, Name::sure(0.1, 0.45)), "в усиленном канале порог выше");
-        assert!(Name::default().heard(t, Name::sure(0.1, 0.55)));
+        assert!(!Name::default().heard(t, Name::sure(0.1, 0.55)), "в усиленном канале порог выше");
+        assert!(Name::default().heard(t, Name::sure(0.1, 0.65)));
         assert!(name.heard(t + ms(100), 0.6));
     }
 

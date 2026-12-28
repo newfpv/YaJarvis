@@ -97,7 +97,7 @@ fn default_music_color() -> String { "#8d5cff".into() }
 
 fn default_music_brightness() -> i64 { 100 }
 
-/// Что показывает дисплей часов во время воспроизведения музыки или аудиокниг.
+/// Что показывает дисплей часов во время воспроизведения музыки.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MusicDisplayStyle {
@@ -109,22 +109,14 @@ pub enum MusicDisplayStyle {
     Title,
     /// Глаза или человечек реагируют на ритм музыки.
     Eyes,
-    /// Прошло с начала текущего трека или главы (`ММ:СС`, от часа — `Ч:ММ`).
+    /// Прошло от начала трека (`ММ:СС`, от часа — `Ч:ММ`).
+    #[serde(alias = "total_elapsed")]
     Elapsed,
-    /// Осталось до конца текущего трека или главы (`ММ:СС`, от часа — `Ч:ММ`).
+    /// Осталось до конца трека (`ММ:СС`, от часа — `Ч:ММ`).
+    #[serde(alias = "total_remaining")]
     Remaining,
-    /// Прошло с начала книги (если источник передаёт общий прогресс, иначе как `Elapsed`).
-    TotalElapsed,
-    /// Осталось до конца книги (если источник передаёт общий прогресс, иначе как `Remaining`).
-    TotalRemaining,
     /// Выключен — дисплей показывает часы.
     Off,
-}
-
-impl MusicDisplayStyle {
-    pub fn is_progress(self) -> bool {
-        matches!(self, Self::Elapsed | Self::Remaining | Self::TotalElapsed | Self::TotalRemaining)
-    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -146,9 +138,6 @@ pub struct LedSettings {
     #[serde(default = "default_music_brightness")]
     pub music_brightness: i64,
     pub music_display: MusicDisplayStyle,
-    /// Чередовать время с номером главы (напр. `2-16` / `2/16`), когда источник передаёт главы.
-    #[serde(default = "default_true")]
-    pub music_display_chapter: bool,
     #[serde(default)]
     pub alice_preset: AliceSpectrum,
     /// Глазки на дисплее Миди, пока Джарвис слушает, думает и говорит.
@@ -193,7 +182,6 @@ pub fn default_led() -> LedSettings {
         music_color: default_music_color(),
         music_brightness: default_music_brightness(),
         music_display: MusicDisplayStyle::default(),
-        music_display_chapter: true,
         alice_preset: AliceSpectrum::default(),
         eyes: true,
         eye_style: default_eye_style(),
@@ -425,8 +413,11 @@ impl Profile {
     pub fn effective_llm_model(&self) -> &str {
         if !self.llm_model.is_empty() {
             &self.llm_model
-        } else {
+        } else if matches!(self.effective_llm_engine(), "" | "openai" | "chatgpt" | "gemini" | "grok" | "local") {
             &self.backend_model
+        } else {
+            // Текстовая модель плагина: пусто — плагин берёт модель из своих настроек.
+            ""
         }
     }
 
@@ -467,17 +458,18 @@ impl Profile {
         if self.llm_engine.is_empty() && !self.llm_plugin.is_empty() {
             self.llm_engine = self.llm_plugin.clone();
         }
-        if self.effective_llm_engine() != "local" {
+        // Модель OpenAI подставляем только встроенным движкам. Текстовому плагину пустая
+        // llm_model означает «модель из настроек плагина», а не backend_model.
+        let engine = self.effective_llm_engine().to_string();
+        if matches!(engine.as_str(), "" | "openai" | "chatgpt") {
             if self.llm_model.is_empty() {
                 self.llm_model = self.backend_model.clone();
             }
-            if matches!(self.effective_llm_engine(), "" | "openai" | "chatgpt") {
-                if self.llm_model.is_empty() {
-                    self.llm_model = BACKEND_MODELS[0].into();
-                }
-                if !self.llm_model.is_empty() {
-                    self.backend_model = self.llm_model.clone();
-                }
+            if self.llm_model.is_empty() {
+                self.llm_model = BACKEND_MODELS[0].into();
+            }
+            if !self.llm_model.is_empty() {
+                self.backend_model = self.llm_model.clone();
             }
         }
         if self.stt_model.is_empty() && self.effective_stt_engine() == "gemini" {
@@ -788,6 +780,9 @@ pub struct Settings {
     #[serde(deserialize_with = "nd")]
     pub home_use: BTreeMap<String, bool>,
     pub standalone_no_alice: bool,
+    /// Встроенный Zigbee в jarvisd (не внешний probe/Z2M). Применяется после перезапуска.
+    #[serde(default = "default_true")]
+    pub zigbee_enabled: bool,
     /// Устаревшее поле автономного режима при загрузке старого JSON; переносится в `Profile.wake_words`.
     #[serde(default, skip_serializing)]
     pub standalone_wake: String,
@@ -825,6 +820,9 @@ pub struct Settings {
     /// Повторять невыключенный будильник ещё три раза; сильно опоздавший — не звонить, а сообщить.
     #[serde(default)]
     pub alarm_repeat: bool,
+    /// Говорить напоминание дважды: второй раз через 5 секунд, если его не выключили.
+    #[serde(default = "default_true")]
+    pub reminder_repeat: bool,
     /// Ночное обслуживание: копия настроек на колонке, самопроверка, подъём упавших плагинов.
     #[serde(default)]
     pub maintenance: bool,
@@ -838,6 +836,9 @@ pub struct Settings {
     pub alarm_stream_url: String,
     pub offline_home_commands: bool,
     pub bio_enabled: bool,
+    /// Выбирать ассистента по уверенно узнанному голосу в начале разговора. По умолчанию выключено.
+    #[serde(default)]
+    pub bio_auto_profile: bool,
     /// Порог узнавания голоса по ассистентам, проценты. Нет записи — 81,5.
     pub bio_thresholds: std::collections::BTreeMap<String, f64>,
     pub counteractivation_enabled: bool,
@@ -964,6 +965,7 @@ impl Default for Settings {
             home_via: "alice".into(),
             home_use: BTreeMap::new(),
             standalone_no_alice: false,
+            zigbee_enabled: true,
             standalone_wake: String::new(),
             wake_words_migrated: true,
             bt_name: String::new(),
@@ -980,12 +982,14 @@ impl Default for Settings {
             native_timers: true,
             alarm_button_only: false,
             alarm_repeat: false,
+            reminder_repeat: true,
             maintenance: false,
             watchdog: false,
             music_source: String::new(),
             alarm_stream_url: String::new(),
             offline_home_commands: false,
             bio_enabled: false,
+            bio_auto_profile: false,
             bio_thresholds: Default::default(),
             counteractivation_enabled: false,
             gemini_voice_likes: Vec::new(),
@@ -1763,6 +1767,13 @@ mod tests {
     }
 
     #[test]
+    fn reminders_repeat_until_switched_off() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(old.reminder_repeat && Settings::default().reminder_repeat, "в старых настройках всё как раньше");
+        assert!(!serde_json::from_str::<Settings>(r#"{"reminder_repeat":false}"#).unwrap().reminder_repeat);
+    }
+
+    #[test]
     fn alice_duck_defaults_for_old_settings() {
         let s: Settings = serde_json::from_str(r#"{"volume":40,"music_volume":30}"#).unwrap();
         assert!(s.alice_duck);
@@ -1821,7 +1832,8 @@ mod tests {
         assert_eq!(lp.effective_stt_engine(), "elevenlabs");
         assert_eq!(lp.effective_tts_engine(), "elevenlabs");
         assert_eq!(lp.effective_llm_engine(), "openrouter-lua");
-        assert_eq!(lp.effective_llm_model(), "gpt-6-sol");
+        // Плагин сам выбирает модель: backend_model (OpenAI) ему не подставляется.
+        assert_eq!(lp.effective_llm_model(), "");
         assert_eq!(lp.tts_model, ELEVEN_DEFAULT_MODEL);
 
         let mut custom: Settings = serde_json::from_str(
@@ -1980,6 +1992,31 @@ mod tests {
         s.profiles[0].gemini_agent_id = "deep-research-pro-preview-12-2025".into();
         s.normalize();
         assert_eq!(s.profiles[0].gemini_agent_id, "gemini-3.8-flash");
+    }
+
+    #[test]
+    fn zigbee_enabled_defaults_true_and_persists() {
+        assert!(Settings::default().zigbee_enabled);
+        let old: Settings = serde_json::from_str(r#"{"volume":40}"#).unwrap();
+        assert!(old.zigbee_enabled);
+        let off: Settings = serde_json::from_str(r#"{"zigbee_enabled":false}"#).unwrap();
+        assert!(!off.zigbee_enabled);
+
+        let dir = std::env::temp_dir().join(format!("jarvis-zigbee-{}", rand_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let store = Store::open(&path).unwrap();
+        assert!(store.get().zigbee_enabled);
+        let v: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["zigbee_enabled"], true);
+        store
+            .update(|s| {
+                s.zigbee_enabled = false;
+                Ok::<(), io::Error>(())
+            })
+            .unwrap();
+        assert!(!Store::open(&path).unwrap().get().zigbee_enabled);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

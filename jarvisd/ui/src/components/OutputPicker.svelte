@@ -620,26 +620,15 @@
   .op-top {
     flex: none;
     margin: -12px -16px 0;
-    touch-action: none;
-    user-select: none;
-    cursor: grab;
+    padding-top: 18px;
   }
-  .op-top:active { cursor: grabbing; }
-  .op-handle {
-    display: grid;
-    place-items: center;
-    height: 28px;
+  .op-handle { display: none; }
+  @media (pointer: coarse) and (max-width: 639px), (pointer: coarse) and (max-height: 500px) {
+    .op-top { padding-top: 0; touch-action: none; user-select: none; }
+    .op-handle { display: grid; place-items: center; height: 28px; }
+    .op-handle::before { content: ""; width: 40px; height: 5px; border-radius: 999px; background: var(--line3); transition: background 0.15s; }
+    .op-top:active .op-handle::before { background: var(--fg3); }
   }
-  .op-handle::before {
-    content: "";
-    width: 40px;
-    height: 5px;
-    border-radius: 999px;
-    background: var(--line3);
-    transition: background 0.15s;
-  }
-  .op-top:hover .op-handle::before,
-  .op-top:active .op-handle::before { background: var(--fg3); }
   .op-title {
     margin: 0;
     text-align: center;

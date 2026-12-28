@@ -1,11 +1,14 @@
 // Шторку снизу закрывают за язычок: тянут вниз, бросают вниз или просто нажимают на него.
 // use:pullDown={{ tab: ".класс-язычка", close }} — на верхней части шторки; сама шторка — её родитель.
+// Только на телефоне, в том числе боком: на компьютере язычка нет, и тянуть нечего. То же условие в стилях.
+const PHONE = "(pointer: coarse) and (max-width: 639px), (pointer: coarse) and (max-height: 500px)";
+
 export function pullDown(node, options) {
   let pull = null;
   const sheet = () => node.parentElement;
 
   function start(event) {
-    if (event.button !== 0 || event.target.closest("button,a,input")) return;
+    if (event.button !== 0 || event.target.closest("button,a,input") || !matchMedia(PHONE).matches) return;
     node.setPointerCapture(event.pointerId);
     pull = { from: event.clientY, y: event.clientY, at: event.timeStamp, speed: 0, tab: !!event.target.closest(options.tab) };
     sheet().style.animation = "none";

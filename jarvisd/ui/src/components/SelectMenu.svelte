@@ -248,11 +248,14 @@
   .sm-sheet .sm-panel { left: 0; right: 0; max-width: none; bottom: 0; top: auto; max-height: min(72dvh, 560px); border-width: 1px 0 0; border-radius: 22px 22px 0 0; padding: 0 12px calc(12px + env(safe-area-inset-bottom));
     background: var(--raise); transform-origin: bottom; animation: sm-sheet .28s var(--ease, ease-out); }
   /* Язычок с названием остаётся сверху, когда список прокручен: за него шторку тянут вниз. */
-  .sm-top { flex: none; position: sticky; top: 0; z-index: 1; margin: 0 -12px; background: var(--raise); touch-action: none; user-select: none; cursor: grab; }
-  .sm-top:active { cursor: grabbing; }
-  .sm-grab { display: grid; place-items: center; height: 24px; }
-  .sm-grab::before { content: ""; width: 40px; height: 5px; border-radius: 3px; background: var(--line3); transition: background .15s; }
-  .sm-top:hover .sm-grab::before, .sm-top:active .sm-grab::before { background: var(--fg3); }
+  .sm-top { flex: none; position: sticky; top: 0; z-index: 1; margin: 0 -12px; padding-top: 12px; background: var(--raise); }
+  .sm-grab { display: none; }
+  @media (pointer: coarse) and (max-width: 639px), (pointer: coarse) and (max-height: 500px) {
+    .sm-top { padding-top: 0; touch-action: none; user-select: none; }
+    .sm-grab { display: grid; place-items: center; height: 24px; }
+    .sm-grab::before { content: ""; width: 40px; height: 5px; border-radius: 3px; background: var(--line3); transition: background .15s; }
+    .sm-top:active .sm-grab::before { background: var(--fg3); }
+  }
   .sm-head { padding: 2px 12px 12px; text-align: center; font-weight: 700; font-size: 15px; color: var(--fg2); }
   .sm-grp { padding: 10px 12px 4px; font-size: 12px; font-weight: 700; letter-spacing: .02em; text-transform: uppercase; color: var(--fg3); }
   .sm-opt { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 6px 12px 6px 8px; border-radius: 9px; cursor: pointer; line-height: 20px; user-select: none; -webkit-tap-highlight-color: transparent; }

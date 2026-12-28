@@ -416,6 +416,8 @@ impl Updater {
             let result = async {
                 let mut response = net::direct()
                     .get(&candidate.url)
+                    // Ядро весит 11 МБ, общей минуты медленному интернету не хватает.
+                    .timeout(std::time::Duration::from_secs(900))
                     .send()
                     .await
                     .map_err(|e| net::short(&e))?

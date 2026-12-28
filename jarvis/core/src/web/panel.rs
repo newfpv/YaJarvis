@@ -1163,6 +1163,7 @@ fn parse_theme_zip(bytes: &[u8], fallback_name: &str) -> Result<ThemeFile, Strin
     let mut bg_bytes: Option<(&'static str, Vec<u8>)> = None;
     let mut icons = Value::Null;
     let mut font = Value::Null;
+    let mut left = THEME_ZIP_MAX;
 
     for i in 0..zr.len() {
         let mut f = zr.by_index(i).map_err(|e| e.to_string())?;
@@ -1173,11 +1174,10 @@ fn parse_theme_zip(bytes: &[u8], fallback_name: &str) -> Result<ThemeFile, Strin
         if f.is_symlink() || !f.is_file() || name.starts_with('/') || name.split('/').any(|p| p == ".." || p.is_empty() || p == ".") {
             return Err(format!("Недопустимый путь в архиве: {name}"));
         }
-        if f.size() > THEME_ZIP_MAX as u64 {
-            return Err(format!("Файл {name} слишком большой"));
-        }
+        // Размеру из заголовка верить нельзя: крошечный архив может развернуться в гигабайты.
         let mut buf = Vec::new();
-        f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        f.by_ref().take(left as u64 + 1).read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        left = left.checked_sub(buf.len()).ok_or_else(|| format!("Файл {name} слишком большой"))?;
         let base = name.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
         if base == "theme.json" {
             json_bytes = Some(buf);
@@ -1465,19 +1465,34 @@ fn validate_home_widgets(widgets: &mut Vec<crate::settings::HomeWidgetPlacement>
     Ok(())
 }
 
-pub async fn home_put(State(app): State<App>, Tree(mut home): Tree<HomeLayoutSettings>) -> Response {
-    if !matches!(home.columns, 0 | 2 | 3) {
+/// Чего в запросе нет, то не меняется: телефон сохраняет свою раскладку и не откатывает раскладку ПК.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct HomePatch {
+    columns: Option<u8>,
+    widgets: Option<Vec<crate::settings::HomeWidgetPlacement>>,
+    mobile_widgets: Option<Vec<crate::settings::HomeWidgetPlacement>>,
+}
+
+pub async fn home_put(State(app): State<App>, Tree(mut patch): Tree<HomePatch>) -> Response {
+    if patch.columns.is_some_and(|n| !matches!(n, 0 | 2 | 3)) {
         return bad("columns должен быть 0, 2 или 3");
     }
-    if let Err(e) = validate_home_widgets(&mut home.widgets) {
-        return bad(e);
-    }
-    if let Err(e) = validate_home_widgets(&mut home.mobile_widgets) {
-        return bad(e);
+    for widgets in patch.widgets.iter_mut().chain(patch.mobile_widgets.iter_mut()) {
+        if let Err(e) = validate_home_widgets(widgets) {
+            return bad(e);
+        }
     }
     let mut saved_home = None;
     match app.store.update(|s| {
-        s.panel.home = home.clone();
+        let home = &mut s.panel.home;
+        home.columns = patch.columns.unwrap_or(home.columns);
+        if let Some(widgets) = patch.widgets.take() {
+            home.widgets = widgets;
+        }
+        if let Some(widgets) = patch.mobile_widgets.take() {
+            home.mobile_widgets = widgets;
+        }
         saved_home = Some(s.panel.home.clone());
         Ok::<(), std::io::Error>(())
     }) {
@@ -1940,15 +1955,34 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
 
         let home = documented(include_str!("../../../../docs/WIDGETS.md"), "home");
-        let mut home: HomeLayoutSettings = serde_json::from_str(home).unwrap();
-        validate_home_widgets(&mut home.widgets).unwrap();
-        assert_eq!(home.widgets.len(), 3);
+        let mut patch: HomePatch = serde_json::from_str(home).unwrap();
+        let widgets = patch.widgets.as_mut().unwrap();
+        validate_home_widgets(widgets).unwrap();
+        assert_eq!(widgets.len(), 3);
 
         // В таблице цветов описаны все допустимые имена.
         let doc = include_str!("../../../../docs/THEMES.md");
         for name in ALLOWED_VARS {
             assert!(doc.contains(&format!("`{name}`")), "{name} нет в документации");
         }
+    }
+
+    #[test]
+    fn theme_that_unpacks_into_gigabytes_is_refused() {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let packed = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        zip.start_file("theme.json", packed).unwrap();
+        zip.write_all(br#"{"name":"Bomb","vars":{}}"#).unwrap();
+        zip.start_file("bg.png", packed).unwrap();
+        for _ in 0..12 { zip.write_all(&vec![0; 1 << 20]).unwrap(); }
+        let mut bytes = zip.finish().unwrap().into_inner();
+        assert!(bytes.len() < 100_000);
+        assert!(parse_theme_zip(&bytes, "x").is_err_and(|e| e.contains("слишком большой")));
+        // Заголовок может и соврать: 1 байт вместо 12 МБ.
+        let size = (12u32 << 20).to_le_bytes();
+        while let Some(at) = bytes.windows(4).position(|w| w == size) { bytes[at..at + 4].copy_from_slice(&1u32.to_le_bytes()); }
+        assert!(parse_theme_zip(&bytes, "x").is_err());
     }
 
     #[test]

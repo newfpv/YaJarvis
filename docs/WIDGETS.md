@@ -199,7 +199,7 @@ fn request(&self, method: &str, params: Value) -> Response<'_> {
 | Запрос | Что делает |
 |---|---|
 | `GET /api/panel/home` | Текущая раскладка |
-| `PUT /api/panel/home` | Сохранить раскладку. Отправляйте обе, для компьютера и телефона: пропущенная вернётся к стандартной |
+| `PUT /api/panel/home` | Сохранить раскладку. Чего нет в запросе, то не меняется |
 | `GET /api/panel/widgets` | Раскладка и все виджеты включённых плагинов |
 | `GET /api/panel/widgets/plugin/{плагин}/{виджет}` | Содержимое виджета, `?fresh=true` — не из памяти |
 | `POST /api/panel/widgets/plugin/{плагин}/{виджет}/action` | Нажать кнопку: `{"action":"add"}` |

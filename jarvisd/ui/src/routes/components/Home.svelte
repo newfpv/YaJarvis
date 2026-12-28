@@ -335,17 +335,10 @@
     try {
       const saveDesktop = desktopDirty || editTarget === "desktop";
       const saveMobile = mobileDirty || editTarget === "mobile";
-      const nextDesktop = saveDesktop
-        ? serializePlacements(draftDesktopWidgets, false)
-        : (savedHome.widgets || []);
-      const nextMobile = saveMobile
-        ? serializePlacements(draftMobileWidgets, true)
-        : (savedHome.mobile_widgets || []);
-      const nextCols = saveDesktop ? draftColumns : Number(savedHome.columns || 0);
+      // Только то, что меняли: другую раскладку с тех пор могли сохранить с другого устройства.
       await saveHomeLayout({
-        columns: nextCols,
-        widgets: nextDesktop,
-        mobile_widgets: nextMobile,
+        ...(saveDesktop && { columns: draftColumns, widgets: serializePlacements(draftDesktopWidgets, false) }),
+        ...(saveMobile && { mobile_widgets: serializePlacements(draftMobileWidgets, true) }),
       });
       editing = false;
       pointerOp = null;
@@ -382,10 +375,7 @@
     confirmReset = false;
     savingLayout = true;
     try {
-      const payload = editTarget === "mobile"
-        ? { columns: Number(savedHome.columns || 0), widgets: savedHome.widgets || [], mobile_widgets: [] }
-        : { columns: 0, widgets: [], mobile_widgets: savedHome.mobile_widgets || [] };
-      await saveHomeLayout(payload);
+      await saveHomeLayout(editTarget === "mobile" ? { mobile_widgets: [] } : { columns: 0, widgets: [] });
       editing = false;
       pointerOp = null;
       ghost = null;

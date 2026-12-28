@@ -11,6 +11,10 @@
  *    и пересылает выбранный канал (по умолчанию vqe_0 = 6 для >=7 каналов, иначе автовыбор активного
  *    или JARVIS_MIC_CHANNEL="alsa:<ch>") в тот же сокет 10 мс s16le 16 кГц.
  *
+ *    Рядом кладёт три канала, по которым слово ищет сама Алиса: vqe_0, шумоподавитель фона BNR
+ *    (kind=8) и сырой главный микрофон (kind=2). Кадры те же, что у jarvis_vqe, сокет — multi.sock
+ *    в той же папке.
+ *
  * 3) На прошивках без FLAC не даёт настройкам с сервера уронить Алису (см. flac_fix.h).
  *
  * Правила: оригинальный результат, буфер и errno не меняются; отправка неблокирующая —
@@ -62,6 +66,7 @@ static alsa_get_int_fn real_get_access;
 
 static int sock = -1;
 static int raw_sock = -1;
+static int multi_sock = -1;
 static volatile int setup_state; /* 0 = не инициализировано, 1 = идёт setup, 2 = готово */
 static volatile int vqe_seen;
 static int active_proc;
@@ -71,8 +76,10 @@ static int want_alsa_ch = -1;
 
 static struct sockaddr_un dest;
 static struct sockaddr_un raw_dest;
+static struct sockaddr_un multi_dest;
 static socklen_t dest_len;
 static socklen_t raw_dest_len;
+static socklen_t multi_dest_len;
 static float gain = 1.0f;
 static unsigned int want_kind = 6, want_index = 0; /* JARVIS_MIC_CHANNEL="6:0" — другой канал на другой прошивке */
 static char seen_path[sizeof(((struct sockaddr_un *)0)->sun_path) + 8];
@@ -192,6 +199,14 @@ static int is_voice_process(void) {
     return 0;
 }
 
+/* Сокет `name` в папке основного: JARVIS_MIC_SOCKET=/tmp/jarvisd/mic.sock → /tmp/jarvisd/<name>. */
+static const char *beside(const char *path, const char *name, char *buf, size_t size) {
+    const char *slash = path ? strrchr(path, '/') : NULL;
+    if (!slash) return NULL;
+    int n = snprintf(buf, size, "%.*s/%s", (int)(slash - path), path, name);
+    return n > 0 && (size_t)n < size ? buf : NULL;
+}
+
 static void setup(void) {
     if (!is_voice_process()) {
         active_proc = 0;
@@ -232,20 +247,10 @@ static void setup(void) {
     }
     /* Опциональный сырой микрофон (kind=1, index=0) для контрактивации и акустической калибровки. */
     const char *raw_path = getenv("JARVIS_RAW_MIC_SOCKET");
-    char raw_buf[sizeof raw_dest.sun_path];
-    if ((!raw_path || !*raw_path) && path && *path) {
-        const char *slash = strrchr(path, '/');
-        if (slash) {
-            size_t dir_len = (size_t)(slash - path);
-            static const char raw_name[] = "/raw_mic.sock";
-            if (dir_len + sizeof raw_name <= sizeof raw_buf) {
-                memcpy(raw_buf, path, dir_len);
-                memcpy(raw_buf + dir_len, raw_name, sizeof raw_name);
-                raw_path = raw_buf;
-            }
-        }
-    }
+    char buf[sizeof raw_dest.sun_path];
+    if (!raw_path || !*raw_path) raw_path = beside(path, "raw_mic.sock", buf, sizeof buf);
     raw_sock = open_dgram(raw_path, &raw_dest, &raw_dest_len);
+    multi_sock = open_dgram(beside(path, "multi.sock", buf, sizeof buf), &multi_dest, &multi_dest_len);
 }
 
 static void ensure_setup(void) {
@@ -381,6 +386,53 @@ static void send_pcm_dgram(int fd, const struct sockaddr_un *dst, socklen_t dlen
         ssize_t written = sendto(fd, pkt, c * sizeof(short), MSG_DONTWAIT | MSG_NOSIGNAL,
                      (const struct sockaddr *)dst, dlen);
         if (fd == sock) note_dgram(written);
+        off += c;
+    }
+}
+
+/* Канал того же мгновения. Прошивка его не отдаёт — после нескольких отказов больше не спрашиваем. */
+static const float *extra_channel(void *engine, unsigned int kind, size_t n, int *refused) {
+    enum { GIVE_UP = 50 };
+    if (__atomic_load_n(refused, __ATOMIC_RELAXED) >= GIVE_UP) return NULL;
+    const float *data = NULL;
+    size_t frames = 0;
+    void *err = real_output(engine, kind, 0, &data, &frames);
+    if (!err && data && frames == n) {
+        __atomic_store_n(refused, 0, __ATOMIC_RELAXED);
+        return data;
+    }
+    if (err) {
+        static void (*free_error)(void *);
+        if (!free_error) *(void **)&free_error = dlsym(RTLD_NEXT, "YandexVqeC_Error_Free");
+        if (free_error) free_error(err);
+    }
+    if (__atomic_add_fetch(refused, 1, __ATOMIC_RELAXED) == GIVE_UP) {
+        char line[64];
+        int len = snprintf(line, sizeof line, "vqe channel %u: no\n", kind);
+        if (len > 0) append_diag_line(line, (size_t)len);
+    }
+    return NULL;
+}
+
+/* Три канала кадрами по 160, как send_multi_f32 в jarvis_vqe.c. */
+static void send_multi(void *engine, const float *main_ch, size_t n) {
+    static int no_bnr, no_raw;
+    if (multi_sock < 0) return;
+    const float *bnr = extra_channel(engine, 8, n, &no_bnr);
+    const float *raw = extra_channel(engine, 2, n, &no_raw);
+    if (!bnr && !raw) return;
+    if (!bnr) bnr = main_ch;
+    if (!raw) raw = main_ch;
+    short pkt[PKT_SAMPLES * 3];
+    for (size_t off = 0; off < n;) {
+        size_t c = n - off < PKT_SAMPLES ? n - off : PKT_SAMPLES;
+        for (size_t i = 0; i < c; i++) {
+            pkt[i * 3] = to_s16(main_ch[off + i], 1.0f);
+            pkt[i * 3 + 1] = to_s16(bnr[off + i], 1.0f);
+            pkt[i * 3 + 2] = to_s16(raw[off + i], 1.0f);
+        }
+        (void)sendto(multi_sock, pkt, c * 3 * sizeof(short), MSG_DONTWAIT | MSG_NOSIGNAL,
+                     (const struct sockaddr *)&multi_dest, multi_dest_len);
         off += c;
     }
 }
@@ -601,6 +653,8 @@ void *YandexVqeC_GetOutputChannelData(void *engine, unsigned int kind, unsigned 
             __atomic_store_n(&vqe_seen, 1, __ATOMIC_RELAXED);
             note_channel(kind, index, *frames);
             if (kind == want_kind && index == want_index) {
+                /* Основной пакет будит того, кто читает обе очереди, поэтому он идёт вторым. */
+                send_multi(engine, *data, *frames);
                 send_pcm_dgram(sock, &dest, dest_len, *data, *frames, gain);
             }
             if (raw_sock >= 0 && kind == 1 && index == 0) {

@@ -258,7 +258,7 @@ impl Mic {
     }
 }
 
-/// Три канала для детекторов слова, как у штатной Алисы (их шлёт jarvis-vqe в режиме без Алисы):
+/// Три канала для детекторов слова, как у штатной Алисы (их шлёт jarvis-vqe, а рядом с Алисой — vqe_tap):
 /// основной, BNR (при прямом захвате ALSA — с усилением тихой речи) и сырой микрофон — кадрами `[i16; 3]`.
 pub struct MultiMic {
     fifo: Mutex<MultiQueue>,
@@ -271,10 +271,11 @@ struct MultiQueue {
     raw_alsa: bool,
 }
 
-/// VQE Миди отдаёт сразу три пакета по 10 мс. Два соседних блока
-/// могут попасть в очередь до пробуждения основного потока.
-const MULTI_LAG_MAX: usize = 6 * 160;
-const MULTI_LAG_KEEP: usize = 3 * 160;
+/// VQE отдаёт звук блоками: Миди по 480 отсчётов, Мини 2 по 512. Пока поток движка занят
+/// распознаванием, в очереди успевают собраться два-три блока, и терять их нельзя.
+const MULTI_BLOCK: usize = 512;
+const MULTI_LAG_MAX: usize = 3 * MULTI_BLOCK;
+const MULTI_LAG_KEEP: usize = MULTI_BLOCK;
 
 pub fn multi() -> &'static MultiMic {
     static MULTI: OnceLock<MultiMic> = OnceLock::new();
@@ -1192,14 +1193,26 @@ mod tests {
         for k in 2..=7 {
             m.push(&packet(k), false);
         }
-        // Два блока Миди подряд сохраняются полностью, при переполнении остаётся один.
-        assert_eq!(m.take(160).unwrap(), (packet(2), false));
-        m.push(&packet(8), false);
-        m.push(&packet(9), false);
-        assert_eq!(m.take(160).unwrap(), (packet(7), false));
-        assert_eq!(m.take(160).unwrap(), (packet(8), false));
-        assert_eq!(m.take(160).unwrap(), (packet(9), false));
+        // Два блока Миди подряд сохраняются полностью.
+        for k in 2..=7 {
+            assert_eq!(m.take(160).unwrap(), (packet(k), false));
+        }
         assert!(m.take(160).is_none());
+        // Мини 2: движок отстал на три блока по 512 (160+160+160+32) и получает их целиком.
+        let block = |k: i16| [160usize, 160, 160, 32].map(|n| vec![[k, k, k]; n]);
+        for k in 1..=3 {
+            block(k).iter().for_each(|part| m.push(part, false));
+        }
+        for k in 1..=3 {
+            for part in block(k) {
+                assert_eq!(m.take(part.len()).unwrap(), (part, false));
+            }
+        }
+        // Отстал сильнее — остаётся последний блок.
+        for k in 1..=4 {
+            block(k).iter().for_each(|part| m.push(part, false));
+        }
+        assert!(m.take(160).unwrap().0.iter().all(|f| f[0] >= 3), "старое отброшено");
     }
 
     #[test]

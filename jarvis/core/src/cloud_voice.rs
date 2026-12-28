@@ -758,7 +758,13 @@ impl Voice {
                     self.dialog.working(-1);
                     let (name, args, outcome, value) = match result.ok_or("Вызов инструмента завершился")? {
                         Ok(item) => item,
-                        Err(e) if e.is_cancelled() => continue,
+                        Err(e) if e.is_cancelled() => {
+                            // Отменили последний вызов, а ответы остальных уже готовы: модель их ждёт.
+                            if tasks.is_empty() && !gemini_responses.is_empty() {
+                                send(&mut socket, json!({"toolResponse": {"functionResponses": std::mem::take(&mut gemini_responses)}})).await?;
+                            }
+                            continue;
+                        }
                         Err(e) => return Err(e.to_string()),
                     };
                     let id = value
@@ -884,6 +890,7 @@ impl Voice {
                     }
                     let event = message["event"].take();
                     for id in event.pointer("/toolCallCancellation/ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        gemini_responses.retain(|r: &Value| r["id"] != id);
                         if let Some(handle) = handles.remove(id) {
                             handle.abort();
                         }

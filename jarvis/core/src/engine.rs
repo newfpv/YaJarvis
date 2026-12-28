@@ -1767,7 +1767,12 @@ impl Engine {
                 } else if !e.store.wake_enabled() {
                     log::info!("слово активации: при запуске голосовая активация выключена");
                 }
+                // Проверка сокета на диске: раз в секунду, а не на каждый кадр.
+                let (mut standalone, mut standalone_at) = (crate::vqe_ctl::is_standalone_vqe(), Instant::now());
                 for raw in rx {
+                    if standalone_at.elapsed() >= Duration::from_secs(1) {
+                        (standalone, standalone_at) = (crate::vqe_ctl::is_standalone_vqe(), Instant::now());
+                    }
                     let training_enabled = e.host.wake_training();
                     if let Some(replacement) = e.listener.take_reload(&e.data, &e.store, training_enabled) {
                         det = replacement;
@@ -1922,7 +1927,7 @@ impl Engine {
                         s.has_profile_wake("yandex"),
                     ));
                     let enabled = e.store.wake_enabled() && !e.recording_word.load(Ordering::Acquire);
-                    let want_local = enabled && crate::vqe_ctl::is_standalone_vqe();
+                    let want_local = enabled && standalone;
                     if let Some(a) = e.alice_wake.get() {
                         if want_local && want_alice_spotter {
                             a.feed_multi(&raw, multi.as_deref());
@@ -3040,7 +3045,7 @@ impl Engine {
         }
         let source_label = source.to_owned();
         let e = self.clone();
-        std::thread::Builder::new()
+        let started = std::thread::Builder::new()
             .name("converse".into())
             .stack_size(512 * 1024)
             .spawn(move || {
@@ -3052,8 +3057,10 @@ impl Engine {
                     fn drop(&mut self) {
                         if !self.completed {
                             self.engine.player.stop(true);
-                            if let Some(l) = self.engine.st.lock().unwrap_or_else(|p| p.into_inner()).live.take() {
-                                l.close();
+                            // Закрытие ждёт до 3 с: замок к этому времени должен быть отпущен.
+                            let live = self.engine.st.lock().unwrap_or_else(|p| p.into_inner()).live.take();
+                            if let Some(live) = live {
+                                live.close();
                             }
                             {
                                 let mut st = self.engine.st.lock().unwrap_or_else(|p| p.into_inner());
@@ -3176,8 +3183,21 @@ impl Engine {
                 if let Some(pw) = queued {
                     e.begin_wake_profile(&pw.source, &pw.phrase, pw.prob, None, pw.profile_id, None);
                 }
-            })
-            .expect("поток разговора");
+            });
+        // Памяти на поток может не хватить. Падать нельзя: это поток микрофона, а колонка осталась бы «занятой».
+        if let Err(error) = started {
+            log::error!("разговор: не удалось начать ({error})");
+            {
+                let mut st = self.st.lock().unwrap();
+                st.busy = false;
+                st.holding = false;
+                st.hold.clear();
+                st.hold_clean.clear();
+            }
+            self.store.set_dialog_profile(None);
+            crate::vqe_ctl::set_asr_mode(false);
+            self.leds.set(Mode::Off);
+        }
     }
 
     fn instructions(&self, s: &Settings, p: &Profile) -> String {

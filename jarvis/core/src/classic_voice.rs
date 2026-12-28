@@ -123,6 +123,7 @@ impl Classic {
                 _=actor.stop.notified()=>break,
                 Some(text)=messages.recv()=>{
                     hearing.abort_all();answered=phrases;tasks.abort_all();let generation=actor.generation.fetch_add(1,Ordering::SeqCst)+1;
+                    actor.dialog.working(1);
                     let me=actor.clone();let context=context.clone();tasks.spawn(async move{me.speak(&context,&text,generation).await});
                 },
                 result=tasks.join_next(),if !tasks.is_empty()=>{

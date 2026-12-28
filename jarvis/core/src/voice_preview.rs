@@ -480,6 +480,22 @@ impl Engine {
                 None,
             );
         }
+        if !crate::plugin_voice::RESERVED.contains(&profile.engine.as_str()) {
+            return crate::plugin_voice::PluginVoice::open(
+                &self.rt,
+                crate::plugin_voice::Open {
+                    host: self.host.clone(),
+                    plugin: profile.engine,
+                    tools: self.tools.clone(),
+                    journal,
+                    instructions: instructions.into(),
+                    voice: profile.voice,
+                    model: profile.live_model,
+                    language: "ru".into(),
+                    speaker: None,
+                },
+            );
+        }
         match profile.engine.as_str() {
             "chatgpt" => chatgpt::ChatGptSession::open(
                 &self.rt,

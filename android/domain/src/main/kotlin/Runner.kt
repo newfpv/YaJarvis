@@ -224,6 +224,7 @@ class AudioRunner(
         try {
             while (device.now() < until) {
                 if (!device.permitted()) return Result.DENIED
+                run.ensureActive()
                 val count = input.read(buffer)
                 if (count < 0) return Result.ERROR
                 meter.accept(buffer, count)

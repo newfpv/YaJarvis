@@ -184,6 +184,38 @@ class RunnerTest {
         assertEquals(listOf(Result.STOPPED to true), reports)
     }
 
+    @Test fun cancelDuringPermissionBeforeReadPreventsRead() {
+        device.onPermitted = { if (it == 3) runner.cancel() }
+        start()
+        deliver()
+        assertEquals(listOf("focus", "open", "start", "stop", "release", "abandon"), device.log.toList())
+        assertEquals(listOf(Result.STOPPED to true), reports)
+    }
+
+    @Test fun concurrentContendersHaveOnlyOneOwner() {
+        val contenders = Executors.newFixedThreadPool(2)
+        val ready = CountDownLatch(2)
+        val go = CountDownLatch(1)
+        try {
+            val results = (1..2).map {
+                contenders.submit<Boolean> {
+                    ready.countDown()
+                    check(go.await(5, TimeUnit.SECONDS))
+                    gate.enter()
+                }
+            }
+            assertTrue(ready.await(5, TimeUnit.SECONDS))
+            go.countDown()
+            assertEquals(listOf(false, true), results.map { it.get(5, TimeUnit.SECONDS) }.sorted())
+            gate.exit(true)
+            assertTrue(gate.enter())
+            gate.exit(true)
+        } finally {
+            go.countDown()
+            contenders.shutdownNow()
+        }
+    }
+
     @Test fun focusLossEndsCaptureWithRelease() {
         device.startGate = Gate()
         start()

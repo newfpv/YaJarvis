@@ -1918,6 +1918,39 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// Блок кода из документации, помеченный «проверяется тестом: <имя>».
+    fn documented<'a>(doc: &'a str, name: &str) -> &'a str {
+        let from = doc.find(&format!("<!-- проверяется тестом: {name} -->")).expect("пометка в документации");
+        let block = &doc[from..];
+        let start = block.find("```").unwrap();
+        let body = start + block[start..].find('\n').unwrap() + 1;
+        &block[body..body + block[body..].find("\n```").unwrap()]
+    }
+
+    #[test]
+    fn examples_from_the_docs_work() {
+        let theme = documented(include_str!("../../../../docs/THEMES.md"), "theme");
+        let ThemeFile { manifest, .. } = parse_theme_json(theme.as_bytes(), "x").unwrap();
+        assert_eq!((manifest.id.as_str(), manifest.font.as_str()), ("forest-night", "Nunito"));
+        assert!(fonts::valid(FsPath::new("."), &manifest.font));
+        let dir = std::env::temp_dir().join(format!("jarvis-doc-theme-{}", rand_hex(6)));
+        let saved = save_custom_theme(&dir, manifest, None).unwrap();
+        let css = build_theme_css(&dir, &saved.id, &BTreeMap::new(), 1);
+        assert!(css.contains("--acc: #6fcf97;") && css.contains("--on-acc: #14100d;") && css.contains("border-width: 2px"));
+        let _ = fs::remove_dir_all(dir);
+
+        let home = documented(include_str!("../../../../docs/WIDGETS.md"), "home");
+        let mut home: HomeLayoutSettings = serde_json::from_str(home).unwrap();
+        validate_home_widgets(&mut home.widgets).unwrap();
+        assert_eq!(home.widgets.len(), 3);
+
+        // В таблице цветов описаны все допустимые имена.
+        let doc = include_str!("../../../../docs/THEMES.md");
+        for name in ALLOWED_VARS {
+            assert!(doc.contains(&format!("`{name}`")), "{name} нет в документации");
+        }
+    }
+
     #[test]
     fn zip_theme_import_roundtrips_and_notes_work() {
         let dir = std::env::temp_dir().join(format!("jarvis-panel-zip-{}", rand_hex(6)));

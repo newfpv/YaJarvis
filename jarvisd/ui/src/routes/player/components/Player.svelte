@@ -615,7 +615,7 @@
     padding: 0 8px;
     margin-bottom: 6px;
     border-radius: 10px;
-    background: rgb(255 255 255 / .05);
+    background: color-mix(in srgb,var(--fg) 5%,transparent);
     border: 1px solid transparent;
     color: var(--fg3);
     cursor: text;

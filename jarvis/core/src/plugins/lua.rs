@@ -230,6 +230,9 @@ impl Vm {
         if !m.actions.is_empty() && exports.get::<Option<Function>>("panel_action")?.is_none() {
             return Err(mlua::Error::external("Для actions нужна функция panel_action"));
         }
+        if !m.widgets.is_empty() && exports.get::<Option<Function>>("widget_render")?.is_none() {
+            return Err(mlua::Error::external("Для widgets нужна функция widget_render"));
+        }
         let commands = exports.get::<Option<Function>>("command")?.is_some();
         let voice_command = exports.get::<Option<Function>>("voice_command")?.is_some();
         if voice_command != (!m.wake_phrase.is_empty() || !m.command_prefixes.is_empty()) {
@@ -337,6 +340,14 @@ impl Vm {
             "panel.action" => {
                 self.budget_for(20);
                 self.exports.get::<Function>("panel_action")?
+            }
+            "panel.widget.render" => {
+                self.budget_for(10);
+                self.exports.get::<Function>("widget_render")?
+            }
+            "panel.widget.action" => {
+                self.budget_for(15);
+                self.exports.get::<Function>("widget_action")?
             }
             "voice.command" => {
                 self.budget();
@@ -543,6 +554,12 @@ impl Script {
     }
     pub(super) async fn panel_action(&self, args: Value) -> Result<Value, String> {
         self.request("panel.action", args).await
+    }
+    pub(super) async fn widget_render(&self, args: Value) -> Result<Value, String> {
+        self.request_timeout("panel.widget.render", args, Duration::from_secs(10)).await
+    }
+    pub(super) async fn widget_action(&self, args: Value) -> Result<Value, String> {
+        self.request_timeout("panel.widget.action", args, Duration::from_secs(15)).await
     }
     async fn request(&self, name: &str, args: Value) -> Result<Value, String> {
         self.request_timeout(name, args, Duration::from_secs(21)).await

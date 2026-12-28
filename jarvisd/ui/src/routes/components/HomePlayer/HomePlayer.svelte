@@ -7,6 +7,9 @@
   import { speaker } from "#state/panelState.js";
   import { artOf, clockStr, idleMusicLabel, mountPlayback, music, musicAct, musicData, playMusicQuery, setArt, setYoutubeLike, subscribeLikes } from "#state/player.js";
 
+  // Обложка в большом виджете: "card" — с краями, "full" — во весь виджет.
+  let { coverView = "card" } = $props();
+
   let state = $state.raw(null);
   let cover = $state();
   let bars = $state();
@@ -99,7 +102,7 @@
   }
 </script>
 
-<section class="card np" id="np" data-state={playback}>
+<section class="card np" id="np" data-state={playback} data-cover={coverView}>
   <CoverBackground {image} {fallback}/>
   <div class="mu-top" title={active ? kicker : undefined}>
     <a class="cover" href="/player" id="np-cover" aria-label="Открыть плеер">
@@ -144,11 +147,67 @@
   <div class="progress np-play-ui">
     <span class="roll" id="np-cur" bind:this={time}></span><div id="np-seek" bind:this={seek}></div><span id="np-dur">{duration}</span>
   </div>
+  <div class="np-quick">
+    <button type="button" class="np-quick-play" disabled={playback === "loading"} onclick={(event) => control(event, "toggle")}>
+      {@html icon("play", "solid")}<span>Моя волна</span>
+    </button>
+    <a class="np-quick-open" href="/player">Открыть плеер {@html icon("right")}</a>
+  </div>
   <form class="np-form" id="np-form" onsubmit={submit}>
-    <input type="text" id="np-q" placeholder="Трек или исполнитель" aria-label="Что включить" autocomplete="off" bind:value={query}>
+    <input type="text" id="np-q" placeholder="Трек или артист" aria-label="Что включить" autocomplete="off" bind:value={query}>
     <button class="cbtn big" type="submit" aria-label={query.trim() ? "Включить по запросу" : "Включить музыку"}
       aria-busy={playback === "loading"} disabled={playback === "loading"}>{@html icon("play", "solid")}</button>
   </form>
   <OutputPicker compact />
   <HomeVolume embedded />
 </section>
+
+<style>
+  .np-quick {
+    display: none;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+  }
+  .np-quick-play {
+    flex: 1;
+    min-width: 0;
+    height: 40px;
+    padding: 0 14px;
+    border-radius: 12px;
+    border: 1px solid color-mix(in srgb, var(--acc) 35%, transparent);
+    background: var(--acc-soft);
+    color: var(--acc-ink);
+    font: 650 13.5px/1 var(--sans);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background .15s, border-color .15s;
+  }
+  .np-quick-play:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--acc) 26%, var(--card));
+    border-color: var(--acc);
+  }
+  .np-quick-play :global(.ic) { width: 15px; height: 15px; flex: none; }
+  .np-quick-open {
+    flex: none;
+    height: 40px;
+    padding: 0 12px;
+    border-radius: 12px;
+    border: 1px solid var(--soft-line);
+    background: var(--raise);
+    color: var(--fg2);
+    font: 600 12.5px/1 var(--sans);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: background .15s, color .15s;
+  }
+  .np-quick-open:hover { background: var(--raise2); color: var(--fg); }
+  .np-quick-open :global(.ic) { width: 14px; height: 14px; }
+</style>

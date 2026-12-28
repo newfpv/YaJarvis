@@ -22,9 +22,14 @@
 </div>
 
 <style>
-  .kpi {container-type:inline-size}
-  .label {display:block;white-space:nowrap}
-  @container (max-width: 124px) {
+  .kpi {container-type:inline-size;overflow:hidden}
+  .label {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+  .value {min-width:0;overflow:hidden}
+  .value span {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  @container (max-width: 140px) {
     .detail {display:none}
+  }
+  @container (max-width: 78px) {
+    .spark {display:none}
   }
 </style>

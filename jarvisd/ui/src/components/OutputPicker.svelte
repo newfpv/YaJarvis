@@ -1,5 +1,6 @@
 <script module>
   import { api } from "#helpers/core.js";
+  import { pullDown } from "#helpers/pullDown.js";
 
   let shared = null;
   let lastFetch = 0;
@@ -282,8 +283,10 @@
 {#if open}
   <div class="op-backdrop" use:portal role="presentation" onclick={(e) => { if (e.target === e.currentTarget) closeSheet(); }}>
     <div class="op-sheet" role="dialog" aria-modal="true" aria-labelledby="op-sheet-title">
-      <div class="op-handle" aria-hidden="true"></div>
-      <h3 class="op-title" id="op-sheet-title">Выберите устройство</h3>
+      <div class="op-top" use:pullDown={{ tab: ".op-handle", close: closeSheet }}>
+        <div class="op-handle" aria-hidden="true"></div>
+        <h3 class="op-title" id="op-sheet-title">Выберите устройство</h3>
+      </div>
 
       <div class="op-presets" class:single={!canStereo}>
         <button
@@ -530,9 +533,9 @@
     min-width: 0;
     padding: 8px 12px;
     border-radius: 12px;
-    border: 1px solid #ffffff1a;
-    background: #0f101480;
-    color: #ffffffdf;
+    border: 1px solid var(--soft-line);
+    background: var(--raise);
+    color: var(--fg);
     font: inherit;
     font-size: 12.5px;
     font-weight: 550;
@@ -540,8 +543,20 @@
     transition: background 0.14s, border-color 0.14s;
   }
   .op-pill:hover {
+    background: var(--raise2);
+    border-color: var(--line2);
+  }
+  :global(.np:has(img.ok)) .op-pill {
+    border-color: #ffffff24;
+    background: #0f101480;
+    color: #ffffffdf;
+  }
+  :global(.np:has(img.ok)) .op-pill:hover {
     background: #1b1d24a8;
-    border-color: #ffffff2c;
+    border-color: #ffffff38;
+  }
+  :global(.np:has(img.ok)) .op-prefix {
+    color: #ffffff96;
   }
   .op-ic {
     width: 15px;
@@ -550,7 +565,7 @@
     opacity: 0.85;
   }
   .op-prefix {
-    color: #ffffff96;
+    color: var(--fg2);
     flex-shrink: 0;
   }
   .op-name {
@@ -590,31 +605,48 @@
     max-width: 420px;
     max-height: 85vh;
     overflow-y: auto;
-    background: #141416;
-    border: 1px solid #ffffff16;
+    background: var(--card);
+    border: 1px solid var(--soft-line);
     border-radius: 26px;
     padding: 12px 16px 16px;
-    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68);
-    color: #f5f5f7;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.38);
+    color: var(--fg);
     font-family: inherit;
     display: flex;
     flex-direction: column;
     gap: 12px;
   }
-  .op-handle {
-    width: 38px;
-    height: 4px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.22);
-    margin: 0 auto 2px;
+  /* Язычок с названием: за него шторку тянут вниз. */
+  .op-top {
+    flex: none;
+    margin: -12px -16px 0;
+    touch-action: none;
+    user-select: none;
+    cursor: grab;
   }
+  .op-top:active { cursor: grabbing; }
+  .op-handle {
+    display: grid;
+    place-items: center;
+    height: 28px;
+  }
+  .op-handle::before {
+    content: "";
+    width: 40px;
+    height: 5px;
+    border-radius: 999px;
+    background: var(--line3);
+    transition: background 0.15s;
+  }
+  .op-top:hover .op-handle::before,
+  .op-top:active .op-handle::before { background: var(--fg3); }
   .op-title {
     margin: 0;
     text-align: center;
     font-size: 20px;
     font-weight: 700;
     letter-spacing: -0.01em;
-    color: #ffffff;
+    color: var(--fg);
   }
   .op-presets {
     display: grid;
@@ -630,21 +662,21 @@
     gap: 8px;
     padding: 11px 13px;
     border-radius: 14px;
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: var(--raise);
+    border: 1px solid var(--soft-line);
   }
   .op-follower-text {
     font-size: 13px;
-    color: rgba(255, 255, 255, 0.88);
+    color: var(--fg);
     font-weight: 550;
   }
   .op-follower-btn {
     align-self: flex-start;
     padding: 7px 12px;
     border-radius: 10px;
-    border: 1px solid rgba(255, 110, 110, 0.35);
-    background: rgba(255, 80, 80, 0.14);
-    color: #ffb4b4;
+    border: 1px solid color-mix(in srgb, var(--bad) 45%, transparent);
+    background: var(--bad-soft);
+    color: var(--bad);
     font: inherit;
     font-size: 12.5px;
     font-weight: 600;
@@ -662,13 +694,13 @@
   .op-stereo-head {
     font-size: 14.5px;
     font-weight: 650;
-    color: #ffffff;
+    color: var(--fg);
   }
   .op-stereo-hint {
     margin: -4px 0 0;
     font-size: 12px;
     line-height: 1.4;
-    color: rgba(255, 255, 255, 0.56);
+    color: var(--fg2);
   }
   .op-partner-chips {
     display: flex;
@@ -678,18 +710,18 @@
   .op-chip {
     padding: 6px 11px;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: #1f1f23;
-    color: #e5e7eb;
+    border: 1px solid var(--soft-line);
+    background: var(--raise);
+    color: var(--fg);
     font: inherit;
     font-size: 12.5px;
     font-weight: 550;
     cursor: pointer;
   }
   .op-chip.active {
-    background: #ffffff;
-    color: #111114;
-    border-color: #ffffff;
+    background: var(--acc);
+    color: var(--on-acc);
+    border-color: var(--acc);
   }
   .op-stereo-row {
     width: 100%;
@@ -700,16 +732,16 @@
     padding: 13px 15px;
     border: 0;
     background: transparent;
-    color: #f5f5f7;
+    color: var(--fg);
     font: inherit;
     text-align: left;
     cursor: pointer;
   }
   .op-stereo-row + .op-stereo-row {
-    border-top: 1px solid rgba(255, 255, 255, 0.07);
+    border-top: 1px solid var(--soft-line);
   }
   .op-stereo-row:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.06);
+    background: color-mix(in srgb, var(--fg) 6%, transparent);
   }
   .op-stereo-row:disabled {
     opacity: 0.45;
@@ -728,7 +760,7 @@
   }
   .op-stereo-plus {
     font-size: 13px;
-    color: rgba(255, 255, 255, 0.45);
+    color: var(--fg3);
   }
   .op-ch-badge {
     display: inline-grid;
@@ -737,8 +769,8 @@
     height: 19px;
     padding: 0 5px;
     border-radius: 6px;
-    background: rgba(255, 255, 255, 0.16);
-    color: #ffffff;
+    background: var(--raise2);
+    color: var(--fg);
     font-size: 11px;
     font-weight: 700;
     line-height: 1;
@@ -748,19 +780,19 @@
     width: 18px;
     height: 18px;
     border-radius: 999px;
-    border: 2px solid rgba(255, 255, 255, 0.3);
+    border: 2px solid var(--line3);
     flex-shrink: 0;
     position: relative;
   }
   .op-radio.checked {
-    border-color: #ffffff;
+    border-color: var(--acc);
   }
   .op-radio.checked::after {
     content: "";
     position: absolute;
     inset: 3px;
     border-radius: 999px;
-    background: #ffffff;
+    background: var(--acc);
   }
   .op-stereo-actions {
     display: grid;
@@ -770,18 +802,18 @@
   .op-action-btn {
     padding: 9px 10px;
     border-radius: 12px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: #1f1f23;
-    color: #f5f5f7;
+    border: 1px solid var(--soft-line);
+    background: var(--raise);
+    color: var(--fg);
     font: inherit;
     font-size: 13px;
     font-weight: 600;
     cursor: pointer;
   }
   .op-action-btn.danger {
-    border-color: rgba(255, 110, 110, 0.3);
-    background: rgba(255, 80, 80, 0.12);
-    color: #ffb4b4;
+    border-color: color-mix(in srgb, var(--bad) 40%, transparent);
+    background: var(--bad-soft);
+    color: var(--bad);
   }
   .op-action-btn:disabled {
     opacity: 0.45;
@@ -799,12 +831,12 @@
     gap: 8px;
   }
   .op-done.secondary {
-    background: #1f1f23;
-    color: rgba(255, 255, 255, 0.86);
+    background: var(--raise);
+    color: var(--fg);
   }
   .op-merged-card {
-    background: #1f1f23;
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: var(--raise);
+    border: 1px solid var(--soft-line);
     border-radius: 18px;
     padding: 13px 14px;
     display: flex;
@@ -825,7 +857,7 @@
   .op-merged-name {
     font-size: 14.5px;
     font-weight: 650;
-    color: #ffffff;
+    color: var(--fg);
   }
   .op-merged-actions {
     display: grid;
@@ -840,9 +872,9 @@
     gap: 8px;
     padding: 10px 12px;
     border-radius: 14px;
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    background: rgba(255, 255, 255, 0.08);
-    color: #ffffff;
+    border: 1px solid var(--soft-line);
+    background: var(--raise);
+    color: var(--fg);
     font: inherit;
     font-size: 13px;
     font-weight: 600;
@@ -850,8 +882,8 @@
     transition: background 0.12s, border-color 0.12s;
   }
   .op-merge-btn:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.14);
-    border-color: rgba(255, 255, 255, 0.28);
+    background: var(--raise2);
+    border-color: var(--line2);
   }
   .op-merge-btn:disabled {
     opacity: 0.45;
@@ -865,9 +897,9 @@
   .op-preset {
     padding: 9px 10px;
     border-radius: 12px;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    background: #1f1f23;
-    color: #e5e7eb;
+    border: 1px solid var(--soft-line);
+    background: var(--raise);
+    color: var(--fg);
     font: inherit;
     font-size: 13px;
     font-weight: 600;
@@ -878,12 +910,12 @@
     transition: background 0.12s, border-color 0.12s;
   }
   .op-preset:hover:not(:disabled) {
-    background: #2a2a30;
+    background: var(--raise2);
   }
   .op-preset.active {
-    background: #ffffff;
-    color: #111114;
-    border-color: #ffffff;
+    background: var(--acc);
+    color: var(--on-acc);
+    border-color: var(--acc);
   }
   .op-preset:disabled {
     opacity: 0.45;
@@ -899,11 +931,11 @@
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.04em;
-    color: rgba(255, 255, 255, 0.45);
+    color: var(--fg3);
     padding: 4px 6px 0;
   }
   .op-list {
-    background: #1f1f23;
+    background: var(--raise);
     border-radius: 18px;
     overflow: hidden;
   }
@@ -915,20 +947,20 @@
     padding: 13px 15px;
     border: 0;
     background: transparent;
-    color: #f5f5f7;
+    color: var(--fg);
     font: inherit;
     text-align: left;
     cursor: pointer;
     transition: background 0.12s;
   }
   .op-row + .op-row {
-    border-top: 1px solid rgba(255, 255, 255, 0.07);
+    border-top: 1px solid var(--soft-line);
   }
   .op-row:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.06);
+    background: color-mix(in srgb, var(--fg) 6%, transparent);
   }
   .op-row.op-offline {
-    color: rgba(255, 255, 255, 0.42);
+    color: var(--fg3);
     cursor: not-allowed;
   }
   .op-row-ic {
@@ -962,22 +994,22 @@
   }
   .op-row-sub {
     font-size: 12px;
-    color: rgba(255, 255, 255, 0.48);
+    color: var(--fg2);
   }
   .op-checkbox {
     width: 22px;
     height: 22px;
     border-radius: 7px;
-    border: 2px solid rgba(255, 255, 255, 0.28);
+    border: 2px solid var(--line3);
     display: grid;
     place-items: center;
     flex-shrink: 0;
     transition: background 0.12s, border-color 0.12s;
   }
   .op-checkbox.checked {
-    background: #ffffff;
-    border-color: #ffffff;
-    color: #111114;
+    background: var(--acc);
+    border-color: var(--acc);
+    color: var(--on-acc);
   }
   .op-checkbox svg {
     width: 14px;
@@ -988,14 +1020,14 @@
     padding: 12px;
     border-radius: 14px;
     border: 0;
-    background: rgba(255, 255, 255, 0.1);
-    color: #ffffff;
+    background: var(--raise2);
+    color: var(--fg);
     font: inherit;
     font-size: 15px;
     font-weight: 650;
     cursor: pointer;
   }
   .op-done:hover {
-    background: rgba(255, 255, 255, 0.16);
+    background: color-mix(in srgb, var(--fg) 14%, var(--raise));
   }
 </style>

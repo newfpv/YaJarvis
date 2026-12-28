@@ -43,7 +43,7 @@
   aspect-ratio: 1;
   overflow: hidden;
   border-radius: 13px;
-  border: 1px solid rgb(255 255 255 / .09);
+  border: 1px solid var(--soft-line);
   background: linear-gradient(135deg, var(--raise2), var(--bg0));
   box-shadow: 0 8px 22px -10px rgb(0 0 0 / .75);
 }
@@ -174,7 +174,7 @@
   top: calc(50% - 2px);
   height: 4px;
   border-radius: 999px;
-  background: rgb(255 255 255 / .16);
+  background: color-mix(in srgb,var(--fg) 17%,transparent);
 }
 
 .seek :global(.j-fill) {
@@ -303,9 +303,9 @@
     padding: 13px 18px;
     margin-bottom: 0;
     border-radius: 18px;
-    background: #1a1a21;
-    border: 1px solid #ffffff12;
-    box-shadow: 0 2px 10px #0002;
+    background: var(--card);
+    border: 1px solid var(--soft-line);
+    box-shadow: 0 2px 10px #0001;
   }
 
   .card:global(#plh):has(.videoWrap) { grid-template-areas: "top controls actions" "top seek volume" "video video video"; }
@@ -337,7 +337,7 @@
   }
 
   .controls :global(.cbtn:hover:not(:disabled)) {
-    background: rgb(255 255 255 / .08);
+    background: color-mix(in srgb, var(--fg) 8%, transparent);
     color: var(--fg);
   }
 
@@ -363,9 +363,9 @@
   }
 
   .controls :global(#pl-toggle:hover:not(:disabled)) {
-    background: #fff;
+    background: var(--fg);
     color: var(--bg0);
-    filter: none;
+    opacity: .9;
   }
 
   .controls :global(#pl-toggle .ic) {
@@ -377,7 +377,7 @@
     width: 48px;
     height: 48px;
     background: var(--acc);
-    color: #16110d;
+    color: var(--on-acc);
     box-shadow: 0 4px 14px color-mix(in srgb, var(--acc) 35%, transparent);
   }
 
@@ -410,7 +410,7 @@
   }
 
   .actions :global(.cbtn:hover:not(:disabled)) {
-    background: rgb(255 255 255 / .09);
+    background: color-mix(in srgb,var(--fg) 9%,transparent);
     color: var(--fg);
   }
 
@@ -485,8 +485,8 @@
     border-radius: 18px;
     padding: 12px 14px;
     gap: 6px;
-    background: #1a1a21;
-    border: 1px solid #ffffff12;
+    background: var(--card);
+    border: 1px solid var(--soft-line);
     box-shadow: none;
     margin-bottom: 4px;
   }
@@ -633,8 +633,8 @@
     padding: 0 9px;
     gap: 4px;
     border-radius: 9px;
-    background: rgb(255 255 255 / .055);
-    border: 1px solid rgb(255 255 255 / .08);
+    background: color-mix(in srgb, var(--fg) 5.5%, transparent);
+    border: 1px solid var(--soft-line);
     font: 580 11.5px var(--sans);
     text-decoration: none;
   }
@@ -669,7 +669,7 @@
   .card:is([data-state="idle"], [data-state="loading"]) .bottom :global(#pl-toggle) {
     grid-area: 1 / 2;
     background: var(--acc);
-    color: #16110d;
+    color: var(--on-acc);
     border-radius: 50%;
     width: 48px;
     height: 48px;

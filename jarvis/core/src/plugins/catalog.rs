@@ -133,6 +133,7 @@ fn official_items(index: &Value) -> Result<Vec<Value>, String> {
         if !item["category"].as_str().is_some_and(valid_category) {
             item["category"] = "other".into();
         }
+        item["types"] = json!(super::types::official(&item));
         items.push(item);
     }
     if items.is_empty() {
@@ -366,7 +367,7 @@ async fn probe_release_at(
     }
 }
 
-async fn release_metadata(web_base: &str, repo: &str, tag: &str) -> Option<(String, Option<String>, Option<String>)> {
+async fn release_metadata(web_base: &str, repo: &str, tag: &str) -> Option<(String, Option<String>, Option<String>, Value)> {
     let base = format!("{}/{repo}/raw/refs/tags/{tag}", web_base.trim_end_matches('/'));
     tokio::time::timeout(Duration::from_secs(3), async {
         for path in ["plugin.json", "plugin/plugin.json"] {
@@ -382,7 +383,7 @@ async fn release_metadata(web_base: &str, repo: &str, tag: &str) -> Option<(Stri
                 let version = manifest["version"].as_str().filter(|v| !v.is_empty() && v.len() <= 64
                     && v.bytes().all(|c| c.is_ascii_alphanumeric() || b".-+".contains(&c)));
                 let id = manifest["id"].as_str().filter(|v| super::valid_id(v));
-                return Some((name.to_owned(), version.map(str::to_owned), id.map(str::to_owned)));
+                return Some((name.to_owned(), version.map(str::to_owned), id.map(str::to_owned), manifest.clone()));
             }
         }
         None
@@ -404,7 +405,7 @@ async fn fetch_community_from(
     let repos = response["items"]
         .as_array()
         .ok_or("GitHub не вернул список репозиториев")?;
-    let candidates: Vec<(String, Value)> = repos
+    let candidates: Vec<(String, String, Value)> = repos
         .iter()
         .filter_map(|repo| {
             let full = repo["full_name"].as_str()?;
@@ -419,6 +420,7 @@ async fn fetch_community_from(
                 topic_category(repo["topics"].as_array().map(Vec::as_slice).unwrap_or(&[]));
             Some((
                 full.to_string(),
+                repo["created_at"].as_str().unwrap_or("").to_string(),
                 json!({
                     "id": id,
                     "repo": full,
@@ -436,11 +438,16 @@ async fn fetch_community_from(
         .collect();
     let client = crate::net::direct_no_redirect();
     let probes: Vec<(Value, ReleaseProbe)> = stream::iter(candidates.into_iter().map(
-        |(full, mut item)| async move {
-            let probe = probe_release_at(client, web_base, &full, arch).await;
+        |(full, created, mut item)| async move {
+            let mut probe = probe_release_at(client, web_base, &full, arch).await;
+            let mut untyped = false;
             if let ReleaseProbe::Available { tag, size } = &probe {
-                if let Some((name, version, id)) = release_metadata(web_base, &full, tag).await {
+                if let Some((name, version, id, manifest)) = release_metadata(web_base, &full, tag).await {
                     item["name"] = json!(name);
+                    match super::types::community(&manifest, &created) {
+                        Ok(types) => item["types"] = json!(types),
+                        Err(()) => untyped = true,
+                    }
                     if let Some(id) = id { item["id"] = json!(id); }
                     if let Some(version) = version { item["version"] = json!(version); }
                 }
@@ -450,6 +457,10 @@ async fn fetch_community_from(
                 // A tag can differ from the manifest version. It is a display
                 // hint only and never becomes the expected archive version.
                 item["release_tag"] = json!(tag);
+            }
+            if untyped {
+                log::info!("каталог: {full} без верного types в plugin.json, не показываю");
+                probe = ReleaseProbe::Unavailable;
             }
             (item, probe)
         },
@@ -472,10 +483,12 @@ impl Host {
         let (mut items, error) = self.catalog.official.get(fresh, fetch_official()).await;
         for (manifest, compiled) in super::modules::catalog() {
             items.retain(|item| item["id"] != manifest.id);
+            let types = manifest.plugin_types();
             let mut item = serde_json::to_value(manifest).expect("module manifest");
             item["official"] = true.into();
             item["repo"] = crate::DEFAULT_REPO.into();
             item["bundled"] = compiled.into();
+            item["types"] = json!(types);
             items.push(item);
         }
         (items, error)

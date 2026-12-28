@@ -26,6 +26,10 @@ mod home_vendor;
 mod keys;
 mod memory;
 mod music;
+mod fonts;
+mod icon_packs;
+mod panel;
+mod theme_catalog;
 mod plugins;
 mod remote_access;
 mod standalone;
@@ -140,6 +144,21 @@ pub fn vol_pair() -> (i64, i64) {
 }
 
 /// Ответ JSON с кодом.
+/// Тело запроса через общее дерево JSON, см. `settings::read_tree`.
+pub(crate) struct Tree<T>(pub T);
+
+async fn body_tree(req: axum::extract::Request) -> Result<Value, Response> {
+    use axum::{extract::FromRequest, response::IntoResponse};
+    axum::Json::<Value>::from_request(req, &()).await.map(|v| v.0).map_err(IntoResponse::into_response)
+}
+
+impl<S: Send + Sync, T: serde::de::DeserializeOwned> axum::extract::FromRequest<S> for Tree<T> {
+    type Rejection = Response;
+    async fn from_request(req: axum::extract::Request, _: &S) -> Result<Self, Response> {
+        serde_json::from_value(body_tree(req).await?).map(Tree).map_err(|e| bad(e.to_string()))
+    }
+}
+
 pub fn reply(code: StatusCode, v: Value) -> Response {
     (code, Json(v)).into_response()
 }
@@ -307,6 +326,38 @@ pub fn router(app: App) -> Router {
         .route("/api/memory/archive", get(memory::archive))
         .route("/api/memory/forget", post(memory::forget))
         .route("/api/memory/compact", post(memory::compact))
+        .route("/api/panel/themes", get(panel::themes_list).post(panel::theme_save))
+        .route("/api/panel/themes/catalog", get(theme_catalog::catalog_get))
+        .route("/api/panel/themes/install", post(theme_catalog::catalog_install))
+        .route("/api/panel/themes/active", put(panel::theme_activate))
+        .route("/api/panel/themes/import", post(panel::theme_import).layer(DefaultBodyLimit::max(panel::THEME_ZIP_MAX + 1)))
+        .route("/api/panel/themes/{id}/export", get(panel::theme_export))
+        .route(
+            "/api/panel/themes/{id}/wallpaper",
+            post(panel::theme_wallpaper_upload)
+                .delete(panel::theme_wallpaper_delete)
+                .layer(DefaultBodyLimit::max(panel::THEME_BG_MAX + 1)),
+        )
+        .route("/api/panel/themes/{id}", delete(panel::theme_delete))
+        .route("/api/panel/themes/{id}/delete", post(panel::theme_delete))
+        .route(
+            "/api/panel/icons",
+            get(icon_packs::packs_list).post(icon_packs::pack_import).layer(DefaultBodyLimit::max(icon_packs::PACK_MAX)),
+        )
+        .route("/api/panel/icons/active", put(icon_packs::pack_activate))
+        .route("/api/panel/icons/current", get(icon_packs::pack_current))
+        .route("/api/panel/icons/{id}", get(icon_packs::pack_get).delete(icon_packs::pack_delete))
+        .route("/api/panel/fonts", get(fonts::fonts_list).post(fonts::font_add).layer(DefaultBodyLimit::max(fonts::UPLOAD_MAX)))
+        .route("/api/panel/fonts/active", put(fonts::font_choose))
+        .route("/api/panel/fonts/{id}", delete(fonts::font_delete))
+        .route("/api/panel/menu", put(icon_packs::menu_put))
+        .route("/api/panel/home", get(panel::home_get).put(panel::home_put))
+        .route("/api/panel/widgets", get(panel::widgets_list))
+        .route("/api/panel/widgets/plugin/{plugin_id}/{widget_id}", get(panel::widget_render))
+        .route("/api/panel/widgets/plugin/{plugin_id}/{widget_id}/action", post(panel::widget_action))
+        .route("/api/panel/notes", get(panel::notes_list).post(panel::notes_create))
+        .route("/api/panel/notes/{id}", put(panel::notes_update).delete(panel::notes_delete))
+        .route("/api/panel/weather", get(panel::weather_get))
         .route("/api/chatgpt/newchat", post(memory::new_chat))
         .route("/api/timers", get(standalone::timers_list).post(standalone::timers_add))
         .route(
@@ -373,6 +424,9 @@ pub fn router(app: App) -> Router {
         .route("/api/login", post(auth::login))
         .route("/api/logout", post(auth::logout))
         .route("/api/setup", post(auth::setup))
+        .route("/api/panel/theme.css", get(panel::theme_css))
+        .route("/api/panel/themes/{id}/bg", get(panel::theme_bg))
+        .route("/api/panel/fonts/{id}/{file}", get(fonts::font_file))
         .merge(ha_bridge)
         .merge(api)
         .route("/api/{*rest}", any(not_ported))
@@ -413,7 +467,8 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr
     let set = |h: &mut axum::http::HeaderMap, k: &'static str, v: &'static str| {
         h.insert(k, HeaderValue::from_static(v));
     };
-    set(h, "content-security-policy", "default-src 'self'; img-src 'self' data: https:; media-src 'self' blob:; style-src 'self'; script-src 'self'; frame-src https://www.youtube-nocookie.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    // Шрифты Google Fonts браузер берёт сам: колонка хранит только название.
+    set(h, "content-security-policy", "default-src 'self'; img-src 'self' data: https:; media-src 'self' blob:; style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; script-src 'self'; frame-src https://www.youtube-nocookie.com; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
     set(h, "x-frame-options", "DENY");
     set(h, "x-content-type-options", "nosniff");
     set(h, "referrer-policy", "no-referrer");

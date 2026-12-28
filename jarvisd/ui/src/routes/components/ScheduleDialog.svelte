@@ -117,7 +117,7 @@
   dialog.schedule-dialog {
     position:fixed;inset:0;margin:auto;padding:0;width:min(410px,calc(100vw - 24px));
     max-width:none;max-height:calc(100dvh - 24px);overflow:auto;overscroll-behavior:contain;
-    color:var(--fg);background:var(--card);border:1px solid #ffffff1a;border-radius:22px;
+    color:var(--fg);background:var(--card);border:1px solid color-mix(in srgb,var(--fg) 11%,transparent);border-radius:22px;
     box-shadow:0 20px 85px #0008;scrollbar-width:none;
   }
   dialog::backdrop {background:#08080d99;backdrop-filter:blur(8px)}

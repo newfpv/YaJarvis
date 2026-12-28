@@ -345,6 +345,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
                      "offline_home_commands": s.offline_home_commands,
                      "bio_enabled": s.bio_enabled, "bio_auto_profile": s.bio_auto_profile, "bio_thresholds": &s.bio_thresholds, "gemini_voice_likes": &s.gemini_voice_likes, "counteractivation_enabled": s.counteractivation_enabled,
                      "onboarded": s.onboarded, "plugins_warned": s.plugins_warned},
+        "panel": &s.panel,
         "standalone": {"vqe_socket": vqe_active, "alice_running": alice_running,
                        "vqe_fallback_raw": vqe_st.as_ref().is_some_and(|st| st.fallback_raw),
                        "vqe_preset": vqe_st.as_ref().map(|st| st.preset.as_str()).filter(|p| !p.is_empty()),

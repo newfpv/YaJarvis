@@ -1,5 +1,7 @@
 // Как страница «Умный дом» раскладывает сущности Home Assistant по разделам и рисует их.
 
+import { packShape } from "#helpers/core.js";
+
 export const domain = (e) => e.entity_id.split(".")[0];
 
 /** Домены, у которых пользователь выбирает тип: основной свет, свет или не свет. */
@@ -221,7 +223,7 @@ export function lightBubbleStyle(e) {
   return `background: rgb(${r} ${g} ${b}); color: ${fg}; box-shadow: 0 0 20px rgb(${r} ${g} ${b} / .45);`;
 }
 
-const P = {
+export const SHAPES = {
   bulb: '<path d="M9 18h6M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.2 1 2V17h6v-.3c0-.8.4-1.5 1-2A7 7 0 0 0 12 2Z"/>',
   main: '<path d="M12 2v5"/><path d="M4.5 14a7.5 7.5 0 0 1 15 0Z"/><path d="M9.5 17.5a2.5 2.5 0 0 0 5 0"/>',
   thermo: '<path d="M14 4v10.54a4 4 0 1 1-4 0V4a2 2 0 0 1 4 0Z"/>',
@@ -265,7 +267,7 @@ const P = {
 };
 
 export const svg = (name, cls = "i") =>
-  `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${P[name] || P.dots}</svg>`;
+  `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${packShape(name) ?? SHAPES[name] ?? SHAPES.dots}</svg>`;
 
 export function iconOf(e) {
   const d = domain(e);

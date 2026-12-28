@@ -1787,7 +1787,7 @@
     background: var(--acc-soft); color: var(--acc-ink); border: 1px solid color-mix(in srgb, var(--acc) 35%, transparent); font-size: 13px; }
   .ph-chip button { display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 50%;
     background: none; color: inherit; cursor: pointer; }
-  .ph-chip button:hover { background: rgb(255 255 255 / .12); }
+  .ph-chip button:hover { background: color-mix(in srgb,var(--fg) 12%,transparent); }
 
   .time-row { display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-start; }
   .days { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
@@ -1835,10 +1835,10 @@
   .color-pick { position: relative; display: inline-flex; align-items: center; gap: 7px; padding: 3px 9px 3px 5px;
     border-radius: 999px; border: 1px solid var(--line2); background: var(--raise); cursor: pointer; }
   .color-pick input[type="color"] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
-  .swatch-cur { width: 16px; height: 16px; border-radius: 50%; border: 1px solid rgb(255 255 255 / .22); flex: none; }
+  .swatch-cur { width: 16px; height: 16px; border-radius: 50%; border: 1px solid color-mix(in srgb,var(--fg) 24%,transparent); flex: none; }
   .color-pick code { font-size: 11px; color: var(--fg2); }
   .swatches { display: flex; flex-wrap: wrap; gap: 6px; }
-  .swatch { width: 22px; height: 22px; padding: 0; border-radius: 50%; background: var(--sw); border: 2px solid rgb(255 255 255 / .16);
+  .swatch { width: 22px; height: 22px; padding: 0; border-radius: 50%; background: var(--sw); border: 2px solid color-mix(in srgb,var(--fg) 18%,transparent);
     cursor: pointer; transition: transform .12s var(--ease), border-color .12s var(--ease); }
   .swatch:hover { transform: scale(1.12); border-color: var(--fg); }
   .swatch.on { border-color: var(--fg); box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--fg); }

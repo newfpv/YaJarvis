@@ -26,7 +26,7 @@
 
 1. **NEVER** используй устаревшие `kind: "js"` или `kind: "native"`. Допустимы только `"lua"` и `"rust"`. Поле `"api"` равно `1`; только Rust-плагин, которому нужны обратные вызовы в ядро (`plugins.call`, `music.spectrum`, Realtime), ставит `"api": 2` и `"min_core": "0.11.2"`.
 2. **NEVER** занимай зарезервированные ID ядра (`OFFICIAL_IDS`): `chatgpt`, `openai`, `gemini`, `grok`, `elevenlabs`, `homeassistant`, `yandexhome`, `smartlife`, `xiaomi`, `vpn`, `youtube`, `training`, `vosk` (а также `yandex-music`, `telegram`, `weather`, `currency`, `dice` из официального каталога).
-3. **NEVER** называй инструменты именами из `CORE_TOOLS`: `smart_home`, `play_music`, `music_control`, `alice_command`, `recall_conversation`, `edit_memory`, `switch_profile`, `review_current_wake`, `home_assistant`, `xiaomi_home`, `smart_life`.
+3. **NEVER** называй инструменты именами из `CORE_TOOLS`: `smart_home`, `play_music`, `music_control`, `alice_command`, `recall_conversation`, `edit_memory`, `switch_profile`, `review_current_wake`, `not_for_me`, `home_assistant`, `xiaomi_home`, `smart_life`.
 4. **NEVER** используй вложенный ключ `"function": {...}` в Rust `Plugin::tools()`! Ядро проверяет на верхнем уровне `tool["type"] == "function"`, `tool["name"]`, `tool["parameters"].is_object()` и **молча отбрасывает** инструменты с вложенным `"function"`.
 5. **NEVER** рассчитывай на `PATH` или переменные среды в Rust-плагинах: ядро запускает процесс с `.env_clear()`. Всегда вызывай `/bin/sh` по полному пути и передавай `.env("PATH", "/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin")`.
 6. **NEVER** выполняй скачивание, установку или долгие команды синхронно внутри Rust `init` (таймаут **5 с**), `command` (таймаут **2 с**) или `tool` (таймаут **15 с**). При превышении таймаута ядро **убивает процесс плагина**. Выноси долгую работу в `tokio::spawn` и используй `tokio::process::Command` вместо блокирующего `std::process::Command`.
@@ -68,6 +68,7 @@
   "main": "main.lua",
   "api": 1,
   "category": "info",
+  "types": ["tools"],
   "icon": "bolt",
   "provides": ["tools", "commands"],
   "permissions": ["tools", "commands", "network", "storage"],
@@ -104,6 +105,11 @@
 - `api`: `1`. Rust-плагин с обратными вызовами в ядро и Realtime-провайдер: `2` (`0.11.2+`).
 - `category`: строго одно из 9 значений (и соответствующая тема на GitHub `yajarvis-<category>`):
   - `assistant`, `home`, `media`, `info`, `productivity`, `dev`, `fun`, `system`, `other`.
+- `types` (**обязательно для новых плагинов**): что плагин добавляет, от 1 до 3 разных значений. По этому полю фильтруется каталог в панели.
+  - `voice` — голосовой движок (`provides: ["realtime"]`), `llm` — нейросеть, `tts` — озвучка, `stt` — распознавание речи, `music` — музыка и видео, `home` — устройства дома, `tools` — команды и ответы, `widget` — виджет на главной, `network` — сеть и VPN, `wake` — слово активации, `other` — ничего из перечисленного.
+  - Указывай главное назначение. `tools` ставь, только если кроме команд и инструментов в плагине ничего нет.
+  - Без верного `types` плагин с `min_core` `0.11.9` и новее не установится, а репозиторий, созданный с 15 января 2027 года, не попадёт в каталог. Плагинам, вышедшим раньше, тип определяется по `provides`.
+  - Официальные плагины указывают `types` и в `plugin.json` своего репозитория, и в `plugins/index.json`: без него не проходят тесты ядра.
 - `icon`: одно из 20 встроенных имён:
   - `puzzle`, `shield`, `cloud`, `wifi`, `home`, `bolt`, `music`, `radio`, `mic`, `speaker`, `voice`, `moon`, `heart`, `search`, `tune`, `link`, `list`, `refresh`, `play`, `done`.
   - **Своя иконка (`0.11.2+`):** `"icon": "icon.svg"` — файл в корне ZIP, имя `[a-z0-9_-]{1,32}.svg`, до **16 КБ**. Панель рисует её одним цветом (цвет текста карточки) через CSS-маску, поэтому важна только форма: `viewBox="0 0 24 24"`, контур без заливки, `stroke="#000"`, `stroke-width="1.5"`, `stroke-linecap="round"`, `stroke-linejoin="round"`, поля ~2 px, как у встроенных иконок. Запрещены `<script>`, атрибуты `on*=`, `javascript:`, `<foreignObject>`, `<iframe>`, `<!ENTITY>`/`<!DOCTYPE>` и внешние ссылки (`href="http…"`, `url(http…)`): такой пакет не установится. В каталоге до установки показывается `puzzle`.
@@ -365,7 +371,7 @@ strip = true
   - Плагин -> ядро (через `HostLink`):
     - `host.realtime_event(id, kind, value, final)`, где `kind`: `"audio"` (`value` — base64 PCM16 mono LE на частоте из `rate`, до ~2 с за раз), `"user"` (расшифровка речи человека, `final = true` для окончательной), `"bot"` (текст ответа), `"speech_started"` (человек заговорил — ядро обрывает голос модели), `"heard"`, `"model"`, `"working"` (`value` ±1, модель занята инструментом), `"error"` (`value` — текст), `"closed"` (соединение с моделью закрылось).
     - `host.realtime_tool(id, name, arguments)` -> текст результата инструмента Джарвиса (музыка, умный дом, таймеры, инструменты плагинов). Таймаут как у ядра: 15 с, `play_music` 35 с.
-- **Вывод PCM (`music.pcm`, `0.11.3+`):** Rust-плагин с `api: 2`, `provides: ["music"]` и правом `"music.pcm"` отдаёт PCM16 LE stereo 48 кГц через Room EQ, мультирум, стереопару и Bluetooth: `host.call("music.pcm", json!({ "first": true|false, "pcm": "<base64>" }), timeout)`. До 30 720 символов Base64 за вызов, число байтов кратно 4, `first: true` начинает новый поток, пустой `pcm` завершает его. Ответ `null` (выводи звук сам) или `{ active, paced, pcm, device? }`: выводи `pcm` из ответа, при `paced: true` темп держит ядро, `device` — выход Bluetooth. С тем же правом доступны события `music.state`, `music.play`, `music.related_end`. Без права ядро ответит ошибкой.
+- **Вывод PCM (`music.pcm`, `0.11.3+`):** Rust-плагин с `api: 2`, `provides: ["music"]` и правом `"music.pcm"` отдаёт PCM16 LE stereo 48 кГц через Room EQ, мультирум, стереопару и Bluetooth: `host.call("music.pcm", json!({ "first": true|false, "pcm": "<base64>" }), timeout)`. До 30 720 символов Base64 за вызов, число байтов кратно 4, `first: true` начинает новый поток, пустой `pcm` завершает его. Ответ `null` (выводи звук сам) или `{ active, paced, pcm, device? }`: выводи `pcm` из ответа, при `paced: true` темп держит ядро, `device` — выход Bluetooth. На Bluetooth ядро может играть само, вместе с голосом: тогда `pcm` пустой, а `device` нет. Если весь звук идёт этим путём и громкость следует `volume`, верни в `state` поле `"mixed": true`: ядро приглушит музыку под голосом, а не поставит на паузу. С тем же правом доступны события `music.state`, `music.play`, `music.related_end`. Без права ядро ответит ошибкой.
 
 ### Эталонный шаблон `src/main.rs`
 
@@ -591,6 +597,7 @@ jobs:
    - валидный JSON, `"api": 1`, `"kind"` это `"lua"` или `"rust"`;
    - `"id"` соответствует `^[a-z0-9][a-z0-9-]{1,31}$` и не входит в список официальных ID;
    - `"category"` из 9 допустимых значений;
+   - `"types"` есть и содержит 1–3 допустимых значения;
    - `"icon"` из 20 встроенных иконок панели;
    - `"main"` реально совпадает с именем файла скрипта или бинарника;
    - внутри коллекций `table`/`repeater`/`sequence` нет `"type": "password"`, а все правила `network_allow` валидны.

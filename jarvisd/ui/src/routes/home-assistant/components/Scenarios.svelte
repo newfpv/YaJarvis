@@ -741,9 +741,9 @@
   .pick-chk input { accent-color: var(--acc); }
   .pick-col { position: relative; display: inline-flex; align-items: center; cursor: pointer; }
   .pick-col input[type="color"] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
-  .pick-dot { width: 18px; height: 18px; border-radius: 50%; border: 1px solid rgb(255 255 255 / .28); }
+  .pick-dot { width: 18px; height: 18px; border-radius: 50%; border: 1px solid color-mix(in srgb,var(--fg) 28%,transparent); }
   .pick-swatches { display: flex; gap: 4px; align-items: center; }
-  .pick-sw { width: 16px; height: 16px; padding: 0; border-radius: 50%; background: var(--sw); border: 1px solid rgb(255 255 255 / .2); cursor: pointer; }
+  .pick-sw { width: 16px; height: 16px; padding: 0; border-radius: 50%; background: var(--sw); border: 1px solid color-mix(in srgb,var(--fg) 22%,transparent); cursor: pointer; }
   .b-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
   .empty-inline { margin: 0; font-size: 13px; color: var(--fg3); }
 
@@ -783,7 +783,7 @@
 
   .rc-acts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .del-confirm { display: inline-flex; align-items: center; gap: 6px; padding: 2px 6px; border-radius: 8px; background: var(--bad-soft); font-size: 12.5px; color: var(--bad); }
-  .danger-btn { background: var(--bad); color: #1a0606; border-color: var(--bad); }
+  .danger-btn { background: var(--bad); color: var(--card); border-color: var(--bad); }
 
   .rc-flow { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1.25fr); gap: 12px 16px; align-items: start;
     padding: 12px 14px; border-radius: 12px; background: var(--bg); border: 1px solid var(--line); }

@@ -40,7 +40,11 @@
   let typing = $derived(draft.trim() !== "");
 
   onMount(() => {
+    // Виджет сжали или растянули: последнее сообщение остаётся на виду.
+    const size = new ResizeObserver(() => { if (stickToBottom) followFeed(); });
+    size.observe(feed);
     return () => {
+      size.disconnect();
       controller.abort();
       clearTimeout(pollTimer);
     };

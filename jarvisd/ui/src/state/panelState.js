@@ -196,5 +196,5 @@ export function readSidebar(state) {
       detail: parts.join(" · "), active: p.id === state.active,
     };
   });
-  return { profiles, version: state.version, training: Boolean(state.settings.wake_training), updateAvailable: Boolean(state.update_available) };
+  return { profiles, version: state.version, training: Boolean(state.settings.wake_training), updateAvailable: Boolean(state.update_available), menu: state.panel?.menu };
 }

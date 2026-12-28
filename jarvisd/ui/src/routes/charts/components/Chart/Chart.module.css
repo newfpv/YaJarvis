@@ -10,8 +10,8 @@
   :global(#view.pinned-page) .chartCard:global(.card) {
     padding: 18px 20px;
     border-radius: 16px;
-    background: #1b1b22;
-    border: 1px solid #ffffff12;
+    background: var(--card);
+    border: 1px solid var(--soft-line);
     box-shadow: 0 1px 3px #0001;
   }
 }
@@ -99,7 +99,7 @@
   padding: 4px 8px;
   border: 1px solid var(--line2);
   border-radius: 8px;
-  background: #26262f;
+  background: var(--raise);
   font-size: 12px;
   font-weight: 700;
   white-space: nowrap;

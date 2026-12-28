@@ -454,6 +454,12 @@ async fn run(f: Flags, store: settings::Store) {
                     cell.get().and_then(std::sync::Weak::upgrade).is_some_and(|e| e.close_dialog_by_plugin(plugin, now))
                 })
             },
+            sound: {
+                let cell = engine_cell.clone();
+                Box::new(move |plugin, bytes| {
+                    cell.get().and_then(std::sync::Weak::upgrade).ok_or("busy")?.sound_by_plugin(plugin, bytes)
+                })
+            },
             dialog_active: {
                 let cell = engine_cell.clone();
                 Box::new(move || cell.get().and_then(std::sync::Weak::upgrade).is_some_and(|e| e.dialog_active()))

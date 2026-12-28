@@ -14,6 +14,8 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 #[path = "lua_api.rs"]
 mod api;
+#[path = "lua_extra.rs"]
+mod extra;
 
 type Reply = oneshot::Sender<Result<Value, String>>;
 enum Request {
@@ -126,6 +128,7 @@ impl Vm {
             &lua,
             &api,
             &m,
+            &root,
             host.clone(),
             stopped.clone(),
             runtime,
@@ -134,6 +137,7 @@ impl Vm {
             mailbox,
             callbacks.clone(),
         )?;
+        extra::install(&lua, &api, &host, root.clone(), source.len())?;
         api.set("settings", lua.to_value(&settings)?)?;
         api.set(
             "info",
@@ -190,6 +194,14 @@ impl Vm {
                 lua.to_value(&v)
             })?,
         )?;
+        let dir = root.clone();
+        json_api.set("read", lua.create_function(move |lua, name: String| {
+            let Some(bytes) = extra::read(&dir, &name, extra::FILE_MAX)? else { return Ok(mlua::Value::Nil) };
+            // Блокнот Windows сохраняет UTF-8 с меткой в начале.
+            let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+            let value: Value = serde_json::from_slice(bytes).map_err(|e| mlua::Error::external(format!("{name}: {e}")))?;
+            lua.to_value(&value)
+        })?)?;
         api.set("json", json_api)?;
         #[cfg(test)]
         api.set("test_sleep", lua.create_function(|_, ms: u64| { std::thread::sleep(Duration::from_millis(ms)); Ok(()) })?)?;
@@ -229,6 +241,9 @@ impl Vm {
         }
         if !m.actions.is_empty() && exports.get::<Option<Function>>("panel_action")?.is_none() {
             return Err(mlua::Error::external("Для actions нужна функция panel_action"));
+        }
+        if m.live_page && exports.get::<Option<Function>>("page_render")?.is_none() {
+            return Err(mlua::Error::external("Для live_page нужна функция page_render"));
         }
         let commands = exports.get::<Option<Function>>("command")?.is_some();
         let voice_command = exports.get::<Option<Function>>("voice_command")?.is_some();
@@ -337,6 +352,10 @@ impl Vm {
             "panel.action" => {
                 self.budget_for(20);
                 self.exports.get::<Function>("panel_action")?
+            }
+            "panel.page.render" => {
+                self.budget_for(15);
+                self.exports.get::<Function>("page_render")?
             }
             "voice.command" => {
                 self.budget();
@@ -544,6 +563,9 @@ impl Script {
     pub(super) async fn panel_action(&self, args: Value) -> Result<Value, String> {
         self.request("panel.action", args).await
     }
+    pub(super) async fn page(&self, args: Value) -> Result<Value, String> {
+        self.request_timeout("panel.page.render", args, Duration::from_secs(15)).await
+    }
     async fn request(&self, name: &str, args: Value) -> Result<Value, String> {
         self.request_timeout(name, args, Duration::from_secs(21)).await
     }
@@ -646,7 +668,7 @@ impl Script {
         }
         self.request("tts.voices", Value::Null).await
     }
-    pub async fn call_tool(&self, name: &str, args: &str) -> Option<String> {
+    pub async fn call_tool(&self, name: &str, args: &str, speaker: Option<&crate::bio::SpeakerMatch>) -> Option<String> {
         if !self.tools.iter().any(|t| t["name"] == name) {
             return None;
         }
@@ -654,7 +676,8 @@ impl Script {
             Ok(v) => v,
             Err(e) => return Some(format!("Неверные аргументы: {e}")),
         };
-        Some(match self.request(name, args).await {
+        let ctx = speaker.map_or(Value::Null, |who| json!({ "speaker": who }));
+        Some(match self.request_ctx(name, args, ctx, Duration::from_secs(21)).await {
             Ok(Value::String(s)) => s,
             Ok(v) => v.to_string(),
             Err(e) => format!("Ошибка Lua-плагина: {e}"),
@@ -2196,6 +2219,206 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
         let (host, dir) = fixture(src, vec!["tools"]).await;
         assert_eq!(host.call_tool("play_book", "{}").await.unwrap(), "нет права");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Плагин отдаёт ядру звук из своей папки и узнаёт, почему его сейчас не сыграть.
+    #[tokio::test]
+    async fn sound_plays_a_file_of_the_plugin() {
+        let played = Arc::new(Mutex::new(Vec::<(String, usize)>::new()));
+        let log = played.clone();
+        let hooks = Hooks {
+            sound: Box::new(move |id, bytes| {
+                let mut log = log.lock().unwrap();
+                if !log.is_empty() { return Err("busy"); }
+                log.push((id.into(), bytes.len()));
+                Ok(())
+            }),
+            ..Default::default()
+        };
+        let src = r#"return { tools = {{ name = 'gong', description = 'x', parameters = {}, handler = function(a)
+            if not jarvis.sound then return 'нет права' end
+            local ok, why = jarvis.sound(a.name)
+            return tostring(ok) .. ':' .. tostring(why)
+        end }} }"#;
+        let (host, dir) = fixture_hooks(src, vec!["tools", "say"], hooks).await;
+        std::fs::write(dir.join("plugins/demo/gong.wav"), [7; 300]).unwrap();
+        assert_eq!(host.call_tool("gong", r#"{"name":"gong.wav"}"#).await.unwrap(), "true:nil");
+        assert_eq!(host.call_tool("gong", r#"{"name":"gong.wav"}"#).await.unwrap(), "false:busy");
+        assert!(host.call_tool("gong", r#"{"name":"none.wav"}"#).await.unwrap().contains("нет файла none.wav"));
+        assert!(host.call_tool("gong", r#"{"name":"../../plugins.json"}"#).await.unwrap().contains("неверное имя"));
+        assert_eq!(*played.lock().unwrap(), [("demo".to_string(), 300)]);
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+        let (host, dir) = fixture(src, vec!["tools"]).await;
+        assert_eq!(host.call_tool("gong", "{}").await.unwrap(), "нет права");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Всё, что ядро даёт плагину, описано в документации.
+    #[tokio::test]
+    async fn every_function_is_documented() {
+        let src = r#"
+            local names = {}
+            for key, value in pairs(jarvis) do
+                if type(value) == 'table' and key ~= 'settings' and key ~= 'info' then
+                    for inner in pairs(value) do names[#names + 1] = 'jarvis.' .. key .. '.' .. inner end
+                else names[#names + 1] = 'jarvis.' .. key end
+            end
+            return {
+                tools = {{ name = 'names', description = 'x', parameters = {}, handler = function() return names end }} }"#;
+        let all = ["tools", "say", "storage", "network", "timers", "ask", "transcribe", "station_diagnostics", "spectrum", "dialog", "udp", "plugins"];
+        let (host, dir) = fixture(src, all.to_vec()).await;
+        let names: Vec<String> = serde_json::from_str(&host.call_tool("names", "{}").await.unwrap()).unwrap();
+        let doc = include_str!("../../../../docs/PLUGIN-AGENT.md");
+        let missing: Vec<_> = names.iter().filter(|n| !n.contains("test_sleep") && !doc.contains(n.as_str())).collect();
+        assert!(names.len() > 40 && missing.is_empty(), "{missing:?}");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Данные лежат в JSON рядом с плагином, а списки на странице зависят от уже выбранного.
+    #[tokio::test]
+    async fn recipes_example_fills_its_page_from_json() {
+        let dir = std::env::temp_dir().join(format!("jarvis-lua-recipes-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins/lua-recipes");
+        std::fs::create_dir_all(&plugin).unwrap();
+        for (name, text) in [
+            ("plugin.json", include_str!("../../../../plugins/examples/lua-recipes/plugin.json")),
+            ("main.lua", include_str!("../../../../plugins/examples/lua-recipes/main.lua")),
+            ("recipes.json", include_str!("../../../../plugins/examples/lua-recipes/recipes.json")),
+        ] { std::fs::write(plugin.join(name), text).unwrap(); }
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        assert_eq!(host.list()[0]["running"], true, "{:?}", host.list());
+        let page = |values: Value| {
+            let host = host.clone();
+            async move { host.plugin_page("lua-recipes", serde_json::from_value(json!({"values": values})).unwrap()).await.unwrap() }
+        };
+        let first = page(json!({"kind": "", "dish": "", "people": 3})).await;
+        assert_eq!(first["fields"]["kind"], json!({"options": [{"value": "Завтрак", "label": "Завтрак"}, {"value": "Ужин", "label": "Ужин"}], "value": "Завтрак"}));
+        assert_eq!(first["fields"]["people"]["hint"], "Понадобится: Яйца 6 шт., Молоко 150 мл");
+        // Сменили раздел: прежнего блюда в нём нет, плагин подставил своё.
+        let dinner = page(json!({"kind": "Ужин", "dish": "omelette"})).await;
+        assert_eq!((&dinner["fields"]["dish"]["value"], &dinner["fields"]["dish"]["hint"]), (&json!("pasta"), &json!("Готовится 20 мин")));
+        host.set_settings("lua-recipes", json!({"kind": "Ужин", "dish": "pasta"}).as_object().unwrap()).unwrap();
+        assert_eq!(host.command("что приготовить").await.unwrap(), "Предлагаю: Паста с сыром, 20 минут.");
+        // Файл поменяли на ходу — перезапуск не нужен.
+        std::fs::write(plugin.join("recipes.json"), "[]").unwrap();
+        assert_eq!(page(json!({})).await["fields"]["kind"]["hint"], "В recipes.json пока пусто");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn tools_know_who_is_asking() {
+        let src = r#"return { tools = {{ name = 'who', description = 'x', parameters = {},
+            handler = function(_, ctx) return ctx and ctx.speaker and ctx.speaker.name or 'не узнал' end }} }"#;
+        let (host, dir) = fixture(src, vec!["tools"]).await;
+        assert_eq!(host.call_tool("who", "{}").await.unwrap(), "не узнал");
+        let dima = crate::bio::SpeakerMatch { id: "vp-1".into(), name: "Дима".into(), profile_id: String::new(), score: 0.8, confident: true };
+        assert_eq!(host.call_tool_by("who", "{}", Some(&dima)).await.unwrap(), "Дима");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn modules_files_and_encodings_work() {
+        let dir = std::env::temp_dir().join(format!("jarvis-lua-modules-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins/demo");
+        std::fs::create_dir_all(plugin.join("lib")).unwrap();
+        for (name, text) in [
+            ("plugin.json", r#"{"id":"demo","name":"Demo","version":"1","kind":"lua","category":"fun","main":"main.lua","permissions":["tools","storage"]}"#),
+            ("lib/greet.lua", "loads = (loads or 0) + 1; return { hi = function(name) return 'Привет, ' .. name end }"),
+            ("lib/one.lua", "return require('lib.two')"),
+            ("lib/two.lua", "return require('lib.one')"),
+            ("lib/broken.lua", "return ("),
+            ("words.json", r#"["раз","два"]"#),
+            ("main.lua", r#"
+                local greet = require('lib.greet')
+                return { tools = {{ name = 'run', description = 'x', parameters = {}, handler = function()
+                    local bad = {}
+                    for _, name in ipairs({'lib.none', 'lib.one', 'lib.broken', '..secret', 'lib/greet'}) do
+                        bad[#bad + 1] = not pcall(require, name)
+                    end
+                    jarvis.store.set('b', 1); jarvis.store.set('a', {2})
+                    return {
+                        greet = require('lib.greet').hi('мир'), loads = loads, bad = bad,
+                        word = jarvis.json.read('words.json')[2], size = #jarvis.file('words.json'), broken = pcall(jarvis.json.read, 'lib/one.lua'), nofile = jarvis.json.read('no.json') == nil,
+                        none = jarvis.file('none.txt') == nil, outside = pcall(jarvis.file, '../../plugins.json'),
+                        b64 = jarvis.base64.encode('\0\255ok'), back = jarvis.base64.decode('AP9vaw') == '\0\255ok',
+                        sha = jarvis.sha256('abc'), mac = jarvis.hmac_sha256('key', 'The quick brown fox jumps over the lazy dog'),
+                        raw = #jarvis.sha256('abc', 'raw'), keys = table.concat(jarvis.store.keys(), ','),
+                        zone = jarvis.date(0).iso, version = jarvis.version,
+                    }
+                end }} }"#),
+        ] {
+            std::fs::write(plugin.join(name), text).unwrap();
+        }
+        let host = Host::new(dir.clone(), Hooks { info: Box::new(|| json!({"timezone": "Europe/Moscow"})), ..Default::default() });
+        host.load().await;
+        assert_eq!(host.list()[0]["running"], true, "{:?}", host.list());
+        let got: Value = serde_json::from_str(&host.call_tool("run", "{}").await.unwrap()).unwrap();
+        assert_eq!(got, json!({
+            "greet": "Привет, мир", "loads": 1, "bad": [true, true, true, true, true],
+            "word": "два", "size": 19, "broken": false, "nofile": true, "none": true, "outside": false, "b64": "AP9vaw==", "back": true,
+            "sha": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "mac": "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8",
+            "raw": 32, "keys": "b,a", "zone": "1970-01-01T03:00:00+03:00", "version": crate::version(),
+        }));
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Пока сервер думает, плагин отвечает на другие вызовы, а ответ приходит в функцию.
+    #[tokio::test]
+    async fn async_fetch_does_not_block_the_plugin() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (release, held) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await.unwrap();
+            held.await.unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nX-Left: 7\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nVary: A\r\nVary: B\r\nConnection: close\r\n\r\nslow").await.unwrap();
+        });
+        let source = format!(r#"
+            local got = {{}}
+            local function tool(name, handler) return {{ name = name, description = 'x', parameters = {{}}, handler = handler }} end
+            return {{ tools = {{
+                tool('begin', function()
+                    jarvis.fetch_async('http://127.0.0.1:{port}/', nil, function(r) got[#got + 1] = r end)
+                    jarvis.fetch_async('http://127.0.0.1:1/', {{timeout_ms = 1000}}, function(r) got[#got + 1] = r end)
+                    return tostring(pcall(jarvis.fetch_async, 'http://forbidden.invalid/', nil, print))
+                end),
+                tool('result', function() return jarvis.json.encode({{ n = #got, list = got }}) end),
+            }} }}"#);
+        let (host, dir) = fixture_with(&source, vec!["tools", "network"], Hooks::default(), &["127.0.0.1"]).await;
+        assert_eq!(host.list()[0]["running"], true, "{:?}", host.list());
+        assert!(host.call_tool("begin", "{}").await.unwrap().starts_with("false"), "запрещённый адрес виден сразу");
+        let result = || async { serde_json::from_str::<Value>(&host.call_tool("result", "{}").await.unwrap()).unwrap() };
+        let wait = |n: i64| {
+            let result = &result;
+            async move {
+                for _ in 0..250 {
+                    if result().await["n"].as_i64() == Some(n) { return; }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                panic!("не дождались {n}: {:?}", result().await);
+            }
+        };
+        wait(1).await;
+        let failed = result().await["list"][0].clone();
+        assert!(failed["ok"] == false && failed["status"] == 0 && !failed["error"].as_str().unwrap().is_empty(), "{failed}");
+        release.send(()).unwrap();
+        wait(2).await;
+        let answer = result().await["list"][1].clone();
+        assert_eq!((answer["status"].as_i64(), answer["body"].as_str()), (Some(200), Some("slow")));
+        assert_eq!((&answer["headers"]["x-left"], &answer["headers"]["set-cookie"], &answer["headers"]["vary"]), (&json!("7"), &json!("a=1\nb=2"), &json!("A, B")));
+        server.await.unwrap();
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }

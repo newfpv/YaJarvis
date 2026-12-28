@@ -1599,7 +1599,8 @@ impl Tools {
                 if let Some(obj) = weather_args.as_object_mut() { obj.remove("city"); }
                 weather_args.to_string()
             } else { args.to_owned() };
-            if let Some(res) = self.host.call_tool(name, &args).await {
+            let speaker = self.wait_session_speaker(Duration::from_millis(600)).await;
+            if let Some(res) = self.host.call_tool_by(name, &args, speaker.as_ref()).await {
                 log::info!("инструмент плагина {name} → {}", crate::plugins::clip(&res, 200));
                 if name == "get_weather" {
                     crate::led::show_weather_text(&res);

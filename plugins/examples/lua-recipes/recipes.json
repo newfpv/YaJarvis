@@ -1,0 +1,15 @@
+[
+  {
+    "kind": "Завтрак",
+    "dishes": [
+      { "id": "omelette", "name": "Омлет", "minutes": 10, "items": [{ "name": "Яйца", "amount": 2, "unit": "шт." }, { "name": "Молоко", "amount": 50, "unit": "мл" }] },
+      { "id": "oatmeal", "name": "Овсянка", "minutes": 7, "items": [{ "name": "Хлопья", "amount": 50, "unit": "г" }, { "name": "Молоко", "amount": 200, "unit": "мл" }] }
+    ]
+  },
+  {
+    "kind": "Ужин",
+    "dishes": [
+      { "id": "pasta", "name": "Паста с сыром", "minutes": 20, "items": [{ "name": "Паста", "amount": 90, "unit": "г" }, { "name": "Сыр", "amount": 40, "unit": "г" }] }
+    ]
+  }
+]

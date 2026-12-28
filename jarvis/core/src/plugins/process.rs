@@ -567,7 +567,7 @@ impl Process {
             .map_err(|_| "Rust-плагин не ответил вовремя")?
             .map_err(|_| "Rust-плагин остановлен")?
     }
-    pub async fn call_tool(&self, name: &str, args: &str) -> Option<String> {
+    pub async fn call_tool(&self, name: &str, args: &str, speaker: Option<&crate::bio::SpeakerMatch>) -> Option<String> {
         if !self.running() || !self.tools.iter().any(|tool| tool["name"] == name) {
             return None;
         }
@@ -575,11 +575,15 @@ impl Process {
             Ok(value) => value,
             Err(_) => return Some("Неверные аргументы инструмента".into()),
         };
+        let mut params = json!({"name":name,"arguments":arguments});
+        if let Some(speaker) = speaker {
+            params["speaker"] = json!(speaker);
+        }
         Some(
             match self
                 .request(
                     "tool",
-                    json!({"name":name,"arguments":arguments}),
+                    params,
                     Duration::from_secs(15),
                 )
                 .await

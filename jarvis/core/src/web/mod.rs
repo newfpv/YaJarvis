@@ -255,6 +255,7 @@ pub fn router(app: App) -> Router {
         .route("/api/plugins/warned", post(plugins::warned))
         .route("/api/plugins/{id}/voice-prefixes", post(plugins::voice_prefixes))
         .route("/api/plugins/{id}/wake-access", post(plugins::wake_access))
+        .route("/api/plugins/{id}/page", post(plugins::page).layer(DefaultBodyLimit::max(crate::plugins::page::REQUEST_MAX)))
         .route("/api/plugins/{id}/enable", post(plugins::enable))
         .route("/api/plugins/{id}/actions/{action}", post(plugins::card_action).layer(DefaultBodyLimit::max(8192)))
         .route("/api/plugins/{id}/settings", post(plugins::settings))

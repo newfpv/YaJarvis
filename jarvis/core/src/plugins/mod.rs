@@ -5,6 +5,7 @@ pub mod catalog;
 mod notes;
 pub mod card;
 pub mod wake_access;
+pub mod page;
 pub mod coresvc;
 pub mod install;
 mod builtin;
@@ -389,6 +390,9 @@ pub struct Manifest {
     pub reboot_on_update: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<Page>,
+    /// Плагин сам дополняет страницу своих настроек: варианты, подсказки, значения.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub live_page: bool,
     /// Права Lua-плагина (что ему можно): network, say, tools, commands…
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<String>,
@@ -742,6 +746,8 @@ pub struct Hooks {
     pub say: Box<dyn Fn(String) + Send + Sync>,
     /// Закончить текущий разговор с ассистентом (`true`: сразу). false, если разговора нет.
     pub dialog_close: Box<dyn Fn(&str, bool) -> bool + Send + Sync>,
+    /// Сыграть звук из плагина. Ошибка — почему сейчас нельзя.
+    pub sound: Box<dyn Fn(&str, Vec<u8>) -> Result<(), &'static str> + Send + Sync>,
     /// Идёт ли сейчас разговор с ассистентом.
     pub dialog_active: Box<dyn Fn() -> bool + Send + Sync>,
     pub alice: Box<dyn Fn(String, bool) -> BoxFut<bool> + Send + Sync>,
@@ -760,6 +766,7 @@ impl Default for Hooks {
             event: Box::new(|_, _, _| {}),
             say: Box::new(|_| {}),
             dialog_close: Box::new(|_, _| false),
+            sound: Box::new(|_, _| Err("busy")),
             dialog_active: Box::new(|| false),
             alice: Box::new(|_, _| Box::pin(async { false })),
             info: Box::new(|| json!({})),
@@ -791,14 +798,14 @@ impl Runtime {
             Runtime::Lua(n) => n.tools(),
         }
     }
-    pub async fn call_tool(&self, name: &str, args: &str) -> Option<String> {
+    pub async fn call_tool(&self, name: &str, args: &str, speaker: Option<&crate::bio::SpeakerMatch>) -> Option<String> {
         match self {
             Runtime::Builtin(_) | Runtime::Official(_) => None,
-            Runtime::Process(n) => n.call_tool(name, args).await,
+            Runtime::Process(n) => n.call_tool(name, args, speaker).await,
             #[cfg(feature = "native-plugins")]
             Runtime::Native(n) => n.call_tool(name, args).await,
             #[cfg(feature = "lua")]
-            Runtime::Lua(n) => n.call_tool(name, args).await,
+            Runtime::Lua(n) => n.call_tool(name, args, speaker).await,
         }
     }
     /// Инструмент со структурным ответом для другого плагина. `ctx`: `{caller, request_id}`.
@@ -1866,8 +1873,13 @@ impl Host {
     }
 
     pub async fn call_tool(&self, name: &str, args: &str) -> Option<String> {
+        self.call_tool_by(name, args, None).await
+    }
+
+    /// `speaker` — кто попросил, если голос узнан.
+    pub async fn call_tool_by(&self, name: &str, args: &str, speaker: Option<&crate::bio::SpeakerMatch>) -> Option<String> {
         for rt in self.running() {
-            if let Some(r) = rt.call_tool(name, args).await {
+            if let Some(r) = rt.call_tool(name, args, speaker).await {
                 return Some(r);
             }
         }

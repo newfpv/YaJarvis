@@ -194,10 +194,189 @@ fn resolve_http_client(
     *g = Some((route, client.clone()));
     Ok(client)
 }
+/// Поставить колбэк в очередь ожидания ответа. Номера общие для всех видов асинхронных вызовов.
+fn wait_for(callbacks: &Callbacks, callback: Function) -> mlua::Result<u64> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut waiting = callbacks.lock().unwrap();
+    if waiting.len() >= MAX_PENDING_CALLBACKS {
+        return Err(fail(format!("лимит: {MAX_PENDING_CALLBACKS} асинхронных вызовов")));
+    }
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    waiting.insert(id, callback);
+    Ok(id)
+}
+
+struct Fetcher {
+    host: Weak<Host>,
+    runtime: tokio::runtime::Handle,
+    allowed: Vec<String>,
+    stop: Arc<AtomicBool>,
+    plugin_id: String,
+    is_service: bool,
+    tls_roots: Vec<String>,
+    client: Arc<Mutex<Option<(Value, reqwest::Client)>>>,
+}
+
+struct FetchRequest {
+    client: reqwest::Client,
+    url: reqwest::Url,
+    method: reqwest::Method,
+    timeout: Option<Duration>,
+    headers: BTreeMap<String, String>,
+    content_type: Option<String>,
+    body: Vec<u8>,
+    base64: bool,
+}
+
+/// Заголовки ответа: имена строчные, повторы через запятую, у `set-cookie` — с новой строки.
+fn response_headers(headers: &reqwest::header::HeaderMap) -> Map<String, Value> {
+    let (mut out, mut left) = (Map::new(), 16 * 1024usize);
+    for (name, value) in headers {
+        let Ok(value) = value.to_str() else { continue };
+        let Some(rest) = left.checked_sub(name.as_str().len() + value.len()) else { break };
+        left = rest;
+        let glue = if name == reqwest::header::SET_COOKIE { "\n" } else { ", " };
+        match out.get_mut(name.as_str()) {
+            Some(Value::String(before)) => *before += &format!("{glue}{value}"),
+            _ => { out.insert(name.as_str().into(), value.into()); }
+        }
+    }
+    out
+}
+
+impl Fetcher {
+    /// Проверить запрос и собрать его. Работает в потоке Lua: ошибки видны плагину сразу.
+    fn prepare(&self, lua: &Lua, url: &str, options: Option<Table>) -> mlua::Result<FetchRequest> {
+        let url = reqwest::Url::parse(url).map_err(|_| fail("неверный URL"))?;
+        if !permitted(&url, &self.allowed) {
+            return Err(fail("домен не разрешён в network_allow"));
+        }
+        let options = options.map(|t| lua.from_value::<Value>(mlua::Value::Table(t))).transpose()?.unwrap_or(json!({}));
+        let given = |key: &str| options.get(key).filter(|v| !v.is_null());
+        let method = reqwest::Method::from_bytes(options["method"].as_str().unwrap_or("GET").as_bytes())
+            .map_err(|_| fail("неверный HTTP метод"))?;
+        let timeout = options["timeout_ms"].as_u64().map(|ms| Duration::from_millis(ms.clamp(1000, 25_000)));
+        if ["body", "body_base64", "multipart"].into_iter().filter(|key| given(key).is_some()).count() > 1 {
+            return Err(fail("укажите только один тип тела запроса"));
+        }
+        let mut content_type = None;
+        let body = if let Some(b) = given("body") {
+            let s = b.as_str().ok_or_else(|| fail("HTTP body должен быть строкой"))?;
+            if s.len() > 1024 * 1024 {
+                return Err(fail("HTTP body больше 1 МБ"));
+            }
+            s.as_bytes().to_vec()
+        } else if let Some(b) = given("body_base64") {
+            let s = b.as_str().ok_or_else(|| fail("body_base64 должен быть строкой"))?;
+            let bytes = B64.decode(s).map_err(|_| fail("неверный body_base64"))?;
+            if bytes.len() > 3 * 1024 * 1024 {
+                return Err(fail("body_base64 больше 3 МБ"));
+            }
+            bytes
+        } else if let Some(parts) = given("multipart") {
+            let parts = parts.as_array().ok_or_else(|| fail("multipart должен быть массивом"))?;
+            let boundary = format!("jarvis-{}", crate::settings::rand_hex(12));
+            content_type = Some(format!("multipart/form-data; boundary={boundary}"));
+            encode_multipart(&boundary, parts)?
+        } else {
+            Vec::new()
+        };
+        let base64 = match given("response_encoding").and_then(Value::as_str).unwrap_or("utf8") {
+            "utf8" => false,
+            "base64" => true,
+            _ => return Err(fail("неверный response_encoding")),
+        };
+        let headers: BTreeMap<String, String> = given("headers")
+            .map(|v| serde_json::from_value(v.clone())).transpose().map_err(fail)?.unwrap_or_default();
+        if headers.keys().any(|k| k.eq_ignore_ascii_case("content-type")) {
+            content_type = None;
+        }
+        let client = resolve_http_client(&self.host, &self.runtime, &self.plugin_id, self.is_service, &self.tls_roots, &self.client)?;
+        Ok(FetchRequest { client, url, method, timeout, headers, content_type, body, base64 })
+    }
+
+    async fn send(&self, request: FetchRequest, until: Instant) -> Result<Value, String> {
+        let stopped = async {
+            while !self.stop.load(Ordering::Relaxed) && Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        };
+        let (error, reset) = tokio::select! {
+            result = self.exchange(request) => match result {
+                Ok(value) => return Ok(value),
+                Err(error) => error,
+            },
+            _ = stopped => ("HTTP прерван или превышено время".into(), !self.stop.load(Ordering::Relaxed)),
+        };
+        if reset {
+            *self.client.lock().unwrap() = None;
+        }
+        Err(error)
+    }
+
+    /// Ошибка и признак, что соединение лучше открыть заново.
+    async fn exchange(&self, r: FetchRequest) -> Result<Value, (String, bool)> {
+        let mut url = r.url;
+        let network = |e: reqwest::Error| (crate::net::short(&e), true);
+        let refuse = |text: &str| (text.to_string(), false);
+        for redirect in 0..=5 {
+            if !permitted(&url, &self.allowed) {
+                return Err(refuse("переход на запрещённый домен"));
+            }
+            let mut request = r.client.request(r.method.clone(), url.clone()).body(r.body.clone());
+            if let Some(t) = r.timeout {
+                request = request.timeout(t);
+            }
+            if let Some(ct) = &r.content_type {
+                request = request.header("Content-Type", ct);
+            }
+            for (key, value) in &r.headers {
+                request = request.header(key, value);
+            }
+            let mut response = request.send().await.map_err(network)?;
+            if response.status().is_redirection() {
+                if redirect == 5 || !matches!(r.method, reqwest::Method::GET | reqwest::Method::HEAD) {
+                    return Err(refuse("HTTP redirect отклонён"));
+                }
+                let next = response.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| refuse("redirect без Location"))?;
+                let next = url.join(next).map_err(|e| (e.to_string(), false))?;
+                if url.scheme() == "https" && next.scheme() != "https" {
+                    return Err(refuse("небезопасный HTTP redirect"));
+                }
+                // Credentials cannot cross origins, even if both hosts are allowed.
+                if next.origin() != url.origin() && !r.headers.is_empty() {
+                    return Err(refuse("redirect с заголовками на другой домен"));
+                }
+                url = next;
+                continue;
+            }
+            let status = response.status().as_u16();
+            let mut out = json!({"status": status, "ok": (200..300).contains(&status), "headers": response_headers(response.headers())});
+            let limit = if r.base64 || self.is_service { 4 } else { 1 };
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(network)? {
+                if bytes.len() + chunk.len() > limit * 1024 * 1024 {
+                    return Err((format!("HTTP ответ больше {limit} МБ"), false));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if r.base64 {
+                out["body_base64"] = B64.encode(&bytes).into();
+            } else {
+                out["body"] = String::from_utf8(bytes).map_err(|e| (e.to_string(), false))?.into();
+            }
+            return Ok(out);
+        }
+        Err(refuse("слишком много redirect"))
+    }
+}
+
 pub fn install(
     lua: &Lua,
     api: &Table,
     m: &Manifest,
+    root: &std::path::Path,
     host: Weak<Host>,
     stopped: Arc<AtomicBool>,
     runtime: tokio::runtime::Handle,
@@ -280,6 +459,11 @@ pub fn install(
                 }
             })?,
         )?;
+        let p = path.clone();
+        store.set("keys", lua.create_function(move |lua, ()| {
+            let _lock = super::super::STORE_LOCK.lock().unwrap();
+            lua.create_sequence_from(read_store(&p)?.into_iter().map(|(key, _)| key))
+        })?)?;
         let stop = stopped.clone();
         store.set(
             "set",
@@ -333,94 +517,38 @@ pub fn install(
                 })?,
             )?;
         }
-        let (fetch_host, fetch_runtime, fetch_cpu, fetch_wall) =
-            (host.clone(), runtime.clone(), cpu.clone(), wall.clone());
-        api.set("fetch",lua.create_function(move |lua,(url,options):(String,Option<Table>)|{
-            let started=Instant::now();let until=*fetch_wall.lock().unwrap();
-            let mut url=reqwest::Url::parse(&url).map_err(|_|fail("неверный URL"))?;
-            if !permitted(&url,&allowed){return Err(fail("домен не разрешён в network_allow"));}
-            let options=options.map(|t|lua.from_value::<Value>(mlua::Value::Table(t))).transpose()?.unwrap_or(json!({}));
-            let method=options["method"].as_str().unwrap_or("GET");let method=reqwest::Method::from_bytes(method.as_bytes()).map_err(|_|fail("неверный HTTP метод"))?;
-            let req_timeout = options
-                .get("timeout_ms")
-                .and_then(Value::as_u64)
-                .map(|ms| Duration::from_millis(ms.clamp(1000, 25_000)));
-            let body_opt=options.get("body").filter(|v|!v.is_null());
-            let body_b64_opt=options.get("body_base64").filter(|v|!v.is_null());
-            let multipart_opt=options.get("multipart").filter(|v|!v.is_null());
-            if [body_opt.is_some(),body_b64_opt.is_some(),multipart_opt.is_some()].into_iter().filter(|&x|x).count()>1{
-                return Err(fail("укажите только один тип тела запроса"));
-            }
-            let mut auto_content_type: Option<String> = None;
-            let raw_body: Vec<u8> = if let Some(b) = body_opt {
-                let s=b.as_str().ok_or_else(||fail("HTTP body должен быть строкой"))?;
-                if s.len()>1024*1024{return Err(fail("HTTP body больше 1 МБ"));}
-                s.as_bytes().to_vec()
-            } else if let Some(b) = body_b64_opt {
-                let s=b.as_str().ok_or_else(||fail("body_base64 должен быть строкой"))?;
-                let bytes=B64.decode(s).map_err(|_|fail("неверный body_base64"))?;
-                if bytes.len()>3*1024*1024{return Err(fail("body_base64 больше 3 МБ"));}
-                bytes
-            } else if let Some(parts) = multipart_opt {
-                let parts=parts.as_array().ok_or_else(||fail("multipart должен быть массивом"))?;
-                let boundary=format!("jarvis-{}",crate::settings::rand_hex(12));
-                auto_content_type=Some(format!("multipart/form-data; boundary={boundary}"));
-                encode_multipart(&boundary,parts)?
-            } else { Vec::new() };
-            let resp_enc=options.get("response_encoding").and_then(Value::as_str).unwrap_or("utf8");
-            if !matches!(resp_enc,"utf8"|"base64"){return Err(fail("неверный response_encoding"));}
-            let headers: BTreeMap<String,String>=options.get("headers").filter(|v|!v.is_null()).map(|v|serde_json::from_value(v.clone())).transpose().map_err(fail)?.unwrap_or_default();
-            let client = resolve_http_client(&fetch_host, &fetch_runtime, &plugin_id, is_service, &tls_roots, &cached_client)?;
-            let result: Result<Value, (mlua::Error, bool)>=fetch_runtime.block_on(async {
-                let operation=async {
-                    for redirect in 0..=5 {
-                        if !permitted(&url,&allowed){return Err((fail("переход на запрещённый домен"),false));}
-                        let mut request=client.request(method.clone(),url.clone()).body(raw_body.clone());
-                        if let Some(t) = req_timeout {
-                            request = request.timeout(t);
-                        }
-                        if let Some(ct)=&auto_content_type && !headers.keys().any(|k|k.eq_ignore_ascii_case("content-type")){
-                            request=request.header("Content-Type",ct);
-                        }
-                        for (key,value) in &headers {request=request.header(key,value);}
-                        let mut response=request.send().await.map_err(|e|(fail(crate::net::short(&e)),true))?;
-                        if response.status().is_redirection() {
-                            if redirect==5 || !matches!(method,reqwest::Method::GET|reqwest::Method::HEAD){return Err((fail("HTTP redirect отклонён"),false));}
-                            let next=response.headers().get(reqwest::header::LOCATION).and_then(|v|v.to_str().ok()).ok_or_else(||(fail("redirect без Location"),false))?;
-                            let next=url.join(next).map_err(|e|(fail(e),false))?;
-                            if url.scheme()=="https" && next.scheme()!="https" {return Err((fail("небезопасный HTTP redirect"),false));}
-                            // Credentials cannot cross origins, even if both hosts are allowed.
-                            if next.origin()!=url.origin() && !headers.is_empty(){return Err((fail("redirect с заголовками на другой домен"),false));}
-                            url=next;continue;
-                        }
-                        let status=response.status().as_u16();let mut bytes=Vec::new();
-                        let limit=if resp_enc=="base64" || is_service {4*1024*1024}else{1024*1024};
-                        while let Some(chunk)=response.chunk().await.map_err(|e|(fail(crate::net::short(&e)),true))? {
-                            if bytes.len()+chunk.len()>limit{return Err((fail(if limit>1024*1024{"HTTP ответ больше 4 МБ"}else{"HTTP ответ больше 1 МБ"}),false));}bytes.extend_from_slice(&chunk);
-                        }
-                        if resp_enc=="base64" {
-                            return Ok(json!({"status":status,"ok":(200..300).contains(&status),"body_base64":B64.encode(&bytes)}));
-                        }
-                        return Ok(json!({"status":status,"ok":(200..300).contains(&status),"body":String::from_utf8(bytes).map_err(|e|(fail(e),false))?}));
-                    }
-                    Err((fail("слишком много redirect"),false))
-                };
-                tokio::select! {
-                    value=operation=>value,
-                    _=async {loop {if stop.load(Ordering::Relaxed) || Instant::now()>=until {break;}tokio::time::sleep(Duration::from_millis(25)).await;}}=>Err((fail("HTTP прерван или превышено время"),!stop.load(Ordering::Relaxed))),
+        let fetcher = Arc::new(Fetcher {
+            host: host.clone(),
+            runtime: runtime.clone(),
+            allowed,
+            stop,
+            plugin_id,
+            is_service,
+            tls_roots,
+            client: cached_client,
+        });
+        let (f, fetch_cpu, fetch_wall) = (fetcher.clone(), cpu.clone(), wall.clone());
+        api.set("fetch", lua.create_function(move |lua, (url, options): (String, Option<Table>)| {
+            let started = Instant::now();
+            let until = *fetch_wall.lock().unwrap();
+            let request = f.prepare(lua, &url, options)?;
+            let result = f.runtime.block_on(f.send(request, until));
+            *fetch_cpu.lock().unwrap() += started.elapsed();
+            lua.to_value(&result.map_err(fail)?)
+        })?)?;
+        let (mailbox, callbacks) = (mailbox.clone(), callbacks.clone());
+        api.set("fetch_async", lua.create_function(move |lua, (url, options, callback): (String, Option<Table>, Function)| {
+            let request = fetcher.prepare(lua, &url, options)?;
+            let id = wait_for(&callbacks, callback)?;
+            let (f, mailbox) = (fetcher.clone(), mailbox.clone());
+            fetcher.runtime.spawn(async move {
+                let value = f.send(request, Instant::now() + Duration::from_secs(60)).await
+                    .unwrap_or_else(|error| json!({"ok": false, "status": 0, "error": error}));
+                if let Some(tx) = mailbox.upgrade() {
+                    let _ = tx.send(super::Request::Deliver(id, value)).await;
                 }
             });
-            let result = match result {
-                Ok(v) => Ok(v),
-                Err((e, reset)) => {
-                    if reset {
-                        *cached_client.lock().unwrap() = None;
-                    }
-                    Err(e)
-                }
-            };
-            *fetch_cpu.lock().unwrap()+=started.elapsed();
-            lua.to_value(&result?)
+            Ok(())
         })?)?;
     }
     let timers: Timers = Arc::default();
@@ -585,6 +713,20 @@ pub fn install(
             lua.create_function(|lua, ()| lua.to_value(&crate::plugin_feed::snapshot()))?,
         )?;
         api.set("music", table)?;
+    }
+    if m.permissions.iter().any(|p| p == "say") {
+        let (h, id, stop, root) = (host.clone(), m.id.clone(), stopped.clone(), root.to_path_buf());
+        api.set("sound", lua.create_function(move |_, name: String| {
+            if stop.load(Ordering::Relaxed) {
+                return Err(fail("плагин остановлен"));
+            }
+            let bytes = super::extra::read(&root, &name, super::extra::FILE_MAX)?.ok_or_else(|| fail(format!("в плагине нет файла {name}")))?;
+            let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+            Ok(match (host.hooks.sound)(&id, bytes) {
+                Ok(()) => (true, None),
+                Err(reason) => (false, Some(reason)),
+            })
+        })?)?;
     }
     if m.permissions.iter().any(|p| p == "dialog") {
         let table = lua.create_table()?;
@@ -754,7 +896,6 @@ fn install_plugins(
         )?,
     )?;
     let (h, caller, stop, rt) = (host.clone(), m.id.clone(), stopped.clone(), runtime.clone());
-    let next = Arc::new(std::sync::atomic::AtomicU64::new(1));
     table.set(
         "call_async",
         lua.create_function(
@@ -772,14 +913,7 @@ fn install_plugins(
                 let args = arguments(lua, args)?;
                 let timeout = bridge::clamp_timeout(options(lua, opts)?);
                 let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
-                let id = next.fetch_add(1, Ordering::Relaxed);
-                {
-                    let mut g = callbacks.lock().unwrap();
-                    if g.len() >= MAX_PENDING_CALLBACKS {
-                        return Err(fail(format!("лимит: {MAX_PENDING_CALLBACKS} асинхронных вызовов")));
-                    }
-                    g.insert(id, callback);
-                }
+                let id = wait_for(&callbacks, callback)?;
                 let request_id = bridge::new_request_id(&caller);
                 let (rid, caller, mailbox) = (request_id.clone(), caller.clone(), mailbox.clone());
                 rt.spawn(async move {

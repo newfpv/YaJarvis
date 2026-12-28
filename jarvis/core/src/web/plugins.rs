@@ -251,6 +251,14 @@ pub async fn card_action(
     }
 }
 
+/// Живая страница плагина: что подставить в поля настроек.
+pub async fn page(State(app): State<App>, Path(id): Path<String>, Json(request): Json<crate::plugins::page::Request>) -> Response {
+    match app.plugins.plugin_page(&id, request).await {
+        Ok(page) => reply(StatusCode::OK, page),
+        Err(error) => bad(error),
+    }
+}
+
 pub async fn settings(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
     let Ok(req) = serde_json::from_slice::<Map<String, Value>>(&body) else { return bad("настройки не JSON") };
     match app.plugins.set_settings(&id, &req) {

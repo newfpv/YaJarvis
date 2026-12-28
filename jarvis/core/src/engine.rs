@@ -3435,7 +3435,30 @@ impl Engine {
             self.play_timer_chime(None);
             return;
         }
-        let s = crate::sounds::load(kind, crate::sounds::NATIVE_RATE);
+        self.play_decoded(&crate::sounds::load(kind, crate::sounds::NATIVE_RATE));
+    }
+
+    /// Короткий звук из файла плагина: MP3, WAV или Ogg Opus, не длиннее 30 секунд.
+    pub fn sound_by_plugin(self: &Arc<Self>, plugin: &str, bytes: Vec<u8>) -> Result<(), &'static str> {
+        if self.store.is_night() {
+            return Err("quiet");
+        }
+        if self.note_busy() {
+            return Err("busy");
+        }
+        let (e, plugin) = (self.clone(), plugin.to_owned());
+        std::thread::Builder::new().name("plugin-sound".into()).stack_size(512 * 1024).spawn(move || {
+            match crate::sounds::decode_audio(&bytes, crate::sounds::NATIVE_RATE) {
+                Ok(mut s) => {
+                    s.pcm.truncate(s.rate * 30);
+                    if !e.note_busy() { e.play_decoded(&s); }
+                }
+                Err(error) => log::info!("плагин {plugin}: звук не прочитан: {error}"),
+            }
+        }).map(|_| ()).map_err(|_| "busy")
+    }
+
+    fn play_decoded(&self, s: &crate::sounds::DecodedSound) {
         if self.player.start_with_role(s.rate, crate::bluetooth::AudioRole::SystemSound).is_ok() {
             self.player.set_direct(s.native);
             let _ = self.player.write(&vec![0; s.rate / 10]);

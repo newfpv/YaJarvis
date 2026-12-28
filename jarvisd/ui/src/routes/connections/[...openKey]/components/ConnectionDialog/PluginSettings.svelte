@@ -5,7 +5,8 @@
   import CardActions from "./CardActions.svelte";
   import PluginCollection from "./PluginCollection.svelte";
   import PluginNotes from "#components/PluginNotes.svelte";
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
+  import { livePage, optionList } from "#state/pluginPage.svelte.js";
   import {
     installConnectionPlugin, openRelatedService, removeConnectionPlugin, saveConnectionPlugin,
     setConnectionPluginEnabled, updateConnectionPlugin,
@@ -17,7 +18,9 @@
   let installed = $derived(plugin.inst);
   let item = $derived(installed || plugin);
   let guidedYandex = $derived(installed?.id === "yandex-music" && services.some((service) => service.id === "yandex-music"));
-  let fields = $derived(guidedYandex ? [] : installed?.settings || []);
+  const live = livePage(() => installed, () => draft);
+  onDestroy(() => live.stop());
+  let fields = $derived(guidedYandex ? [] : live.fields(installed?.settings || []));
   let topFields = $derived(fields.filter((field) => !field.section));
   let sectionGroups = $derived.by(() => {
     const groups = [];
@@ -82,7 +85,11 @@
     if (field.type === "password") return "";
     if (field.type === "bool") return Boolean(value);
     if (isRangeField(field)) return rangeValue(field, value);
-    if (field.type === "select") return field.options?.includes(value) ? value : field.options?.[0] ?? "";
+    if (field.type === "select") {
+      // Варианты приходят от плагина позже: сохранённое значение до этого не теряем.
+      if (installed?.live_page) return value ?? "";
+      return field.options?.includes(value) ? value : field.options?.[0] ?? "";
+    }
     if (isCollection(field.type)) return Array.isArray(value) ? cloneJson(value) : [];
     return value ?? "";
   }
@@ -91,6 +98,15 @@
     for (const field of fields) {
       if (!Object.hasOwn(draft, field.key)) draft[field.key] = initialValue(field);
     }
+  });
+
+  // Плагин подставил значение в поле: показываем его, сохранит человек сам.
+  $effect(() => {
+    for (const [key, value] of Object.entries(live.values)) untrack(() => { draft[key] = cloneValue(value); });
+  });
+  const cloneValue = (v) => (v && typeof v === "object" ? JSON.parse(JSON.stringify(v)) : v);
+  $effect(() => {
+    if (installed?.live_page && installed.running) live.watch(JSON.stringify(draft), installed.values);
   });
 
   async function toggle(next) {
@@ -162,7 +178,7 @@
   {@const value = installed.values?.[field.key]}
   {#if field.type === "select"}
     <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
-      {#each field.options || [] as option}<option>{option}</option>{/each}
+      {#each optionList(field, draft[field.key]) as option (option.value)}<option value={option.value}>{option.label}</option>{/each}
     </select>
   {:else if field.type === "textarea"}
     <textarea {id} rows="4" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}></textarea>
@@ -223,7 +239,7 @@
       <label for={id}>{@render label()}</label>
       {#if field.type === "select"}
         <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
-          {#each field.options || [] as option}<option>{option}</option>{/each}
+          {#each optionList(field, draft[field.key]) as option (option.value)}<option value={option.value}>{option.label}</option>{/each}
         </select>
       {:else if field.type === "textarea"}
         <textarea {id} rows="4" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}></textarea>
@@ -257,6 +273,7 @@
     <section class="sec">
       <div class="sec-h"><h2>Настройки</h2></div>
       <div class="sec-b">
+        {#if live.error}<p class="note bad" role="status">{live.error}</p>{/if}
         {#each topFields as field (field.key)}
           {@render inlineField(field)}
           {#if installed?.id === "youtube" && installed.enabled && field.key === "uncensored_enabled" && draft[field.key]}
@@ -330,6 +347,7 @@
     <div class="row"><span class="spacer"></span><button class="btn primary save" type="button"
       data-pl-save={installed.id} disabled={saving || !Object.keys(changes).length} onclick={save}>Сохранить</button></div>
   {/if}
+  {#if live.error}<p class="note bad" role="status">{live.error}</p>{/if}
   {#if services.length}
     <div class="cx-links">
       <b>{services.length > 1 ? "Входы и ключи этого плагина" : "Вход и настройки"}</b>

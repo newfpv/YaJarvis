@@ -2723,7 +2723,19 @@ fn is_unpair_command(cmd: &str) -> bool {
     .any(|p| cmd.starts_with(p))
 }
 
+/// Куда играть музыке: «перенеси музыку на…», «включи … на колонке …».
+fn sound_target(cmd: &str) -> bool {
+    ["перенеси музыку ", "перенеси трек ", "перенеси песню "].iter().any(|s| cmd.starts_with(s))
+        || play_tail(cmd).and_then(speaker_first).is_some()
+        || music_target(cmd).is_some_and(|(_, target)| speaker_noun(target))
+}
+
 fn intent(text: &str) -> Option<ResultMsg<(Peer, &'static str, String)>> {
+    intent_in(text, crate::bluetooth::is_source_mode())
+}
+
+/// `bluetooth` — Станция отдаёт звук Bluetooth-колонке (режим «Передача»).
+fn intent_in(text: &str, bluetooth: bool) -> Option<ResultMsg<(Peer, &'static str, String)>> {
     let clean=voice::clean(text);
     let cmd=clean.as_str();
     let Some(h) = home() else {
@@ -2746,6 +2758,13 @@ fn intent(text: &str) -> Option<ResultMsg<(Peer, &'static str, String)>> {
     }
     if found.is_empty() && let Some(next)=voice::resume(cmd,&list) {return Some(Ok(next));}
     if found.is_empty() && let Some(next)=voice::resume(cmd,std::slice::from_ref(&me)) {return Some(Ok(next));}
+    // Станции без имени зовутся просто «Колонка», и «перенеси музыку на колонку» подходит им всем сразу.
+    // Рядом с Bluetooth-колонкой это не уточнить: кого имели в виду, решит модель.
+    if bluetooth && found.len() > 1
+        && found.iter().all(|(p, op, _)| matches!(*op, "move" | "play_there") && norm_text(&p.who.name) == "колонка")
+    {
+        return None;
+    }
     if is_unpair_command(cmd) {
         return Some(Ok((me, "unpair", String::new())));
     }
@@ -2832,15 +2851,15 @@ fn intent(text: &str) -> Option<ResultMsg<(Peer, &'static str, String)>> {
             || matches!(w.as_slice(), [.., unit, name] if recipient(name) &&
                 (unit.starts_with("минут") || unit.starts_with("секунд") || unit.starts_with("час")))
     });
+    // Незнакомая колонка для музыки может быть Bluetooth-колонкой: её подключает модель.
+    if found.is_empty() && bluetooth && sound_target(cmd) {
+        return None;
+    }
     if found.is_empty()
         && (unknown_note || unknown_timer
             || voice::explicit_schedule(cmd)
             || cmd.contains("стереопару с ")
-            || cmd.starts_with("перенеси трек ")
-            || cmd.starts_with("перенеси песню ")
-            || play_tail(cmd).and_then(speaker_first).is_some()
-            || music_target(cmd).is_some_and(|(_, target)| speaker_noun(target))
-            || cmd.starts_with("перенеси музыку ")
+            || sound_target(cmd)
             || ["позвони", "звони", "набери", "позвонить"]
                 .iter()
                 .any(|verb| cmd.starts_with(&format!("{verb} на колонку ")))
@@ -3215,8 +3234,12 @@ mod tests {
         }
         assert_eq!(parse("передай миди привет", "Миди").unwrap().1, "привет");
     }
+    /// Дом у процесса один, а тесты идут параллельно.
+    static HOUSE: Mutex<()> = Mutex::new(());
+
     #[test]
     fn paired_commands_choose_one_station_or_fail_locally() {
+        let _house = HOUSE.lock().unwrap_or_else(|e| e.into_inner());
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -3436,6 +3459,60 @@ mod tests {
         );
         let (to, _, _) = intent("Передай на кухню: обед готов").unwrap().unwrap();
         assert_eq!(to.who.name, "Кухня");
+    }
+
+    #[test]
+    fn bluetooth_speaker_is_not_mistaken_for_a_station() {
+        let _house = HOUSE.lock().unwrap_or_else(|e| e.into_inner());
+        let who = |name: &str, id| Peer {
+            who: test_home(name, 1, id).me,
+            ip: Ipv4Addr::LOCALHOST,
+            seen: Instant::now(),
+            text_notes: true,
+        };
+        let check = |me: &str, other: &str, test: &dyn Fn()| {
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    *NET.lock().unwrap() = None;
+                }
+            }
+            let peer = who(other, 2);
+            let _reset = Reset;
+            *NET.lock().unwrap() = Some(Network {
+                home: test_home(me, 1, 1),
+                app: Weak::new(),
+                peers: BTreeMap::from([(peer.who.id.clone(), peer)]),
+                last_sync: None,
+            });
+            test();
+        };
+        let error = |phrase| intent_in(phrase, false).unwrap_or_else(|| panic!("{phrase}")).err();
+        // Обе Станции без имени.
+        check("Колонка", "Колонка", &|| {
+            for phrase in ["Перенеси музыку на колонку", "Перенеси звук на колонку", "Включи музыку на колонке", "Переключи музыку на колонку"] {
+                assert_eq!(error(phrase).unwrap(), "Уточните имя колонки. Названия должны различаться.", "{phrase}");
+                assert!(intent_in(phrase, true).is_none(), "{phrase}");
+            }
+            // Разговор с другой Станцией Bluetooth не касается.
+            assert!(intent_in("Передай на колонку: обед готов", true).is_some());
+            assert!(intent_in("Включи музыку на всех колонках", true).is_some());
+            assert!(intent_in("Перенеси музыку на другую колонку", true).unwrap().is_ok());
+        });
+        check("Миди", "Кухня", &|| {
+            for phrase in ["Перенеси музыку на колонку Гинзу", "Перенеси музыку на Гинзу", "Включи на колонке Гинзу джаз", "Включи джаз на колонке Гинзу"] {
+                assert_eq!(error(phrase).unwrap(), "Не нашёл такую колонку в доме.", "{phrase}");
+                assert!(intent_in(phrase, true).is_none(), "{phrase}");
+            }
+            // Названная Станция по-прежнему получает команду, а незнакомый адресат — отказ.
+            for (phrase, op) in [("Перенеси музыку на кухню", "move"), ("Включи джаз на колонке Кухня", "play_there"), ("Позвони на кухню", "call")] {
+                let (to, got, _) = intent_in(phrase, true).unwrap_or_else(|| panic!("{phrase}")).unwrap();
+                assert_eq!((to.who.name.as_str(), got), ("Кухня", op), "{phrase}");
+            }
+            for phrase in ["Позвони на колонку Гинзу", "Передай на колонку Гинзу: обед готов", "Включи стереопару с Гинзу"] {
+                assert!(intent_in(phrase, true).unwrap_or_else(|| panic!("{phrase}")).is_err(), "{phrase}");
+            }
+        });
     }
 
     #[test]

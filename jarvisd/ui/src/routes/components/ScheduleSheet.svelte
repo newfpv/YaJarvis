@@ -42,6 +42,7 @@
   import { SvelteSet } from "svelte/reactivity";
   import { api, icon, toast } from "#helpers/core.js";
   import { S, reload } from "#state/panelState.js";
+  import SettingSelect from "#components/SettingSelect.svelte";
   import AlarmDialog from "./AlarmDialog.svelte";
   import AlarmSettings from "./AlarmSettings.svelte";
   import ScheduleDialog from "./ScheduleDialog.svelte";
@@ -249,6 +250,11 @@
     {#if view === "alarm"}
       <AlarmSettings {settings} {pending} {saveToggle} sound={data.default_sound || {}} providers={data.stream_providers || []} onChange={load} />
     {:else if view === "reminder"}
+      <div class="option">
+        <span class="what">Говорить дважды<small>Второй раз через 5 секунд, если напоминание не остановили</small></span>
+        <SettingSelect id="reminder-repeat" label="Говорить напоминание дважды" value={settings.reminder_repeat !== false}
+          disabled={pending.has("reminder_repeat")} onchange={(next) => saveToggle("reminder_repeat", next)} />
+      </div>
       <p class="hint">Время на колонке{settings.timezone ? " · " + settings.timezone : ""}. «Не беспокоить» отключает звук напоминаний.</p>
     {/if}
   </div>
@@ -318,6 +324,9 @@
   progress::-moz-progress-bar {background:var(--acc);border-radius:2px}
   .snooze {flex:0 0 100%;display:flex;align-items:center;gap:10px;margin:0;padding:0 0 8px 16px;color:var(--acc-ink);font-size:13px;font-variant-numeric:tabular-nums}
   .snooze button,.ringing button {border:0;border-radius:9px;min-height:34px;padding:0 12px;background:var(--acc-soft);color:var(--acc-ink);font:650 13px var(--sans);cursor:pointer}
+  .option {display:flex;align-items:center;gap:12px;min-height:56px;padding:8px 14px 8px 16px;border-radius:18px;background:var(--bg);box-shadow:inset 0 0 0 1px var(--line)}
+  .option .what {flex:1}
+  .option :global(.sw) {flex:none}
   .empty,.hint {margin:0;color:var(--fg2);font-size:13px;line-height:1.5}
   .empty {padding:18px 16px}
   .hint {padding-inline:4px}

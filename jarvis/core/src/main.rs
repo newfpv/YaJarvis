@@ -1,6 +1,6 @@
 //! jarvis — голосовой ассистент «Джарвис» целиком на Яндекс Станции: без своего сервера.
 //! Голосовые движки, YouTube и подключения устанавливаются отдельными пакетами.
-#![recursion_limit = "256"]
+#![recursion_limit = "512"]
 
 mod alice;
 mod alice_music;
@@ -15,10 +15,12 @@ mod chatgpt_accounts;
 mod live_stats;
 mod buttons;
 mod sounds;
+mod speech_parts;
 mod speakervol;
 mod cmdspot;
 mod counter;
 mod delayed;
+mod dmix;
 mod memory;
 mod mp3_stream;
 mod music;
@@ -59,6 +61,8 @@ mod heard;
 mod gemini_pool;
 mod ha_scene;
 mod voice_error;
+#[cfg(feature = "lua")]
+mod station_diagnostics;
 mod cloud_voice;
 mod classic_voice;
 mod net;
@@ -413,7 +417,16 @@ async fn run(f: Flags, store: settings::Store) {
         let st = store.clone();
         let svc = svc.clone();
         plugins::Hooks {
-            network: {let proxy=proxy.clone();Box::new(move ||proxy.network_reply("plugins"))},
+            network: {
+                let proxy = proxy.clone();
+                Box::new(move |id| {
+                    if id.is_empty() {
+                        proxy.network_reply("plugins")
+                    } else {
+                        proxy.network_reply(&format!("plugin:{id}"))
+                    }
+                })
+            },
             request: Box::new(move |id, method, params| {
                 let svc = svc.clone();
                 Box::pin(async move {
@@ -455,6 +468,15 @@ async fn run(f: Flags, store: settings::Store) {
                         let e = cell.get().and_then(std::sync::Weak::upgrade).ok_or("Движок ещё запускается")?;
                         e.text_turn_reply(text, speak, Some(plugin_id)).await
                     })
+                })
+            },
+            #[cfg(feature = "lua")]
+            station_diagnostics: {
+                let cell = engine_cell.clone();
+                Box::new(move |section, source, limit| {
+                    let engine = cell.get().and_then(std::sync::Weak::upgrade)
+                        .ok_or("Движок ещё запускается")?;
+                    station_diagnostics::inspect(&engine, section, source, limit)
                 })
             },
             transcribe: {
@@ -710,12 +732,7 @@ async fn run(f: Flags, store: settings::Store) {
             let (music, host, player_music) = (music.clone(), host.clone(), player_music.clone());
             Box::pin(async move {
                 if !queue {
-                    let _ = tokio::task::spawn_blocking(move || {
-                        player_music.finish(std::time::Duration::from_millis(800));
-                        player_music.stop(true);
-                        player_music.wait_released(std::time::Duration::from_millis(1200));
-                    })
-                    .await;
+                    let _ = tokio::task::spawn_blocking(move || player_music.make_way_for_music()).await;
                 }
                 if req.shorts {
                     return music.play_youtube_shorts(&host, &req.query, queue).await;
@@ -873,6 +890,7 @@ async fn run(f: Flags, store: settings::Store) {
                 room: Arc::new(move || st_room.with(|s| s.speaker_room.trim().to_string())),
             },
             store.with(|s| s.standalone_no_alice),
+            store.with(|s| s.zigbee_enabled),
         );
     }
     {

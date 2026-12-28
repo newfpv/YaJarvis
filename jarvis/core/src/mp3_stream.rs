@@ -313,6 +313,7 @@ impl Aplay {
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
             if child.id().is_some() {
                 let _ = child.kill().await;
+                crate::dmix::free_abandoned();
             }
         }
     }
@@ -337,6 +338,7 @@ impl Drop for Aplay {
                     .is_err()
                 {
                     let _ = child.kill().await;
+                    crate::dmix::free_abandoned();
                 }
             });
         }
@@ -366,7 +368,9 @@ fn downmix(stereo_pcm: &[u8], out: &mut Vec<u8>) {
 }
 
 pub(crate) fn output_command(helper: Option<&Path>) -> tokio::process::Command {
-    output_for_device(helper, crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music).as_deref())
+    let bt_pcm = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
+    if bt_pcm.is_none() { crate::dmix::free_abandoned(); }
+    output_for_device(helper, bt_pcm.as_deref())
 }
 
 fn output_for_device(helper: Option<&Path>, bt_pcm: Option<&str>) -> tokio::process::Command {

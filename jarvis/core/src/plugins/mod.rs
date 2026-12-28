@@ -727,9 +727,14 @@ fn parse_command_value(value: Value) -> CommandOutcome {
     }
 }
 
+#[cfg(feature = "lua")]
+type StationDiagnostics = dyn Fn(&str, Option<&str>, Option<u32>) -> Result<Value, &'static str> + Send + Sync;
+
 /// Что ядро даёт плагинам.
 pub struct Hooks {
-    pub network: Box<dyn Fn() -> Value + Send + Sync>,
+    #[cfg(feature = "lua")]
+    pub station_diagnostics: Box<StationDiagnostics>,
+    pub network: Box<dyn Fn(&str) -> Value + Send + Sync>,
     /// Сервисы ядра для плагина: (id, method, params) → ответ.
     pub request: Box<dyn Fn(String, String, Value) -> BoxFut<Result<Value, String>> + Send + Sync>,
     /// Событие плагина; "exit" — процесс завершился.
@@ -748,7 +753,9 @@ pub struct Hooks {
 impl Default for Hooks {
     fn default() -> Self {
         Hooks {
-            network: Box::new(|| json!({})),
+            #[cfg(feature = "lua")]
+            station_diagnostics: Box::new(|_, _, _| Err("Диагностика станции недоступна")),
+            network: Box::new(|_| json!({})),
             request: Box::new(|_, _, _| Box::pin(async { Err("метод ядра недоступен".to_string()) })),
             event: Box::new(|_, _, _| {}),
             say: Box::new(|_| {}),
@@ -1654,15 +1661,48 @@ impl Host {
     }
 
     pub fn text_plugins(&self) -> Vec<Value> {
-        let installed = self.inner.lock().unwrap();
-        installed.plugins.values().filter(|plugin| plugin.rt.as_ref().is_some_and(Runtime::supports_chat))
-            .map(|plugin| json!({"id": plugin.manifest.id, "name": plugin.manifest.name})).collect()
+        self.provider_plugins(Runtime::supports_chat, "model")
     }
 
     pub fn stt_plugins(&self) -> Vec<Value> {
-        let installed = self.inner.lock().unwrap();
-        installed.plugins.values().filter(|plugin| plugin.rt.as_ref().is_some_and(Runtime::supports_stt))
-            .map(|plugin| json!({"id": plugin.manifest.id, "name": plugin.manifest.name})).collect()
+        self.provider_plugins(Runtime::supports_stt, "stt_model")
+    }
+
+    /// Плагины-провайдеры для выпадающих списков в профиле. Если в манифесте есть select-настройка
+    /// с ключом `model_key` (`model` для LLM, `stt_model` для STT), её варианты отдаются панели
+    /// как `models` и `default` (сохранённое значение, иначе из манифеста) — панель рисует список.
+    fn provider_plugins(&self, supports: fn(&Runtime) -> bool, model_key: &str) -> Vec<Value> {
+        let mut inner = self.inner.lock().unwrap();
+        let rows: Vec<(String, String)> = inner
+            .plugins
+            .values()
+            .filter(|plugin| plugin.rt.as_ref().is_some_and(supports))
+            .map(|plugin| (plugin.manifest.id.clone(), plugin.manifest.name.clone()))
+            .collect();
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, name) in rows {
+            let mut item = json!({"id": id, "name": name});
+            let field = inner
+                .plugins
+                .get(&id)
+                .and_then(|p| p.manifest.settings.iter().find(|s| {
+                    s.key == model_key && s.kind == "select" && !s.options.is_empty()
+                }))
+                .cloned();
+            if let Some(field) = field {
+                let saved = inner.settings_of(&id).get(model_key).and_then(Value::as_str).map(str::to_owned);
+                let default = saved
+                    .filter(|v| field.options.iter().any(|o| o == v))
+                    .or_else(|| field.default.as_ref().and_then(Value::as_str)
+                        .filter(|v| field.options.iter().any(|o| o == v))
+                        .map(str::to_owned))
+                    .unwrap_or_else(|| field.options[0].clone());
+                item["models"] = json!(field.options);
+                item["default"] = json!(default);
+            }
+            out.push(item);
+        }
+        out
     }
 
     pub fn tts_plugins(&self) -> Vec<Value> {
@@ -2200,6 +2240,23 @@ impl Host {
         let inst: Vec<&String> = g.plugins.keys().collect();
         let on: Vec<&String> = g.plugins.keys().filter(|id| g.state.get(*id).is_some_and(|s| s.enabled)).collect();
         json!({"installed": inst, "enabled": on, "builtin": modules::EMBEDDED_VOICE_IDS})
+    }
+
+    /// Сторонние плагины с правом `network` (для индивидуальных переключателей VPN).
+    pub fn network_plugins(&self) -> Vec<(String, String)> {
+        let g = self.inner.lock().unwrap();
+        let mut out: Vec<(String, String)> = g
+            .plugins
+            .values()
+            .filter(|p| {
+                !modules::official_lua_service(&p.manifest.id)
+                    && !matches!(p.manifest.id.as_str(), "youtube" | "chatgpt" | "openai" | "gemini" | "grok" | "elevenlabs" | "homeassistant" | "xiaomi" | "smartlife" | "yandexhome")
+                    && p.manifest.permissions.iter().any(|perm| perm == "network")
+            })
+            .map(|p| (p.manifest.id.clone(), p.manifest.name.clone()))
+            .collect();
+        out.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
+        out
     }
 
 

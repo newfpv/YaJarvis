@@ -13,10 +13,17 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f).await.map_err(|_| bad("внутренняя ошибка"))
 }
 
+fn with_zigbee_flags(mut v: Value, enabled: bool, enabled_at_start: bool) -> Value {
+    v["zigbee"]["enabled"] = json!(enabled);
+    v["zigbee"]["restart_required"] = json!(enabled != enabled_at_start);
+    v
+}
+
 pub async fn get(State(app): State<App>) -> Response {
     match home() {
         Ok(h) => {
-            let mut v = h.snapshot();
+            let enabled = app.store.with(|s| s.zigbee_enabled);
+            let mut v = with_zigbee_flags(h.snapshot(), enabled, h.zigbee_enabled_at_start());
             v["templates"] = home::scenarios::templates();
             v["command_plugins"] = json!(app.plugins.scenario_targets());
             reply(StatusCode::OK, v)
@@ -122,5 +129,33 @@ pub async fn debug(State(_app): State<App>) -> Response {
     match home() {
         Ok(h) => reply(StatusCode::OK, json!({"unknown": h.zigbee_unknown()})),
         Err(r) => r,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zigbee_flags_show_enabled_and_restart_required() {
+        let base = json!({
+            "zigbee": {"available": true, "running": false, "permit_left": 0, "note": "Встроенный Zigbee выключен в настройках."},
+            "devices": [], "scenarios": [], "log": []
+        });
+        let v = with_zigbee_flags(base.clone(), false, false);
+        assert_eq!(v["zigbee"]["enabled"], false);
+        assert_eq!(v["zigbee"]["restart_required"], false);
+        assert_eq!(v["zigbee"]["available"], true);
+        assert_eq!(v["zigbee"]["running"], false);
+        assert_eq!(v["zigbee"]["permit_left"], 0);
+        assert_eq!(v["zigbee"]["note"], "Встроенный Zigbee выключен в настройках.");
+
+        let v = with_zigbee_flags(base.clone(), false, true);
+        assert_eq!(v["zigbee"]["enabled"], false);
+        assert_eq!(v["zigbee"]["restart_required"], true);
+
+        let v = with_zigbee_flags(base, true, true);
+        assert_eq!(v["zigbee"]["enabled"], true);
+        assert_eq!(v["zigbee"]["restart_required"], false);
     }
 }

@@ -122,13 +122,13 @@
     <button class="cbtn" type="button" data-m="stop" aria-label="Выключить" disabled={pending === "stop"}
       onclick={(event) => control(event, "stop")}>{@html icon("stop", "solid")}</button>
     <button class="cbtn" type="button" data-m="prev" id="np-prev" aria-label="Предыдущий"
-      disabled={pending === "prev" || (!yandex && isYoutube && (state?.history?.length || 0) < 2)}
+      disabled={pending === "prev" || state?.can_prev === false}
       onclick={(event) => control(event, "prev")}>{@html icon("prev", "solid")}</button>
     <button class="cbtn big" type="button" data-m="toggle" id="np-toggle" disabled={pending === "toggle"}
       aria-label={state?.paused ? "Продолжить" : "Пауза"}
       onclick={(event) => control(event, "toggle")}>{@html icon(playback === "playing" ? "pause" : "play", "solid")}</button>
     <button class="cbtn" type="button" data-m="next" id="np-next" aria-label="Следующий"
-      disabled={pending === "next" || (!yandex && isYoutube ? !state?.next?.length : state?.can_next === false)}
+      disabled={pending === "next" || state?.can_next === false}
       onclick={(event) => control(event, "next")}>{@html icon("skip", "solid")}</button>
     {#if !yandex && active && track?.ID && canLike}
       <button class="cbtn" class:liked={isLiked} type="button" data-m="like" id="np-like"

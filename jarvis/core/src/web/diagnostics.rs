@@ -972,7 +972,8 @@ pub(crate) fn scrub_personal(text: &str, private_words: &[String]) -> String {
     out = ip
         .replace_all(&out, |c: &Captures| {
             let whole = &c[0];
-            if c[1] == *"127" || whole == "0.0.0.0" || c.iter().skip(1).flatten().any(|m| m.as_str().parse::<u16>().map_or(true, |n| n > 255)) {
+            // Версия из четырёх чисел (0.11.8.1) — не адрес.
+            if c[1] == *"127" || whole == "0.0.0.0" || whole == crate::version().trim_start_matches('v') || c.iter().skip(1).flatten().any(|m| m.as_str().parse::<u16>().map_or(true, |n| n > 255)) {
                 whole.to_string()
             } else {
                 "[IP]".to_string()

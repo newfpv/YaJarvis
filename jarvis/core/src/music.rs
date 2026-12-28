@@ -1286,14 +1286,16 @@ impl Music {
         *self.left.lock().unwrap() = Some((id.to_owned(), Instant::now()));
     }
 
-    /// Остановленный источник ещё секунду-другую докладывает «играю»: это не новый запуск.
-    fn still_leaving(&self, id: &str, playing: bool) -> bool {
+    /// Остановленный источник ещё секунду-другую докладывает «играю»: это не новый запуск, `None`.
+    /// Докладывает и дальше — «стоп» его не остановил. Того, кто его сменил, он всё равно не вытеснит: `Some(false)`.
+    fn may_displace(&self, id: &str, playing: bool) -> Option<bool> {
         let mut left = self.left.lock().unwrap();
-        let recent = left.as_ref().is_some_and(|(was, at)| was == id && at.elapsed() < Duration::from_secs(5));
-        if recent && !playing {
-            *left = None;
+        let Some((_, at)) = left.as_ref().filter(|(was, _)| was == id) else { return Some(true) };
+        if playing && at.elapsed() < Duration::from_secs(5) {
+            return None;
         }
-        recent && playing
+        *left = None;
+        Some(!playing)
     }
 
     /// Возвращает источник, который играл, пока `provider_id` не заиграл сам: его надо остановить.
@@ -1301,15 +1303,13 @@ impl Music {
         match name {
             "music.state" => {
                 if let Ok(st) = serde_json::from_value::<Remote>(data) {
-                    if self.still_leaving(provider_id, st.playing) {
-                        return None;
-                    }
+                    let may_displace = self.may_displace(provider_id, st.playing)?;
                     let mut active = self.active_provider.lock().unwrap();
                     if self.idle_report(active.as_deref(), provider_id, &st) {
                         return None;
                     }
                     let displaced = active.clone()
-                        .filter(|id| id != provider_id && st.playing && self.state.lock().unwrap().playing);
+                        .filter(|id| may_displace && id != provider_id && st.playing && self.state.lock().unwrap().playing);
                     if let Some(id) = &displaced {
                         self.leave(id);
                     }
@@ -4244,6 +4244,10 @@ mod tests {
         assert_eq!(m.active_provider_id().as_deref(), Some("spotify"));
         // Остановился, а потом его снова включили.
         assert_eq!(m.event_from("yandex-music", "music.state", playing(false)), None);
+        assert_eq!(m.event_from("yandex-music", "music.state", playing(true)).as_deref(), Some("spotify"));
+        // «Стоп» не помог, и Spotify играет дальше: Яндекс от этого не замолкает, а Spotify останавливаем снова.
+        m.left.lock().unwrap().as_mut().unwrap().1 = Instant::now().checked_sub(Duration::from_secs(6)).unwrap();
+        assert_eq!(m.event_from("spotify", "music.state", playing(true)), None);
         assert_eq!(m.event_from("yandex-music", "music.state", playing(true)).as_deref(), Some("spotify"));
         // Играющему на паузе уступать нечего.
         let m = Music::default();

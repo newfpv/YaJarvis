@@ -80,6 +80,8 @@ struct DState {
     /// В разговоре уже что-то выполняли: повторять вопрос другому ассистенту нельзя.
     acted: bool,
     awaiting_tool_reply: bool,
+    /// Колонка уточнила что-то готовой фразой.
+    asked: bool,
     tool_finished_at: Option<Instant>,
     model: String,
     /// С какого места записи начинается звук следующей реплики (ответ модели уже пошёл).
@@ -113,6 +115,16 @@ pub struct Dialog {
 }
 
 const PROMISES: &[&str] = &["поищу", "найду", "подберу", "включу", "включаю", "поставлю", "запущу", "гляну", "проверю", "посмотрю"];
+
+/// Ответ ждёт продолжения: вопрос или просьба уточнить. «Чем ещё помочь?» — вежливость, её ответом не считаем.
+fn expects_answer(answer: &str) -> bool {
+    let answer = answer.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '?').to_lowercase().replace('ё', "е");
+    let last = last_sentence(answer.trim_end_matches('?')).trim_start();
+    if answer.ends_with('?') {
+        return !(last.contains("еще") && ["помочь", "помогу", "подсказать", "что-нибудь", "что-то", "вопрос", "интересует"].iter().any(|w| last.contains(w)));
+    }
+    ["уточни", "назови", "повтори", "подскажи", "скажи"].iter().any(|w| last.starts_with(w)) && !last.contains("если")
+}
 
 /// Последнее предложение ответа.
 pub fn last_sentence(s: &str) -> &str {
@@ -186,6 +198,22 @@ impl Dialog {
         self.followups_blocked.store(true, Ordering::Release);
     }
 
+    /// Снова слушать без имени. `true` — до этого микрофон был закрыт.
+    pub fn allow_followups(&self) -> bool {
+        self.followups_blocked.swap(false, Ordering::AcqRel)
+    }
+
+    /// Колонка сама спросила, и человек ещё не ответил.
+    pub fn asked(&self) -> bool {
+        let st = self.st.lock().unwrap();
+        st.asked || expects_answer(&turn_answer(&st))
+    }
+
+    /// Уточняем у человека готовой фразой: в ответ модели она не попадает.
+    pub fn ask(&self) {
+        self.st.lock().unwrap().asked = true;
+    }
+
     pub fn followups_blocked(&self) -> bool {
         self.followups_blocked.load(Ordering::Acquire)
     }
@@ -251,6 +279,7 @@ impl Dialog {
         st.turn_user.clear();
         st.turn_bot.clear();
         st.turn_note.clear();
+        st.asked = false;
         st.turn_bot_t0 = None;
         st.reply_audio = false;
         st.turn_complete = false;
@@ -843,6 +872,34 @@ mod tests {
         assert!(d.claim_cloud_schedule("set_timer".into()));
         assert!(!d.claim_cloud_schedule("set_timer".into()));
         assert!(!d.claim_local_schedule());
+    }
+
+    #[test]
+    fn only_a_real_question_keeps_the_microphone_open() {
+        for asks in ["На сколько поставить таймер?", "Нашёл две песни. Какую включить?", "Рассказать ещё одну историю?",
+            "Чем помочь?", "Не расслышал. Повтори, пожалуйста.", "Назови город.", "Продолжить? 🙂"] {
+            assert!(super::expects_answer(asks), "{asks}");
+        }
+        for done in ["", "Включил.", "Завтра минус два, снег.", "Знаешь, что смешно? Он так и не пришёл.", "Готово! Чем ещё помочь?",
+            "Поставил. Что-нибудь ещё?", "Есть ещё вопросы?", "Скажи, если понадоблюсь.", "Хорошо, молчу…"] {
+            assert!(!super::expects_answer(done), "{done}");
+        }
+
+        let d = Dialog::new(Arc::new(Journal::default()), "gemini", "live");
+        d.on_user("поставь таймер");
+        d.block_followups();
+        d.on_bot("На сколько");
+        assert!(!d.asked(), "ещё не договорил");
+        d.on_bot(" минут?");
+        assert!(d.asked() && d.allow_followups() && !d.allow_followups());
+        d.provider_turn_complete();
+        d.on_user("на пять");
+        assert!(!d.asked(), "человек ответил");
+        d.ask();
+        assert!(d.asked());
+        d.finish_for_readback();
+        d.on_user("на шесть");
+        assert!(!d.asked());
     }
 
     #[test]

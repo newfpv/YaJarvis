@@ -296,6 +296,8 @@ pub struct Profile {
     pub web_search: bool,
     pub idle_s: f64,
     pub single_reply: bool,
+    /// Вместе с `single_reply`: задал вопрос сам — слушает ответ без имени.
+    pub listen_if_asked: bool,
     #[serde(default)]
     pub stt_silence_s: f64,
     pub prompt: String,

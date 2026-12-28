@@ -769,6 +769,44 @@ fn playback_drained(playback_ends_at: Option<Instant>, now: Instant) -> bool {
     playback_ends_at.is_none_or(|end| now >= end + PLAYBACK_TAIL_GRACE)
 }
 
+/// «Слушать, если спросил сам»: вопрос прозвучал целиком, и колонка ждёт ответа без имени.
+#[derive(Default)]
+struct AskedAloud {
+    /// После какой реплики человека спросили.
+    after: Option<usize>,
+    /// Когда человек ответил. Следующий ответ ещё не начался, и тишина после прошлого его не заканчивает.
+    replied: Option<Instant>,
+}
+
+impl AskedAloud {
+    fn turn(&mut self, user_turns: usize, question: bool, now: Instant) {
+        let Some(after) = self.after else { return };
+        if after != user_turns {
+            self.replied = Some(now);
+        }
+        if after != user_turns || !question {
+            self.after = None;
+        }
+    }
+
+    /// Ответ продолжается: вопрос, если он ещё будет, дослушаем заново.
+    fn voice(&mut self) {
+        self.after = None;
+    }
+
+    fn open(&mut self, user_turns: usize) -> bool {
+        self.after.replace(user_turns).is_none()
+    }
+
+    fn waiting(&self) -> bool {
+        self.after.is_some()
+    }
+
+    fn reply_voice(&self, last: Option<Instant>) -> Option<Instant> {
+        last.filter(|at| self.replied.is_none_or(|replied| *at > replied))
+    }
+}
+
 fn single_reply_drained(turn_complete: bool, since_voice: Option<Duration>) -> bool {
     match since_voice {
         Some(quiet) => quiet >= Duration::from_millis(if turn_complete { 300 } else { 750 }),
@@ -4180,6 +4218,7 @@ impl Engine {
         let opening_at = wake_at;
         let mut ready_at = Instant::now();
         let mut last_voice: Option<Instant> = None;
+        let mut aloud = AskedAloud::default();
         let mut close_armed_at: Option<Instant> = None;
         let close_after_flag = Arc::new(AtomicBool::new(false));
         let stop_session_flag = Arc::new(AtomicBool::new(false));
@@ -4505,6 +4544,7 @@ impl Engine {
                             answered = true;
                             if p.single_reply {
                                 x.dialog().block_followups();
+                                aloud.voice();
                             }
                             if p.engine == "gemini" && last_voice.is_none() {
                                 log::info!("Gemini: первый голос через {:.2} с от открытия разговора", opening_at.elapsed().as_secs_f64());
@@ -4755,6 +4795,7 @@ impl Engine {
                         x.dialog().annotate("уточнение", question);
                         x.dialog().finish_for_readback();
                         x.dialog().unmute();
+                        x.dialog().ask();
                         if let Err(error) = x.say(question) {
                             log::info!("уточнение команды: {error}");
                         }
@@ -4783,6 +4824,7 @@ impl Engine {
                                 // Keep listening for the missing time or subject.
                                 pre_muted = false;
                                 x.dialog().unmute();
+                                x.dialog().ask();
                                 if let Err(error) = x.say(&question) {
                                     log::info!("уточнение расписания: {error}");
                                 }
@@ -4876,14 +4918,23 @@ impl Engine {
                 }
             }
             let reply_complete = x.dialog().is_turn_complete() && x.dialog().user_turns() > 0;
-            if p.single_reply && (reply_complete || x.dialog().responding_to_user()) {
-                x.dialog().block_followups();
-            }
             // Gemini and Classic signal turn completion. Some other engines only supply audio.
             let reply_finished = reply_complete || (p.engine != "gemini" && !p.is_classic());
-            let single_reply_finished = p.single_reply && reply_finished && waiting_for_audio && !speaking && !working
+            let question = p.single_reply && p.listen_if_asked && reply_finished && x.dialog().asked();
+            aloud.turn(x.dialog().user_turns(), question, Instant::now());
+            let said_all = p.single_reply && reply_finished && waiting_for_audio && !speaking && !working
                 && !x.dialog().awaiting_tool_reply()
-                && single_reply_drained(reply_complete, last_voice.map(|at| at.elapsed()));
+                && single_reply_drained(reply_complete, aloud.reply_voice(last_voice).map(|at| at.elapsed()));
+            // Вопрос ли это, решаем, когда ответ дозвучал: «Знаешь, что смешно?» посреди него — ещё не вопрос.
+            if question && said_all && aloud.open(x.dialog().user_turns()) {
+                x.dialog().allow_followups();
+                log::info!("разговор: задал вопрос — слушаю ответ без имени");
+                self.leds.set(Mode::Listening);
+                events.listening("after_reply", None);
+            } else if p.single_reply && !aloud.waiting() && (reply_complete || x.dialog().responding_to_user()) {
+                x.dialog().block_followups();
+            }
+            let single_reply_finished = said_all && x.dialog().followups_blocked();
             if single_reply_finished || (!speaking && x.dialog().idle(idle)) {
                 self.player.finish(Duration::from_secs(3));
                 // Older external players use this log line as their release signal.
@@ -7604,6 +7655,23 @@ mod tests {
             assert_eq!(classify_spot_command(phrase, true, true, false), SpotAction::Ignore, "{phrase}");
             assert_eq!(classify_spot_command(phrase, false, false, false), SpotAction::Ignore, "{phrase}");
         }
+    }
+
+    #[test]
+    fn an_answered_question_waits_for_the_next_reply() {
+        let (start, ms) = (std::time::Instant::now(), std::time::Duration::from_millis);
+        let mut asked = super::AskedAloud::default();
+        asked.turn(1, true, start);
+        assert!(asked.open(1) && asked.waiting() && !asked.open(1), "микрофон открываем один раз");
+        asked.voice();
+        assert!(!asked.waiting() && asked.open(1), "ответ продолжился и снова кончился вопросом");
+        assert_eq!(asked.reply_voice(Some(start)), Some(start));
+        // Человек ответил: прошлый голос не считается концом следующего ответа.
+        asked.turn(2, false, start + ms(900));
+        assert!(!asked.waiting());
+        assert_eq!(asked.reply_voice(Some(start)), None);
+        assert!(!super::single_reply_drained(false, asked.reply_voice(Some(start)).map(|_| ms(900))));
+        assert_eq!(asked.reply_voice(Some(start + ms(1500))), Some(start + ms(1500)));
     }
 
     #[test]

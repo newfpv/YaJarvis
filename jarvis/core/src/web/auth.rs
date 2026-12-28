@@ -216,15 +216,23 @@ pub async fn setup(State(app): State<App>, body: axum::body::Bytes) -> Response 
         _ => return bad("пароль — минимум 6 символов"),
     };
     let h = hash(req.password.clone()).await;
+    if !claim(&app.store, h) {
+        return reply(StatusCode::CONFLICT, json!({"error": "Пароль уже задан"}));
+    }
     adopt_home(&app, req.password);
-    let _ = app.store.update(|s| {
+    with_cookie(ok(), session_cookie(&app))
+}
+
+/// Записать первый пароль. `false` — пока считали хеш, его успел задать другой запрос.
+fn claim(store: &crate::settings::Store, hash: String) -> bool {
+    let saved = store.update(|s| {
         if !s.password_hash.is_empty() {
             return Err(std::io::Error::other("уже задан"));
         }
-        s.password_hash = h;
+        s.password_hash = hash;
         Ok(())
     });
-    with_cookie(ok(), session_cookie(&app))
+    saved.is_ok()
 }
 
 #[derive(Deserialize)]
@@ -313,6 +321,17 @@ mod tests {
 
         // Не пользовались 30 дней — вход кончился, и продлевать нечего.
         assert_eq!(session_expiry("k", &headers(&first), NOW + month + 1), None);
+    }
+
+    #[test]
+    fn only_one_request_sets_the_first_password() {
+        let dir = std::env::temp_dir().join(format!("jarvis-auth-{}", rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        assert!(claim(&store, "первый".into()));
+        assert!(!claim(&store, "второй".into()), "опоздавший не получает вход");
+        assert_eq!(store.get().password_hash, "первый");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

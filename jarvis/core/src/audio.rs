@@ -592,6 +592,7 @@ impl Player {
         let generation = self.generation.load(Ordering::Acquire);
         let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
         let bt_pcm = crate::bluetooth::output_pcm_for(role);
+        if bt_pcm.is_none() { crate::dmix::free_abandoned(); }
         let bypass = if bt_pcm.is_none() && self.mini1_pcm.is_none() {
             if role != crate::bluetooth::AudioRole::Cue { crate::speakervol::duck_before_voice(); }
             crate::speakervol::duck_gain().zip(crate::speakervol::bypass_pcm())
@@ -874,6 +875,17 @@ impl Player {
         }
     }
 
+    /// Включается музыка, а модель ещё договаривает «Сейчас поставлю». Динамик Станции смешивает звук сам,
+    /// и голос звучит поверх. Место освобождаем только там, где выход достаётся одному.
+    pub fn make_way_for_music(&self) {
+        let alone = self.mini1_pcm.is_some() || crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Voice).is_some();
+        if alone {
+            self.finish(Duration::from_millis(800));
+            self.stop(true);
+            self.wait_released(Duration::from_millis(1200));
+        }
+    }
+
     /// Оборвать сразу (now) или дать доиграть буфер ALSA.
     pub fn stop(&self, now: bool) {
         let playing = {
@@ -1125,8 +1137,7 @@ fn wait_child(child: &mut Child, timeout: Duration, cancelled: impl Fn() -> bool
             if let Some(status) = child.try_wait()? {
                 log_aplay_exit(child, status);
             } else {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_player(child);
             }
             // #214: звук ушёл в общий вывод, а тот стоит. По состоянию видно, кто его держит.
             let status = std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status").unwrap_or_default();
@@ -1156,8 +1167,14 @@ pub(crate) fn reap_interrupted(child: &mut Child) {
         if !matches!(child.try_wait(), Ok(None)) { return; }
         thread::sleep(Duration::from_millis(10));
     }
+    kill_player(child);
+}
+
+/// Убить зависший плеер и убрать за ним: иначе следующий звук зависнет (#312).
+fn kill_player(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
+    crate::dmix::free_abandoned();
 }
 
 fn wait_child_after_interrupt(child: &mut Child) -> std::io::Result<()> {
@@ -1165,8 +1182,8 @@ fn wait_child_after_interrupt(child: &mut Child) -> std::io::Result<()> {
         if child.try_wait()?.is_some() { return Ok(()); }
         thread::sleep(Duration::from_millis(10));
     }
-    let _ = child.kill();
-    child.wait().map(|_| ())
+    kill_player(child);
+    Ok(())
 }
 
 /// Отправить WAV (16 кГц моно) в сокет микрофона кусками по 10 мс в реальном времени — для проверки на колонке.
@@ -1415,6 +1432,29 @@ mod tests {
         }
         assert!(!player.playing());
         player.stop(true);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Модель говорит «Сейчас поставлю музыку», а музыка включается уже через 0,1 с.
+    #[cfg(unix)]
+    #[test]
+    fn music_does_not_cut_the_phrase_that_announces_it() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("jarvis-pcm-way-{}", crate::settings::rand_hex(6)));
+        fs::create_dir(&dir).unwrap();
+        let helper = dir.join("mini1-pcm");
+        fs::write(&helper, "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut player = std::sync::Arc::into_inner(super::Player::new(&dir, Box::new(|| 50), Box::new(|| 1.0))).unwrap();
+        player.start(24000).unwrap();
+        player.write(&[1000; 480]).unwrap();
+        let own = player.mini1_pcm.take(); // как на Станции с общим динамиком
+        player.make_way_for_music();
+        assert!(player.playing());
+        player.write(&[1000; 480]).unwrap();
+        player.mini1_pcm = own; // выход на одного: место музыке нужно освободить
+        player.make_way_for_music();
+        assert!(!player.playing());
         fs::remove_dir_all(dir).unwrap();
     }
 

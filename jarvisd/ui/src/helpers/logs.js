@@ -13,9 +13,9 @@ export function parseLogLine(line) {
   };
 }
 
-// Короткая строка для главной: время — только минуты и секунды.
+// Короткая строка для главной: без даты. Часы нужны: «27:45» без них читается как время суток.
 export function parseShortLogLine(line) {
-  const match = /^\d{4}\/\d\d\/\d\d \d\d:(\d\d:\d\d)(?:\.\d+)? (.*)$/.exec(line);
+  const match = /^\d{4}\/\d\d\/\d\d (\d\d:\d\d:\d\d)(?:\.\d+)? (.*)$/.exec(line);
   if (!match) return parseLogLine(line);
   const [, time, message] = match;
   return { time, message, level: logLevel(message) };

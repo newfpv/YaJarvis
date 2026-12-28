@@ -21,9 +21,84 @@ struct Mixer {
 
 const MIDI: Mixer = Mixer { rate: 96_000.0, frames: 15_360, channels: 4 };
 const PICKLE: Mixer = Mixer { rate: 48_000.0, frames: 7_680, channels: 2 };
+const KNOWN_MIXERS: [Mixer; 2] = [MIDI, PICKLE];
 
-fn mixer() -> Mixer {
-    if crate::hardware::station_model().id == "mini3pro" { PICKLE } else { MIDI }
+impl Mixer {
+    const fn bytes(self) -> usize {
+        self.frames * self.channels * std::mem::size_of::<i32>()
+    }
+}
+
+fn mixer_for(model: &str) -> Option<Mixer> {
+    match model {
+        "midi" => Some(MIDI),
+        // Lite 2 (plum) was verified: pcm.dmix_spk uses 48 kHz, stereo, 7680
+        // frames, S16_LE and IPC key 1024 (61440-byte sample sums at key+1).
+        "mini3pro" | "lite" | "lite2" => Some(PICKLE),
+        _ => None,
+    }
+}
+
+fn known_model_mixer() -> Option<Mixer> {
+    mixer_for(crate::hardware::station_model().id)
+}
+
+#[cfg(target_os = "linux")]
+fn match_hw_params(hw: &str, m: Mixer) -> bool {
+    let rate_ok = hw.lines().find_map(|l| l.strip_prefix("rate:")).is_none_or(|v| {
+        v.trim().split_whitespace().next().and_then(|n| n.parse::<u32>().ok()) == Some(m.rate as u32)
+    });
+    let ch_ok = hw.lines().find_map(|l| l.strip_prefix("channels:")).is_none_or(|v| {
+        v.trim().parse::<usize>().ok() == Some(m.channels)
+    });
+    rate_ok && ch_ok
+}
+
+/// Определяет раскладку ALSA dmix (shm key 1025, только чтение) без жёсткой привязки к модели.
+#[cfg(target_os = "linux")]
+fn detect_mixer() -> Option<Mixer> {
+    static DETECTED: std::sync::Mutex<Option<Mixer>> = std::sync::Mutex::new(None);
+    if let Some(m) = *DETECTED.lock().unwrap() {
+        return Some(m);
+    }
+    let id = unsafe { libc::shmget(1025, 0, 0) };
+    if id < 0 {
+        return None;
+    }
+    let mut info = unsafe { std::mem::zeroed::<libc::shmid_ds>() };
+    if unsafe { libc::shmctl(id, libc::IPC_STAT, &mut info) } != 0 {
+        return None;
+    }
+    let hw = std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/hw_params").unwrap_or_default();
+    let matched = known_model_mixer()
+        .filter(|m| m.bytes() == info.shm_segsz)
+        .or_else(|| KNOWN_MIXERS.iter().copied().find(|m| m.bytes() == info.shm_segsz && match_hw_params(&hw, *m)));
+    if let Some(m) = matched {
+        *DETECTED.lock().unwrap() = Some(m);
+    }
+    matched
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_mixer() -> Option<Mixer> {
+    None
+}
+
+/// Спектр доступен на всех моделях с проверенным буфером ALSA dmix (read-only).
+pub fn model_supported() -> bool {
+    cfg!(target_os = "linux") && (known_model_mixer().is_some() || detect_mixer().is_some())
+}
+
+/// Идёт ли сейчас воспроизведение в ALSA dmix (работает для любых источников, включая Алису и BT).
+#[cfg(target_os = "linux")]
+pub fn playback_active() -> bool {
+    std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status")
+        .is_ok_and(|s| s.starts_with("state: RUNNING"))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn playback_active() -> bool {
+    false
 }
 const LOW_HZ: f64 = 45.0;
 const HIGH_HZ: f64 = 16_000.0;
@@ -64,9 +139,18 @@ struct Tables {
     bins: [(usize, usize); BANDS],
 }
 
+fn tables_for(rate: f64) -> &'static Tables {
+    static T48: OnceLock<Tables> = OnceLock::new();
+    static T96: OnceLock<Tables> = OnceLock::new();
+    if rate <= 64_000.0 {
+        T48.get_or_init(|| build_tables(PICKLE.rate))
+    } else {
+        T96.get_or_init(|| build_tables(MIDI.rate))
+    }
+}
+
 fn tables() -> &'static Tables {
-    static T: OnceLock<Tables> = OnceLock::new();
-    T.get_or_init(|| build_tables(mixer().rate))
+    tables_for(MIDI.rate)
 }
 
 fn build_tables(rate: f64) -> Tables {
@@ -87,7 +171,10 @@ fn build_tables(rate: f64) -> Tables {
 
 /// Быстрое преобразование Фурье на месте (радикс-2, N = 2048).
 fn fft(re: &mut [f32], im: &mut [f32]) {
-    let t = tables();
+    fft_with_tables(re, im, tables());
+}
+
+fn fft_with_tables(re: &mut [f32], im: &mut [f32], t: &Tables) {
     let n = re.len();
     let bits = n.trailing_zeros();
     for i in 0..n {
@@ -118,11 +205,18 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
 
 /// Мощность полос (полная синусоида ≈ 1) из N моно-отсчётов в диапазоне −1..1.
 pub fn band_power(samples: &[f32]) -> [f64; BANDS] {
-    let t = tables();
+    band_power_at(samples, MIDI.rate)
+}
+
+fn band_power_at(samples: &[f32], rate: f64) -> [f64; BANDS] {
+    band_power_with_tables(samples, tables_for(rate))
+}
+
+fn band_power_with_tables(samples: &[f32], t: &Tables) -> [f64; BANDS] {
     let mut re: Vec<f32> = samples.iter().zip(&t.window).map(|(s, w)| s * w).collect();
     re.resize(N, 0.0);
     let mut im = vec![0.0f32; N];
-    fft(&mut re, &mut im);
+    fft_with_tables(&mut re, &mut im, t);
     let norm = (N as f64 / 4.0).powi(2);
     std::array::from_fn(|b| {
         let (from, to) = t.bins[b];
@@ -189,7 +283,7 @@ impl Meter {
         let dt = self.last.replace(now).map_or(1.0 / 60.0, |last| {
             now.saturating_duration_since(last).as_secs_f64().clamp(0.001, 0.1)
         });
-        let power = capture(&mut self.samples).map(|()| band_power(&self.samples));
+        let power = capture(&mut self.samples).map(|m| band_power_at(&self.samples, m.rate));
         self.step(power, dt)
     }
 
@@ -302,12 +396,45 @@ impl Meter {
     }
 }
 
-/// Cucumber and Pickle share the ALSA dmix key, but not the buffer layout.
+// Extract the actual signed ALSA dmix sum samples. The caller must first
+// validate the size and keep the shared segment attached read-only.
+fn mix_window(out: &mut [f32], end: u64, mixer: Mixer, mut read: impl FnMut(usize) -> i32) -> Option<()> {
+    let start = end.checked_sub(out.len() as u64)?;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let offset = ((start + i as u64) % mixer.frames as u64) as usize * mixer.channels;
+        let mut sum = 0i64;
+        for channel in 0..mixer.channels {
+            sum += i64::from(read(offset + channel).clamp(-32768, 32767));
+        }
+        *slot = sum as f32 / (32768.0 * mixer.channels as f32);
+    }
+    Some(())
+}
+
+#[cfg(test)]
+pub(crate) fn lite2_fixture_power(samples: &[f32]) -> [f64; BANDS] {
+    // Create the same stereo-interleaved i32 sum buffer as the actual dmix
+    // driver. Pick a cursor beyond the end so the 2048-sample read wraps.
+    let m = mixer_for("lite2").unwrap();
+    let end = m.frames as u64 + 173;
+    let start = end - N as u64;
+    let mut buffer = vec![0i32; m.frames * m.channels];
+    for (i, &v) in samples.iter().take(N).enumerate() {
+        let off = ((start + i as u64) % m.frames as u64) as usize * m.channels;
+        let value = (v.clamp(-1.0, 0.99997) * 32768.0).round() as i32;
+        buffer[off..off+m.channels].fill(value);
+    }
+    let mut out = vec![0.0; N];
+    mix_window(&mut out, end, m, |index|buffer[index]).unwrap();
+    band_power_with_tables(&out, &build_tables(m.rate))
+}
+
+/// Cucumber, Pickle, Plum, Lite and other stations share the ALSA dmix key, but not the buffer layout.
 /// The plugin keeps the signed sample sums in key + 1. Read a short window just
 /// behind the playback cursor, without opening the PCM or sampling the mic.
 #[cfg(target_os = "linux")]
-fn capture(out: &mut [f32]) -> Option<()> {
-    let Mixer { frames, channels, .. } = mixer();
+fn capture(out: &mut [f32]) -> Option<Mixer> {
+    let m = detect_mixer()?;
     let status = std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status").ok()?;
     if !status.starts_with("state: RUNNING") {
         return None;
@@ -315,8 +442,8 @@ fn capture(out: &mut [f32]) -> Option<()> {
     let end = status.lines()
         .find_map(|line| line.strip_prefix("hw_ptr").and_then(|line| line.split_once(':')))
         .and_then(|(_, value)| value.trim().parse::<u64>().ok())?;
-    let start = end.checked_sub(out.len() as u64)?;
-    let bytes = frames * channels * std::mem::size_of::<i32>();
+    end.checked_sub(out.len() as u64)?;
+    let bytes = m.bytes();
     // SHM_RDONLY and no IPC_CREAT: this sampler never initializes or writes the mixer.
     unsafe {
         let id = libc::shmget(1025, bytes, 0);
@@ -332,21 +459,15 @@ fn capture(out: &mut [f32]) -> Option<()> {
             return None;
         }
         let samples = shared.cast::<i32>();
-        for (i, slot) in out.iter_mut().enumerate() {
-            let offset = ((start + i as u64) % frames as u64) as usize * channels;
-            let mut sum = 0i64;
-            for channel in 0..channels {
-                sum += i64::from(std::ptr::read_volatile(samples.add(offset + channel)).clamp(-32768, 32767));
-            }
-            *slot = sum as f32 / (32768.0 * channels as f32);
-        }
+        let result = mix_window(out, end, m, |index|std::ptr::read_volatile(samples.add(index)));
         libc::shmdt(shared);
+        result?;
     }
-    Some(())
+    Some(m)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn capture(_: &mut [f32]) -> Option<()> {
+fn capture(_: &mut [f32]) -> Option<Mixer> {
     None
 }
 
@@ -387,12 +508,12 @@ pub async fn measure_room(engine:&crate::engine::Engine)->Option<[i64;3]> {
     for _ in 0..65 {
         tokio::time::sleep(Duration::from_millis(130)).await;
         if engine.mic.is_muted() || engine.talking() || !engine.music_playing() || engine.timers.is_ringing() { return None; }
-        capture(&mut mix)?;
+        let m = capture(&mut mix)?;
         let mic=engine.raw_mic.recent(N);
         if mic.len()!=N || mic==previous {continue;}
         let pcm:Vec<_>=mic.iter().map(|&v|f32::from(v)/32768.).collect();
         previous=mic;
-        let source=room_bands(&mix,mixer().rate);
+        let source=room_bands(&mix,m.rate);
         let heard=room_bands(&pcm,16000.);
         if source.iter().chain(&heard).all(|&x| x>1e-10) {
             levels.push(std::array::from_fn(|b|db(heard[b])-db(source[b])));
@@ -420,6 +541,32 @@ mod tests {
         let bin = (8000.0 * N as f64 / PICKLE.rate).round() as usize;
         assert!(bins.iter().any(|&(lo, hi)| lo <= bin && bin < hi));
         assert_eq!(bins[BANDS - 1].1, 683);
+    }
+
+    #[test]
+    fn lite2_verified_mixer_wrap_and_fft() {
+        let m = mixer_for("lite2").unwrap();
+        assert_eq!((m.rate, m.frames, m.channels), (48_000.0, 7_680, 2));
+        assert_eq!(m.frames * m.channels * size_of::<i32>(), 61_440);
+        let mut buffer = vec![0i32; m.frames * m.channels];
+        for (frame, values) in [(7_678,[32767,32767]), (7_679,[-16384,16384]), (0,[-32768,-32768]), (1,[32768,65536])] {
+            buffer[frame*2..frame*2+2].copy_from_slice(&values);
+        }
+        let mut out = [0.;4];
+        assert_eq!(mix_window(&mut out,7_682,m,|index|buffer[index]),Some(()));
+        assert_eq!(out,[32767./32768.,0.,-1.,32767./32768.]);
+        assert_eq!(mix_window(&mut out,2,m,|_|panic!("underflow before read")),None);
+        for hz in [70., 1000., 8000.] {
+            let wave:Vec<_>=(0..N).map(|i|(0.7*(std::f64::consts::TAU*hz*i as f64/m.rate).sin()) as f32).collect();
+            let power=lite2_fixture_power(&wave);
+            let loudest=(0..BANDS).max_by(|&a,&b|power[a].total_cmp(&power[b])).unwrap();
+            let bins=build_tables(m.rate).bins;
+            let bin=(hz*N as f64/m.rate).round() as usize;
+            let expected=bins.iter().position(|&(lo,hi)|lo<=bin&&bin<hi).unwrap();
+            assert!(loudest.abs_diff(expected)<=1,"frequency {hz}: {loudest} vs {expected}");
+        }
+        let quiet=lite2_fixture_power(&[0.;N]);
+        assert!(quiet.iter().all(|&v|v==0.));
     }
 
     fn tone(hz: f64, amp: f64) -> Vec<f32> {

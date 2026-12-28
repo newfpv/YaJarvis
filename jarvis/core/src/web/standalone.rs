@@ -1109,6 +1109,22 @@ pub async fn bio_check(State(app): State<App>, Json(v): Json<Value>) -> Response
     }
 }
 
+/// Привязать голос к ассистенту или отвязать его, не записывая новые образцы.
+pub async fn bio_set_profile(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(v): Json<Value>,
+) -> Response {
+    let profile_id = v["profile_id"].as_str().unwrap_or("").trim().to_string();
+    if !profile_id.is_empty() && !app.store.with(|s| s.profiles.iter().any(|p| p.id == profile_id)) {
+        return bad("Ассистент не найден");
+    }
+    match app.bio.set_profile(&id, &profile_id) {
+        Ok(()) => ok(),
+        Err(e) => bad(e),
+    }
+}
+
 pub async fn bio_delete(State(app): State<App>, Path(id): Path<String>) -> Response {
     match app.bio.remove(&id) {
         Ok(()) => ok(),

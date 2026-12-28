@@ -2,7 +2,7 @@
   import SettingSelect from "#components/SettingSelect.svelte";
   import { formatNumber, isNumericSensor } from "./model.js";
   import {
-    KINDS, KIND_LABEL, LIGHT_PRESETS, POWER, TYPED, catOf, details, domain,
+    KINDS, KIND_LABEL, LIGHT_PRESETS, POWER, TYPED, catOf, details, domain, effectsOf,
     hasBrightness, hasColor, hasColorTemp, hasEffects, hexToRgb, iconOf, isOn,
     kindOf, lightBubbleStyle, rgbToHex, shortName, stateText, svg,
   } from "./model.js";
@@ -210,7 +210,7 @@
                   if (val) { effect = val; onpress("turn_on", { effect: val }); }
                 }}>
                 {#if !effect}<option value="">Выбери эффект…</option>{/if}
-                {#each e.attributes.effect_list as eff (eff)}
+                {#each effectsOf(e) as eff (eff)}
                   <option value={eff}>{eff}</option>
                 {/each}
               </select>

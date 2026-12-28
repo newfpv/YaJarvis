@@ -334,7 +334,7 @@ pub fn write_wpa_supplicant_conf(path: &std::path::Path, content: &str) -> Resul
 pub fn parse_usable_sta_ipv4(raw: &str) -> Option<std::net::Ipv4Addr> {
     let ip: std::net::Ipv4Addr = raw.trim().parse().ok()?;
     let oct = ip.octets();
-    if ip.is_loopback() || ip.is_unspecified() || (oct[0] == 169 && oct[1] == 254) || (oct[0] == 192 && oct[1] == 168 && oct[2] == 4) {
+    if ip.is_loopback() || ip.is_unspecified() || (oct[0] == 169 && oct[1] == 254) || oct == crate::wifi_ap::AP_IP {
         return None;
     }
     Some(ip)
@@ -665,6 +665,17 @@ network={
             parse_wlan0_ipv4("1: lo       inet 127.0.0.1/8 scope host lo\n"),
             None
         );
+    }
+
+    /// #342: домашняя сеть 192.168.4.0/24 подходит, не подходит только адрес самой точки доступа.
+    #[test]
+    fn home_network_may_use_the_same_subnet_as_the_setup_hotspot() {
+        assert_eq!(
+            parse_wlan0_ipv4("3: wlan0    inet 192.168.4.23/24 brd 192.168.4.255 scope global wlan0\n"),
+            Some("192.168.4.23".to_string())
+        );
+        assert_eq!(parse_usable_sta_ipv4("192.168.4.254\n"), Some(std::net::Ipv4Addr::new(192, 168, 4, 254)));
+        assert_eq!(parse_usable_sta_ipv4(crate::wifi_ap::AP_IP_STR), None);
     }
 
     #[test]

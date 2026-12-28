@@ -115,6 +115,8 @@ struct St {
     folding: bool,
     timer: u64,
     fail_until: i64,
+    /// Сколько таймаутов конспекта подряд: каждый удваивает паузу.
+    slow_fails: u32,
     profile_rev: u64,
     epoch: u64,
     edits: Vec<(String, String)>,
@@ -160,7 +162,7 @@ fn size(turns: &[ChatTurn]) -> usize {
     turns.iter().map(ChatTurn::size).sum()
 }
 
-fn summary_timeout(error: &str) -> bool {
+pub(crate) fn summary_timeout(error: &str) -> bool {
     let message = error.to_lowercase();
     ["не ответил вовремя", "не ответила за 2 минуты", "таймаут", "timed out", "timeout"]
         .iter().any(|part| message.contains(part))
@@ -924,7 +926,10 @@ impl Memory {
     }
 
     fn fail(&self, st: &mut St, what: &str, err: &str) {
-        st.fail_until = self.now().timestamp().as_second() + 600;
+        // Сеть и ключ могут вернуться в любую минуту, а медленная модель за 10 минут быстрее не станет.
+        st.slow_fails = if summary_timeout(err) { st.slow_fails + 1 } else { 0 };
+        let rest = (600_i64 << st.slow_fails.saturating_sub(1).min(5)).min(5 * 3600);
+        st.fail_until = self.now().timestamp().as_second() + rest;
         if err != NO_SUMMARIZER {
             log::info!("память: не получилось {what}: {}", clip(err, 160));
         }
@@ -1041,6 +1046,7 @@ impl Memory {
             }
         };
         st.fail_until = 0;
+        st.slow_fails = 0;
         self.backup();
         let (profile, summary, ok) = sections(&out);
         if ok && st.profile_rev == rev {
@@ -1605,6 +1611,8 @@ pub fn instructions(m: &Memory, chatgpt: bool) -> String {
 («как там твоя поездка?», «ты же любишь острое»), но не в каждом ответе, не навязчиво и без слов «в моей памяти». \
 Память (время — у хозяина):\n";
         text += &mem;
+        text += "\n\nГовори в характере, который описан в самом начале. Хозяин мог его недавно сменить, поэтому манеру из прошлых ответов не копируй: \
+из памяти бери только факты.";
     }
     if m.enabled() {
         let (recall, edit) = if chatgpt {
@@ -1817,6 +1825,47 @@ mod tests {
         })));
         assert_eq!(m.compact_now().await.unwrap(), 0);
         assert!(m.st.lock().unwrap().pending().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn new_character_beats_old_answers_in_memory() {
+        let dir = std::env::temp_dir().join(format!("jmem-persona-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = mem(&dir);
+        assert!(!instructions(&m, false).contains("характер"), "без истории напоминать не о чем");
+        m.add("Как дела?", "Здорово, бро!");
+        for chatgpt in [false, true] {
+            let text = instructions(&m, chatgpt);
+            let (history, rule) = (text.find("Здорово, бро!").unwrap(), text.find("манеру из прошлых ответов не копируй"));
+            assert!(rule.is_some_and(|rule| rule > history), "правило идёт после истории: {text}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn every_timeout_in_a_row_makes_the_rest_longer() {
+        let dir = std::env::temp_dir().join(format!("jmem-rest-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = mem(&dir);
+        for n in 0..12 { m.add(&format!("Вопрос {n}"), "Ответ"); }
+        let answer = Arc::new(Mutex::new(Err::<String, String>("Провайдер не ответил вовремя".into())));
+        let say = answer.clone();
+        m.set_summarizer(Some(Arc::new(move |_, _| { let r = say.lock().unwrap().clone(); Box::pin(async move { r }) })));
+        let rest = || (m.st.lock().unwrap().fail_until - m.now().timestamp().as_second() + 5) / 60;
+        for minutes in [10, 20, 40, 80, 160, 300, 300] {
+            m.compact_now().await.unwrap_err();
+            assert_eq!(rest(), minutes);
+        }
+        *answer.lock().unwrap() = Ok("ДОГОВОРЁННОСТИ:\n- нет\nХРОНОЛОГИЯ:\n- разговор".into());
+        m.compact_now().await.unwrap();
+        assert_eq!(m.st.lock().unwrap().fail_until, 0);
+        for n in 0..12 { m.add(&format!("Ещё {n}"), "Ответ"); }
+        *answer.lock().unwrap() = Err("Нет соединения с ChatGPT".into());
+        for _ in 0..3 { m.compact_now().await.unwrap_err(); assert_eq!(rest(), 10, "сеть вернётся в любую минуту"); }
+        *answer.lock().unwrap() = Err("Провайдер не ответил вовремя".into());
+        m.compact_now().await.unwrap_err();
+        assert_eq!(rest(), 10);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

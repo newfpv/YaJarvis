@@ -468,6 +468,41 @@ def check_main_source(browser, width):
     print(f"Main source {width}px OK", flush=True)
 
 
+def check_big_liked(browser, width):
+    """«Мне нравится» на тысячи треков: плагин отдаёт начало, панель сама дочитывает остальное."""
+    fixture = Player()
+    fixture.music.update(sources=[dict(id="yandex-music", name="Яндекс Музыка")])
+    track = lambda n: dict(ID=str(n), Title=f"Трек {n}", Author="Исполнитель")
+    sizes = [3, 5, 8]
+    asked = []
+
+    def liked(route):
+        size = sizes[min(len(asked), len(sizes) - 1)]
+        asked.append(route.request.url)
+        value = dict(tracks=[track(n) for n in range(1, size + 1)], total=8)
+        if size < 8:
+            value["partial"] = True
+        route.fulfill(json=value)
+
+    page = browser.new_page(viewport=dict(width=width, height=800), service_workers="block")
+    page.route("**/*", fixture.intercept)
+    page.route("**/api/music/playlist/liked*", liked)
+    page.set_default_timeout(8000)
+    page.goto(panel.ORIGIN + "/player")
+    if width <= 860:
+        page.locator(".dj-mtabs button").nth(2).click()
+    page.locator('[data-tree-item="liked"]').first.click()
+    count = page.locator("[data-playlist-count]")
+    expect(count).to_have_text("· 3 из 8")
+    expect(page.get_by_text("Трек 3", exact=True)).to_be_visible()
+    expect(count).to_have_text("· 8")
+    expect(page.get_by_text("Трек 8", exact=True)).to_be_attached()
+    page.wait_for_timeout(2500)
+    assert len(asked) == 3, asked
+    page.close()
+    print(f"Big liked list {width}px OK", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--channel")
@@ -481,4 +516,5 @@ if __name__ == "__main__":
         for width in (390, 1440):
             check_library(browser, width)
             check_main_source(browser, width)
+            check_big_liked(browser, width)
         browser.close()

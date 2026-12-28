@@ -489,6 +489,9 @@
   {@render toggle("Узнавать по голосу", "bio_enabled", !!settings.bio_enabled,
     (value) => saveToggle("bio_enabled", value, "Колонка узнаёт голоса", "Голоса не определяются"),
     "Имя узнанного человека уходит выбранному ИИ в начале разговора. Dot имя не получает. Это не защита: доступ к ассистенту голос не ограничивает.")}
+  {@render toggle("Выбирать ассистента по голосу", "bio_auto_profile", !!settings.bio_auto_profile,
+    (value) => saveToggle("bio_auto_profile", value, "Ассистент выбирается по голосу", "Ассистент выбирается вручную"),
+    "В начале разговора колонка выберет ассистента, привязанного к уверенно узнанному голосу. При неуверенном совпадении останется текущий ассистент. По умолчанию выключено.")}
   <VoiceId {settings} assistants={state.profiles || []} active={state.active || ""} {pending} {save} />
 {/snippet}
 
@@ -663,7 +666,7 @@
 {:else if section==="wake"}
 {@render settingSection("Активация", "Общие настройки для всех ассистентов", wakeFields)}
 {#if state.standalone?.bio_available}
-  {@render settingSection("Голоса", "Колонка узнаёт, кто говорит, и ассистент обращается по имени", voiceIdFields)}
+  {@render settingSection("Голоса", "Колонка узнаёт, кто говорит, и может выбрать его ассистента", voiceIdFields)}
 {/if}
 {@render settingSection("Диагностика", "Состояние микрофонов и защита от ложных срабатываний", diagnosticsFields)}
 

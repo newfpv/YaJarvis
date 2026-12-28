@@ -118,6 +118,8 @@ pub fn is_secret_path(rel: &str) -> bool {
     matches!(rel, "settings.json" | "plugins.json" | RESTORE_PLUGINS_FILE)
         || rel.starts_with("profile-memory/")
         || rel.starts_with("plugins-data/")
+        || rel.starts_with("chatgpt-chat")
+        || rel.starts_with("plugins/") && rel.contains("/data/")
         || rel.ends_with("/data.json")
 }
 
@@ -254,6 +256,16 @@ pub fn pending_rust_plugins(manifest: &BackupManifest) -> Vec<BackupPlugin> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chats_and_plugin_files_are_private() {
+        for path in ["settings.json", "chatgpt-chat.json", "chatgpt-chat-archive.jsonl", "plugins/youtube/data/cookies.txt", "plugins/x/data.json"] {
+            assert!(is_secret_path(path), "{path}");
+        }
+        for path in ["wake-profiles.json", "plugins/x/main.lua", "plugins/x/plugin.json"] {
+            assert!(!is_secret_path(path), "{path}");
+        }
+    }
 
     #[test]
     fn allowlist_accepts_user_state_and_rejects_binaries_and_traversal() {

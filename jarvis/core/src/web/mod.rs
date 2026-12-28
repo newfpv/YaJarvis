@@ -341,6 +341,7 @@ pub fn router(app: App) -> Router {
         .route("/api/wifi/{id}", delete(standalone::wifi_delete))
         .route("/api/bio", get(standalone::bio_list).post(standalone::bio_enroll))
         .route("/api/bio/check", post(standalone::bio_check))
+        .route("/api/bio/{id}/profile", post(standalone::bio_set_profile))
         .route("/api/bio/{id}", delete(standalone::bio_delete))
         .route("/api/bio/{id}/samples/{sample}", delete(standalone::bio_sample_delete))
         .route("/api/hw/room-eq", post(standalone::room_eq))

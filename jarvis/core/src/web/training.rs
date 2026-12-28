@@ -177,15 +177,30 @@ fn clip_download_filename(name: &str) -> String {
     }
 }
 
+/// Файл, который пишет плагин. Страницу могут закрыть раньше ответа: тогда дожидаемся плагина
+/// и убираем за ним, иначе он создаст файл заново и тот останется в памяти колонки.
+async fn received<F, Fut>(work: F) -> Result<Transfer, String>
+where
+    F: FnOnce(std::path::PathBuf) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<Value, String>> + Send + 'static,
+{
+    let transfer = Transfer::new()?;
+    tokio::spawn(async move {
+        work(transfer.path().to_owned()).await?;
+        Ok(transfer)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 async fn clip(State(app): State<App>, Query(input): Query<ClipQuery>) -> Response {
-    let transfer = match Transfer::new() {
+    let (kind, name) = (input.kind, input.name.clone());
+    let transfer = match received(move |file| async move {
+        request(&app, "training.clip", json!({"kind":kind,"name":name,"file":file})).await
+    }).await {
         Ok(transfer) => transfer,
         Err(error) => return bad(error),
     };
-    let params = json!({"kind":input.kind,"name":input.name,"file":transfer.path()});
-    if let Err(error) = request(&app, "training.clip", params).await {
-        return bad(error);
-    }
     let body = match tokio::fs::read(transfer.path()).await {
         Ok(body) => body,
         Err(error) => return bad(error.to_string()),
@@ -452,6 +467,36 @@ mod tests {
         complete.send(Err(io::Error::other("archive failed"))).unwrap();
         let error = chunks.next().await.unwrap().unwrap_err();
         assert_eq!(error.to_string(), "archive failed");
+    }
+
+    /// На Миди 27.12 осталось четыре образца в /tmp: страницу закрыли, пока плагин их писал.
+    #[tokio::test]
+    async fn clip_written_after_the_page_is_closed_is_removed() {
+        let (path_tx, path_rx) = tokio::sync::oneshot::channel();
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let (written_tx, written) = tokio::sync::oneshot::channel::<()>();
+        let page = tokio::spawn(received(move |file| async move {
+            path_tx.send(file.clone()).unwrap();
+            // Плагин — отдельный процесс: он допишет файл, даже если ответ уже никому не нужен.
+            let plugin = tokio::spawn(async move {
+                wait.await.unwrap();
+                tokio::fs::write(&file, b"RIFF").await.unwrap();
+                written_tx.send(()).unwrap();
+            });
+            plugin.await.map_err(|e| e.to_string())?;
+            Ok(Value::Null)
+        }));
+        let path = path_rx.await.unwrap();
+        page.abort();
+        assert!(page.await.is_err());
+        go.send(()).unwrap();
+        written.await.unwrap();
+        for _ in 0..100 {
+            if !path.exists() { return; }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let _ = std::fs::remove_file(&path);
+        panic!("копия образца осталась в памяти колонки");
     }
 
     #[tokio::test]

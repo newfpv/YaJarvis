@@ -83,14 +83,17 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "modes",
         "radio",
         "standalone_no_alice",
+        "zigbee_enabled",
         "native_timers",
         "alarm_button_only",
         "alarm_repeat",
+        "reminder_repeat",
         "maintenance",
         "watchdog",
         "music_source",
         "offline_home_commands",
         "bio_enabled",
+        "bio_auto_profile",
         "bio_thresholds",
         "counteractivation_enabled",
         "gemini_voice_likes",
@@ -112,7 +115,12 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         if v.is_null() {
             return Err(invalid(format!("Пустое значение: {k}")));
         }
-        if k == "radio" {
+        if k == "zigbee_enabled" {
+            let on = v
+                .as_bool()
+                .ok_or_else(|| invalid("zigbee_enabled должен быть true/false"))?;
+            out[k] = on.into();
+        } else if k == "radio" {
             out["radio_off"] = (!v
                 .as_bool()
                 .ok_or_else(|| invalid("radio должен быть true/false"))?)
@@ -152,7 +160,10 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                 {
                     return Err(invalid("Неизвестный способ управления домом"));
                 }
-                if k == "vpn" && !super::state::NET_SERVICES.iter().any(|n| n.0 == name) {
+                if k == "vpn"
+                    && !super::state::NET_SERVICES.iter().any(|n| n.0 == name)
+                    && !name.strip_prefix("plugin:").is_some_and(crate::plugins::valid_id)
+                {
                     return Err(invalid("Неизвестное сетевое подключение"));
                 }
                 out[k][name] = on.clone();
@@ -215,11 +226,6 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                 let value: crate::settings::MusicDisplayStyle = serde_json::from_value(value.clone())
                     .map_err(|_| invalid("Неизвестный режим дисплея"))?;
                 out[k]["music_display"] = json!(value);
-                updated = true;
-            }
-            if let Some(value) = obj.get("music_display_chapter") {
-                let value = value.as_bool().ok_or_else(|| invalid("music_display_chapter: нужен true или false"))?;
-                out[k]["music_display_chapter"] = value.into();
                 updated = true;
             }
             if !updated {
@@ -676,6 +682,24 @@ mod tests {
             assert!(patch_settings(&mut s, &json!({"alarm_prep": {"devices": [bad]}})).is_err(), "{bad}");
         }
         assert_eq!(s.alarm_prep.devices, ["light.bed", "cover.blind"]);
+    }
+
+    #[test]
+    fn patch_zigbee_enabled_accepts_only_bool() {
+        let mut s = Settings::default();
+        assert!(s.zigbee_enabled);
+        s.volume = 42;
+        patch_settings(&mut s, &json!({"zigbee_enabled": false})).unwrap();
+        assert!(!s.zigbee_enabled);
+        assert_eq!(s.volume, 42);
+        for bad in [json!("false"), json!(0), json!(null)] {
+            assert!(patch_settings(&mut s, &json!({"zigbee_enabled": bad.clone()})).is_err(), "{bad}");
+        }
+        assert!(!s.zigbee_enabled);
+        assert_eq!(s.volume, 42);
+        patch_settings(&mut s, &json!({"zigbee_enabled": true, "volume": 55})).unwrap();
+        assert!(s.zigbee_enabled);
+        assert_eq!(s.volume, 55);
     }
 
     #[test]

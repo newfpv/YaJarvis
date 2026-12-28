@@ -168,7 +168,7 @@ pub fn parse_simple_desc(d: &[u8], ep: u8) -> Option<Endpoint> {
 pub enum Event {
     Joined { ieee: String, nwk: u16 },
     Info { ieee: String, manufacturer: Option<String>, model: Option<String>, endpoints: Option<Vec<Endpoint>>, zone_type: Option<u16>, interviewed: bool },
-    State { ieee: String, state: Map<String, Value>, lqi: Option<u8> },
+    State { ieee: String, endpoint: u8, state: Map<String, Value>, lqi: Option<u8> },
     Action { ieee: String, action: String, endpoint: u8 },
     Left { ieee: String },
     Log(String),
@@ -716,7 +716,7 @@ impl Coordinator {
         {
             self.emit(Event::Action { ieee: ieee.clone(), action, endpoint: m.src_ep });
         }
-        self.emit(Event::State { ieee, state, lqi: m.lqi });
+        self.emit(Event::State { ieee, endpoint: m.src_ep, state, lqi: m.lqi });
     }
 
     pub fn leave(&self, ieee: &str, nwk: u16) -> Result<(), String> {

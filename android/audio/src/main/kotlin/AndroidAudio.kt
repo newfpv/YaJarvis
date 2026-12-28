@@ -5,103 +5,79 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.media.*
 import android.os.SystemClock
-import kotlinx.coroutines.*
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import local.yajarvis.session.AudioDevice
+import local.yajarvis.session.AudioRunner
+import local.yajarvis.session.Beeper
 import local.yajarvis.session.ForegroundAudio
-import local.yajarvis.session.Meter
-import local.yajarvis.session.Operation
-import local.yajarvis.session.Result
+import local.yajarvis.session.Microphone
+import local.yajarvis.session.Release
 
-class AndroidAudio(private val context: Context) : ForegroundAudio {
+/** Android adapter. All calls below run on the shared audio worker, never on the main thread. */
+private class AndroidDevice(private val context: Context) : AudioDevice {
     private val manager = context.getSystemService(AudioManager::class.java)
-    private var focus: AudioFocusRequest? = null
-    private var recorder: AudioRecord? = null
-    private var tone: ToneGenerator? = null
-    private var job: Job? = null
 
-    private fun permitted() = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+    override fun permitted() = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
         PackageManager.PERMISSION_GRANTED
 
-    override fun start(operation: Operation, report: (Result) -> Unit) {
-        check(job == null)
-        val session = CoroutineScope(Dispatchers.Main.immediate)
-        job = session.coroutineContext.job
-        session.launch {
-            val result = try {
-                val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-                    .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
-                    .setWillPauseWhenDucked(true)
-                    .setOnAudioFocusChangeListener { change ->
-                        if (session.isActive && change < 0) report(Result.NO_FOCUS)
-                    }.build()
-                focus = request
-                when {
-                    manager.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> Result.NO_FOCUS
-                    operation == Operation.MIC -> measure()
-                    else -> play()
-                }
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (_: SecurityException) {
-                Result.DENIED
-            } catch (_: RuntimeException) {
-                Result.ERROR
-            }
-            if (isActive) report(result)
+    override fun focus(lost: () -> Unit): Release? {
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
+            .setWillPauseWhenDucked(true)
+            .setOnAudioFocusChangeListener { change -> if (change < 0) lost() }
+            .build()
+        if (manager.requestAudioFocus(request) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) return null
+        return Release {
+            check(manager.abandonAudioFocusRequest(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED)
         }
     }
 
-    private suspend fun play(): Result {
-        val player = ToneGenerator(AudioManager.STREAM_MUSIC, 25)
-        tone = player
-        if (!player.startTone(ToneGenerator.TONE_PROP_BEEP, 200)) return Result.ERROR
-        delay(250)
-        return Result.TONE_END
-    }
-
-    private suspend fun measure(): Result {
-        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return Result.DENIED
+    override fun microphone(): Microphone? {
         val rate = 16000
         val mono = AudioFormat.CHANNEL_IN_MONO
         val pcm = AudioFormat.ENCODING_PCM_16BIT
         val minimum = AudioRecord.getMinBufferSize(rate, mono, pcm)
-        if (minimum <= 0) return Result.ERROR
+        if (minimum <= 0) return null
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            throw SecurityException("RECORD_AUDIO")
+        }
         val input = AudioRecord(MediaRecorder.AudioSource.MIC, rate, mono, pcm, maxOf(4096, minimum))
-        recorder = input
-        if (input.state != AudioRecord.STATE_INITIALIZED || !permitted()) return Result.ERROR
-        val until = SystemClock.elapsedRealtime() + 3000
-        input.startRecording()
-        if (input.recordingState != AudioRecord.RECORDSTATE_RECORDING) return Result.ERROR
-        val meter = Meter()
-        val buffer = ShortArray(1024)
-        try {
-            while (SystemClock.elapsedRealtime() < until) {
-                if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return Result.DENIED
-                val count = input.read(buffer, 0, buffer.size, AudioRecord.READ_NON_BLOCKING)
-                if (count < 0) return Result.ERROR
-                meter.accept(buffer, count)
-                buffer.fill(0)
-                delay(15)
+        return object : Microphone {
+            override val ready get() = input.state == AudioRecord.STATE_INITIALIZED
+            override fun start(): Boolean {
+                input.startRecording()
+                return input.recordingState == AudioRecord.RECORDSTATE_RECORDING
             }
-            return meter.result
-        } finally {
-            buffer.fill(0)
+            override fun read(buffer: ShortArray) =
+                input.read(buffer, 0, buffer.size, AudioRecord.READ_NON_BLOCKING)
+            override fun stop() {
+                if (input.state == AudioRecord.STATE_INITIALIZED) input.stop()
+            }
+            override fun release() = input.release()
         }
     }
 
-    override fun close() {
-        job?.cancel()
-        job = null
-        recorder?.let {
-            runCatching { it.stop() }
-            runCatching { it.release() }
+    override fun beeper(): Beeper {
+        val player = ToneGenerator(AudioManager.STREAM_MUSIC, 25)
+        return object : Beeper {
+            override fun play(millis: Int) = player.startTone(ToneGenerator.TONE_PROP_BEEP, millis)
+            override fun stop() = player.stopTone()
+            override fun release() = player.release()
         }
-        recorder = null
-        tone?.let {
-            runCatching { it.stopTone() }
-            runCatching { it.release() }
-        }
-        tone = null
-        focus?.let { runCatching { manager.abandonAudioFocusRequest(it) } }
-        focus = null
     }
+
+    override fun now() = SystemClock.elapsedRealtime()
 }
+
+/**
+ * Creates the foreground audio runner. One process-wide worker serialises every run,
+ * so a run from a recreated Activity starts only after the previous run released its resources.
+ */
+fun androidAudio(context: Context): ForegroundAudio =
+    AudioRunner(AndroidDevice(context.applicationContext), worker, context.mainExecutor)
+
+private val worker = ThreadPoolExecutor(1, 1, 5, TimeUnit.SECONDS, LinkedBlockingQueue()) { task ->
+    Thread(task, "yajarvis-audio")
+}.apply { allowCoreThreadTimeOut(true) }

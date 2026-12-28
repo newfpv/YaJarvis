@@ -14,6 +14,5 @@ android {
 }
 dependencies {
     implementation(project(":domain"))
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 }
 kotlin.compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)

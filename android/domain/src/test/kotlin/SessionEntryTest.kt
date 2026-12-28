@@ -8,9 +8,9 @@ class SessionEntryTest {
     private var requests = 0
     private var closes = 0
     private var state = State()
-    private val callbacks = mutableListOf<(Result) -> Unit>()
+    private val callbacks = mutableListOf<(Result, Boolean) -> Unit>()
     private val audio = object : ForegroundAudio {
-        override fun start(operation: Operation, report: (Result) -> Unit) {
+        override fun start(operation: Operation, report: (Result, Boolean) -> Unit) {
             callbacks.add(report)
         }
         override fun close() { closes++ }
@@ -34,17 +34,36 @@ class SessionEntryTest {
             session.dispatch(Event.Interrupt(Stop.BACKGROUND))
             assertEquals(callbacks.size, closes)
             assertNull(state.operation)
+            assertTrue(state.releasing)
+            callbacks.last()(Result.SIGNAL, true)
+            assertTrue(state.idle)
         }
+    }
+
+    @Test fun noStartBeforeRelease() {
+        session.dispatch(Event.Mic(true))
+        session.dispatch(Event.Interrupt(Stop.PAUSE))
+        session.dispatch(Event.Mic(true))
+        session.dispatch(Event.Tone)
+        session.dispatch(Event.Mic(false))
+        assertEquals(1, callbacks.size)
+        assertEquals(0, requests)
+        callbacks.first()(Result.STOPPED, false)
+        assertEquals("YJ 0.1 · RELEASE_FAILED", state.summary)
+        session.dispatch(Event.Mic(true))
+        assertEquals(2, callbacks.size)
     }
 
     @Test fun lateCallbackDoesNotCloseNewSession() {
         session.dispatch(Event.Mic(true))
         session.dispatch(Event.Interrupt(Stop.USER))
+        callbacks.first()(Result.SIGNAL, true)
+        assertEquals("YJ 0.1 · STOPPED", state.summary)
         session.dispatch(Event.Tone)
-        callbacks.first()(Result.SIGNAL)
+        callbacks.first()(Result.SIGNAL, false)
         assertEquals(Operation.TONE, state.operation)
         assertEquals(1, closes)
-        callbacks.last()(Result.TONE_END)
+        callbacks.last()(Result.TONE_END, true)
         assertEquals(2, closes)
         assertEquals("YJ 0.1 · TONE_END", state.summary)
     }

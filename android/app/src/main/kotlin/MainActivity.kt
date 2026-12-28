@@ -19,7 +19,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import local.yajarvis.audio.AndroidAudio
+import local.yajarvis.audio.androidAudio
 import local.yajarvis.session.Event
 import local.yajarvis.session.Operation
 import local.yajarvis.session.Session
@@ -53,7 +53,7 @@ class MainActivity : ComponentActivity() {
 
     private val session: Session by lazy {
         Session(
-            audio = AndroidAudio(this),
+            audio = androidAudio(this),
             foreground = { resumed && hasWindowFocus() },
             request = { request.launch(Manifest.permission.RECORD_AUDIO) },
             render = {
@@ -99,11 +99,11 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun AudioScreen(state: State, granted: Boolean, send: (Event) -> Unit, copy: () -> Unit) {
-    val idle = state.operation == null
+    val idle = state.idle
     val caption = when (state.operation) {
         Operation.MIC -> "Проверяю микрофон…"
         Operation.TONE -> "Воспроизвожу тон…"
-        null -> when (state.result) {
+        null -> if (state.releasing) "Освобождаю аудио…" else when (state.result) {
             Result.READY -> if (granted) "Готов к проверке" else "Нужен доступ к микрофону"
             Result.DENIED -> "Нет доступа к микрофону"
             Result.STOPPED -> "Остановлено"
@@ -113,6 +113,7 @@ private fun AudioScreen(state: State, granted: Boolean, send: (Event) -> Unit, c
             Result.NO_FOCUS -> "Нет аудиофокуса"
             Result.TONE_END -> "Тон завершён"
             Result.ERROR -> "Аудио недоступно"
+            Result.RELEASE_FAILED -> "Аудио не освобождено"
         }
     }
     MaterialTheme(colorScheme = darkColorScheme(primary = Color(0xFF68E3C6), background = Color(0xFF102231))) {
@@ -129,7 +130,7 @@ private fun AudioScreen(state: State, granted: Boolean, send: (Event) -> Unit, c
                         Text(if (granted) "Проверить микрофон · 3 с" else "Разрешить микрофон")
                     }
                     OutlinedButton({ send(Event.Tone) }) { Text("Проиграть тон") }
-                } else {
+                } else if (state.operation != null) {
                     Button({ send(Event.Interrupt(Stop.USER)) }, Modifier.heightIn(min = 56.dp)) {
                         Text("Стоп")
                     }

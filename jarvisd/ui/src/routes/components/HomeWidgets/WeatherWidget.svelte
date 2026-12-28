@@ -27,7 +27,7 @@
     loading = true;
     loadedCity = $speaker?.settings?.city || "";
     try {
-      data = await api("GET", `/api/panel/weather${fresh ? "?fresh=1" : ""}`);
+      data = await api("GET", `/api/panel/weather${fresh ? "?fresh=true" : ""}`);
       error = "";
       nextLoad = Date.now() + REFRESH;
     } catch (e) {

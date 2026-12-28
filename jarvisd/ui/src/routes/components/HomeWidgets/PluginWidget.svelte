@@ -14,7 +14,7 @@
     try {
       const next = await api(
         "GET",
-        `/api/panel/widgets/plugin/${encodeURIComponent(pluginId)}/${encodeURIComponent(widgetId)}${fresh ? "?fresh=1" : ""}`,
+        `/api/panel/widgets/plugin/${encodeURIComponent(pluginId)}/${encodeURIComponent(widgetId)}${fresh ? "?fresh=true" : ""}`,
       );
       view = next;
       error = "";

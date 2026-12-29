@@ -17,6 +17,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+tokio::task_local! {
+    // Сервис выбирает сам плеер, в том числе по текущему треку и настройкам.
+    // Ограничение действует только в вызове инструмента, не во всём плеере.
+    pub(crate) static PROMPT_ACCESS: crate::plugins::dialog_access::PromptAccess;
+}
+
+fn check_prompt_provider(id: &str) -> Result<(), String> {
+    PROMPT_ACCESS.try_with(|access| {
+        if access.revoked() { return Err("Разрешение на разговор отозвано.".into()); }
+        if access.plugin() == id { return Err("Музыкальный сервис инициатора недоступен в этом разговоре.".into()); }
+        Ok(())
+    }).unwrap_or(Ok(()))
+}
+
 /// Режим экрана часов во время воспроизведения (глобальный или запрошенный плагином).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1416,6 +1430,12 @@ impl Music {
         switch_active: bool,
         bump_seq: bool,
     ) -> Result<Value, String> {
+        // Проверяем выбранный сервис. Если убрать его из списка до выбора,
+        // команда «пауза» может достаться другому плееру.
+        check_prompt_provider(&target.id)?;
+        if switch_active && let Some(id) = self.active_provider_id() {
+            check_prompt_provider(&id)?;
+        }
         if bump_seq {
             self.bump_transport_seq();
         }
@@ -1455,6 +1475,7 @@ impl Music {
             if let Some(prev_id) = prev_id
                 && prev_id != target.id
             {
+                check_prompt_provider(&prev_id)?;
                 if let Some(prev) = host.music_provider(&prev_id) {
                     self.leave(&prev_id);
                     let _ = tokio::time::timeout(
@@ -1476,6 +1497,7 @@ impl Music {
         if swipe { crate::led::transport_event(op); }
         let mut cancel = self.cancel.subscribe();
         let (timeout, cancellable) = call_timeout_secs(op);
+        check_prompt_provider(&target.id)?;
         let request = target.runtime.request(
             "music",
             json!({"op": op, "args": args}),
@@ -3110,6 +3132,7 @@ impl Music {
     /// Возвращает ссылку и название текущего (или недавно поставленного на паузу) трека для будильника.
     pub async fn current_alarm_stream(&self, host: &Host) -> Result<(String, String), String> {
         let mut provider_id = self.active_provider_id();
+        if let Some(id) = &provider_id { check_prompt_provider(id)?; }
         let mut st = self.state();
         let active_or_recent = st.playing || st.paused || st.active || self.paused_recently();
         if active_or_recent

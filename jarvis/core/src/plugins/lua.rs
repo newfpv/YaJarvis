@@ -2893,7 +2893,7 @@ mod tests {
         let play = defs.iter().find(|d| d["name"] == "play_music").unwrap().to_string();
         assert!(!play.contains("Alpha Music") && play.contains("Beta VK Music"));
         let refused = scoped.call("play_music", r#"{"query":"Jazz","source":"alpha"}"#).await;
-        assert!(refused.contains("не найден"), "{refused}");
+        assert!(refused.contains("сервис инициатора недоступен"), "{refused}");
         assert!(music.active_provider_id().is_none());
         assert_eq!(host.music_providers().len(), 2);
 
@@ -2911,6 +2911,14 @@ mod tests {
         assert_eq!(res_alpha, "Включил (Alpha Music): Jazz.");
         assert_eq!(music.active_provider_id().as_deref(), Some("alpha"));
         assert_eq!(host.call_tool("beta_stops", "{}").await.as_deref(), Some("1"));
+
+        // Уже играющий сервис нельзя подменить соседним или остановить при переключении.
+        let pause = scoped.call("music_control", r#"{"command":"пауза"}"#).await;
+        assert!(pause.contains("сервис инициатора недоступен"), "{pause}");
+        let switch = scoped.call("play_music", r#"{"query":"Кукушка","source":"beta"}"#).await;
+        assert!(switch.contains("сервис инициатора недоступен"), "{switch}");
+        assert_eq!(music.active_provider_id().as_deref(), Some("alpha"));
+        assert!(music.state().playing);
 
         let snap = music.snapshot(&host).await;
         assert_eq!(snap["source"], "alpha");

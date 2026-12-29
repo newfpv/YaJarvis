@@ -1958,7 +1958,6 @@ impl Host {
         let mut out: Vec<MusicProvider> = installed
             .plugins
             .values()
-            .filter(|p| !dialog_access::SKIP_MUSIC_PROVIDER.try_with(|id| *id == p.manifest.id).unwrap_or(false))
             .filter_map(|plugin| {
                 let runtime = plugin.rt.as_ref()?;
                 if !runtime.supports_music(&plugin.manifest) {

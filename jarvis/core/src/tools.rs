@@ -423,9 +423,9 @@ impl Tools {
         self.prompt_access().is_some_and(|a| !a.options().tools || a.revoked())
     }
 
-    async fn music_call(&self, request: crate::plugins::BoxFut<String>) -> String {
+    async fn music_call<T>(&self, request: crate::plugins::BoxFut<T>) -> T {
         match self.prompt_access() {
-            Some(access) => access.music(request).await,
+            Some(access) => crate::music::PROMPT_ACCESS.scope(access.clone(), request).await,
             None => request.await,
         }
     }
@@ -513,7 +513,7 @@ impl Tools {
     }
     pub async fn cancel_loading_music(&self) {
         if let Some(cancel) = &self.music_cancel {
-            cancel().await;
+            self.music_call(cancel()).await;
         }
     }
     /// Каталог из контекста определяет доступность инструментов уже в первой реплике.
@@ -1690,7 +1690,7 @@ impl Tools {
             if self.prompt_denied() { return "Разрешение на разговор отозвано.".into(); }
             if field("action") == "set_default_alarm_music" {
                 return match &self.set_default_alarm_music {
-                    Some(f) => f().await,
+                    Some(f) => self.music_call(f()).await,
                     None => "Сейчас нельзя обновить стандартную музыку будильника.".into(),
                 };
             }

@@ -28,12 +28,14 @@ pub struct Classic {
     reply_echo:std::sync::atomic::AtomicUsize,
     last_failure:Mutex<Option<crate::voice_error::VoiceFailure>>,
     prompt_access:Option<crate::plugins::dialog_access::PromptAccess>,
+    current_speaker:Arc<Mutex<Option<crate::bio::Heard>>>,
 }
 enum Speech { Say(String), Result(crate::deferred::Delivery) }
 struct Context {
     host:Arc<Host>,tools:Arc<Tools>,settings:Settings,profile:Profile,instructions:String,phrase:String,
     prompt_access:Option<crate::plugins::dialog_access::PromptAccess>,
     speaker:Option<crate::bio::Speaker>,
+    current_speaker:Arc<Mutex<Option<crate::bio::Heard>>>,
     history:Mutex<Vec<crate::llm::Turn>>,
     gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,
     proxy:Option<Arc<crate::vpn::Proxy>>,
@@ -274,12 +276,13 @@ impl Classic {
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
         let streaming_stt = host.supports_streaming_stt(profile.effective_stt_engine());
-        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model).with_plugin_opening(prompt_access.is_some()),frames,say,capture_epoch:AtomicU64::new(0),out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),onset:tokio::sync::Notify::new(),streaming_stt, lost_pcm: AtomicBool::new(false),capture_overflow: Default::default(),capture_queued: Default::default(),capture_peak: Default::default(),reply_echo:Default::default(),last_failure:Mutex::new(None),prompt_access});
+        let current_speaker=Arc::new(Mutex::new(None));
+        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model).with_plugin_opening(prompt_access.is_some()),frames,say,capture_epoch:AtomicU64::new(0),out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),onset:tokio::sync::Notify::new(),streaming_stt, lost_pcm: AtomicBool::new(false),capture_overflow: Default::default(),capture_queued: Default::default(),capture_peak: Default::default(),reply_echo:Default::default(),last_failure:Mutex::new(None),prompt_access,current_speaker:current_speaker.clone()});
         let single_reply = profile.single_reply;
         let history = opening.into_iter().map(|text| crate::llm::Turn {
             role: "assistant", content: text.to_owned(),
         }).collect();
-        let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let barge=settings.voice_barge_in;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,history:Mutex::new(history),gemini_pool,proxy,prompt_access:context_access});
+        let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let barge=settings.voice_barge_in;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,current_speaker,history:Mutex::new(history),gemini_pool,proxy,prompt_access:context_access});
         rt.spawn(async move {
             let mut vad=Capture::boosted(silence_s,initial_background,boost_db);
             // Ответ (`tasks`) живёт, пока не распознана новая фраза: шум сам по себе его не отменяет (#238).
@@ -753,7 +756,7 @@ impl Classic {
                         if e.is_empty() { "classic" } else { e }
                     };
                     crate::lat::mark("LLM: старт");
-                    let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}{}\n{}\n{extra}",context.instructions,crate::bio::speaker_note(context.speaker.clone()).await,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
+                    let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}{}\n{}\n{extra}",context.instructions,current_speaker_note(context).await,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
                         Ok(r) => r,
                         Err(e) => return Err(self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e)),
                     };
@@ -841,7 +844,7 @@ impl Classic {
                         let e = context.profile.effective_llm_engine();
                         if e.is_empty() { "classic" } else { e }
                     };
-                    let instructions = format!("{}{}\n{}\n{extra}",context.instructions,crate::bio::speaker_note(context.speaker.clone()).await,crate::rules::BACKEND_RULES);
+                    let instructions = format!("{}{}\n{}\n{extra}",context.instructions,current_speaker_note(context).await,crate::rules::BACKEND_RULES);
                     // У Gemini лимит TTS считается по запросам (на бесплатном ключе небольшой),
                     // поэтому при озвучке через Gemini не дробим поток LLM на несколько TTS-вызовов.
                     let stream_llm_to_tts = !matches!(context.profile.effective_tts_engine(), "none" | "gemini");
@@ -1572,9 +1575,16 @@ impl Session for Classic {
     }
     fn close(&self){self.closed.store(true,Ordering::SeqCst);self.stop.notify_one();}
     fn dialog(&self)->&Dialog{&self.dialog}
+    fn set_speaker(&self,heard:crate::bio::Heard){*self.current_speaker.lock().unwrap()=Some(heard);}
     fn speech_onset(&self){if !self.closed.load(Ordering::SeqCst){self.onset.notify_one();}}
     fn interrupted(&self)->bool{self.interrupted.swap(false,Ordering::SeqCst)}
     fn last_failure(&self)->Option<crate::voice_error::VoiceFailure>{self.last_failure.lock().unwrap().clone()}
+}
+async fn current_speaker_note(context: &Context) -> String {
+    if let Some(heard) = context.current_speaker.lock().unwrap().clone() {
+        return crate::bio::speaker_note_for(&heard);
+    }
+    crate::bio::speaker_note(context.speaker.clone()).await
 }
 /// Сколько звука до начала речи уходит в распознавание: 0,3 с.
 const PREROLL: usize = 4800;
@@ -1867,7 +1877,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         let profile=Profile{mode:"classic".into(),engine:"classic".into(),stt_engine:"my-stt".into(),stt_model:"whisper-x".into(),llm_engine:"my-llm".into(),llm_model:"custom-m".into(),tts_engine:"my-tts".into(),tts_voice:"v1".into(),..Default::default()};
         let sess=Classic::open(&tokio::runtime::Handle::current(),host.clone(),tools.clone(),journal.clone(),Settings::default(),profile.clone(),"inst".into(),"Джарвис".into());
         let rx=sess.take_audio().unwrap();
-        let ctx=Context{host:host.clone(),tools,settings:Settings::default(),profile,instructions:"inst".into(),phrase:"Джарвис".into(),speaker:None,history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None,prompt_access:None};
+        let ctx=Context{host:host.clone(),tools,settings:Settings::default(),profile,instructions:"inst".into(),phrase:"Джарвис".into(),speaker:None,current_speaker:Default::default(),history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None,prompt_access:None};
         sess.turn(&ctx,vec![0;3200],0).await.unwrap();
         let pcm1=rx.recv_timeout(Duration::from_secs(2)).unwrap();assert_eq!(pcm1.len(),3);
         sess.turn(&ctx,vec![0;3200],0).await.unwrap();
@@ -1891,7 +1901,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         let profile=Profile{mode:"classic".into(),engine:"classic".into(),tts_engine:"my-tts".into(),..Default::default()};
         let sess=Classic::open(&tokio::runtime::Handle::current(),host.clone(),tools.clone(),Arc::new(Journal::default()),Settings::default(),profile.clone(),"inst".into(),"Джарвис".into());
         let rx=sess.take_audio().unwrap();
-        let ctx=Context{host:host.clone(),tools,settings:Settings::default(),profile,instructions:"inst".into(),phrase:"Джарвис".into(),speaker:None,history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None,prompt_access:None};
+        let ctx=Context{host:host.clone(),tools,settings:Settings::default(),profile,instructions:"inst".into(),phrase:"Джарвис".into(),speaker:None,current_speaker:Default::default(),history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None,prompt_access:None};
         let text="Завтра в Москве облачно и прохладно. ".to_owned()+&"Днём около минус пяти градусов, к вечеру пойдёт снег. ".repeat(8);
         sess.speak(&ctx,&text,0).await.unwrap();
         let mut heard=vec![];while let Ok(pcm)=rx.try_recv(){heard.extend(pcm);}
@@ -2160,7 +2170,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
             "Джарвис".into(),
         );
         let rx = sess.take_audio().unwrap();
-        let ctx = Context { speaker: None, prompt_access: None,
+        let ctx = Context { speaker: None, current_speaker: Default::default(), prompt_access: None,
             host: host.clone(),
             tools,
             settings: Settings::default(),
@@ -2522,6 +2532,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
             instructions: "inst".into(),
             phrase: "Джарвис".into(),
             speaker: None,
+            current_speaker: Default::default(),
             history: Mutex::new(Vec::new()),
             gemini_pool: None,
             proxy: None, prompt_access: None,
@@ -2687,6 +2698,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
             instructions: "inst".into(),
             phrase: "Джарвис".into(),
             speaker: None,
+            current_speaker: Default::default(),
             history: Mutex::new(Vec::new()),
             gemini_pool: None,
             proxy: None, prompt_access: None,

@@ -2197,6 +2197,8 @@ impl Engine {
                 let mut rawmic_was_online = false;
                 let mut echo_in: Vec<i16> = Vec::with_capacity(1024);
                 let mut double_talk = voice_input::DoubleTalkDetector::default();
+                let mut turn_bio = crate::bio::SpeakerTracker::default();
+                let mut turn_bio_session: Option<std::sync::Weak<dyn Session>> = None;
                 let mut own_voice = voice_input::OwnVoice::default();
                 let mut barge_gain_until = None;
                 let mut withheld = voice_input::Withheld::default();
@@ -2667,6 +2669,9 @@ impl Engine {
                     if live.is_none() || mic_muted || closing || !barge_enabled || !playback_active {
                         withheld.clear();
                     }
+                    if live.is_none() || mic_muted || closing || playback_active {
+                        turn_bio.reset();
+                    }
                     own_voice.remember(e.own_voice.level());
                     if own_voice.waiting() {
                         match &live {
@@ -2813,6 +2818,75 @@ impl Engine {
                                     log::info!("эхоподавление: {s}");
                                 }
                                 feed_voice(&*live, &clean, barge_gain(boost_db, barge_gain_until, live.mic_gain()));
+                                if !turn_bio_session
+                                    .as_ref()
+                                    .and_then(std::sync::Weak::upgrade)
+                                    .is_some_and(|prev| same(&prev, live))
+                                {
+                                    turn_bio.reset();
+                                    turn_bio_session = Some(Arc::downgrade(live));
+                                }
+                                if e.bio.available()
+                                    && e.bio.has_recognizable()
+                                    && !e.bio.resting()
+                                    && let Some((clip, stage, busy_flag)) = turn_bio.feed(&clean, voice_input::voiced(&clean))
+                                {
+                                    let engine_bg = e.clone();
+                                    let live_bg = live.clone();
+                                    std::thread::spawn(move || {
+                                        struct ClearFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+                                        impl Drop for ClearFlag {
+                                            fn drop(&mut self) {
+                                                self.0.store(false, Ordering::Release);
+                                            }
+                                        }
+                                        let _clear = ClearFlag(busy_flag);
+                                        let Ok(a) = engine_bg.bio.analyze(&clip) else {
+                                            return;
+                                        };
+                                        let still = engine_bg
+                                            .st
+                                            .lock()
+                                            .unwrap()
+                                            .live
+                                            .as_ref()
+                                            .is_some_and(|l| same(l, &live_bg));
+                                        if !still {
+                                            return;
+                                        }
+                                        let s = engine_bg.store.get();
+                                        let profile_id = engine_bg
+                                            .store
+                                            .dialog_profile_id()
+                                            .unwrap_or_else(|| s.active.clone());
+                                        let profile = s
+                                            .profiles
+                                            .iter()
+                                            .find(|p| p.id == profile_id)
+                                            .cloned()
+                                            .unwrap_or_else(|| s.active_profile());
+                                        let threshold = crate::bio::profile_threshold(&s, &profile.id);
+                                        let (found, _) = engine_bg.bio.hear(&a, threshold);
+                                        let current = engine_bg.store.dialog_speaker();
+                                        let Some((next_match, next_heard)) =
+                                            crate::bio::decide_turn_speaker_update(current.as_ref(), found.as_ref(), stage)
+                                        else {
+                                            return;
+                                        };
+                                        log::info!(
+                                            "биометрия: смена говорящего в диалоге (stage={stage}) -> {:?}",
+                                            next_heard
+                                        );
+                                        engine_bg.store.set_dialog_speaker(next_match.clone());
+                                        emit_dialog_event_for(
+                                            &engine_bg.host,
+                                            "dialog.speaker",
+                                            &profile,
+                                            serde_json::json!({ "speaker": next_match }),
+                                        );
+                                        live_bg.set_speaker(next_heard);
+                                    });
+                                }
                             }
                         }
                         // «Джарвис» (или слово другого ассистента) во время разговора — замолкает, слушает или переключается

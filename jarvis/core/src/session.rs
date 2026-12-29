@@ -49,6 +49,8 @@ pub trait Session: Send + Sync {
     }
     fn close(&self);
     fn dialog(&self) -> &Dialog;
+    /// Обновляет текущего говорящего посреди активного разговора (без обрыва ответа).
+    fn set_speaker(&self, _heard: crate::bio::Heard) {}
     /// Доп. усиление голоса движка (ChatGPT по подписке приходит тише).
     fn out_boost(&self) -> f64 {
         1.0

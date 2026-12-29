@@ -143,6 +143,7 @@ pub struct Voice {
     last_failure: Mutex<Option<VoiceFailure>>,
     mic_level: Mutex<MicLevel>,
     prompt_access: Option<PromptAccess>,
+    pending_speaker: Mutex<Option<String>>,
 }
 
 /// Предел усиления тихого голоса для Gemini: выше поднимается уже шум комнаты.
@@ -318,6 +319,7 @@ impl Voice {
             last_failure: Mutex::new(None),
             mic_level: Default::default(),
             prompt_access,
+            pending_speaker: Mutex::new(None),
         });
         let run = me.clone();
         rt.spawn(async move {
@@ -994,6 +996,14 @@ impl Voice {
                 },
                 _ = interval.tick(), if started && (!gemini || tools.is_some() || self.prompt_access.is_some()) => {
                     self.check_prompt_access()?;
+                    let can_note_speaker = self.prompt_access.is_none()
+                        && !self.dialog.responding_to_user()
+                        && (!gemini || self.dialog.is_turn_complete());
+                    if can_note_speaker
+                        && let Some(note) = self.pending_speaker.lock().unwrap().take()
+                    {
+                        let _ = send(&mut socket, speaker_note_message(&self.id, &note)).await;
+                    }
                     let mut pcm = take_mic(&mut self.pending.lock().unwrap(), max_samples_per_tick);
                     if pcm.is_empty() {
                         pcm.resize(SAMPLES_PER_TICK, 0);
@@ -1548,6 +1558,15 @@ fn take_eleven_calls(pending: &mut Vec<Value>, event: &Value) -> Vec<Value> {
 /// Живая модель OpenAI по ключу API, если в профиле не выбрана другая.
 pub const LIVE_MODEL: &str = "gpt-live-1.2";
 
+/// Тихая системная заметка о смене говорящего посреди активного разговора (без `response.create`).
+fn speaker_note_message(provider: &str, note: &str) -> Value {
+    match provider {
+        "gemini" => json!({"clientContent":{"turns":[{"role":"user","parts":[{"text":note}]}],"turnComplete":false}}),
+        "openai" => json!({"type":"response.item.create","item":{"type":"message","role":"developer","content":[{"type":"input_text","text":note}]}}),
+        _ => json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":note}]}}),
+    }
+}
+
 /// Ответ инструмента. У GPT-Live своё имя события: `conversation.item.create` она отвергает и закрывает разговор (#209).
 fn tool_output(provider: &str, call_id: &Value, output: &str) -> Value {
     let kind = if provider == "openai" { "response.item.create" } else { "conversation.item.create" };
@@ -1935,6 +1954,7 @@ mod tests {
             last_failure: Mutex::default(),
             mic_level: Default::default(),
             prompt_access: Some(access),
+            pending_speaker: Mutex::new(None),
         };
         assert!(voice.check_prompt_access().is_err());
         voice.feed(&[4, 5, 6]);
@@ -2034,6 +2054,20 @@ mod tests {
     }
 
     #[test]
+    fn speaker_note_message_uses_silent_protocol_per_provider() {
+        let g = speaker_note_message("gemini", "sys");
+        assert_eq!(g["clientContent"]["turnComplete"], false);
+        assert_eq!(g["clientContent"]["turns"][0]["parts"][0]["text"], "sys");
+        let o = speaker_note_message("openai", "sys");
+        assert_eq!(o["type"], "response.item.create");
+        assert_eq!(o["item"]["role"], "developer");
+        for p in ["grok", "elevenlabs"] {
+            let v = speaker_note_message(p, "sys");
+            assert_eq!(v["type"], "conversation.item.create");
+        }
+    }
+
+    #[test]
     fn live_backend_stays_busy_until_the_answer_after_a_tool() {
         let mut work = BackendWork::default();
         let inner = |kind: &str, id: &str| json!({"type":"response.event","delegation_id":"d","event":{"type":kind,"response":{"id":id}}});
@@ -2106,6 +2140,7 @@ mod tests {
             last_failure: Mutex::default(),
             mic_level: Default::default(),
             prompt_access: None,
+            pending_speaker: Mutex::new(None),
         }
     }
 
@@ -2443,6 +2478,11 @@ impl Session for Voice {
     }
     fn dialog(&self) -> &Dialog {
         &self.dialog
+    }
+    fn set_speaker(&self, heard: crate::bio::Heard) {
+        if self.prompt_access.is_none() {
+            *self.pending_speaker.lock().unwrap() = Some(crate::bio::speaker_switch_note(&heard));
+        }
     }
     fn needs_settled_playback(&self) -> bool {
         self.id == "gemini"

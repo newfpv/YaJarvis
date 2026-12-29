@@ -33,16 +33,8 @@ pub enum Heard {
 
 pub type Speaker = tokio::sync::watch::Receiver<Heard>;
 
-/// Строка для инструкций голосового ИИ. Пустая, если биометрия выключена или не успела.
-pub async fn speaker_note(speaker: Option<Speaker>) -> String {
-    let Some(mut rx) = speaker else { return String::new() };
-    let heard = match tokio::time::timeout(NAME_WAIT, rx.wait_for(|h| *h != Heard::Pending)).await {
-        Ok(Ok(h)) => h.clone(),
-        _ => {
-            log::info!("биометрия: имя не успело к началу разговора");
-            return String::new();
-        }
-    };
+/// Строка для инструкций голосового ИИ по готовому результату биометрии.
+pub fn speaker_note_for(heard: &Heard) -> String {
     let note = match heard {
         Heard::Known(name) => format!(
             "\nПо голосу сейчас говорит {name}. Можно обращаться по имени. Это догадка по звуку, а не подтверждение прав доступа."
@@ -53,6 +45,148 @@ pub async fn speaker_note(speaker: Option<Speaker>) -> String {
         _ => "\nГолос собеседника не узнан, не обращайся к нему по имени.".to_string(),
     };
     note + " В прошлых репликах мог говорить другой человек: кто говорит сейчас, решает эта строка, а не история."
+}
+
+/// Короткая системная заметка о смене говорящего посреди активного разговора.
+pub fn speaker_switch_note(heard: &Heard) -> String {
+    match heard {
+        Heard::Known(name) => format!(
+            "[Система: по голосу сейчас говорит {name}. Не называй его прежним именем. Это догадка по звуку, а не подтверждение прав доступа.]"
+        ),
+        Heard::Likely(name) => format!(
+            "[Система: голос похож на {name}, но узнан не точно. Не называй его прежним именем; если ответ зависит от того, кто говорит, сначала уточни.]"
+        ),
+        _ => "[Система: голос собеседника не узнан. Не называй его прежним именем и не раскрывай личные сведения.]".to_string(),
+    }
+}
+
+/// Строка для инструкций голосового ИИ. Пустая, если биометрия выключена или не успела.
+pub async fn speaker_note(speaker: Option<Speaker>) -> String {
+    let Some(mut rx) = speaker else { return String::new() };
+    let heard = match tokio::time::timeout(NAME_WAIT, rx.wait_for(|h| *h != Heard::Pending)).await {
+        Ok(Ok(h)) => h.clone(),
+        _ => {
+            log::info!("биометрия: имя не успело к началу разговора");
+            return String::new();
+        }
+    };
+    speaker_note_for(&heard)
+}
+
+/// Двухступенчатый сбор чистой речи текущей реплики для фонового узнавания говорящего.
+/// Первая проверка запускается на 1.4 с речи; если совпадение не уверенное — вторая на 2.2 с.
+pub struct SpeakerTracker {
+    pre_roll: std::collections::VecDeque<i16>,
+    buf: Vec<i16>,
+    collecting: bool,
+    stage: u8,
+    quiet_samples: usize,
+    in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Default for SpeakerTracker {
+    fn default() -> Self {
+        Self {
+            pre_roll: std::collections::VecDeque::with_capacity(Self::PRE_ROLL_SAMPLES),
+            buf: Vec::with_capacity(Self::CLIP_SAMPLES_2),
+            collecting: false,
+            stage: 0,
+            quiet_samples: 0,
+            in_flight: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+}
+
+impl SpeakerTracker {
+    pub const PRE_ROLL_SAMPLES: usize = 16_000 * 3 / 10;
+    pub const CLIP_SAMPLES_1: usize = 16_000 * 14 / 10;
+    pub const CLIP_SAMPLES_2: usize = 16_000 * 22 / 10;
+    pub const QUIET_RESET_SAMPLES: usize = 16_000 * 7 / 10;
+
+    pub fn reset(&mut self) {
+        self.pre_roll.clear();
+        self.buf.clear();
+        self.collecting = false;
+        self.stage = 0;
+        self.quiet_samples = 0;
+    }
+
+    pub fn reset_turn(&mut self) {
+        self.buf.clear();
+        self.collecting = false;
+        self.stage = 0;
+        self.quiet_samples = 0;
+    }
+
+    /// Подаёт чистый кадр микрофона (16 кГц, без эха колонки).
+    /// Возвращает `(клип, стадия, флаг_занятости)`, когда пора запускать `bio.analyze`.
+    pub fn feed(
+        &mut self,
+        clean: &[i16],
+        voiced: bool,
+    ) -> Option<(Vec<i16>, u8, std::sync::Arc<std::sync::atomic::AtomicBool>)> {
+        use std::sync::atomic::Ordering;
+        if clean.is_empty() {
+            return None;
+        }
+        if voiced {
+            self.quiet_samples = 0;
+            if !self.collecting && self.stage < 2 {
+                self.collecting = true;
+                self.buf.clear();
+                self.buf.extend(self.pre_roll.iter().copied());
+                self.pre_roll.clear();
+            }
+        } else {
+            self.quiet_samples = self.quiet_samples.saturating_add(clean.len());
+            if !self.collecting {
+                self.pre_roll.extend(clean.iter().copied());
+                let excess = self.pre_roll.len().saturating_sub(Self::PRE_ROLL_SAMPLES);
+                if excess > 0 {
+                    self.pre_roll.drain(..excess);
+                }
+            }
+            if self.quiet_samples >= Self::QUIET_RESET_SAMPLES {
+                self.reset_turn();
+                return None;
+            }
+        }
+
+        if !self.collecting || self.stage >= 2 {
+            return None;
+        }
+        let room = Self::CLIP_SAMPLES_2.saturating_sub(self.buf.len());
+        if room > 0 {
+            self.buf.extend_from_slice(&clean[..clean.len().min(room)]);
+        }
+        let target = if self.stage == 0 {
+            Self::CLIP_SAMPLES_1
+        } else {
+            Self::CLIP_SAMPLES_2
+        };
+        if self.buf.len() < target || self.in_flight.load(Ordering::Acquire) {
+            return None;
+        }
+        self.stage = self.stage.saturating_add(1);
+        self.in_flight.store(true, Ordering::Release);
+        Some((self.buf.clone(), self.stage, self.in_flight.clone()))
+    }
+}
+
+/// Решает, нужно ли менять текущего говорящего по результату фоновой проверки реплики.
+/// Короткая первая проверка (`stage < 2`) никогда не сбрасывает известного говорящего.
+pub fn decide_turn_speaker_update(
+    current: Option<&SpeakerMatch>,
+    found: Option<&SpeakerMatch>,
+    stage: u8,
+) -> Option<(Option<SpeakerMatch>, Heard)> {
+    match (current, found) {
+        (_, Some(m)) if m.confident && current.map(|c| c.id.as_str()) != Some(m.id.as_str()) => {
+            Some((Some(m.clone()), Heard::Known(m.name.clone())))
+        }
+        (Some(_), None) if stage >= 2 => Some((None, Heard::Unknown)),
+        _ => None,
+    }
 }
 
 /// Имя попадает в инструкции модели, поэтому только буквы, пробел, дефис и апостроф.
@@ -1155,5 +1289,72 @@ mod tests {
         st.migrate_legacy(false, false, &[], &[]);
         assert!(!st.has_recognizable());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speaker_tracker_runs_two_stages_and_resets_after_silence() {
+        use std::sync::atomic::Ordering;
+        let mut tracker = SpeakerTracker::default();
+        let chunk = vec![120i16; 1600]; // 100 мс
+
+        // Преролл до начала речи
+        assert!(tracker.feed(&chunk, false).is_none());
+        let mut first = None;
+        for _ in 0..14 {
+            if let Some(hit) = tracker.feed(&chunk, true) {
+                first = Some(hit);
+                break;
+            }
+        }
+        let (clip1, stage1, flag1) = first.expect("первая проверка на 1.4 с");
+        assert_eq!(stage1, 1);
+        assert!(clip1.len() >= SpeakerTracker::CLIP_SAMPLES_1);
+        // Пока предыдущий анализ занят — новый не запускается
+        assert!(tracker.feed(&vec![120i16; SpeakerTracker::CLIP_SAMPLES_2], true).is_none());
+        flag1.store(false, Ordering::Release);
+
+        let (clip2, stage2, flag2) = tracker.feed(&chunk, true).expect("вторая проверка на 2.2 с");
+        assert_eq!(stage2, 2);
+        assert_eq!(clip2.len(), SpeakerTracker::CLIP_SAMPLES_2);
+        flag2.store(false, Ordering::Release);
+        assert!(tracker.feed(&chunk, true).is_none(), "дальше в этой реплике не спамим");
+
+        // Длинная тишина сбрасывает реплику
+        for _ in 0..7 {
+            assert!(tracker.feed(&chunk, false).is_none());
+        }
+        let mut next = None;
+        for _ in 0..14 {
+            if let Some(hit) = tracker.feed(&chunk, true) {
+                next = Some(hit);
+                break;
+            }
+        }
+        assert_eq!(next.expect("новая реплика снова проверяется").1, 1);
+    }
+
+    #[test]
+    fn decide_turn_speaker_update_switches_and_only_clears_on_stage_two() {
+        let ivan = SpeakerMatch {
+            id: "1".into(), name: "Иван".into(), profile_id: "p1".into(),
+            score: 0.9, confident: true, auto_assistant: false, memory: true,
+        };
+        let anna = SpeakerMatch {
+            id: "2".into(), name: "Анна".into(), profile_id: "p2".into(),
+            score: 0.88, confident: true, auto_assistant: false, memory: true,
+        };
+        let unsure = SpeakerMatch { confident: false, ..anna.clone() };
+        assert!(decide_turn_speaker_update(Some(&ivan), Some(&ivan), 1).is_none());
+        assert!(decide_turn_speaker_update(Some(&ivan), Some(&unsure), 2).is_none());
+        assert_eq!(
+            decide_turn_speaker_update(Some(&ivan), Some(&anna), 1).map(|(_, h)| h),
+            Some(Heard::Known("Анна".into()))
+        );
+        assert!(decide_turn_speaker_update(Some(&ivan), None, 1).is_none());
+        assert_eq!(
+            decide_turn_speaker_update(Some(&ivan), None, 2),
+            Some((None, Heard::Unknown))
+        );
+        assert!(decide_turn_speaker_update(None, None, 2).is_none());
     }
 }

@@ -199,9 +199,16 @@ fn bind_local(port: u16) -> std::io::Result<(std::net::UdpSocket, std::net::TcpL
     Ok((udp, tcp))
 }
 
+/// Пересыльщик занял порт и принимает запросы.
+static SERVING: AtomicBool = AtomicBool::new(false);
+
+/// Работает ли пересыльщик: порт занят и серверы заданы. Нет — Unbound ищет адреса сам, без шифрования.
+pub fn ready() -> bool {
+    SERVING.load(Ordering::Acquire) && forwarder().current().is_some()
+}
+
 fn start_serving() -> Result<(), String> {
     static START: Mutex<()> = Mutex::new(());
-    static SERVING: AtomicBool = AtomicBool::new(false);
     let _guard = START.lock().unwrap_or_else(|e| e.into_inner());
     if SERVING.load(Ordering::Acquire) {
         return Ok(());

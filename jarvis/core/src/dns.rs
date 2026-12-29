@@ -1153,8 +1153,11 @@ fn sync_resolver(
     );
     if mode == Mode::Auto {
         let _ = std::fs::remove_file(&mark);
-        if step == ResolverStep::ToDhcp {
-            write_system_file(resolv_path, resolv_with(resolv, &dhcp.servers).as_bytes(), 0o644)?;
+        if step == ResolverStep::ToDhcp
+            && let Err(e) = write_system_file(resolv_path, resolv_with(resolv, &dhcp.servers).as_bytes(), 0o644)
+        {
+            // Не страшно: имена ищет Unbound со штатным конфигом, а при следующей аренде DHCP штатный хук вернёт роутер.
+            log::warn!("DNS: не удалось вернуть серверы DHCP в resolv.conf: {e}");
         }
         return Ok(());
     }
@@ -1162,7 +1165,7 @@ fn sync_resolver(
         return Ok(());
     }
     if step == ResolverStep::ToLocal && !answered {
-        // При запуске ядра сети может ещё не быть: тогда систему переведёт хук при аренде DHCP.
+        // При запуске ядра сети может ещё не быть: поток «dns» повторит попытку позже (retry_resolver).
         let limit = std::time::Duration::from_secs(if verify { 12 } else { 3 });
         if !local_resolves_within(limit) {
             return if verify {
@@ -1172,14 +1175,39 @@ fn sync_resolver(
             };
         }
     }
-    if !mark.exists() {
+    let had_mark = mark.exists();
+    if !had_mark {
         let _ = std::fs::create_dir_all(data_dir.join("dns"));
         atomic_write(&mark, b"1\n", 0o600)?;
     }
-    if step == ResolverStep::ToLocal {
-        write_system_file(resolv_path, resolv_with(resolv, &["127.0.0.1".to_string()]).as_bytes(), 0o644)?;
+    if step == ResolverStep::ToLocal
+        && let Err(e) = write_system_file(resolv_path, resolv_with(resolv, &["127.0.0.1".to_string()]).as_bytes(), 0o644)
+    {
+        // Метку, поставленную этим вызовом, убираем: иначе хук перевёл бы систему позже, уже без нашей проверки.
+        if !had_mark {
+            let _ = std::fs::remove_file(&mark);
+        }
+        return Err(e);
     }
     Ok(())
+}
+
+/// Ждёт ли система перевода на Unbound: условие с меткой в хуке уже стоит (DNS задан в панели), а имена ищет роутер.
+#[cfg(target_os = "linux")]
+fn resolver_pending() -> bool {
+    hook_path().and_then(|path| std::fs::read_to_string(path).ok()).is_some_and(|text| text.contains(RESOLV_TAG))
+        && !std::fs::read_to_string("/etc/resolv.conf").is_ok_and(|text| resolves_locally(&text))
+}
+
+/// Повторная попытка перевести систему на Unbound, если при запуске ядра он ещё не отвечал.
+/// Настройки тут не нужны: условие с меткой есть в хуке, только пока DNS задан в панели.
+#[cfg(target_os = "linux")]
+fn retry_resolver(data_dir: &std::path::Path) {
+    let Ok(_lock) = lock_dns_dir(data_dir) else { return };
+    let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    if let Err(e) = sync_resolver(data_dir, Mode::Custom, &resolv, &read_dhcp_state(data_dir), false, false) {
+        log::warn!("DNS: {e}");
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1905,7 +1933,13 @@ fn sync_unbound(data_dir: &std::path::Path, mode: Mode, entries: &[Entry], verif
     if dhcp != read_dhcp_state(data_dir) {
         let _ = save_dhcp_state(data_dir, &dhcp);
     }
-    sync_resolver(data_dir, mode, &resolv, &dhcp, verify, answered)
+    let res = sync_resolver(data_dir, mode, &resolv, &dhcp, verify, answered);
+    // Систему перевести не удалось: возвращаем и прежний конфиг Unbound, иначе «настройка не изменилась» было бы неправдой.
+    if res.is_err() && target != current_conf {
+        let _ = write_system_file(conf_path, current_conf.as_bytes(), 0o644);
+        let _ = reload_unbound();
+    }
+    res
 }
 
 // ---------- Android: netd текущей Wi-Fi сети ----------
@@ -2196,19 +2230,49 @@ pub fn restore_hook(data_dir: &std::path::Path) -> Result<(), String> {
 pub fn init(store: crate::settings::Store, data_dir: std::path::PathBuf) {
     #[cfg(target_os = "linux")]
     {
-        let (mode_text, servers_text) = store.with(|s| (s.dns_mode.clone(), s.dns_servers.clone()));
-        let mode = Mode::effective(&mode_text, &servers_text);
-        let entries = servers(&servers_text);
+        let read = move || {
+            let (mode_text, servers_text) = store.with(|s| (s.dns_mode.clone(), s.dns_servers.clone()));
+            (Mode::effective(&mode_text, &servers_text), servers(&servers_text))
+        };
         // Перезапуск Unbound занимает секунды, запуск ядра его не ждёт.
         let _ = std::thread::Builder::new().name("dns".into()).stack_size(256 * 1024).spawn(move || {
-            // Пересыльщик нужен раньше проверки после применения: Unbound пойдёт в него сразу.
-            if wants_doh(mode, &entries)
-                && let Err(e) = crate::doh::configure(&entries, &data_dir)
-            {
+            let (mode, entries) = read();
+            // Пересыльщик нужен раньше Unbound: тот пойдёт в него сразу.
+            let mut doh_error =
+                if wants_doh(mode, &entries) { crate::doh::configure(&entries, &data_dir).err() } else { None };
+            if let Some(e) = &doh_error {
                 log::warn!("DoH: {e}");
             }
             if let Err(e) = apply(&data_dir, mode, &entries) {
                 log::warn!("DNS: {e}");
+            }
+            // При запуске сети может ещё не быть: Unbound не отвечает, пересыльщик не поднялся.
+            // Пробуем ещё три минуты; если не вышло, причина видна в панели.
+            for _ in 0..12 {
+                if doh_error.is_none() && !resolver_pending() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(15));
+                if doh_error.is_some() {
+                    // Настройки читаем заново: за это время DNS могли сменить в панели.
+                    let (mode, entries) = read();
+                    doh_error = if wants_doh(mode, &entries) && !crate::doh::ready() {
+                        crate::doh::configure(&entries, &data_dir).err()
+                    } else {
+                        None
+                    };
+                }
+                if resolver_pending() {
+                    retry_resolver(&data_dir);
+                }
+            }
+            if let Some(e) = doh_error {
+                write_dns_error(&data_dir, &format!("DoH не включился: {e}. Пока адреса ищутся без шифрования."));
+            } else if resolver_pending() {
+                write_dns_error(
+                    &data_dir,
+                    "Unbound колонки не отвечает, поэтому имена пока ищет роутер. Сохраните DNS в панели ещё раз, когда появится сеть.",
+                );
             }
         });
     }

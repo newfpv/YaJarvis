@@ -2488,7 +2488,9 @@ mod tests {
         };
         let first = page(json!({"kind": "", "dish": "", "people": 3})).await;
         assert_eq!(first["fields"]["kind"], json!({"options": [{"value": "Завтрак", "label": "Завтрак"}, {"value": "Ужин", "label": "Ужин"}], "value": "Завтрак"}));
-        assert_eq!(first["fields"]["people"]["hint"], "Понадобится: Яйца 6 шт., Молоко 150 мл");
+        assert_eq!(first["fields"]["people"]["hint"], "Понадобится:\n• Яйца 6 шт.\n• Молоко 150 мл");
+        assert_eq!(first["fields"]["dish"]["tone"], "ok");
+        assert_eq!(host.list()[0]["settings"][1]["row"], "pick");
         // Сменили раздел: прежнего блюда в нём нет, плагин подставил своё.
         let dinner = page(json!({"kind": "Ужин", "dish": "omelette"})).await;
         assert_eq!((&dinner["fields"]["dish"]["value"], &dinner["fields"]["dish"]["hint"]), (&json!("pasta"), &json!("Готовится 20 мин")));

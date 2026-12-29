@@ -155,7 +155,7 @@ fn inspect_archive<R: Read + std::io::Seek>(zr: &mut zip::ZipArchive<R>) -> Resu
         return Err("plugin.json слишком большой".into());
     }
     drop(mf);
-    let m: Manifest = serde_json::from_slice(&mf_bytes).map_err(|e| format!("plugin.json: {e}"))?;
+    let m = super::parse_manifest(&mf_bytes)?;
     if super::modules::is_embedded(&m.id) {
         return Err(format!("«{}» уже встроен в ядро Джарвиса", m.id));
     }

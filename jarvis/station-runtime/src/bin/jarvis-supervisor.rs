@@ -1,4 +1,4 @@
-use jarvis_station::{CORE, FAILURE, NEXT, PENDING, PREVIOUS, Pending, atomic, sha256, sync_dir};
+use jarvis_station::{CORE, FAILURE, NEXT, PENDING, PREVIOUS, PROBATION, Pending, atomic, sha256, sync_dir};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
@@ -31,8 +31,23 @@ fn main() -> io::Result<()> {
         libc::signal(libc::SIGTERM, signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, signal as *const () as libc::sighandler_t);
     }
-    supervise(&data, &runtime)
+    // Полный /tmp или сбой диска — не повод оставить колонку без Джарвиса до перезагрузки.
+    loop {
+        match supervise(&data, &runtime) {
+            Ok(()) => return Ok(()),
+            Err(error) => eprintln!("jarvis-supervisor: {error}, пробую снова"),
+        }
+        sleep_interruptible(Duration::from_secs(10));
+        if STOP.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+    }
 }
+
+/// Сколько раз за включение перезапускаем ядро из-за памяти. Если ему и вправду нужно больше,
+/// бесконечные перезапуски хуже.
+const RSS_RESTARTS: u32 = 3;
+const CRASHES_ON_PROBATION: u32 = 3;
 
 const DEFAULT_MAX_RSS_KB: u64 = 98_304;
 const RSS_CHECK_INTERVAL: Duration = Duration::from_secs(10);
@@ -91,6 +106,17 @@ fn sleep_interruptible(d: Duration) {
     }
 }
 
+/// Любой сбой посреди присмотра останавливает и само ядро: иначе через 10 секунд запустилось бы второе.
+struct Core(Child);
+
+impl Drop for Core {
+    fn drop(&mut self) {
+        if !matches!(self.0.try_wait(), Ok(Some(_))) {
+            terminate(&mut self.0);
+        }
+    }
+}
+
 fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
     let binary = data.join(CORE);
     let marker = data.join(PENDING);
@@ -100,6 +126,9 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
     let port_file = runtime.join("port");
     let rss_limit = max_rss_kb();
     let mut backoff = Backoff::default();
+    let mut memory_restarts = 0;
+    // Когда подтвердили обновление и сколько раз новая сборка с тех пор упала сама.
+    let mut probation: Option<(Instant, u32)> = None;
     while !STOP.load(Ordering::Relaxed) && !data.join("disabled").exists() {
         let update = if marker.exists() {
             match prepare(data) {
@@ -152,18 +181,22 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
             });
         }
         let child_started = Instant::now();
+        let mut stopped_by_us = false;
         match command.spawn() {
-            Ok(mut child) => {
-                if let Err(error) = fs::write(runtime.join("jarvisd.pid"), child.id().to_string()) {
-                    terminate(&mut child);
-                    return Err(error);
-                }
+            Ok(child) => {
+                let mut core = Core(child);
+                let child = &mut core.0;
+                fs::write(runtime.join("jarvisd.pid"), child.id().to_string())?;
                 if let Some(pending) = update {
-                    if wait_ready(&mut child, &ready, &pending.version)? {
-                        remove(&marker)?;
-                        sync_dir(data)?;
+                    if wait_ready(child, &ready, &pending.version)? {
+                        // Не стёрлась отметка — не повод останавливать здоровое ядро: проверим его ещё раз
+                        // при следующем запуске.
+                        if let Err(error) = remove(&marker).and_then(|()| sync_dir(data)) {
+                            eprintln!("jarvis-supervisor: отметка обновления осталась ({error})");
+                        }
+                        probation = Some((Instant::now(), 0));
                     } else {
-                        terminate(&mut child);
+                        terminate(child);
                         rollback(data, "Новая сборка не прошла проверку запуска")?;
                         remove(&runtime.join("jarvisd.pid"))?;
                         remove(&port_file)?;
@@ -174,10 +207,11 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
                 let mut high_rss_hits = 0u32;
                 while child.try_wait()?.is_none() {
                     if STOP.load(Ordering::Relaxed) || data.join("disabled").exists() {
-                        terminate(&mut child);
+                        stopped_by_us = true;
+                        terminate(child);
                         break;
                     }
-                    if let Some(limit) = rss_limit
+                    if let Some(limit) = rss_limit.filter(|_| memory_restarts < RSS_RESTARTS)
                         && last_rss_check.elapsed() >= RSS_CHECK_INTERVAL
                     {
                         last_rss_check = Instant::now();
@@ -193,11 +227,24 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
                             }
                             false
                         }) {
-                            terminate(&mut child);
+                            memory_restarts += 1;
+                            stopped_by_us = true;
+                            terminate(child);
                             break;
                         }
                     }
                     thread::sleep(Duration::from_millis(200));
+                }
+                // Обычный выход с кодом 0 — перезапуск из панели или обновление, а не падение.
+                if !stopped_by_us && !child.wait()?.success()
+                    && let Some((_, crashes)) = probation.as_mut().filter(|(since, _)| since.elapsed() < PROBATION)
+                {
+                    *crashes += 1;
+                    if *crashes >= CRASHES_ON_PROBATION && previous.is_file() && !marker.exists() {
+                        eprintln!("jarvis-supervisor: новая сборка падает, возвращаю прежнюю");
+                        rollback(data, "Новая сборка падала после запуска, вернул прежнюю")?;
+                        probation = None;
+                    }
                 }
             }
             Err(error) if update.is_some() => {
@@ -292,7 +339,8 @@ fn terminate(child: &mut Child) {
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
     }
-    for _ in 0..20 {
+    // Плагины ядро останавливает по одному, на каждый уходит до двух секунд.
+    for _ in 0..45 {
         if child.try_wait().is_ok_and(|status| status.is_some()) {
             return;
         }
@@ -324,6 +372,15 @@ mod tests {
         assert_eq!(b.next_delay(Duration::from_secs(2)), Duration::from_secs(15));
         assert_eq!(b.next_delay(Duration::from_secs(30)), Duration::from_secs(1));
         assert_eq!(b.next_delay(Duration::from_secs(1)), Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_does_not_leave_the_core_running() {
+        let child = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        drop(Core(child));
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "ядро осталось без присмотра");
     }
 
     #[test]

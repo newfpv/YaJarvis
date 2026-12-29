@@ -20,6 +20,12 @@
   let total = $derived((hours || 0)*3600 + (minutes || 0)*60 + (seconds || 0));
   let relative = $state(!id);
   let delay = $state(15);
+  const weekdays = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+  const originalRepeat = original.repeat_seconds ? "interval" : original.repeat_days?.length ? "days" : "once";
+  let repeat = $state(originalRepeat);
+  let repeatDays = $state([...(original.repeat_days || [0, 1, 2, 3, 4, 5, 6])]);
+  let repeatMinutes = $state(original.repeat_seconds ? original.repeat_seconds / 60 : 60);
+  let repeatUntil = $state(original.repeat_until || "");
   let error = $state("");
   let deleting = $state(false);
 
@@ -38,6 +44,18 @@
   function payload() {
     const data = {kind, label:label.trim()};
     if (kind === "timer") return {...data, seconds:total};
+    if (repeat === "interval") {
+      const repeat_seconds = Math.round(repeatMinutes * 60);
+      if (original.enabled && repeat_seconds === original.repeat_seconds &&
+          repeatUntil === (original.repeat_until || "")) return data;
+      return {...data, repeat_seconds, repeat_until:repeatUntil || null};
+    }
+    if (repeat === "days") {
+      if (original.enabled && time === original.time &&
+          repeatDays.join() === original.repeat_days?.join()) return data;
+      return {...data, time, repeat_days:repeatDays};
+    }
+    if (originalRepeat === "once" && !relative && date === original.date && time === original.time && original.enabled) return data;
     return relative ? {...data, in_minutes:delay} : {...data, date, time};
   }
 
@@ -80,17 +98,43 @@
       <label>О чём напомнить?
         <input id="note-subject" type="text" maxlength="80" placeholder="Например, забрать заказ" required bind:value={label}>
       </label>
-      <label>Время напоминания
-        <SettingSelect label="Время напоминания" value={relative} options={[[true, "Через"], [false, "Дата и время"]]}
-          onchange={(next) => { if (next) relative = true; else useDate(); }} />
+      <label>Повтор
+        <SettingSelect label="Повтор" value={repeat} options={[["once", "Один раз"], ["days", "По дням недели"], ["interval", "Через равные интервалы"]]}
+          onchange={(next) => {
+            repeat = next;
+            if (next === "days") {
+              if (!repeatDays.length) repeatDays = weekdays.map((_, day) => day);
+              time ||= nextHour.slice(11);
+            }
+          }} />
       </label>
-      {#if relative}
-        <label>Минуты<input type="number" inputmode="numeric" id="note-delay" min="1" max="525600" required bind:value={delay}></label>
-      {:else}
-        <div class="appointment">
-          <label>Дата<input type="date" min={today} required bind:value={date}></label>
-          <label>Время<input type="time" required bind:value={time}></label>
+      {#if repeat === "days"}
+        <label>Время<input type="time" required bind:value={time}></label>
+        <div class="presets weekdays" role="group" aria-label="Дни повтора">
+          {#each weekdays as name, day}
+            <button type="button" aria-pressed={repeatDays.includes(day)}
+              onclick={() => repeatDays = repeatDays.includes(day)
+                ? repeatDays.filter((d) => d !== day) : [...repeatDays, day].sort()}>{name}</button>
+          {/each}
         </div>
+      {:else if repeat === "interval"}
+        <div class="appointment">
+          <label>Интервал, мин<input type="number" inputmode="decimal" min="1" max="525600" step="any" required bind:value={repeatMinutes}></label>
+          <label>До (сегодня, необязательно)<input type="time" bind:value={repeatUntil}></label>
+        </div>
+      {:else}
+        <label>Время напоминания
+          <SettingSelect label="Время напоминания" value={relative} options={[[true, "Через"], [false, "Дата и время"]]}
+            onchange={(next) => { if (next) relative = true; else useDate(); }} />
+        </label>
+        {#if relative}
+          <label>Минуты<input type="number" inputmode="numeric" id="note-delay" min="1" max="525600" required bind:value={delay}></label>
+        {:else}
+          <div class="appointment">
+            <label>Дата<input type="date" min={today} required bind:value={date}></label>
+            <label>Время<input type="time" required bind:value={time}></label>
+          </div>
+        {/if}
       {/if}
     {/if}
 
@@ -106,7 +150,7 @@
       <button type="button" class="btn ghost" disabled={busy}
         onclick={() => { if (deleting) { deleting = false; error = ""; } else dialog.close(); }}>Отмена</button>
       <button type="submit" class="btn primary save" disabled={busy || (!deleting && (
-        (kind === "timer" && (total < 1 || total > 86400)) || (kind === "reminder" && !label.trim())
+        (kind === "timer" && (total < 1 || total > 86400)) || (kind === "reminder" && (!label.trim() || (repeat === "days" && !repeatDays.length)))
       ))}>{deleting ? "Удалить" : id ? "Сохранить" : submitLabels[kind]}</button>
     </footer>
   </form>
@@ -142,6 +186,7 @@
   .duration input {appearance:textfield}
   .duration input::-webkit-inner-spin-button {display:none}
   .presets {grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-top:-8px}
+  .weekdays {grid-template-columns:repeat(7,minmax(0,1fr))}
   .presets button {
     background:var(--raise);color:var(--ink2);border:0;border-radius:10px;min-height:40px;padding:0;
     font:600 13px var(--sans);cursor:pointer;

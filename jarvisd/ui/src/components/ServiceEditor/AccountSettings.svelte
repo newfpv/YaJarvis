@@ -1,10 +1,11 @@
 <script>
-  import { icon, tip } from "#helpers/core.js";
+  import SettingSelect from "#components/SettingSelect.svelte";
+  import { api, icon, tip, toast } from "#helpers/core.js";
   import VpnSwitch from "./VpnSwitch.svelte";
   import ChatGptAccount from "./ChatGptAccount.svelte";
   import YandexMusicAccount from "./YandexMusicAccount.svelte";
 
-  let { id, state: snapshot, action, keydown } = $props();
+  let { id, state: snapshot, action, keydown, refresh } = $props();
   let account = $derived(snapshot[id] || {});
   let ym = $derived(snapshot.yandex_music || {});
   let ymAccounts = $derived(Array.isArray(ym.accounts) ? ym.accounts : []);
@@ -24,6 +25,19 @@
   );
   let smartLife = $derived(id === "smartlife");
   let youtubeCookies = $state("");
+  let savingVoiceTransport = $state(false);
+
+  async function setVoiceTransport(mode) {
+    savingVoiceTransport = true;
+    try {
+      await api("PUT", "/api/settings", { chatgpt_voice_transport: mode });
+      await refresh();
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      savingVoiceTransport = false;
+    }
+  }
 </script>
 
 {#if id === "chatgpt"}
@@ -51,6 +65,13 @@
     <div class="row"><button type="button" class="btn primary" id="cg-in" onclick={action}>Добавить аккаунт</button></div>
   {/if}
   <p class="note">Повторный вход в тот же аккаунт обновляет его авторизацию. Переключение закрывает текущий разговор. Локальная память колонки общая; облачные сессии разделены по аккаунтам.</p>
+  <div class="f">
+    <label for="cg-voice-transport">Протокол голосовых звонков</label>
+    <SettingSelect id="cg-voice-transport" label="Протокол голосовых звонков" description="cg-voice-transport-note"
+      value={snapshot.chatgpt_voice_transport || "auto"} options={[["auto", "Авто"], ["tcp", "Только TCP"], ["udp", "Только UDP"]]}
+      disabled={savingVoiceTransport} onchange={setVoiceTransport} />
+    <small class="note" id="cg-voice-transport-note">Применяется со следующего звонка.</small>
+  </div>
   <VpnSwitch {id} state={snapshot} {action} />
 {:else if id === "youtube"}
   {#if youtube.code}

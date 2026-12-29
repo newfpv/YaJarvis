@@ -5,11 +5,13 @@ pub mod catalog;
 mod notes;
 pub mod card;
 pub mod wake_access;
+pub mod page;
 pub mod coresvc;
 pub mod install;
 mod builtin;
 pub mod bridge;
 mod process;
+mod ring;
 mod official;
 pub(crate) mod modules;
 #[cfg(feature = "native-plugins")]
@@ -84,7 +86,7 @@ pub fn categories_json() -> Value {
 pub const CORE_TOOLS: &[&str] = &[
     "smart_home", "play_music", "music_control", "alice_command", "recall_conversation", "edit_memory",
     // Старое имя остаётся зарезервированным для запросов из уже открытых сессий.
-    "switch_profile", "review_current_wake",
+    "switch_profile", "review_current_wake", "not_for_me",
     "home_assistant", "xiaomi_home", "smart_life",
 ];
 
@@ -389,6 +391,9 @@ pub struct Manifest {
     pub reboot_on_update: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<Page>,
+    /// Плагин сам дополняет страницу своих настроек: варианты, подсказки, значения.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub live_page: bool,
     /// Права Lua-плагина (что ему можно): network, say, tools, commands…
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<String>,
@@ -742,6 +747,8 @@ pub struct Hooks {
     pub say: Box<dyn Fn(String) + Send + Sync>,
     /// Закончить текущий разговор с ассистентом (`true`: сразу). false, если разговора нет.
     pub dialog_close: Box<dyn Fn(&str, bool) -> bool + Send + Sync>,
+    /// Сыграть звук из плагина. Ошибка — почему сейчас нельзя.
+    pub sound: Box<dyn Fn(&str, Vec<u8>) -> Result<(), &'static str> + Send + Sync>,
     /// Идёт ли сейчас разговор с ассистентом.
     pub dialog_active: Box<dyn Fn() -> bool + Send + Sync>,
     pub alice: Box<dyn Fn(String, bool) -> BoxFut<bool> + Send + Sync>,
@@ -760,6 +767,7 @@ impl Default for Hooks {
             event: Box::new(|_, _, _| {}),
             say: Box::new(|_| {}),
             dialog_close: Box::new(|_, _| false),
+            sound: Box::new(|_, _| Err("busy")),
             dialog_active: Box::new(|| false),
             alice: Box::new(|_, _| Box::pin(async { false })),
             info: Box::new(|| json!({})),
@@ -791,14 +799,14 @@ impl Runtime {
             Runtime::Lua(n) => n.tools(),
         }
     }
-    pub async fn call_tool(&self, name: &str, args: &str) -> Option<String> {
+    pub async fn call_tool(&self, name: &str, args: &str, speaker: Option<&crate::bio::SpeakerMatch>) -> Option<String> {
         match self {
             Runtime::Builtin(_) | Runtime::Official(_) => None,
-            Runtime::Process(n) => n.call_tool(name, args).await,
+            Runtime::Process(n) => n.call_tool(name, args, speaker).await,
             #[cfg(feature = "native-plugins")]
             Runtime::Native(n) => n.call_tool(name, args).await,
             #[cfg(feature = "lua")]
-            Runtime::Lua(n) => n.call_tool(name, args).await,
+            Runtime::Lua(n) => n.call_tool(name, args, speaker).await,
         }
     }
     /// Инструмент со структурным ответом для другого плагина. `ctx`: `{caller, request_id}`.
@@ -941,6 +949,13 @@ impl Runtime {
             }
             #[cfg(feature="lua")]
             Self::Lua(_)=>Err("Lua-плагин не является провайдером подключения".into()),
+        }
+    }
+    /// Речь Gemini по мере готовности. Умеет только встроенный провайдер.
+    pub async fn speak(&self, params: Value, timeout: Duration, sound: impl FnMut(Vec<u8>) + Send) -> Result<(), String> {
+        match self {
+            Self::Builtin(b) => b.speak(params, timeout, sound).await,
+            _ => Err("Провайдер не отдаёт речь потоком".into()),
         }
     }
     pub async fn notify(&self, method:&str, params:Value)->Result<(),String> {
@@ -1317,14 +1332,14 @@ impl Host {
                 if let Some(mut st) = st {
                     if st.official
                         && st.source != "core"
-                        && !st.source.eq_ignore_ascii_case(crate::DEFAULT_REPO)
+                        && !st.source.eq_ignore_ascii_case(crate::PLUGINS_REPO)
                     {
                         log::info!(
                             "плагины: {id}: обновляю официальный источник {} -> {}",
                             st.source,
-                            crate::DEFAULT_REPO
+                            crate::PLUGINS_REPO
                         );
-                        st.source = crate::DEFAULT_REPO.into();
+                        st.source = crate::PLUGINS_REPO.into();
                     }
                     g.state.insert(id, st);
                 }
@@ -1866,8 +1881,13 @@ impl Host {
     }
 
     pub async fn call_tool(&self, name: &str, args: &str) -> Option<String> {
+        self.call_tool_by(name, args, None).await
+    }
+
+    /// `speaker` — кто попросил, если голос узнан.
+    pub async fn call_tool_by(&self, name: &str, args: &str, speaker: Option<&crate::bio::SpeakerMatch>) -> Option<String> {
         for rt in self.running() {
-            if let Some(r) = rt.call_tool(name, args).await {
+            if let Some(r) = rt.call_tool(name, args, speaker).await {
                 return Some(r);
             }
         }
@@ -2440,7 +2460,7 @@ mod tests {
             ("plugin.json", r#"{"id":"chatgpt","name":"Old","version":"0.2.5","kind":"rust","category":"assistant","main":"plugin","api":1,"provides":["chatgpt"]}"#),
             ("plugin", "stub"),
         ]);
-        match host.install(&fake_zip, crate::DEFAULT_REPO, true).await {
+        match host.install(&fake_zip, crate::PLUGINS_REPO, true).await {
             Err(err) => assert!(err.contains("встроен"), "{err}"),
             Ok(_) => panic!("embedded provider zip must be rejected"),
         }
@@ -2503,14 +2523,14 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        assert_eq!(src_of("yandexhome"), crate::DEFAULT_REPO);
-        assert_eq!(src_of("weather"), crate::DEFAULT_REPO);
+        assert_eq!(src_of("yandexhome"), crate::PLUGINS_REPO);
+        assert_eq!(src_of("weather"), crate::PLUGINS_REPO);
         assert_eq!(src_of("custom"), "other/repo");
 
         let saved: BTreeMap<String, PluginState> =
             serde_json::from_slice(&std::fs::read(dir.join("plugins.json")).unwrap()).unwrap();
-        assert_eq!(saved["yandexhome"].source, crate::DEFAULT_REPO);
-        assert_eq!(saved["weather"].source, crate::DEFAULT_REPO);
+        assert_eq!(saved["yandexhome"].source, crate::PLUGINS_REPO);
+        assert_eq!(saved["weather"].source, crate::PLUGINS_REPO);
         assert_eq!(saved["custom"].source, "other/repo");
 
         host.stop_all().await;

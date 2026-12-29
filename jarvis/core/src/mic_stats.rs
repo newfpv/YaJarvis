@@ -246,14 +246,19 @@ pub fn health() -> MicHealth {
 }
 
 /// Фоновая проверка микрофонов раз в 30 с и слежение за ручной сменой громкости раз в 2 с.
-pub fn spawn_watch() {
+pub fn spawn_watch(store: crate::settings::Store) {
     let _ = std::thread::Builder::new()
         .name("mic-stats".into())
         .stack_size(128 * 1024)
-        .spawn(|| {
+        .spawn(move || {
             let mut tick = 0u32;
             loop {
-                observe_volume(crate::speakervol::speaker_percent());
+                // Ручную смену громкости ждёт только «умная громкость», а спрашивать её — это запуск amixer.
+                if store.with(|s| s.smart_speaker_volume) {
+                    observe_volume(crate::speakervol::speaker_percent());
+                } else {
+                    WATCH.lock().unwrap().last_seen = None;
+                }
                 if tick % 15 == 0 {
                     check_health();
                 }

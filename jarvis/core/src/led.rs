@@ -1861,6 +1861,22 @@ impl St {
             || self.mini2_moods()
     }
 
+    /// Почему глазки на часах Мини 2 сейчас не показать по прямой просьбе; `None` — показать можно.
+    /// От выбора «Анимация во время разговора» это не зависит: человек попросил сам.
+    fn eyes_on_request_refused(&self) -> Option<&'static str> {
+        if !self.mini2_display() {
+            Some("на этой колонке глазки по просьбе не показываются")
+        } else if self.off {
+            Some("подсветка выключена в настройках")
+        } else if self.muted {
+            Some("микрофон выключен, часы показывают это")
+        } else if matches!(self.mode, Mode::Alarm | Mode::Error) {
+            Some("часы сейчас заняты")
+        } else {
+            None
+        }
+    }
+
     /// Мини 2 рисует на часах свои глазки (выбор «Анимация во время разговора» в панели).
     fn mini2_eyes_on(&self) -> bool {
         self.midi.mini2_eyes && !self.muted && !self.off && self.mini2_display()
@@ -4003,6 +4019,20 @@ pub fn show_mood(mood: crate::led_face::Mood, duration: Duration) -> Result<(), 
     if inner.mood(mood, duration) { Ok(()) } else { Err("подсветка выключена или на этой колонке нечем показать") }
 }
 
+/// Глазки на часах по прямой просьбе («покажи глазки»). Err — почему не показали.
+pub fn show_eyes(mood: crate::led_face::Mood, duration: Duration) -> Result<(), &'static str> {
+    let inner = GLOBAL.get().and_then(std::sync::Weak::upgrade).ok_or("подсветки нет")?;
+    inner.show_eyes(mood, duration)
+}
+
+/// Есть ли на колонке часы, где глазки показываются по просьбе (для списка инструментов модели).
+pub fn eyes_on_request_available() -> bool {
+    GLOBAL.get().and_then(std::sync::Weak::upgrade).is_some_and(|inner| {
+        let st = inner.st.lock().unwrap();
+        !st.off && st.mini2_display()
+    })
+}
+
 /// Можно ли сейчас показывать настроения (для списка инструментов модели).
 pub fn moods_available() -> bool {
     GLOBAL.get().and_then(std::sync::Weak::upgrade).is_some_and(|inner| {
@@ -4050,6 +4080,20 @@ impl Inner {
         }
         self.wake.notify_one();
         true
+    }
+
+    /// Глазки с настроением на часах Мини 2 по прямой просьбе: разовый показ, потом время вернётся само.
+    fn show_eyes(&self, mood: crate::led_face::Mood, duration: Duration) -> Result<(), &'static str> {
+        let mut st = self.st.lock().unwrap();
+        if let Some(why) = st.eyes_on_request_refused() {
+            return Err(why);
+        }
+        let duration = duration.clamp(Duration::from_secs(1), Duration::from_secs(15));
+        st.start_show(crate::led_mini2::Show::face(crate::led_face::Expression::Mood(mood), duration));
+        log::info!("подсветка: глазки «{}» на часах по просьбе на {:.0} с", mood.title(), duration.as_secs_f64());
+        drop(st);
+        self.wake.notify_one();
+        Ok(())
     }
 
     fn mood(&self, mood: crate::led_face::Mood, duration: Duration) -> bool {
@@ -5916,6 +5960,32 @@ mod tests {
         other.midi.mini2_eyes = true;
         other.mode = Mode::Listening;
         assert_eq!(other.mini2_dialogue_face(), None);
+    }
+
+    #[test]
+    fn mini2_shows_eyes_on_request_even_when_the_talk_animation_is_off() {
+        let mut st = state_with_clock((1..=4).map(|i| mini2_segment(&format!("mini2:white:clock-g{i}"), &format!("g{i}"))).collect());
+        // «Анимация во время разговора» выключена, как по умолчанию: сама колонка глазки не рисует…
+        assert!(!st.midi.mini2_eyes && !st.can_show_mood());
+        // …но прямую просьбу «покажи глазки» выполняет.
+        assert_eq!(st.eyes_on_request_refused(), None);
+        st.wave = true;
+        assert_eq!(st.eyes_on_request_refused(), None, "вид «волна» просьбе не мешает: у настроения есть лицо");
+        st.wave = false;
+        // Выключенный микрофон, будильник и ошибка важнее, и причина называется.
+        st.muted = true;
+        assert!(st.eyes_on_request_refused().is_some_and(|why| why.contains("микрофон")));
+        st.muted = false;
+        for mode in [Mode::Alarm, Mode::Error] {
+            st.mode = mode;
+            assert!(st.eyes_on_request_refused().is_some(), "{mode:?}");
+        }
+        st.mode = Mode::Listening;
+        st.off = true;
+        assert!(st.eyes_on_request_refused().is_some_and(|why| why.contains("выключена")));
+        // На других часах такого показа нет.
+        let other = state_with_clock(vec![mini2_segment("aux:white:clock-a1", "a1")]);
+        assert!(other.eyes_on_request_refused().is_some());
     }
 
     /// Часы Мини 2 со всеми сегментами, на них Алиса показывает 11:11.

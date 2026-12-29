@@ -94,6 +94,8 @@ pub async fn settings(State(app): State<App>, Path(id): Path<String>, b: Bytes) 
         recognize: Option<bool>,
         #[serde(default)]
         auto_assistant: Option<bool>,
+        #[serde(default)]
+        say_name: Option<bool>,
     }
     let Some(req) = body::<Req>(&b) else { return bad("пустой запрос") };
     if let Some(enabled) = req.memory {
@@ -113,6 +115,12 @@ pub async fn settings(State(app): State<App>, Path(id): Path<String>, b: Bytes) 
             return bad(e);
         }
         log::info!("люди: выбор ассистента по голосу для человека {} в панели", if enabled { "включён" } else { "выключен" });
+    }
+    if let Some(enabled) = req.say_name {
+        if let Err(e) = app.bio.set_say_name(&id, enabled) {
+            return bad(e);
+        }
+        log::info!("люди: обращение по имени для человека {} в панели", if enabled { "включено" } else { "выключено" });
     }
     reply(StatusCode::OK, json!({"ok": true}))
 }

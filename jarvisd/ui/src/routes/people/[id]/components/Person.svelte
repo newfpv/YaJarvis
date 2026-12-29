@@ -102,6 +102,16 @@
     });
   }
 
+  function setSayName(enabled) {
+    if (!person) return Promise.resolve();
+    return run("say-name", async () => {
+      await api("POST", `/api/people/${encodeURIComponent(person.id)}/settings`, { say_name: !!enabled });
+      await load();
+      changed();
+      toast(enabled ? "Ассистент будет начинать ответ с имени" : "Ассистент не будет начинать ответ с имени");
+    });
+  }
+
   function setAutoAssistantAfterProfile(profileId) {
     if (!person) return Promise.resolve();
     return run("profile", async () => {
@@ -309,6 +319,10 @@
         <div class="f">
           <label for="person-recognize">Узнавать по голосу {@html tip("Если выключить, голос этого человека не узнаётся, пока не включите снова. Образцы сохраняются.")}</label>
           <SettingSelect id="person-recognize" label="Узнавать по голосу" value={person.recognize !== false} disabled={!!busy} onchange={setRecognize} />
+        </div>
+        <div class="f">
+          <label for="person-say-name">Называть по имени в начале ответа {@html tip("Так видно, что колонка узнала вас. Только при уверенном узнавании и только в первом ответе разговора. Работает в ответах ИИ. Быстрые команды и команды плагинов отвечают без имени.")}</label>
+          <SettingSelect id="person-say-name" label="Называть по имени в начале ответа" value={!!person.say_name} disabled={!!busy || person.recognize === false} onchange={setSayName} />
         </div>
         <div class="f">
           <label for="person-memory-toggle">Помнить разговоры {@html tip("Если выключить, разговоры этого человека не записываются — как у гостя. Семейная память общая.")}</label>

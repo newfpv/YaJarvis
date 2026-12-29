@@ -747,13 +747,15 @@ impl Classic {
                     "Локальный режим: команда не распознана.".to_string()
                 } else {
                     let history=context.history.lock().unwrap().clone();
+                    // Имя по просьбе человека звучит только в первом ответе разговора.
+                    let first_turn=!history.iter().any(|t| t.role=="user");
                     let (extra,defs)=context.tools.prepare().await;
                     let llm_provider = {
                         let e = context.profile.effective_llm_engine();
                         if e.is_empty() { "classic" } else { e }
                     };
                     crate::lat::mark("LLM: старт");
-                    let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}{}\n{}\n{extra}",context.instructions,crate::bio::speaker_note(context.speaker.clone()).await,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
+                    let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}{}\n{}\n{extra}",context.instructions,crate::bio::speaker_note(context.speaker.clone(), first_turn).await,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
                         Ok(r) => r,
                         Err(e) => return Err(self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e)),
                     };
@@ -836,12 +838,13 @@ impl Classic {
                     "Локальный режим: команда не распознана.".to_string()
                 } else {
                     let history=context.history.lock().unwrap().clone();
+                    let first_turn=!history.iter().any(|t| t.role=="user");
                     let (extra,defs)=context.tools.prepare().await;
                     let llm_provider = {
                         let e = context.profile.effective_llm_engine();
                         if e.is_empty() { "classic" } else { e }
                     };
-                    let instructions = format!("{}{}\n{}\n{extra}",context.instructions,crate::bio::speaker_note(context.speaker.clone()).await,crate::rules::BACKEND_RULES);
+                    let instructions = format!("{}{}\n{}\n{extra}",context.instructions,crate::bio::speaker_note(context.speaker.clone(), first_turn).await,crate::rules::BACKEND_RULES);
                     // У Gemini лимит TTS считается по запросам (на бесплатном ключе небольшой),
                     // поэтому при озвучке через Gemini не дробим поток LLM на несколько TTS-вызовов.
                     let stream_llm_to_tts = !matches!(context.profile.effective_tts_engine(), "none" | "gemini");

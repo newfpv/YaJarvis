@@ -264,7 +264,7 @@ impl ChatGptSession {
         let t0 = Instant::now();
         let open = async {
             if dot_id.is_empty() {
-                instructions.push_str(&crate::bio::speaker_note(speaker).await);
+                instructions.push_str(&crate::bio::speaker_note(speaker, true).await);
             }
             if self.prompt_revoked() { return Err("Разрешение на разговор отозвано".into()); }
             let left = OPEN_TIMEOUT.saturating_sub(t0.elapsed()).max(Duration::from_secs(1));

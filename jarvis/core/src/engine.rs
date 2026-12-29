@@ -2609,7 +2609,7 @@ impl Engine {
         if cancelled() { return !parallel; }
         if text.is_empty() { return false; }
         // Звонящий будильник «стоп» выключает и без имени.
-        if unsure && !alarm && !fastcmd::heard_name(&text, wake) {
+        if unsure && !alarm && !fastcmd::heard_name(&text, wake) && !fastcmd::misheard_name(&text, wake) {
             log::info!("Джарвис: колонка распознала фразу без имени, команду не выполняю");
             return false;
         }

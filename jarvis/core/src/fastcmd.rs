@@ -530,12 +530,21 @@ pub fn heard_name(text: &str, phrase: &str) -> bool {
     if name == norm_text(crate::wake_profiles::DEFAULT_PHRASE) {
         // Прогноз погоды по телевизору — частая причина срабатывания.
         words.retain(|w| !matches!(*w, "жара" | "жары" | "жаре" | "жару" | "жарой")
-            && !["жарк", "жарит", "жарю", "жарен", "дарвин"].iter().any(|hot| w.starts_with(hot)));
-        return has_name(&words.join(" "));
+            && !["жарк", "жарит", "жарю", "жарен"].iter().any(|hot| w.starts_with(hot))
+            && (*w == "дарвин" || !w.starts_with("дарвин")));
+        let call = after_lead(&words);
+        // «Чар вис»: встроенная модель пишет имя и двумя словами.
+        let split = call.windows(2).take(2)
+            .any(|w| matches!(w[1], "вис" | "вес" | "виз" | "бис" | "vis" | "wis") && name_like(&w.concat()));
+        return split || has_name(&words.join(" ")) || has_name(&call.join(" "));
     }
     let parts = name.split_whitespace().count();
     let whole = name.replace(' ', "");
-    let slack = match whole.chars().count() {
+    // Ошибки считаем по самому имени, без «окей»: иначе «новый компьютер» сойдёт за «Окей, компьютер».
+    let names: Vec<&str> = name.split_whitespace().collect();
+    let bare = after_lead(&names);
+    let bare_name = if bare.is_empty() { whole.clone() } else { bare.concat() };
+    let slack = match bare_name.chars().count() {
         0..=3 => 0,
         4..=6 => 1,
         7..=9 => 2,
@@ -551,12 +560,27 @@ pub fn heard_name(text: &str, phrase: &str) -> bool {
         let said = latin(said);
         edit_distance(&said, &sounds) <= slack + 1 || bones.len() > 1 && consonants(&said) == bones
     };
+    // «Эй» и «окей» из имени расшифровка часто теряет. Остаток ищем только в начале: «друг» бывает и в разговоре.
+    if !bare.is_empty() && bare.len() < parts {
+        let call = after_lead(&words);
+        let slack = bare_name.chars().count().saturating_sub(4) / 3;
+        if call.get(..bare.len()).is_some_and(|said| edit_distance(&said.concat(), &bare_name) <= slack) {
+            return true;
+        }
+    }
     (parts.saturating_sub(1).max(1)..=parts + 1).any(|size| {
         words.windows(size).map(<[&str]>::concat).any(|said| {
             // Разорванное имя («на стя») должно сойтись целиком, иначе именем станет «на сто».
             if size > parts { said == whole || latin(&said) == sounds } else { like(&said) }
         })
     })
+}
+
+/// Слова после «эй», «слушай», «окей».
+fn after_lead<'a, 'b>(words: &'a [&'b str]) -> &'a [&'b str] {
+    let lead = |w: &&str| matches!(*w, "эй" | "ей" | "хей" | "хай" | "слушай" | "послушай" | "ну" | "так" | "а" | "и" | "ой"
+        | "привет" | "ок" | "окей" | "hey" | "hi" | "ok" | "okay");
+    &words[words.iter().take_while(|w| lead(w)).count()..]
 }
 
 fn consonants(sounds: &str) -> String {
@@ -637,6 +661,12 @@ pub fn local_command(text: &str, phrase: &str) -> String {
         rest = tail;
     }
     if cmd == "джарвис" { String::new() } else { cmd }
+}
+
+/// Перед готовой командой стоит слово, которое `local_command` выбросил: так встроенная модель пишет имя.
+pub fn misheard_name(text: &str, phrase: &str) -> bool {
+    let cmd = strip_lead(&norm_text(&command_for_phrase(text, phrase)));
+    cmd != "джарвис" && local_command(text, phrase) != cmd
 }
 
 pub fn command_after_lost_name(text: &str) -> Option<String> {
@@ -747,6 +777,11 @@ mod tests {
         for name in ["джарвис", "Джарвис,", "жарвис", "чарвис", "jarbie", "jarwis", "jarwiz", "жармикс", "вис", "алис", "без", "з", "жар бес"] {
             assert_eq!(local_command(&format!("{name} выключи лампу"), "Джарвис"), "выключи лампу", "{name}");
             assert_eq!(local_command(&format!("{name} включи свет"), "Джарвис"), "включи свет", "{name}");
+            let text = format!("{name} включи свет");
+            assert!(misheard_name(&text, "Джарвис") || heard_name(&text, "Джарвис"), "{name}");
+        }
+        for text in ["включи свет", "не включи свет", "какая сегодня погода", "в эфире новости", "джарвис", ""] {
+            assert!(!misheard_name(text, "Джарвис"), "{text}");
         }
         for (text, wake, want) in [
             ("включи свет", "Джарвис", "включи свет"),
@@ -978,6 +1013,8 @@ fn misspelled_name_is_still_the_name() {
         ("Кортана, привет", "Cortana"), ("Cortana", "Кортана"), ("Макс, свет", "Max"), ("Чаппи, привет", "Chappie"),
         ("Вейдер, выключи", "Vader"), ("Майк, включи свет", "Mike"), ("Джо, привет", "Joe"), ("Элис, погода", "Alice"),
         ("Жарови, включи свет", "Джарвис"), ("Джарвис, жарко сегодня?", "Джарвис"),
+        ("Чар вис, включи свет", "Джарвис"), ("Ну так, Джарис, включи свет", "Джарвис"), ("Дарвин, включи свет", "Джарвис"),
+        ("Компьютер, включи свет", "Окей компьютер"), ("Друг, включи свет", "Эй друг"), ("Ну, друг, привет", "Эй друг"),
     ] {
         assert!(heard_name(text, phrase), "{text} / {phrase}");
     }
@@ -989,7 +1026,8 @@ fn misspelled_name_is_still_the_name() {
         ("Это на сто процентов правда", "Настя"), ("Нас ты не обманешь", "Настя"), ("Алексей пришёл домой", "Алекса"),
         ("Он придёт завтра", "Friday"), ("Приди домой", "Friday"), ("Фредди любит фрукты", "Friday"),
         ("Мама мыла раму", "Max"), ("Да", "Я"), ("Жара в Москве продлится до выходных", "Джарвис"),
-        ("Сегодня жарко", "Джарвис"), ("Теория Дарвина", "Джарвис"),
+        ("Сегодня жарко", "Джарвис"), ("Теория Дарвина", "Джарвис"), ("Удар в штангу", "Джарвис"),
+        ("Дар вашей семье", "Джарвис"), ("Вдруг пошёл дождь", "Эй друг"), ("Купили новый компьютер", "Окей компьютер"),
     ] {
         assert!(!heard_name(text, phrase), "{text} / {phrase}");
     }

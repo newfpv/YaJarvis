@@ -164,11 +164,13 @@ pub(crate) struct Phone(Mutex<Focus>, tokio::sync::Mutex<()>);
 pub(crate) enum PhoneStep {
     Absolute(i64),
     Relative,
+    /// Наушники или колонка, которым Станция отдаёт звук.
+    Headphones(i64),
 }
 
 impl PhoneStep {
     pub(crate) fn flash(&self, leds: &crate::led::Leds) {
-        if let Self::Absolute(level) = self {
+        if let Self::Absolute(level) | Self::Headphones(level) = self {
             leds.flash_volume(*level);
         }
     }
@@ -177,6 +179,7 @@ impl PhoneStep {
         match self {
             Self::Absolute(level) => format!("Громкость телефона {level} из 10."),
             Self::Relative => "Передал команду громкости телефону.".into(),
+            Self::Headphones(level) => format!("Громкость Bluetooth {level} из 10."),
         }
     }
 }
@@ -272,6 +275,12 @@ impl Phone {
     /// At either end of the phone's range keep the independent mixer intact.
     pub(crate) async fn volume_step(&self, delta: i64) -> Option<PhoneStep> {
         #[cfg(unix)]
+        if delta != 0 && headphones() {
+            // Два быстрых нажатия — два шага: иначе оба прочитали бы одну и ту же громкость.
+            let _guard = self.1.lock().await;
+            return headphones_step(delta).await;
+        }
+        #[cfg(unix)]
         if delta != 0 && self.playing() {
             let _guard = self.1.lock().await;
             let remote = {
@@ -355,6 +364,77 @@ impl Phone {
         }
         result
     }
+}
+
+/// Музыка идёт в наушники («Передача»): «громче» и «тише» меняют их громкость, а не молчащий
+/// динамик Станции (#460). Без абсолютной громкости у наушников шагает Станция, как раньше.
+pub(crate) fn headphones() -> bool {
+    super::is_source_mode()
+        && super::output_pcm_for(super::AudioRole::Music).is_some_and(|pcm| super::mix::mixes(&pcm))
+}
+
+#[cfg(unix)]
+async fn headphones_step(delta: i64) -> Option<PhoneStep> {
+    let mac = super::RUNTIME.read().unwrap().connected_mac.clone()?;
+    let reply = query(&["/", "org.freedesktop.DBus.ObjectManager.GetManagedObjects"]).await?;
+    if !reply.status.success() { return None; }
+    let (path, read) = source_volume(&String::from_utf8_lossy(&reply.stdout), &mac)?;
+    // BlueZ покажет новую громкость, только когда ответят наушники, а нажимают быстрее.
+    static LAST: Mutex<Option<(String, u8, Instant)>> = Mutex::new(None);
+    let old = LAST.lock().unwrap().as_ref()
+        .filter(|(p, _, at)| *p == path && at.elapsed() < Duration::from_secs(2))
+        .map_or(read, |(_, level, _)| *level);
+    let next = next_phone_volume(old, delta);
+    if next != old {
+        let value = format!("variant:uint16:{next}");
+        let result = query(&[&path, "org.freedesktop.DBus.Properties.Set",
+            "string:org.bluez.MediaTransport1", "string:Volume", &value]).await?;
+        if !result.status.success() {
+            log::info!("Bluetooth: наушники не приняли громкость: {}", String::from_utf8_lossy(&result.stderr).trim());
+            return None;
+        }
+        *LAST.lock().unwrap() = Some((path, next, Instant::now()));
+    }
+    Some(PhoneStep::Headphones(phone_level(next)))
+}
+
+/// Транспорт A2DP, которым Станция отдаёт звук устройству `mac` (UUID 110a), и его громкость 0–127.
+/// Volume есть только у устройств с абсолютной громкостью AVRCP.
+#[cfg(any(unix, test))]
+fn source_volume(raw: &str, mac: &str) -> Option<(String, u8)> {
+    let dev = format!("/dev_{}/", mac.to_ascii_uppercase().replace(':', "_"));
+    let (mut path, mut iface, mut key) = ("", "", "");
+    let (mut source, mut volume) = (false, None);
+    let mut found = None;
+    for line in raw.lines().map(str::trim) {
+        if let Some(new) = line.strip_prefix("object path \"").and_then(|v| v.strip_suffix('"')) {
+            (path, iface, key) = (new, "", "");
+            (source, volume) = (false, None);
+            continue;
+        }
+        if !path.contains(&dev) {
+            continue;
+        }
+        if let Some(s) = line.strip_prefix("string \"").and_then(|s| s.strip_suffix('"')) {
+            if s.starts_with("org.bluez.") { (iface, key) = (s, ""); } else { key = s; }
+        } else if let Some(val) = line.strip_prefix("variant") {
+            let val = val.trim();
+            if iface == "org.bluez.MediaTransport1" {
+                match key {
+                    "UUID" => source = val.strip_prefix("string \"")
+                        .is_some_and(|u| u.to_ascii_lowercase().starts_with("0000110a")),
+                    "Volume" => volume = val.strip_prefix("uint16 ")
+                        .and_then(|v| v.parse::<u8>().ok()).filter(|v| *v <= 127),
+                    _ => {}
+                }
+                if source && let Some(level) = volume {
+                    found = Some((path.to_owned(), level));
+                }
+            }
+            key = "";
+        }
+    }
+    found
 }
 
 async fn send(remote: &Remote, method: &str) -> Result<(), String> {

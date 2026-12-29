@@ -2639,7 +2639,8 @@ impl Engine {
                     }
                     let playback_active = muted_input || playing_voice;
                     let barge_enabled = e.voice_barge_in()
-                        && live.as_ref().is_some_and(|session| session.voice_barge_in());
+                        && live.as_ref().is_some_and(|session| session.voice_barge_in())
+                        && !crate::bluetooth::voice_on_speaker();
                     let closing = live.as_ref().is_some_and(|session| {
                         session.dialog().close_after_reply_requested() || session.dialog().followups_blocked()
                     });
@@ -3747,8 +3748,7 @@ impl Engine {
 
     /// Шаг громкости колонки голосом: через Алису, если она есть, иначе напрямую, со щелчком.
     fn apply_volume_step(&self, delta: i64) {
-        if self.music.phone.playing()
-            && let Some(step) = self.rt.block_on(self.music.phone.volume_step(delta)) {
+        if let Some(step) = self.rt.block_on(self.music.remote_step(delta)) {
             step.flash(&self.leds);
             return;
         }
@@ -6807,7 +6807,7 @@ impl Engine {
                     // тот же шаг мог уже сделать встроенный распознаватель — второй раз не шагаем
                     if crate::speakervol::claim_step(d) {
                         if matches!(va, crate::speakervol::VolumeAction::Step(_))
-                            && let Some(step) = rt.block_on(self.music.phone.volume_step(d)) {
+                            && let Some(step) = rt.block_on(self.music.remote_step(d)) {
                             step.flash(&self.leds);
                         } else {
                             self.leds.flash_volume(crate::speakervol::step_volume(d));

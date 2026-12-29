@@ -906,7 +906,7 @@ impl Player {
     /// Включается музыка, а модель ещё договаривает «Сейчас поставлю». Динамик Станции смешивает звук сам,
     /// и голос звучит поверх. Место освобождаем только там, где выход достаётся одному.
     pub fn make_way_for_music(&self) {
-        let alone = self.mini1_pcm.is_some() || crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Voice).is_some();
+        let alone = self.mini1_pcm.is_some() || crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Voice).is_some_and(|pcm| !crate::bluetooth::mix::mixes(&pcm));
         if alone {
             self.finish(Duration::from_millis(800));
             self.stop(true);

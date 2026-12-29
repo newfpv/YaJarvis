@@ -28,6 +28,14 @@ const FAILED: u8 = 3;
 /// Звук, отданный микшеру. Если его бросить, он смолкнет.
 pub(crate) struct Input(Arc<AtomicU8>);
 
+/// Последняя музыка, отданная микшеру: её два канала, у голоса и щелчков один.
+static MUSIC: std::sync::Mutex<std::sync::Weak<AtomicU8>> = std::sync::Mutex::new(std::sync::Weak::new());
+
+/// Музыка сейчас идёт в Bluetooth через микшер, а не из динамика Станции.
+pub(crate) fn music() -> bool {
+    MUSIC.lock().unwrap().upgrade().is_some_and(|state| state.load(Ordering::Acquire) == PLAYING)
+}
+
 impl Input {
     pub(crate) fn cancel(&self) {
         let _ = self.0.compare_exchange(PLAYING, CANCELLED, Ordering::AcqRel, Ordering::Acquire);
@@ -267,6 +275,7 @@ mod imp {
         nonblocking(read.as_raw_fd());
         crate::audio::pipe_size(write.as_raw_fd(), buffer);
         let state = Arc::new(AtomicU8::new(PLAYING));
+        if channels > 1 { *MUSIC.lock().unwrap() = Arc::downgrade(&state); }
         let mut source = Source::new(read.into(), channels, state.clone());
         let mut mixer = MIXER.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, tx)) = mixer.as_ref().filter(|(current, _)| current == pcm) {

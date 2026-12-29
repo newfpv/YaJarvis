@@ -213,3 +213,15 @@ fn absolute_volume_is_bound_to_the_playing_sink() {
     assert!(read_remote(&data.replace("uint16 64","uint16 200"), None).unwrap().transport_volume.is_none());
     assert!(read_remote(&data.replace("110b", "110a"), None).is_none());
 }
+
+#[test]
+fn headphones_volume_is_read_from_the_source_transport() {
+    // #460: «громче» с наушниками меняет их громкость, а не динамик Станции.
+    let mac = "F4:00:00:00:00:01";
+    let data = stream("110a", "idle") + "string \"Volume\"\nvariant uint16 64";
+    assert_eq!(source_volume(&data, mac), Some((format!("{DEVICE}/sep1/fd0"), 64)));
+    assert_eq!(source_volume(&data, "E4:10:10:10:10:12"), None);
+    assert_eq!(source_volume(&data.replace("110a", "110b"), mac), None);
+    assert_eq!(source_volume(&stream("110a", "active"), mac), None);
+    assert_eq!(PhoneStep::Headphones(5).reply(), "Громкость Bluetooth 5 из 10.");
+}

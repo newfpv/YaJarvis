@@ -97,6 +97,8 @@ struct BtRuntime {
     route_music: bool,
     route_sounds: bool,
     connected_mac: Option<String>,
+    /// Адрес и значок BlueZ подключённого устройства: по нему отличаем наушники от колонки.
+    output_icon: Option<(String, String)>,
     has_a2dp_pcm: bool,
     has_sco_pcm: bool,
     mic_active: bool,
@@ -118,6 +120,7 @@ impl Default for BtRuntime {
             route_music: true,
             route_sounds: true,
             connected_mac: None,
+            output_icon: None,
             has_a2dp_pcm: false,
             has_sco_pcm: false,
             mic_active: false,
@@ -473,6 +476,17 @@ pub fn output_pcm_for(role: AudioRole) -> Option<String> {
         return output_pcm_from(&rt, role);
     }
     output_pcm_from(&RUNTIME.read().unwrap(), role)
+}
+
+/// Ответы звучат из внешней колонки. Её эхо приходит в микрофон позже, чем умеет гасить AEC, и Джарвис
+/// принял бы себя за хозяина (#463). Наушники не в счёт: их микрофон Станции не слышит.
+pub fn voice_on_speaker() -> bool {
+    on_speaker(&RUNTIME.read().unwrap())
+}
+
+fn on_speaker(rt: &BtRuntime) -> bool {
+    output_pcm_from(rt, AudioRole::Voice).is_some()
+        && rt.output_icon.as_ref().is_some_and(|(mac, icon)| Some(mac) == rt.connected_mac.as_ref() && !icon.contains("head"))
 }
 
 pub fn is_source_mode() -> bool {
@@ -1748,6 +1762,15 @@ pub fn spawn_supervisor(store: crate::settings::Store, mic: Arc<crate::audio::Mi
                     continue;
                 }
                 RUNTIME.write().unwrap().set_output(output.as_ref());
+                let known = RUNTIME.read().unwrap().output_icon.as_ref().map(|(mac, _)| mac.clone());
+                if let Some(mac) = output.as_ref().map(|p| p.mac.clone()).filter(|mac| Some(mac) != known.as_ref())
+                    && let Some(dev) = live_managed_devices().into_iter().find(|d| d.mac == mac)
+                {
+                    RUNTIME.write().unwrap().output_icon = Some((mac, dev.icon));
+                    if voice_on_speaker() {
+                        log::info!("bluetooth: ответы звучат из внешней колонки, прерывают их только «стоп» и имя");
+                    }
+                }
                 drop(_guard);
                 let want_mic = s.bt_route_mic && !mic.is_muted();
                 let connected_mac = output.filter(|p| p.mic).map(|p| p.mac);
@@ -2043,6 +2066,14 @@ mod tests {
             output_pcm_from(&rt, AudioRole::Voice).as_deref(),
             Some("bluealsa:DEV=AA:BB:CC:DD:EE:FF,PROFILE=a2dp")
         );
+        assert!(!on_speaker(&rt), "что подключено, ещё неизвестно");
+        rt.output_icon = Some(("AA:BB:CC:DD:EE:FF".into(), "audio-headphones".into()));
+        assert!(!on_speaker(&rt), "эха наушников микрофон не слышит");
+        rt.output_icon = Some(("AA:BB:CC:DD:EE:FF".into(), "audio-card".into()));
+        assert!(on_speaker(&rt));
+        rt.route_voice = false;
+        assert!(!on_speaker(&rt), "ответы говорит сама Станция");
+        rt.route_voice = true;
         rt.route_music = false;
         assert_eq!(output_pcm_from(&rt, AudioRole::Music), None);
 

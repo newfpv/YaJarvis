@@ -938,13 +938,16 @@ async fn run(f: Flags, store: settings::Store) {
         Arc::new(move |text| {
             let (music, host) = (music.clone(), host.clone());
             Box::pin(async move {
-                if music.phone.playing()
+                if music.remote_volume()
                     && let Some(speakervol::VolumeAction::Step(d)) = speakervol::parse_volume_command(&text)
                 {
                     if !speakervol::claim_step(d) { return Some(String::new()); }
-                    if let Some(step) = music.phone.volume_step(d).await {
+                    if let Some(step) = music.remote_step(d).await {
                         return Some(step.reply());
                     }
+                    // Телефон или наушники громкость не приняли: шагает Станция.
+                    let next = tokio::task::spawn_blocking(move || speakervol::step_volume(d)).await.ok()?;
+                    return Some(format!("Громкость {next}."));
                 }
                 music.control(&host, &text).await
             })
@@ -1319,10 +1322,10 @@ async fn run(f: Flags, store: settings::Store) {
                     || buttons::media_grabbed()
                 {
                     let delta = if act == buttons::ButtonAction::VolumeUp { 1 } else { -1 };
-                    if app.engine.music.phone.playing() {
+                    if app.engine.music.remote_volume() {
                         let e = app.engine.clone();
                         app.engine.rt.spawn(async move {
-                            if let Some(step) = e.music.phone.volume_step(delta).await {
+                            if let Some(step) = e.music.remote_step(delta).await {
                                 step.flash(&e.leds);
                             } else {
                                 e.volume_step_feedback(speakervol::step_volume_fine(delta), delta);

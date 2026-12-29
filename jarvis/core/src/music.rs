@@ -580,6 +580,19 @@ impl Music {
         self.local_playing() || self.phone.playing()
     }
 
+    /// «Громче» и «тише» относятся не к динамику Станции: музыка идёт с телефона или звучит в наушниках.
+    /// Наушники подключены, а играет сама Станция (Алиса, плагин со своим выходом) — громкость её.
+    pub(crate) fn remote_volume(&self) -> bool {
+        self.phone.playing() || crate::bluetooth::media::headphones()
+            && (crate::bluetooth::mix::music() || !self.playing() && crate::bluetooth::current_routes().voice)
+    }
+
+    /// Шаг громкости телефона или наушников. None — менять громкость Станции.
+    pub(crate) async fn remote_step(&self, delta: i64) -> Option<crate::bluetooth::media::PhoneStep> {
+        if !self.remote_volume() { return None; }
+        self.phone.volume_step(delta).await
+    }
+
     /// Играет музыка плагина, то есть звук самого Джарвиса.
     pub(crate) fn plugin_playing(&self) -> bool {
         self.state.lock().unwrap().playing

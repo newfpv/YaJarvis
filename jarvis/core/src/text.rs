@@ -170,7 +170,7 @@ impl Engine {
                     }
                     crate::speakervol::VolumeAction::Step(d) | crate::speakervol::VolumeAction::StationStep(d) => {
                         if matches!(va, crate::speakervol::VolumeAction::Step(_))
-                            && let Some(step) = self.music.phone.volume_step(d).await {
+                            && let Some(step) = self.music.remote_step(d).await {
                             step.flash(&self.leds);
                             return Ok(step.reply());
                         }

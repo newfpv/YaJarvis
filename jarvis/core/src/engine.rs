@@ -412,6 +412,27 @@ fn should_wake_interrupt(
     wake_prob >= WAKE_INTERRUPT_MIN_PROB
 }
 
+/// Что делать с именем, которое услышал только усиленный микрофон.
+#[derive(Debug, PartialEq)]
+enum FarName {
+    /// Проверить некому: зовём как раньше.
+    Wake,
+    /// Разговор открываем молча, решает модель.
+    Check,
+    /// После пустой проверки идёт пауза.
+    Skip,
+}
+
+fn far_name(model_checks: bool, allowed: impl FnOnce() -> bool) -> FarName {
+    if !model_checks {
+        FarName::Wake
+    } else if allowed() {
+        FarName::Check
+    } else {
+        FarName::Skip
+    }
+}
+
 /// Колонка ещё ничего не ответила. Плеер Gemini открыт с начала разговора и ждёт голоса модели,
 /// поэтому «плеер открыт» не значит «говорит». Имя в это время — часть просьбы («Алиса, включи
 /// группу Алиса») или повторный оклик: перебивать нечего.
@@ -2293,6 +2314,8 @@ impl Engine {
                 // Шёпот издалека слышно только в усиленном микрофоне, и только в тихой комнате.
                 let mut far: Option<(crate::wake::Detector, crate::faint::Lift)> = None;
                 let mut far_paused = false;
+                // Когда имя из усиленного микрофона пропустили из-за паузы после пустых проверок.
+                let mut far_skipped: Option<Instant> = None;
                 let mut reported_input = false;
                 if e.mic.is_muted() {
                     log::info!("слово активации: при запуске микрофон выключен");
@@ -2628,11 +2651,31 @@ impl Engine {
                                 // Обычный голос из дальней комнаты прошивка глушит так же, как шёпот.
                                 let lifted = det.feed_secondary(&lift.feed(m.iter().map(|f| f[2])), None, true);
                                 if let Some(h) = lifted.filter(|_| hit.is_none()) {
-                                    log::info!("Джарвис: слово «{}» услышано в усиленном микрофоне (уверенность {:.2})", h.phrase, h.prob);
-                                    hit = Some(h);
+                                    // Усиление поднимает уверенность у любых слов: на Мини 2 и Станции 2 больше половины
+                                    // таких срабатываний кончались ничем. Где модель умеет проверить имя, решает она,
+                                    // молча и без отклика; после пустой проверки такие имена на время не принимаем.
+                                    let heard = format!("Джарвис: слово «{}» услышано только в усиленном микрофоне (уверенность {:.2}, основной {prob:.2})", h.phrase, h.prob);
+                                    // Слова других ассистентов модель активного не проверяет: они зовут как раньше.
+                                    match far_name(h.is_default && e.checks_doubtful_name(), || e.doubt.lock().unwrap().ask_far(now)) {
+                                        FarName::Wake => {
+                                            log::info!("{heard}");
+                                            hit = Some(h);
+                                        }
+                                        FarName::Check => {
+                                            log::info!("{heard} — проверю у модели, звали ли меня");
+                                            hit = Some(h);
+                                        }
+                                        FarName::Skip => {
+                                            log::info!("{heard} — недавно имя уже послышалось, пропускаю");
+                                            // То же слово не должно пройти следом как «имя шёпотом»: там усиленный канал тоже в счёте.
+                                            far_skipped = Some(now);
+                                            whispered_name = crate::whisper::Name::default();
+                                        }
+                                    }
                                 }
                                 lifted_prob = det.default_prob();
-                                crate::whisper::Name::sure(prob, lifted_prob, sensitivity)
+                                let skipped = far_skipped.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(2));
+                                crate::whisper::Name::sure(prob, if skipped { 0.0 } else { lifted_prob }, sensitivity)
                             }
                             None => {
                                 far_paused = true;
@@ -9698,6 +9741,28 @@ mod tests {
         assert!(interrupts(false, Some(now - ms(800))));
         // Между фразами ответа плеер открыт и молчит: тоже перебиваем, как раньше.
         assert!(interrupts(true, None));
+    }
+
+    #[test]
+    fn a_name_heard_only_by_the_amplified_microphone_is_checked_by_the_model() {
+        use super::{far_name, FarName};
+        use std::time::{Duration, Instant};
+        let (mut doubt, t) = (crate::wake::Doubt::default(), Instant::now());
+        // Мини 2, 29.12 20:05: имя с уверенностью 0,83 услышал только усиленный микрофон, колонка ответила чужой речи.
+        assert_eq!(far_name(true, || doubt.ask_far(t)), FarName::Check);
+        assert!(doubt.take(t), "такой разговор открывается как проверка: без отклика, имя ищет модель");
+        // Проверка оказалась зря: полминуты такие имена не принимаем, потом снова.
+        assert_eq!(far_name(true, || doubt.ask_far(t + Duration::from_secs(10))), FarName::Skip);
+        assert_eq!(far_name(true, || doubt.ask_far(t + Duration::from_secs(31))), FarName::Check);
+        // Вторая зряшная подряд: пауза вдвое дольше.
+        assert_eq!(far_name(true, || doubt.ask_far(t + Duration::from_secs(80))), FarName::Skip);
+        // Позвали по-настоящему: паузы больше нет.
+        doubt.confirmed();
+        assert_eq!(far_name(true, || doubt.ask_far(t + Duration::from_secs(81))), FarName::Check);
+        // Слово другого ассистента, не Gemini или пониженная чувствительность: модель имя не проверяет, всё как раньше.
+        let mut asked = false;
+        assert_eq!(far_name(false, || { asked = true; true }), FarName::Wake);
+        assert!(!asked, "паузу при этом не заводим");
     }
 
     #[test]

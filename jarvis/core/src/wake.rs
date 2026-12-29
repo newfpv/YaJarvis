@@ -617,6 +617,12 @@ impl Doubt {
         best.iter().zip(Self::ENOUGH).any(|(prob, enough)| *prob >= enough) && self.allow(now, 0)
     }
 
+    /// Имя услышал только усиленный микрофон, пусть и с полной уверенностью: усиление поднимает её
+    /// у любых слов, поэтому решает модель. Пауза общая с остальными проверками голоса.
+    pub fn ask_far(&mut self, now: Instant) -> bool {
+        self.allow(now, 0)
+    }
+
     /// То же для шёпота: его уверенность проверили по своему порогу.
     pub fn ask_whispered(&mut self, now: Instant) -> bool {
         self.allow(now, 1)

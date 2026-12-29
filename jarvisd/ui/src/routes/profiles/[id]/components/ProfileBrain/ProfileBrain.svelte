@@ -74,20 +74,32 @@
   let openAiModel = $derived(profile.engine === "openai" || profile.engine === "chatgpt" || (classic && usesOpenAiModel(profile.llm_engine)));
   let sttKind = $derived(modelKind(profile.stt_engine));
   let ttsKind = $derived(modelKind(profile.tts_engine));
-  const afterReplyOptions = [["listen", "Слушать дальше"], ["asked", "Слушать, если спросил сам"], ["name", "Ждать имени"]];
+  // «Слушать продолжение» с ChatGPT недоступно: там модель не умеет молча пропустить фразу.
+  let windowOff = $derived(profile.engine === "chatgpt");
+  let afterReplyOptions = $derived([["listen", "Слушать дальше"], ["window", "Слушать продолжение", windowOff],
+    ["asked", "Слушать, если спросил сам"], ["name", "Ждать имени"]]);
   const afterReplyHints = {
     listen: "Можно продолжать без имени, пока вы оба не замолчите.",
+    window: "После каждого ответа ещё несколько секунд слушает без имени и отвечает, только если продолжают разговор с ним. Разговоры между собой, телефон, телевизор и «спасибо» пропускает молча и заканчивает разговор. Сомневается — молчит: тогда позовите по имени.",
     asked: "Без имени можно ответить только на вопрос ассистента. Чтобы спросить ещё или перебить, позовите его снова.",
     name: "После ответа разговор закроется. Для следующего вопроса снова позовите ассистента.",
   };
-  let afterReply = $derived(!profile.single_reply ? "listen" : profile.listen_if_asked ? "asked" : "name");
+  let afterReply = $derived(!profile.single_reply ? "listen"
+    : profile.reply_window && profile.listen_if_asked && !windowOff ? "window" : profile.listen_if_asked ? "asked" : "name");
+  // В Classic модель не умеет молча пропустить фразу: молча пропускаются только явные чужие реплики.
+  let afterReplyHint = $derived(afterReply === "window" && classic
+    ? "После каждого ответа ещё несколько секунд слушает без имени. Молча пропускает только явные реплики другим людям («мам, …», «алло»), «спасибо», «понятно» и долгую речь без вопроса — и заканчивает разговор. На остальные фразы в это время отвечает: в Classic модель не умеет промолчать. Свет, таймеры, музыку и другие быстрые команды без имени сам сразу не выполняет — фразу получает модель; без модели (локальный режим) такие фразы пропускает молча. С именем или коротким ответом на его вопрос команда выполняется сразу, срочное «стоп» — всегда."
+    : afterReplyHints[afterReply]);
+  let idleNote = $derived(afterReply === "window" && classic ? "Считается заново после каждого ответа." : idleNotes[afterReply]);
   // Что значат секунды «Конец разговора после ответа» при каждом выборе: раньше подсказка была одна на все случаи.
   const idleTips = {
     listen: "Если вы оба молчите столько секунд, разговор закрывается и колонка снова ждёт имя. Пока разговор открыт, звать по имени не нужно.",
+    window: "Сколько секунд после каждого ответа ждать продолжения. Если за это время к ассистенту не обратились, разговор закрывается. Чужая речь это время не продлевает: дослушивается только фраза, начатая до его конца.",
     asked: "Столько секунд ассистент ждёт ваш ответ на свой вопрос. После обычного ответа разговор закрывается сразу, эти секунды на него не действуют.",
     name: "Не действует: после ответа разговор закрывается сразу.",
   };
   const idleNotes = {
+    window: "Считается заново после каждого ответа. Ответ на продолжение без имени звучит на полсекунды позже: ассистент проверяет, что это ему.",
     asked: "Действует только после вопроса ассистента: столько он ждёт ваш ответ без имени.",
     name: "Не действует: после ответа разговор закрывается сразу.",
   };
@@ -478,8 +490,10 @@
     <div class="f">
       <label for="p-single-reply">После ответа</label>
       <SettingSelect label="После ответа" id="p-single-reply" value={afterReply} options={afterReplyOptions}
-        onchange={(next) => onedit({ single_reply: next !== "listen", listen_if_asked: next === "asked" })} />
-      <small>{afterReplyHints[afterReply]}</small>
+        onchange={(next) => onedit({ single_reply: next !== "listen", listen_if_asked: next === "asked" || next === "window",
+          reply_window: next === "window" })} />
+      <small>{afterReplyHint}</small>
+      {#if windowOff}<small>«Слушать продолжение» с ChatGPT недоступно: модель не умеет молча пропустить фразу.</small>{/if}
     </div>
     {#if classic}
       <div class="f">
@@ -489,13 +503,13 @@
       <div class="f">
         <label for="p-idle">Конец разговора после ответа, с {@html tip(idleTips[afterReply])}</label>
         <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange} disabled={afterReply === "name"}>
-        {#if idleNotes[afterReply]}<small>{idleNotes[afterReply]}</small>{/if}
+        {#if idleNote}<small>{idleNote}</small>{/if}
       </div>
     {:else}
       <div class="f">
         <label for="p-idle">Конец разговора после ответа, с {@html tip(idleTips[afterReply])}</label>
         <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange} disabled={afterReply === "name"}>
-        {#if idleNotes[afterReply]}<small>{idleNotes[afterReply]}</small>{/if}
+        {#if idleNote}<small>{idleNote}</small>{/if}
       </div>
     {/if}
   </div>

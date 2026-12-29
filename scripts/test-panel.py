@@ -608,6 +608,29 @@ def check_reports_0118(browser, width):
             page.locator("#p-save").click()
         body = save.value.post_data_json
         assert body["llm_model"] == "" and body["single_reply"] and body["listen_if_asked"], body
+        assert not body.get("reply_window"), body
+        # «Слушать продолжение»: все три поля, а потом обратно.
+        page.locator("#p-single-reply").select_option("window")
+        with page.expect_request("**/api/profile") as save:
+            page.locator("#p-save").click()
+        body = save.value.post_data_json
+        assert body["single_reply"] and body["listen_if_asked"] and body["reply_window"], body
+        state["profiles"][0].update(single_reply=True, listen_if_asked=True, reply_window=True)
+        page.goto(ORIGIN + "/profiles/demo")
+        page.locator(".profile-tabs").get_by_text("Модель", exact=True).click()
+        expect(page.locator("#p-single-reply")).to_have_value("window")
+        page.locator("#p-single-reply").select_option("listen")
+        with page.expect_request("**/api/profile") as save:
+            page.locator("#p-save").click()
+        body = save.value.post_data_json
+        assert not body["single_reply"] and body["reply_window"] is False, body
+        # «Ждать имени», выбранное в старой панели: `reply_window` остался, а `listen_if_asked` снят.
+        state["profiles"][0].update(single_reply=True, listen_if_asked=False, reply_window=True)
+        page.goto(ORIGIN + "/profiles/demo")
+        page.locator(".profile-tabs").get_by_text("Модель", exact=True).click()
+        expect(page.locator("#p-single-reply")).to_have_value("name")
+        for key in ("single_reply", "listen_if_asked", "reply_window"):
+            state["profiles"][0].pop(key, None)
         state["profiles"][0].update(llm_model="", backend_model="")
 
     @part("повтор напоминания")

@@ -412,6 +412,9 @@ pub struct Profile {
     pub single_reply: bool,
     /// Вместе с `single_reply`: задал вопрос сам — слушает ответ без имени.
     pub listen_if_asked: bool,
+    /// Вместе с `single_reply`: после каждого ответа слушать продолжение `effective_idle_s()` секунд
+    /// и отвечать только на обращённое к нему.
+    pub reply_window: bool,
     #[serde(default)]
     pub stt_silence_s: f64,
     pub prompt: String,
@@ -442,6 +445,30 @@ pub struct Profile {
     pub wake_word: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// Выбор «После ответа» в профиле ассистента.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterReply {
+    /// «Слушать дальше».
+    Listen,
+    /// «Слушать продолжение»: окно после каждого ответа.
+    Window,
+    /// «Слушать, если спросил сам».
+    Asked,
+    /// «Ждать имени».
+    Name,
+}
+
+impl AfterReply {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AfterReply::Listen => "listen",
+            AfterReply::Window => "window",
+            AfterReply::Asked => "asked",
+            AfterReply::Name => "name",
+        }
+    }
 }
 
 pub const BACKEND_MODELS: &[&str] = &["gpt-6-luna", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-luna"];
@@ -492,6 +519,31 @@ impl Profile {
         } else {
             self.stt_silence_s.clamp(0.4, 5.0)
         }
+    }
+
+    /// Что делать после ответа: выбор «После ответа» в профиле. Панель для окна пишет и `listen_if_asked`.
+    /// Без него `reply_window` — остаток от старой сборки: её панель про окно не знает, и выбранное там
+    /// «Ждать имени» должно остаться им.
+    pub fn after_reply(&self) -> AfterReply {
+        if !self.single_reply {
+            AfterReply::Listen
+        } else if self.reply_window && self.listen_if_asked && self.engine != "chatgpt" {
+            AfterReply::Window
+        } else if self.listen_if_asked {
+            AfterReply::Asked
+        } else {
+            AfterReply::Name
+        }
+    }
+
+    /// «Слушать продолжение»: после каждого ответа окно без имени.
+    pub fn reply_window_on(&self) -> bool {
+        self.after_reply() == AfterReply::Window
+    }
+
+    /// Один ответ, дальше нужно имя: «Слушать, если спросил сам» и «Ждать имени».
+    pub fn one_reply(&self) -> bool {
+        self.single_reply && !self.reply_window_on()
     }
 
     /// Таймаут молчания после ответа до закрытия диалога (с).
@@ -2056,6 +2108,39 @@ mod tests {
         assert_eq!(restored.session_key, key);
         assert!(!seed.exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_reply_window_defaults() {
+        let old: Profile = serde_json::from_str(r#"{"id":"p1","single_reply":true,"listen_if_asked":true}"#).unwrap();
+        assert!(!old.reply_window);
+        assert_eq!(old.after_reply(), AfterReply::Asked);
+        let mk = |single_reply, listen_if_asked, reply_window, engine: &str| Profile {
+            single_reply,
+            listen_if_asked,
+            reply_window,
+            engine: engine.into(),
+            ..Default::default()
+        };
+        assert_eq!(mk(false, false, false, "gemini").after_reply(), AfterReply::Listen);
+        assert_eq!(mk(false, true, true, "gemini").after_reply(), AfterReply::Listen);
+        assert_eq!(mk(true, true, false, "gemini").after_reply(), AfterReply::Asked);
+        assert_eq!(mk(true, false, false, "gemini").after_reply(), AfterReply::Name);
+        assert_eq!(mk(true, true, true, "gemini").after_reply(), AfterReply::Window);
+        assert_eq!(mk(true, true, true, "chatgpt").after_reply(), AfterReply::Asked);
+        // «Ждать имени», выбранное в старой панели: `reply_window` остался от новой сборки.
+        assert_eq!(mk(true, false, true, "gemini").after_reply(), AfterReply::Name);
+        assert!(mk(true, false, true, "gemini").one_reply());
+        assert!(mk(true, true, true, "gemini").reply_window_on());
+        assert!(!mk(true, true, true, "gemini").one_reply());
+        assert!(!mk(true, true, true, "chatgpt").reply_window_on());
+        assert!(mk(true, true, true, "chatgpt").one_reply());
+        for (a, b, c) in [(false, false, false), (true, true, false), (true, false, false), (false, true, true)] {
+            assert_eq!(mk(a, b, c, "gemini").one_reply(), a);
+        }
+        assert_eq!(AfterReply::Window.as_str(), "window");
+        let v = serde_json::to_value(mk(true, true, true, "gemini")).unwrap();
+        assert_eq!(v["reply_window"], true);
     }
 
     #[test]

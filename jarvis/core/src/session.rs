@@ -166,6 +166,35 @@ pub struct UserTurnSnapshot {
     pub has_recent_input: bool,
 }
 
+/// Окно «Слушать продолжение»: вердикт ядра по фразе без имени. Его ждут инструменты модели.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GateCell {
+    /// `user_turns` на момент открытия окна; 0 — окно не открыто.
+    pub from: usize,
+    /// Ход, к которому относится `verdict`.
+    pub turn: usize,
+    /// `Some(true)` — фраза ему, `Some(false)` — не ему, `None` — ещё решают.
+    pub verdict: Option<bool>,
+    /// На просьбу по имени ещё не ответили, а следом прозвучала другая фраза: молча закончить нельзя.
+    pub owed: bool,
+}
+
+/// Общая ячейка окна: пишет цикл разговора, читают инструменты.
+pub type FollowCell = Arc<Mutex<GateCell>>;
+
+impl GateCell {
+    /// Окно открыто: инструмент зовут в ответ на фразу без имени. Окно открывают, когда ответ доиграл и все
+    /// инструменты отработали, поэтому и вызов до расшифровки новой фразы (`user_turns == from`) — уже ответ на неё.
+    pub fn follows(&self, user_turns: usize) -> bool {
+        self.from > 0 && user_turns >= self.from
+    }
+
+    /// Вердикт по ходу `user_turns`; `None` — ещё не решили или решали другой ход.
+    pub fn verdict_for(&self, user_turns: usize) -> Option<bool> {
+        if self.turn == user_turns { self.verdict } else { None }
+    }
+}
+
 /// Учёт хода разговора; есть в сессии каждого движка.
 pub struct Dialog {
     pub(crate) deferred: crate::deferred::Inbox,
@@ -908,6 +937,20 @@ fn turn_answer(st: &DState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gate_cell_answers_only_for_its_turn() {
+        let mut cell = GateCell::default();
+        assert!(!cell.follows(1) && !cell.follows(5), "окно не открыто");
+        cell.from = 1;
+        assert!(!cell.follows(0) && cell.follows(1) && cell.follows(2), "и до расшифровки новой фразы");
+        cell.turn = 2;
+        cell.verdict = Some(false);
+        assert_eq!(cell.verdict_for(2), Some(false));
+        assert_eq!(cell.verdict_for(3), None, "вердикт прошлого хода не годится");
+        cell.verdict = None;
+        assert_eq!(cell.verdict_for(2), None);
+    }
 
     #[test]
     fn unsolicited_greeting_does_not_answer_a_plugin_question() {

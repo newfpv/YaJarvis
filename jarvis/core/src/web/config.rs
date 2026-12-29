@@ -488,6 +488,10 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
     } else {
         p.idle_s.clamp(2.0, 60.0)
     };
+    // «Слушать продолжение» бывает только вместе с одним ответом и `listen_if_asked`.
+    if !p.single_reply || !p.listen_if_asked {
+        p.reply_window = false;
+    }
     p.stt_silence_s = if p.stt_silence_s <= 0.0 {
         0.7
     } else {

@@ -107,6 +107,7 @@ fn settings(engine: &Engine) -> Value {
             "voice_barge_in": s.voice_barge_in,
             "follow_up_s": s.follow_up_s,
             "idle_s": profile.effective_idle_s(),
+            "after_reply": profile.after_reply().as_str(),
             "standalone_no_alice": s.standalone_no_alice,
             "dnd_now": s.dnd(),
             "voice_volume": s.volume,

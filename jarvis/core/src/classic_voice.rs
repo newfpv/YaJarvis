@@ -55,6 +55,41 @@ fn without_sound_tags(text:&str)->String{
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// «Слушать продолжение»: фраза после ответа точно не ему — LLM о ней не спрашиваем. Неясные решает LLM, как раньше.
+fn follow_skipped(window:bool,replied:bool,text:&str,phrase:&str,asked:bool)->bool{
+    window && replied && crate::addressed::follow_up(text,phrase,asked)==crate::addressed::Said::About
+}
+
+/// «Слушать продолжение»: фраза после ответа не точно ему. Быстрые местные команды (свет, таймеры, музыка,
+/// плагины) без имени не выполняем — фразу решает LLM. Срочный «стоп» выполняется всегда.
+fn follow_llm_only(window:bool,replied:bool,text:&str,phrase:&str,asked:bool)->bool{
+    window && replied && crate::addressed::follow_up(text,phrase,asked)!=crate::addressed::Said::Called
+}
+
+#[cfg(test)]
+#[test]
+fn follow_runs_local_commands_only_when_surely_his(){
+    let j="Джарвис";
+    assert!(follow_llm_only(true,true,"выключи свет",j,false),"неясно — только LLM");
+    assert!(follow_llm_only(true,true,"мам, выключи свет",j,false));
+    assert!(!follow_llm_only(true,true,"Джарвис, выключи свет",j,false),"по имени — как раньше");
+    assert!(!follow_llm_only(true,true,"да, выключи свет",j,true),"ответ на его вопрос — ему");
+    assert!(!follow_llm_only(true,false,"выключи свет",j,false),"первая фраза — как раньше");
+    assert!(!follow_llm_only(false,true,"выключи свет",j,false),"без окна — как раньше");
+}
+
+#[cfg(test)]
+#[test]
+fn follow_skips_only_what_is_surely_not_for_him(){
+    let j="Джарвис";
+    assert!(follow_skipped(true,true,"мам, ты поела?",j,false));
+    assert!(follow_skipped(true,true,"спасибо",j,false));
+    assert!(!follow_skipped(true,true,"а в субботу?",j,false),"неясное решает LLM");
+    assert!(!follow_skipped(true,true,"Джарвис, а в субботу?",j,false));
+    assert!(!follow_skipped(true,false,"спасибо",j,false),"первая фраза — как раньше");
+    assert!(!follow_skipped(false,true,"мам, ты поела?",j,false),"без окна — как раньше");
+}
+
 fn gemini_stt_body(audio_b64:&str,language:&str)->Value{
     let language=language.trim();
     let prompt=if language.is_empty(){
@@ -275,7 +310,12 @@ impl Classic {
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
         let streaming_stt = host.supports_streaming_stt(profile.effective_stt_engine());
         let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model).with_plugin_opening(prompt_access.is_some()),frames,say,capture_epoch:AtomicU64::new(0),out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),onset:tokio::sync::Notify::new(),streaming_stt, lost_pcm: AtomicBool::new(false),capture_overflow: Default::default(),capture_queued: Default::default(),capture_peak: Default::default(),reply_echo:Default::default(),last_failure:Mutex::new(None),prompt_access});
-        let single_reply = profile.single_reply;
+        // Конец ответа отмечаем при любом «одном ответе»: по нему ядро открывает окно «Слушать продолжение».
+        let turn_signals = profile.single_reply;
+        // Микрофон после ответа закрываем, только когда после него нужно имя.
+        let one_reply = profile.one_reply();
+        // Вопрос плагина — не разговор с ассистентом: окна в нём нет.
+        let window = profile.reply_window_on() && opening.is_none() && context_access.is_none();
         let history = opening.into_iter().map(|text| crate::llm::Turn {
             role: "assistant", content: text.to_owned(),
         }).collect();
@@ -291,6 +331,8 @@ impl Classic {
             let mut pending_phrase = None;
             let mut recovering = false;
             let mut access_check=tokio::time::interval(Duration::from_millis(250));
+            // Ответ уже прозвучал: дальше фразы без имени — продолжение, их проверяем.
+            let mut replied = false;
             loop {tokio::select! {
                 biased;
                 _=actor.stop.notified()=>break,
@@ -368,8 +410,11 @@ impl Classic {
                 },
                 result=tasks.join_next(),if !tasks.is_empty()=>{
                     actor.dialog.working(-1);
-                    if single_reply && matches!(result, Some(Ok(_))) {
+                    if turn_signals && matches!(result, Some(Ok(_))) {
                         actor.dialog.provider_turn_complete();
+                    }
+                    if matches!(result, Some(Ok(Ok(_)))) {
+                        replied = true;
                     }
                     if let Some(Ok(Err(error)))=result {
                         actor.dialog.finish_turn(&error);
@@ -392,7 +437,15 @@ impl Classic {
                         // Более новая фраза уже получила ответ: опоздавшая старая не нужна.
                         Ok(_) if phrase<answered => {},
                         Ok(text) if text.is_empty() => {
-                            if single_reply { actor.dialog.provider_turn_complete(); }
+                            if turn_signals { actor.dialog.provider_turn_complete(); }
+                        },
+                        // Точно не ему: LLM и синтез не зовём. Разговор молча закроет ядро по той же фразе.
+                        Ok(text) if follow_skipped(window, replied, &text, &context.phrase, actor.dialog.asked()) => {
+                            answered=phrase;
+                            actor.dialog.on_user_final(&text);
+                            actor.dialog.mute();
+                            actor.dialog.annotate("не мне", "");
+                            log::info!("Classic: фраза после ответа не ему — не отвечаю");
                         },
                         Ok(text) => {
                             answered=phrase;
@@ -401,9 +454,10 @@ impl Classic {
                                 actor.generation.fetch_add(1,Ordering::SeqCst);
                                 actor.interrupted.store(true,Ordering::SeqCst);
                             }
+                            let llm_only=follow_llm_only(window, replied, &text, &context.phrase, actor.dialog.asked());
                             let me=actor.clone();let context=context.clone();let generation=actor.generation.load(Ordering::SeqCst);
                             actor.dialog.working(1);tasks.spawn(async move{
-                                me.dialog.deferred.backend(&text, me.answer(&context,&text,generation)).await
+                                me.dialog.deferred.backend(&text, me.answer(&context,&text,generation,llm_only)).await
                             });
                         },
                         Err(error) => {
@@ -420,7 +474,7 @@ impl Classic {
                         }
                     }
                     if actor.prompt_revoked() { break; }
-                    if single_reply && actor.dialog.followups_blocked() {
+                    if one_reply && actor.dialog.followups_blocked() {
                         continue;
                     }
                     if actor.streaming_stt {
@@ -500,7 +554,7 @@ impl Classic {
                         }
                         for utt in finished {
                             crate::lat::mark("конец фразы (VAD)");
-                            if single_reply {
+                            if one_reply {
                                 actor.dialog.block_followups();
                             }
                             phrases+=1;
@@ -531,7 +585,7 @@ impl Classic {
                                 };
                                 (phrase, result)
                             });
-                            if single_reply {
+                            if one_reply {
                                 break 'input;
                             }
                         }
@@ -572,7 +626,7 @@ impl Classic {
     async fn turn(&self,context:&Context,pcm:Vec<i16>,generation:u64)->Result<(),String>{
         let text=self.recognize(context,pcm).await?;
         if text.is_empty() { return Ok(()); }
-        self.answer(context,&text,generation).await
+        self.answer(context,&text,generation,false).await
     }
     /// Фраза в текст. Пустая строка: в записи не было речи.
     async fn recognize(&self,context:&Context,pcm:Vec<i16>)->Result<String,String>{
@@ -606,7 +660,9 @@ impl Classic {
         if text.is_empty(){log::debug!("классический STT ({stt}): пустой результат");}
         Ok(text)
     }
-    async fn answer(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
+    /// `llm_only` — фраза в окне «Слушать продолжение» не точно ему: быстрые местные команды пропускаем,
+    /// решает LLM. Срочный «стоп» выполняем всегда.
+    async fn answer(&self,context:&Context,text:&str,generation:u64,llm_only:bool)->Result<(),String>{
         self.check_prompt_access()?;
         self.dialog.on_user_final(text);
         if self.prompt_access.is_some() {
@@ -615,20 +671,29 @@ impl Classic {
         let command = if context.phrase == crate::wake_profiles::DEFAULT_PHRASE { text.to_owned() }
             else { crate::fastcmd::command_for_phrase(text, &context.phrase) };
         let command = command.as_str();
-        if let Some(answer)=crate::multiroom::house::command_with_transcript(command, text).await{
+        let local_llm = context.profile.is_classic() && context.profile.effective_llm_engine() == "local";
+        if llm_only && local_llm && !crate::fastcmd::is_urgent_stop(command) {
+            // Местный режим без LLM: решить, ему ли фраза, некому — молчим, как на чужую.
+            self.dialog.mute();
+            self.dialog.annotate("не мне", "");
+            self.dialog.finish_turn("");
+            log::info!("Classic: фраза после ответа без имени, а LLM нет — не отвечаю");
+            return Ok(());
+        }
+        if !llm_only && let Some(answer)=crate::multiroom::house::command_with_transcript(command, text).await{
             self.dialog.annotate("колонки",&answer);
             self.speak(context,&answer,generation).await?;
             self.dialog.finish_turn("");
             if self.dialog.user_turns()==1 && !answer.ends_with('?') { self.dialog.request_close(); }
             return Ok(())
         }
-        if let Some(answer) = crate::delayed::handle(command, &context.settings.now()) {
+        if !llm_only && let Some(answer) = crate::delayed::handle(command, &context.settings.now()) {
             self.dialog.annotate("отложенное", &answer);
             self.speak(context, &answer, generation).await?;
             self.dialog.finish_turn("");
             return Ok(());
         }
-        if crate::fastcmd::is_stop(command){
+        if crate::fastcmd::is_stop(command) && (!llm_only || crate::fastcmd::is_urgent_stop(command)){
             if self.dialog.user_turns() == 1 && let Some(timers) = &context.tools.timers
                 && !timers.is_ringing() && let Some(reply) = timers.stopwatch.short_stop(command)
             {
@@ -647,14 +712,14 @@ impl Classic {
             return Ok(());
         }
         crate::engine::emit_dialog_event_for(&context.host, "dialog.thinking", &context.profile, json!({"text": text}));
-        if crate::bluetooth::asks_status(command) {
+        if !llm_only && crate::bluetooth::asks_status(command) {
             let answer = crate::bluetooth::status_reply().await;
             self.dialog.annotate("Bluetooth", &answer);
             self.speak(context, &answer, generation).await?;
             self.dialog.finish_turn("");
             return Ok(());
         }
-        if let Some(answer) = crate::led::lamp_voice(command) {
+        if !llm_only && let Some(answer) = crate::led::lamp_voice(command) {
             self.dialog.annotate("подсветка", &answer);
             if self.dialog.user_turns()==1 {
                 self.play_confirmation(context,command,generation).await?;
@@ -665,13 +730,13 @@ impl Classic {
             self.dialog.finish_turn("");
             return Ok(());
         }
-        if let Some((owner,answer))=context.host.voice_prefix_command(command).await {
+        if !llm_only && let Some((owner,answer))=context.host.voice_prefix_command(command).await {
             self.dialog.annotate(&owner,&answer);
             self.speak(context,&answer,generation).await?;
             self.dialog.finish_turn("");
             return Ok(());
         }
-        if crate::music::is_set_current_track_as_alarm(command)
+        if !llm_only && crate::music::is_set_current_track_as_alarm(command)
             && let Some(set_alarm) = &context.tools.set_default_alarm_music
         {
             let answer = set_alarm().await;
@@ -680,13 +745,13 @@ impl Classic {
             self.dialog.finish_turn("");
             return Ok(());
         }
-        if let Some(answer) = context.tools.timers.as_ref().and_then(|tm| tm.missed_reply(command, &context.settings.now())) {
+        if !llm_only && let Some(answer) = context.tools.timers.as_ref().and_then(|tm| tm.missed_reply(command, &context.settings.now())) {
             self.dialog.annotate("пропущенное", &answer);
             self.speak(context, &answer, generation).await?;
             self.dialog.finish_turn("");
             return Ok(());
         }
-        if let Some(timers) = &context.tools.timers
+        if !llm_only && let Some(timers) = &context.tools.timers
             && let Some(action) = timers.stopwatch.command(command)
         {
             let answer = timers.stopwatch.apply(action);
@@ -696,7 +761,7 @@ impl Classic {
             if self.dialog.user_turns() == 1 { self.dialog.request_close(); }
             return Ok(());
         }
-        if (context.settings.native_timers || context.settings.standalone_no_alice)
+        if !llm_only && (context.settings.native_timers || context.settings.standalone_no_alice)
                     && let Some(answer) = context.tools.timers.as_ref().and_then(|tm| {
                         let now = context.settings.now();
                         let default_dismiss = if context.settings.alarm_button_only {
@@ -718,10 +783,10 @@ impl Classic {
             if self.dialog.user_turns()==1 && !answer.ends_with('?') { self.dialog.request_close(); }
             return Ok(());
         }
-        if let Some(question)=crate::fastcmd::clarification(command) {
+        if !llm_only && let Some(question)=crate::fastcmd::clarification(command) {
             self.dialog.annotate("уточнение",question);self.speak(context,question,generation).await?;self.dialog.finish_turn("");return Ok(());
         }
-        if let Some(control)=&context.tools.music_fast {
+        if !llm_only && let Some(control)=&context.tools.music_fast {
             let answer=control(command.to_string()).await;
             if let Some(answer) = answer {
                 if !answer.is_empty() {
@@ -734,11 +799,12 @@ impl Classic {
         }
         let mut close_after = false;
         crate::lat::mark("быстрые проверки пройдены, плагины");
-        let speaker = context.tools.wait_session_speaker(Duration::from_millis(600)).await;
-        let (outcome, _) = context
-            .host
-            .command_outcome_detail_with_speaker(command, None, speaker.as_ref())
-            .await;
+        let outcome = if llm_only {
+            crate::plugins::CommandOutcome::Passthrough
+        } else {
+            let speaker = context.tools.wait_session_speaker(Duration::from_millis(600)).await;
+            context.host.command_outcome_detail_with_speaker(command, None, speaker.as_ref()).await.0
+        };
         crate::lat::mark("плагины ответили");
         let answer = match outcome {
             crate::plugins::CommandOutcome::Handled(answer) => answer,

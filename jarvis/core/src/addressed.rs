@@ -100,6 +100,37 @@ const QUESTIONS: &[&str] = &[
     "зачем", "чей", "который", "можешь", "можно", "есть", "будет", "это", "из",
 ];
 
+/// Так обращаются к другому человеку, а не к колонке: «мам, ты поела?», «алло, да».
+const VOCATIVES: &[&str] = &[
+    "мам", "мама", "мамуль", "пап", "папа", "сынок", "сына", "доча", "дочь", "милый", "милая", "дорогой", "дорогая",
+    "зай", "зая", "солнце", "бабуль", "дед", "деда", "алло",
+];
+/// Реплика без вопроса и просьбы: «спасибо», «ну ладно, понятно».
+const REACTIONS: &[&str] = &[
+    "спасибо", "понятно", "ясно", "ладно", "ну", "ок", "окей", "хорошо", "ага", "угу", "круто", "супер", "отлично",
+    "класс", "понял", "поняла", "благодарю",
+];
+/// Ими заканчивают разговор, а не соглашаются: на его вопрос «понятно, спасибо» — не ответ ему.
+/// «Ладно», «хорошо», «ага» на его вопрос — согласие.
+const CLOSINGS: &[&str] = &[
+    "спасибо", "понятно", "ясно", "понял", "поняла", "благодарю", "круто", "супер", "отлично", "класс",
+];
+/// Ответ на его вопрос: не длиннее стольких слов — точно ему.
+const FOLLOW_ANSWER_WORDS: usize = 5;
+/// Длиннее без вопроса и просьбы — монолог: телевизор или разговор.
+const FOLLOW_MONOLOGUE_WORDS: usize = 25;
+
+/// О чём просят колонку одними словами: «погода на завтра», «таймер на пять минут».
+const TOPICS: &[&str] = &[
+    "погода", "погоду", "время", "курс", "новости", "таймер", "будильник", "напоминание", "музыка", "музыку", "песню",
+    "радио", "громкость", "свет", "лампу", "расписание",
+];
+
+/// Похоже на просьбу или вопрос к нам: «какая погода», «включи свет», «ты слышишь?». «Жарко сегодня» — нет.
+pub fn asks(text: &str) -> bool {
+    text.contains('?') || norm_text(text).split_whitespace().take(4)
+        .any(|w| REQUESTS.contains(&w) || QUESTIONS.contains(&w) || YOU.contains(&w) || TOPICS.contains(&w))
+}
 enum Form {
     /// «Джарвис»: так и зовут, и рассказывают.
     Plain,
@@ -189,6 +220,55 @@ pub fn said(text: &str, phrase: &str) -> Said {
     }
 }
 
+/// Точно ли зовут, если он только что ответил. Как `said`, но имя первым словом — уже обращение
+/// («Джарвис, а в субботу?»): `said` такую фразу оставляет модели, а сразу после ответа её иначе
+/// не прочитать. Рассказ о нём («Джарвис опять тупит») сюда не относится.
+pub fn hailed(text: &str, phrase: &str) -> bool {
+    match said(text, phrase) {
+        Said::Called => true,
+        Said::About => false,
+        Said::Unclear => {
+            let (text, name) = (norm_text(text), norm_text(phrase));
+            let jarvis = name == norm_text(crate::wake_profiles::DEFAULT_PHRASE);
+            !name.is_empty() && !name.contains(' ')
+                && text.split_whitespace().find(|w| !LEAD.contains(w)).is_some_and(|w| matches!(form(w, &name, jarvis), Some(Form::Plain)))
+        }
+    }
+}
+
+/// Фраза без имени после ответа: продолжают разговор с ним или нет. Только по тексту.
+/// `asked` — последний ответ ассистента был вопросом. Пустой текст — `Unclear`: вызывающий ждёт расшифровку.
+pub fn follow_up(text: &str, phrase: &str, asked: bool) -> Said {
+    let norm = norm_text(text);
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    if words.is_empty() {
+        return Said::Unclear;
+    }
+    if hailed(text, phrase) {
+        return Said::Called;
+    }
+    match said(text, phrase) {
+        Said::Unclear => {}
+        known => return known,
+    }
+    // Обращение к другому человеку в начале: «мам, …», «ну пап, …», «алло».
+    let start = words.iter().position(|w| !LEAD.contains(w) || VOCATIVES.contains(w)).unwrap_or(0);
+    if VOCATIVES.contains(&words[start]) {
+        return Said::About;
+    }
+    // «Спасибо», «понятно» — не ему, даже если он спрашивал. «Да», «нет», «давай», «ладно» на его вопрос — ему.
+    if words.iter().all(|w| REACTIONS.contains(w)) && (!asked || words.iter().any(|w| CLOSINGS.contains(w))) {
+        return Said::About;
+    }
+    if asked && words.len() <= FOLLOW_ANSWER_WORDS {
+        return Said::Called;
+    }
+    if words.len() > FOLLOW_MONOLOGUE_WORDS && !asks(text) {
+        return Said::About;
+    }
+    Said::Unclear
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -255,6 +335,56 @@ mod tests {
             "Джарвис вчера такое учудил", "Джарвис, свет на кухне пожалуйста"] {
             assert_eq!(said(text, "Джарвис"), Said::Unclear, "{text}");
         }
+    }
+
+    #[test]
+    fn a_name_at_the_start_is_a_call_right_after_his_answer() {
+        let j = "Джарвис";
+        for text in ["Джарвис, а в субботу?", "ну Джарвис, а подробнее про это", "Джарвис, включи свет", "Джарвис"] {
+            assert!(hailed(text, j), "{text}");
+        }
+        // О нём, не ему; имя не первым словом без просьбы; чужое имя.
+        for text in ["Джарвис опять тупит", "спроси у Джарвиса", "мы вчера с Джарвисом говорили", "а в субботу?", "Алиса, а в субботу?"] {
+            assert!(!hailed(text, j), "{text}");
+        }
+        assert!(!hailed("Эй друг, а в субботу?", "Эй друг"), "имя из двух слов в тексте не ищем");
+    }
+
+    #[test]
+    fn follow_up_cases() {
+        let j = "Джарвис";
+        assert_eq!(follow_up("а в субботу?", j, false), Said::Unclear);
+        assert_eq!(follow_up("", j, false), Said::Unclear);
+        assert_eq!(follow_up("...", j, true), Said::Unclear);
+        assert_eq!(follow_up("Джарвис, а в субботу?", j, false), Said::Called);
+        for text in ["мам, ты поела?", "Ну пап, пошли уже", "алло, да, слушаю", "Алло"] {
+            assert_eq!(follow_up(text, j, false), Said::About, "{text}");
+        }
+        assert_eq!(follow_up("алло, да", j, true), Said::About, "трубку берут, а не отвечают ему");
+        for text in ["спасибо", "ну ладно, понятно", "Окей, класс!"] {
+            assert_eq!(follow_up(text, j, false), Said::About, "{text}");
+        }
+        for text in ["давай", "нет, второй", "да, спасибо"] {
+            assert_eq!(follow_up(text, j, true), Said::Called, "{text}");
+        }
+        // Он спросил, а ему ответили «понятно, спасибо»: это конец разговора, а не ответ ему.
+        for text in ["понятно, спасибо", "спасибо", "ну ладно, понятно", "ясно"] {
+            assert_eq!(follow_up(text, j, true), Said::About, "{text}");
+        }
+        for text in ["да", "нет", "не надо", "ладно", "хорошо", "ага"] {
+            assert_eq!(follow_up(text, j, true), Said::Called, "{text}");
+        }
+        assert_eq!(follow_up("у Джарвиса спроси", j, false), Said::About);
+        assert_eq!(follow_up("у Джарвиса спроси", j, true), Said::About);
+        let monologue = "я сегодня утром ходила в магазин и купила хлеба молока и сыра потом встретила соседку \
+            мы долго стояли у подъезда и обсуждали детей и цены на продукты вот так вот";
+        assert!(monologue.split_whitespace().count() > FOLLOW_MONOLOGUE_WORDS);
+        assert_eq!(follow_up(monologue, j, false), Said::About);
+        assert_eq!(follow_up(&format!("{monologue} а ты что думаешь?"), j, false), Said::Unclear);
+        assert_eq!(follow_up("включи свет", j, false), Said::Unclear);
+        assert_eq!(follow_up("ты маме звонил?", j, false), Said::Unclear, "решает модель");
+        assert_eq!(follow_up("сколько градусов будет?", j, false), Said::Unclear);
+        assert_eq!(follow_up("ну и как там в субботу, сколько будет градусов и дождь будет или нет", j, true), Said::Unclear);
     }
 
     #[test]

@@ -15,6 +15,10 @@ pub(crate) fn ha_starts_cleaning(name: &str, args: &str) -> bool {
     name == "home_assistant" && serde_json::from_str(args).is_ok_and(|v| vacuum::starts_cleaning(&v))
 }
 
+/// Дополнение к описанию not_for_me в режиме «Слушать продолжение»: прежнее описание из tooldefs.json
+/// остаётся, на первую фразу инструмент зовут как раньше, строже — только после ответа.
+const WINDOW_NOT_FOR_ME: &str = " После твоего ответа колонка ещё несколько секунд слушает без имени. Фразы без имени в это время строже: вызывай, если фраза не продолжает разговор с тобой — люди говорят между собой или по телефону, звучит телевизор, личный вопрос другому человеку, «спасибо», «понятно», — а также если сомневаешься, тебе ли она. На первую фразу разговора это не относится: там вызывай, только если говорят о тебе, а не с тобой.";
+
 static DEFS: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(include_str!("tooldefs.json")).unwrap());
 
 fn def(name: &str) -> Value {
@@ -74,6 +78,10 @@ pub struct VoiceSessionContext {
     pub not_called: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Имя ещё ищут в расшифровке: пока ответа нет, инструменты ждут. `None` — проверять нечего.
     pub called: Option<Arc<std::sync::OnceLock<bool>>>,
+    /// Окно «Слушать продолжение»: в ходе-продолжении инструменты ждут вердикта ядра. `None` — окна нет.
+    pub follow: Option<crate::session::FollowCell>,
+    /// Режим «Слушать продолжение»: у not_for_me строгое описание для окна.
+    pub window: bool,
     pub wake: Option<ActiveWake>,
     pub speaker: Option<crate::bio::SpeakerSlot>,
 }
@@ -1051,8 +1059,14 @@ impl Tools {
         if self.has_voice_session() {
             defs.push(def("end_conversation"));
         }
-        if self.session_ctx.lock().unwrap().as_ref().is_some_and(|c| c.not_called.is_some()) {
-            defs.push(def("not_for_me"));
+        let quiet = self.session_ctx.lock().unwrap().as_ref().filter(|c| c.not_called.is_some()).map(|c| c.window);
+        if let Some(window) = quiet {
+            let mut d = def("not_for_me");
+            if window {
+                let text = format!("{}{WINDOW_NOT_FOR_ME}", d["description"].as_str().unwrap_or_default());
+                d["description"] = json!(text);
+            }
+            defs.push(d);
         }
         if self.store.with(|s| s.led.enabled && s.led.moods) && crate::led::moods_available() {
             defs.push(def("show_mood"));
@@ -1118,9 +1132,32 @@ impl Tools {
         false
     }
 
+    /// Ход-продолжение в окне «Слушать продолжение»: ждём, решит ли ядро, что это ему.
+    async fn followed(&self) -> bool {
+        if ASKED.try_with(|_| ()).is_ok() { return true; }
+        let follow = self.session_ctx.lock().unwrap().as_ref().and_then(|c| Some((c.follow.clone()?, c.user_turn.clone())));
+        let Some((cell, user_turn)) = follow else { return true };
+        for _ in 0..100 {
+            // Ход перечитываем: модель могла позвать инструмент раньше, чем пришла расшифровка фразы.
+            let turns = user_turn().user_turns;
+            let (follows, known) = {
+                let cell = cell.lock().unwrap();
+                (cell.follows(turns), cell.verdict_for(turns))
+            };
+            if !follows { return true; }
+            if let Some(known) = known { return known; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
     pub async fn call(&self, name: &str, args: &str) -> String {
         if !self.called().await {
             return "Имя послышалось: обращались не к тебе. Ничего не делай и молчи.".into();
+        }
+        // not_for_me решает сам: ему вердикт ядра ждать незачем.
+        if name != "not_for_me" && !self.followed().await {
+            return "Это сказали не тебе. Ничего не делай и молчи.".into();
         }
         if self.session_ctx.lock().unwrap().as_ref().is_some_and(|c| crate::multiroom::house::matches(&(c.user_turn)().text)){
             return "Команду для другой колонки обрабатывает Джарвис. Ничего не выполняй повторно.".into()
@@ -2065,6 +2102,8 @@ mod tests {
             verify_stop_intent: None,
             not_called: None,
             called: None,
+            follow: None,
+            window: false,
             wake,
             speaker: None,
         }
@@ -2112,6 +2151,105 @@ mod tests {
             let _guard = tools.enter_voice_session(ctx);
             assert!(offered(tools.definitions().await));
             assert!(tools.call("not_for_me", "{}").await.contains(answer));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn tools_in_a_follow_up_wait_for_the_verdict() {
+        let dir = std::env::temp_dir().join(format!("jarvis-follow-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let tools = Tools::new(Host::new(dir.clone(), crate::plugins::Hooks::default()), store);
+        let args = r#"{"lamp":"фонарь"}"#;
+        let refused = |reply: &str| reply.contains("сказали не тебе");
+        let turn = |user_turns: usize| -> Arc<dyn Fn() -> crate::session::UserTurnSnapshot + Send + Sync> {
+            Arc::new(move || crate::session::UserTurnSnapshot {
+                recent: Vec::new(), turn_id: 1, text: "а в субботу?".into(), user_turns, turn_complete: true,
+                user_finalized: true, since_last_user_chunk: Duration::from_millis(400), has_recent_input: false,
+            })
+        };
+        let cell = Arc::new(Mutex::new(crate::session::GateCell { from: 1, turn: 2, verdict: None, owed: false }));
+        {
+            let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+            ctx.follow = Some(cell.clone());
+            ctx.user_turn = turn(2);
+            let _guard = tools.enter_voice_session(ctx);
+            assert!(tokio::time::timeout(Duration::from_millis(120), tools.call("set_lamp", args)).await.is_err(), "ждёт вердикта");
+            // Просьба из чата вердикта не ждёт.
+            let chat = ASKED.scope(String::new(), tools.call("set_lamp", args));
+            assert!(!refused(&tokio::time::timeout(Duration::from_millis(120), chat).await.unwrap()));
+            cell.lock().unwrap().verdict = Some(false);
+            assert!(refused(&tools.call("set_lamp", args).await));
+            cell.lock().unwrap().verdict = Some(true);
+            assert!(!refused(&tools.call("set_lamp", args).await));
+            // Вердикт прошлого хода к новому не относится.
+            cell.lock().unwrap().turn = 1;
+            assert!(tokio::time::timeout(Duration::from_millis(120), tools.call("set_lamp", args)).await.is_err());
+        }
+        {
+            // Окно открыто, а расшифровки новой фразы ещё нет: инструмент — уже ответ на неё, ждёт вердикта.
+            let cell = Arc::new(Mutex::new(crate::session::GateCell { from: 2, turn: 2, verdict: None, owed: false }));
+            let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+            ctx.follow = Some(cell.clone());
+            ctx.user_turn = turn(2);
+            let _guard = tools.enter_voice_session(ctx);
+            assert!(tokio::time::timeout(Duration::from_millis(120), tools.call("set_lamp", args)).await.is_err(), "ждёт вердикта");
+            cell.lock().unwrap().verdict = Some(false);
+            assert!(refused(&tools.call("set_lamp", args).await));
+        }
+        {
+            // Окно не открыто и без окна — как раньше.
+            let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+            ctx.follow = Some(Arc::new(Mutex::new(crate::session::GateCell::default())));
+            ctx.user_turn = turn(3);
+            let _guard = tools.enter_voice_session(ctx);
+            assert!(!refused(&tokio::time::timeout(Duration::from_millis(120), tools.call("set_lamp", args)).await.unwrap()));
+        }
+        {
+            let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+            ctx.user_turn = turn(3);
+            let _guard = tools.enter_voice_session(ctx);
+            assert!(!refused(&tokio::time::timeout(Duration::from_millis(120), tools.call("set_lamp", args)).await.unwrap()));
+        }
+        {
+            // not_for_me вердикта не ждёт.
+            let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+            ctx.follow = Some(Arc::new(Mutex::new(crate::session::GateCell { from: 1, turn: 2, verdict: None, owed: false })));
+            ctx.not_called = Some(Arc::new(|| true));
+            ctx.user_turn = turn(2);
+            let _guard = tools.enter_voice_session(ctx);
+            assert!(tokio::time::timeout(Duration::from_millis(500), tools.call("not_for_me", "{}")).await.unwrap().contains("Молчи"));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn not_for_me_is_strict_in_the_follow_window() {
+        let dir = std::env::temp_dir().join(format!("jarvis-window-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let tools = Tools::new(Host::new(dir.clone(), crate::plugins::Hooks::default()), store);
+        let description = |defs: Vec<Value>| defs.iter().find(|d| d["name"] == "not_for_me").map(|d| d["description"].clone());
+        for window in [false, true] {
+            let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+            ctx.not_called = Some(Arc::new(|| true));
+            ctx.window = window;
+            let _guard = tools.enter_voice_session(ctx);
+            let text = description(tools.definitions().await).unwrap();
+            let text = text.as_str().unwrap();
+            let before = def("not_for_me")["description"].as_str().unwrap().to_owned();
+            // Прежнее описание остаётся целиком: «Не вызывай, если в фразе есть просьба или вопрос к тебе».
+            assert!(text.starts_with(&before) && before.contains("Не вызывай, если в фразе есть просьба"), "{text}");
+            assert_eq!(text.ends_with(WINDOW_NOT_FOR_ME), window);
+            assert_eq!(text == before, !window);
+        }
+        {
+            // Без not_called инструмента нет и в окне.
+            let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+            ctx.window = true;
+            let _guard = tools.enter_voice_session(ctx);
+            assert!(description(tools.definitions().await).is_none());
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2409,6 +2547,8 @@ mod tests {
             }),
             not_called: None,
             called: None,
+            follow: None,
+            window: false,
             wake: None,
             speaker: None,
         });
@@ -2708,6 +2848,8 @@ mod tests {
             verify_stop_intent: None,
             not_called: None,
             called: None,
+            follow: None,
+            window: false,
             wake: None,
             speaker: Some(slot),
         });

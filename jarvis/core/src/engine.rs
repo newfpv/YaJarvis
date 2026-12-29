@@ -1015,6 +1015,373 @@ impl NameCheck {
     }
 }
 
+/// Правило обращения в инструкции. `first` — первую фразу проверяет модель, `window` — секунды окна
+/// «Слушать продолжение». Без окна строка прежняя.
+fn addressing_hint(phrase: &str, first: bool, window: Option<f64>) -> String {
+    match window {
+        Some(secs) => (if first { rules::addressing_first(phrase) } else { String::new() }) + &rules::follow_window(phrase, secs),
+        None if first => rules::addressing(phrase),
+        None => String::new(),
+    }
+}
+
+/// Модель зовёт not_for_me: можно ли молча закончить. `window` — режим «Слушать продолжение», `first_checked` —
+/// первую фразу модель проверяет, `gate` — окно.
+fn may_keep_quiet(window: bool, first_checked: bool, gate: crate::session::GateCell, user_turns: usize, text: &str, phrase: &str) -> bool {
+    // Окно ещё не открыто: первую фразу строже, чем раньше, не судим.
+    if window && !first_checked && gate.from == 0 {
+        return false;
+    }
+    // Его попросили по имени, ответ ещё не прозвучал, а следом сказали что-то другому человеку:
+    // отказ вернёт модель к ответу на просьбу.
+    if window && gate.owed {
+        return false;
+    }
+    // В открытом окне без новой реплики текст — прежняя, уже отвеченная фраза: по нему не судим.
+    let fresh = !window || gate.from == 0 || user_turns > gate.from;
+    // В окне имя первым словом — уже обращение: «Джарвис, а в субботу?».
+    let called = if window { crate::addressed::hailed(text, phrase) } else { said(text, phrase) == Said::Called };
+    !(fresh && called)
+}
+
+/// «Слушать продолжение»: после каждого ответа окно, в котором без имени отвечают только на продолжение
+/// разговора. Ответ модели на фразу в окне придержан, пока ядро не решит, что фраза ему; чужая фраза
+/// закрывает разговор молча. Окно жёсткое: его не продлевают ни шум, ни чужая речь, ни молчание модели.
+struct FollowGate {
+    /// Режим включён.
+    on: bool,
+    len: Duration,
+    /// Сколько придержать ответ на неясную фразу: модель успеет молча вызвать not_for_me.
+    hold: Duration,
+    /// Потолок придержанного звука, отсчётов.
+    max_held: usize,
+    cell: crate::session::FollowCell,
+    /// Когда окно открыли и когда оно кончится. `None` — окно не открыто.
+    opened_at: Option<Instant>,
+    until: Option<Instant>,
+    /// `user_turns` при открытии окна и ход, который решаем.
+    from: usize,
+    turn: usize,
+    /// Последний ответ был вопросом.
+    asked: bool,
+    /// Когда в окне заговорили, когда расшифровка устоялась и когда решили.
+    began: Option<Instant>,
+    settled: Option<Instant>,
+    decided: Option<Instant>,
+    /// Последний кусок расшифровки речи человека в окне.
+    last_speech: Option<Instant>,
+    verdict: Option<Said>,
+    /// Когда модель собралась отвечать.
+    answer: Option<Instant>,
+    /// Ответ на фразу в окне прозвучал.
+    played: bool,
+    /// Фразу по имени перебила следующая реплика раньше, чем прозвучал ответ: он ещё должен прозвучать.
+    owed: bool,
+    /// Когда микрофон впервые услышал речь у самой границы окна.
+    edge_heard: Option<Instant>,
+    held: VecDeque<Vec<i16>>,
+    held_len: usize,
+}
+
+impl FollowGate {
+    /// Неясную фразу решает модель: её ответ ждёт хотя бы столько.
+    const HOLD: Duration = Duration::from_millis(500);
+    /// Столько без новых слов — расшифровка устоялась.
+    const SETTLE: Duration = Duration::from_millis(300);
+    /// Расшифровка устоялась, а модель молчит: решаем без неё, чтобы не держать местные команды.
+    const QUIET: Duration = Duration::from_secs(1);
+    /// Речь за столько до конца окна считается сказанной у его границы: её дослушиваем, но не дольше
+    /// `NameCheck::LOST` от её начала.
+    const EDGE: Duration = Duration::from_secs(1);
+    /// Модель решила промолчать, а движок так и не отметил конец хода: дольше не ждём.
+    const NO_END: Duration = Duration::from_secs(8);
+    /// Придержанного звука не больше стольких секунд.
+    const MAX_HELD_S: usize = 15;
+
+    fn new(on: bool, len: Duration, hold: Duration, rate: usize, cell: crate::session::FollowCell) -> Self {
+        FollowGate {
+            on, len, hold, max_held: rate * Self::MAX_HELD_S, cell,
+            opened_at: None, until: None, from: 0, turn: 0, asked: false,
+            began: None, settled: None, decided: None, last_speech: None, verdict: None, answer: None, played: false, owed: false, edge_heard: None,
+            held: VecDeque::new(), held_len: 0,
+        }
+    }
+
+    fn active(&self) -> bool {
+        self.until.is_some()
+    }
+
+    /// Окно открыто, а по фразе в нём ещё не решили.
+    fn waiting(&self) -> bool {
+        self.until.is_some() && self.verdict.is_none()
+    }
+
+    /// Модель ответила раньше, чем решили.
+    fn pending(&self) -> bool {
+        self.waiting() && self.answer.is_some()
+    }
+
+    /// Фраза в окне — не ему.
+    fn refused(&self) -> bool {
+        self.verdict == Some(Said::About)
+    }
+
+    /// В окне заговорили: есть новая фраза или ответ модели на неё.
+    fn spoke(&self, user_turns: usize) -> bool {
+        self.until.is_some() && (user_turns > self.from || self.answer.is_some())
+    }
+
+    /// Звук модели придержать. `input` — после открытия окна микрофон что-то слышал: ответ доиграл,
+    /// и новый звук модели — ответ на новую фразу, даже если её расшифровки ещё нет.
+    fn holds(&self, user_turns: usize, input: bool) -> bool {
+        self.waiting() && (input || self.spoke(user_turns))
+    }
+
+    fn opened_at(&self) -> Option<Instant> {
+        self.opened_at
+    }
+
+    /// С какого момента речь считается сказанной у самой границы окна.
+    fn edge(&self) -> Option<Instant> {
+        self.until.and_then(|at| at.checked_sub(Self::EDGE))
+    }
+
+    fn drop_held(&mut self) {
+        self.held.clear();
+        self.held_len = 0;
+    }
+
+    fn clear(&mut self) {
+        self.began = None;
+        self.settled = None;
+        self.decided = None;
+        self.last_speech = None;
+        self.verdict = None;
+        self.answer = None;
+        self.played = false;
+        self.owed = false;
+        self.edge_heard = None;
+        self.drop_held();
+    }
+
+    /// Человек говорил в окне: последний кусок расшифровки пришёл `quiet` назад. Пока он договаривает
+    /// фразу, решённую по имени на первых словах, окно не закрываем.
+    fn heard(&mut self, now: Instant, user_turns: usize, quiet: Duration) {
+        if self.until.is_none() || user_turns <= self.from {
+            return;
+        }
+        if let Some(at) = now.checked_sub(quiet) {
+            self.last_speech = Some(self.last_speech.map_or(at, |was| was.max(at)));
+        }
+    }
+
+    /// Ответ дозвучал: окно на `len` от этой минуты. Заново — только если ответ на фразу в окне прозвучал.
+    fn open(&mut self, now: Instant, user_turns: usize, asked: bool) -> bool {
+        if !self.on || self.until.is_some() && !self.played {
+            return false;
+        }
+        self.clear();
+        self.opened_at = Some(now);
+        self.until = Some(now + self.len);
+        self.from = user_turns;
+        self.turn = user_turns;
+        self.asked = asked;
+        *self.cell.lock().unwrap() = crate::session::GateCell { from: user_turns, turn: user_turns, verdict: None, owed: false };
+        true
+    }
+
+    /// Звучит хвост прежнего ответа, а новой речи не было: окно открыли рано. Откроем, когда он доиграет.
+    fn resume(&mut self) {
+        if !self.waiting() || self.answer.is_some() {
+            return;
+        }
+        self.clear();
+        self.opened_at = None;
+        self.until = None;
+        *self.cell.lock().unwrap() = crate::session::GateCell::default();
+    }
+
+    /// Ответ на фразу в окне прозвучал.
+    fn voiced(&mut self) {
+        if self.until.is_some() {
+            self.played = true;
+            self.owed = false;
+            self.cell.lock().unwrap().owed = false;
+        }
+    }
+
+    /// Придержать ответ модели. Тишину до него не копим, сверх потолка отбрасываем.
+    fn hold(&mut self, pcm: Vec<i16>, now: Instant) {
+        if self.answer.is_none() && !loud(&pcm) {
+            return;
+        }
+        self.answer.get_or_insert(now);
+        if self.held_len + pcm.len() <= self.max_held {
+            self.held_len += pcm.len();
+            self.held.push_back(pcm);
+        }
+    }
+
+    /// Придержанный ответ — по порядку и только если фраза ему.
+    fn ready(&mut self) -> Option<Vec<i16>> {
+        if !matches!(self.verdict, Some(Said::Called | Said::Unclear)) {
+            return None;
+        }
+        let pcm = self.held.pop_front()?;
+        self.held_len = self.held_len.saturating_sub(pcm.len());
+        Some(pcm)
+    }
+
+    /// Новая фраза в окне: решаем заново. Звук, придержанный до её расшифровки, относится к ней.
+    /// Окно жёсткое: после его конца дослушиваем только фразу, начатую в нём. Следующая реплика его уже
+    /// не продлевает, если прежняя была не точно ему и модель на неё ничего не начала: новая не ему,
+    /// разговор закрывается. `true` — так и вышло. Реплику с именем `text` так не глушим: её решает `look`.
+    /// Ответ на фразу по имени ещё не прозвучал — его тоже не глушим: модель ответит с учётом обеих.
+    fn new_turn(&mut self, now: Instant, user_turns: usize, text: &str, phrase: &str) -> bool {
+        let Some(until) = self.until else { return false };
+        if user_turns <= self.turn {
+            return false;
+        }
+        let late = now >= until && self.turn > self.from && !self.played
+            && self.verdict != Some(Said::Called) && !self.owed && self.answer.is_none()
+            && !crate::addressed::hailed(text, phrase);
+        self.owed |= self.verdict == Some(Said::Called) && !self.played;
+        if self.turn > self.from {
+            self.began = None;
+            self.answer = None;
+            self.played = false;
+            self.drop_held();
+        }
+        self.turn = user_turns;
+        self.verdict = None;
+        self.settled = None;
+        self.decided = None;
+        if late {
+            self.verdict = Some(Said::About);
+            self.decided = Some(now);
+            self.drop_held();
+        }
+        let mut cell = self.cell.lock().unwrap();
+        cell.turn = user_turns;
+        cell.verdict = late.then_some(false);
+        cell.owed = self.owed;
+        late
+    }
+
+    /// Решить по фразе в окне. `settled` — расшифровка устоялась, `acting` — модель уже зовёт инструмент.
+    /// Звать на каждом круге, пока окно открыто: новая реплика после решённой решается заново.
+    fn look(&mut self, now: Instant, user_turns: usize, text: &str, settled: bool, acting: bool, phrase: &str) -> Option<Said> {
+        if self.refused() {
+            return None;
+        }
+        if self.new_turn(now, user_turns, text, phrase) {
+            return Some(Said::About);
+        }
+        if !self.waiting() {
+            return None;
+        }
+        if acting {
+            self.answer.get_or_insert(now);
+        }
+        let fresh = user_turns > self.from;
+        if fresh || self.answer.is_some() {
+            self.began.get_or_insert(now);
+        }
+        let past = |since: Option<Instant>, limit: Duration| since.is_some_and(|at| now.saturating_duration_since(at) >= limit);
+        let verdict = if !fresh || fastcmd::norm_text(text).is_empty() {
+            // Модель отвечает, а расшифровки всё нет: сравнивать не с чем — лучше промолчать.
+            if !past(self.answer, NameCheck::LATE) {
+                return None;
+            }
+            if self.owed { Said::Unclear } else { Said::About }
+        } else {
+            if settled {
+                self.settled.get_or_insert(now);
+            } else {
+                self.settled = None;
+            }
+            let mut verdict = crate::addressed::follow_up(text, phrase, self.asked);
+            // Ответ на просьбу по имени ещё должен прозвучать: чужую с виду реплику решает модель, звук не глушим.
+            if self.owed && verdict == Said::About {
+                verdict = Said::Unclear;
+            }
+            // Имя решает сразу. Остальное — по договорённой фразе: «ну» — начало «ну а в субботу?».
+            let named = verdict == Said::Called && crate::addressed::hailed(text, phrase);
+            let quiet = self.hold.is_zero() || past(self.answer, self.hold) || self.answer.is_none() && past(self.settled, Self::QUIET);
+            if !named && (self.settled.is_none() || verdict == Said::Unclear && !quiet) {
+                return None;
+            }
+            verdict
+        };
+        self.verdict = Some(verdict);
+        self.decided = Some(now);
+        if verdict == Said::About {
+            self.drop_held();
+        }
+        let mut cell = self.cell.lock().unwrap();
+        cell.turn = self.turn;
+        cell.verdict = Some(verdict != Said::About);
+        cell.owed = self.owed;
+        Some(verdict)
+    }
+
+    /// Местную быструю команду без имени в окне выполняем, только если фраза точно ему. Срочный «стоп» — всегда.
+    fn local_allowed(&self, user_turns: usize, urgent_stop: bool) -> bool {
+        urgent_stop || !self.active() || user_turns <= self.from || self.verdict == Some(Said::Called)
+    }
+
+    /// Неясную фразу в окне решает модель: местную команду не выполняем, а её ответ не глушим.
+    fn model_decides(&self, user_turns: usize) -> bool {
+        self.active() && user_turns > self.from && self.verdict == Some(Said::Unclear)
+    }
+
+    /// У конца окна микрофон слышал речь, а расшифровки и ответа на неё нет.
+    fn edge_only(&self, user_turns: usize) -> bool {
+        self.edge_heard.is_some() && !self.spoke(user_turns)
+    }
+
+    /// Сколько ответ модели ждал решения.
+    fn waited(&self, now: Instant) -> f64 {
+        self.answer.map_or(0.0, |at| now.saturating_duration_since(at).as_secs_f64())
+    }
+
+    /// Окно кончилось. `edge_input` — микрофон слышал речь у самой границы, `model_idle` — модель ничего
+    /// не говорит и не делает и отметила конец хода, `busy` — модель говорит или работает инструмент,
+    /// `dialog_idle` — обычная тишина разговора.
+    fn over(&mut self, now: Instant, user_turns: usize, edge_input: bool, model_idle: bool, busy: bool, dialog_idle: bool) -> bool {
+        let Some(until) = self.until else { return false };
+        if edge_input && self.edge_heard.is_none() {
+            self.edge_heard = Some(now);
+        }
+        if self.refused() {
+            return true;
+        }
+        if now < until {
+            return false;
+        }
+        if !self.spoke(user_turns) {
+            // Речь у конца окна: расшифровка у Gemini бывает позже — ждём её, но не дольше LOST от начала речи.
+            return self.edge_heard.is_none_or(|at| now >= at + NameCheck::LOST);
+        }
+        match self.verdict {
+            None => self.began.is_none_or(|at| now >= at + NameCheck::LOST),
+            // Ответ прозвучал: когда он доиграет, окно откроется заново.
+            Some(_) if self.played => dialog_idle,
+            // Модель промолчала. Конца хода движок может и не отметить: тогда хватит обычной тишины
+            // или NO_END без ответа. Для фразы по имени NO_END считаем от последних слов человека: имя решает
+            // её на первых словах, а договорить длинную просьбу он может и позже, но не дольше LOST после
+            // конца окна. Чужая речь без имени это время не продлевает.
+            Some(verdict) => self.held.is_empty() && self.decided.is_some_and(|at| {
+                let base = match self.last_speech {
+                    Some(spoke) if verdict == Said::Called => spoke.min(until + NameCheck::LOST).max(at),
+                    _ => at,
+                };
+                now >= at + NameCheck::LATE && (model_idle || dialog_idle || !busy && now >= base + Self::NO_END)
+            }),
+        }
+    }
+}
+
 /// Движок слышит само имя и присылает расшифровку: есть где его искать.
 fn hears_name(p: &Profile) -> bool {
     !p.is_classic() && p.engine != "chatgpt"
@@ -4470,7 +4837,9 @@ impl Engine {
             let st = self.st.lock().unwrap();
             // Имя шёпотом могло послышаться, и подсказка про not_for_me нужна при любой настройке.
             // На вопрос плагина отвечают без имени: проверять обращение незачем.
-            (if opening.is_none() && (s.ignore_mentions || st.misheard) { rules::addressing(phrase) } else { String::new() })
+            // «Слушать продолжение»: после ответа строгое правило окна. В Classic нет not_for_me — правило ни к чему.
+            let window = (p.reply_window_on() && opening.is_none() && !p.is_classic()).then(|| p.effective_idle_s());
+            addressing_hint(phrase, opening.is_none() && (s.ignore_mentions || st.misheard), window)
                 + if st.misheard { rules::MISHEARD } else if st.in_phrase.is_some() { rules::MENTIONED } else { "" }
                 + if s.whisper_reply { rules::WHISPER_RULES } else { "" } + if st.whispered { rules::WHISPER_NOW } else { "" }
         };
@@ -5502,6 +5871,11 @@ impl Engine {
             let st = self.st.lock().unwrap();
             (st.in_phrase.is_some(), st.whispered, st.misheard)
         };
+        // «Слушать продолжение»: после каждого ответа окно, вердикт по фразе в нём ждут и инструменты.
+        let window = p.reply_window_on() && opening.is_none();
+        let gate_cell: crate::session::FollowCell = Arc::default();
+        // Первую фразу модель проверяет, как и раньше, только при этих условиях.
+        let first_checked = by_word && (s.ignore_mentions || misheard);
         let mut hushed = whispered; // последнюю реплику сказали шёпотом
         let mut asked = usize::MAX; // после скольких реплик человека решали, шептать ли
         let mut whisper: Option<crate::hushed::Reply> = None; // ответ, который шепчет синтез
@@ -5593,14 +5967,16 @@ impl Engine {
                     })
                 })
             }),
-            not_called: (by_word && (s.ignore_mentions || misheard) && !p.is_classic() && p.engine != "chatgpt").then(|| {
+            not_called: ((first_checked || window) && !p.is_classic() && p.engine != "chatgpt").then(|| {
                 let flag = not_called_flag.clone();
                 let active = active_session.clone();
                 let wake_phrase = wake_phrase.clone();
+                let cell = gate_cell.clone();
                 Arc::new(move || {
                     let Some(s) = active.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade) else { return false };
                     let turn = s.dialog().user_turn_snapshot();
-                    if said(&turn.text, &wake_phrase) == Said::Called {
+                    let gate = *cell.lock().unwrap();
+                    if !may_keep_quiet(window, first_checked, gate, turn.user_turns, &turn.text, &wake_phrase) {
                         return false;
                     }
                     s.dialog().mute();
@@ -5609,6 +5985,8 @@ impl Engine {
                 }) as Arc<dyn Fn() -> bool + Send + Sync>
             }),
             called: name.called.clone(),
+            follow: window.then(|| gate_cell.clone()),
+            window,
             wake: wake_ctx,
             speaker: Some(speaker_slot.clone()),
         });
@@ -5754,6 +6132,10 @@ impl Engine {
         }
         let x = sess.clone().unwrap();
         let _active = (!p.single_reply).then(|| x.dialog().deferred.activate());
+        // Classic отвечает после расшифровки и сам пропускает чужие фразы: держать его ответ незачем.
+        let mut follow = FollowGate::new(window, Duration::try_from_secs_f64(idle).unwrap_or(Duration::from_secs(8)),
+            if p.is_classic() { Duration::ZERO } else { FollowGate::HOLD }, x.rate(), gate_cell.clone());
+        let reply_signalled = p.engine == "gemini" || p.is_classic();
         let out = out.unwrap();
         let mut tick = Instant::now();
         let mut output_error = false;
@@ -5780,7 +6162,39 @@ impl Engine {
                     None => {}
                 }
             }
-            let mut received = match name.ready() {
+            // Новая реплика после решённой решается заново.
+            if window && follow.active() && !follow.refused()
+                && follow.new_turn(Instant::now(), x.dialog().user_turns(), &x.dialog().utterance().1, &wake_phrase) {
+                log::info!("продолжение: новая фраза без имени после конца окна, прежняя была не точно ему и модель на неё не отвечала — не ему");
+                x.dialog().mute();
+                not_called_flag.store(true, Ordering::SeqCst);
+            }
+            if window && follow.waiting() {
+                let turn = x.dialog().user_turn_snapshot();
+                let heard = x.dialog().utterance().1;
+                let settled = turn.user_finalized || turn.turn_complete || turn.since_last_user_chunk >= FollowGate::SETTLE;
+                let acting = x.dialog().delegations() > 0 || x.dialog().awaiting_tool_reply();
+                let now = Instant::now();
+                if let Some(verdict) = follow.look(now, turn.user_turns, &heard, settled, acting, &wake_phrase) {
+                    let words = if turn.user_turns > follow.from { fastcmd::norm_text(&heard).split_whitespace().count() } else { 0 };
+                    log::info!("продолжение: слов {words} — {}, ответ ждал {:.1} с", match verdict {
+                        Said::Called => "ему",
+                        Said::Unclear => "неясно, решает модель",
+                        Said::About if words == 0 => "не ему (нет расшифровки)",
+                        Said::About => "не ему",
+                    }, follow.waited(now));
+                    match verdict {
+                        Said::Called => x.dialog().touch(),
+                        Said::Unclear => {}
+                        // Ниже разговор закроется молча: «люди говорят между собой».
+                        Said::About => {
+                            x.dialog().mute();
+                            not_called_flag.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+            let mut received = match name.ready().or_else(|| follow.ready()) {
                 Some(pcm) => Ok(pcm),
                 None if closed => {
                     std::thread::sleep(Duration::from_millis(20));
@@ -5789,7 +6203,7 @@ impl Engine {
                 None => out.recv_timeout(Duration::from_millis(20)),
             };
             // Придержанный ответ дослушиваем и после того, как движок закрылся.
-            if (name.pending() || closed && speaking) && matches!(received, Err(RecvTimeoutError::Disconnected)) {
+            if (name.pending() || follow.pending() || closed && speaking) && matches!(received, Err(RecvTimeoutError::Disconnected)) {
                 closed = true;
                 received = Err(RecvTimeoutError::Timeout);
             }
@@ -5836,9 +6250,11 @@ impl Engine {
                 self.leds.set(Mode::Listening);
                 events.listening("interrupt", None, None);
             };
-            if cut && (speaking || cut_whisper || name.waiting() || self.player.playing() || !self.player.lag().is_zero()) {
+            if cut && (speaking || cut_whisper || name.waiting() || follow.pending() || self.player.playing() || !self.player.lag().is_zero()) {
                 name.held.clear();
                 name.answer = None;
+                follow.drop_held();
+                follow.answer = None;
                 interrupt(&mut speaking, &mut events);
             }
             match received {
@@ -5894,7 +6310,18 @@ impl Engine {
                 // Ответ ждёт сам плагин: модель здесь только распознаёт речь.
                 Ok(_) if recipient.is_some() => {}
                 Ok(pcm) if name.waiting() => name.hold(pcm, Instant::now()),
+                // «Слушать продолжение»: ответ на фразу в окне ждёт решения, ответ на чужую не звучит вовсе.
+                // Gemini и Classic отмечают конец ответа, и окно открывается только после него: любой новый звук —
+                // ответ на новую фразу. Остальным движкам нужен признак речи после открытия окна.
+                Ok(pcm) if window && follow.holds(x.dialog().user_turns(), reply_signalled
+                    || follow.opened_at().is_some_and(|at| x.dialog().heard_input_since(at))) => follow.hold(pcm, Instant::now()),
+                Ok(_) if window && follow.refused() => {}
                 Ok(pcm) => {
+                    // Окно открыли, пока ответ ещё лился, а новой речи не было: это его хвост.
+                    if window && follow.waiting() && loud(&pcm) {
+                        log::debug!("продолжение: ответ ещё звучит — окно откроется после него");
+                        follow.resume();
+                    }
                     // Модель собралась отвечать, а по тексту видно, что говорили о ней.
                     if by_word && !answered && loud(&pcm) && (s.ignore_mentions && talked_about(x.dialog(), &wake_phrase)
                         || misheard && self.ear.lock().unwrap().voice() && not_named(x.dialog(), &wake_phrase)) {
@@ -5972,9 +6399,13 @@ impl Engine {
                             }
                             answered = true;
                             if p.single_reply {
-                                x.dialog().block_followups();
+                                // В окне «Слушать продолжение» микрофон после ответа не закрываем.
+                                if p.one_reply() {
+                                    x.dialog().block_followups();
+                                }
                                 aloud.voice();
                             }
+                            follow.voiced();
                             if p.engine == "gemini" && last_voice.is_none() {
                                 log::info!("Gemini: первый голос через {:.2} с от открытия разговора", opening_at.elapsed().as_secs_f64());
                             }
@@ -6027,6 +6458,8 @@ impl Engine {
                 while out.try_recv().is_ok() {}
                 name.held.clear();
                 name.answer = None;
+                follow.drop_held();
+                follow.answer = None;
                 interrupt(&mut speaking, &mut events);
             }
             if self.own_voice.waiting() {
@@ -6248,6 +6681,10 @@ impl Engine {
                 }
                 let is_stop = fastcmd::is_stop(&command);
                 let urgent_stop = is_stop && fastcmd::is_urgent_stop(&command);
+                // «Слушать продолжение»: местная команда без имени в окне — только если фраза точно ему, срочный
+                // «стоп» — всегда. Неясную решает модель: она сама вызовет инструмент, её ответ не глушим.
+                let gated = !follow.local_allowed(x.dialog().user_turns(), urgent_stop);
+                let model_decides = gated && follow.model_decides(x.dialog().user_turns());
                 let set_alarm_music = crate::music::is_set_current_track_as_alarm(&command);
                 let question = (!set_alarm_music)
                     .then(|| fastcmd::clarification(&command))
@@ -6277,7 +6714,7 @@ impl Engine {
                                 || crate::bluetooth::asks_status(&command)
                                 || is_local_vol
                                 || (local_timers && self.timers.matches_voice(&command, &self.store.now()))));
-                    if should_pre_mute {
+                    if should_pre_mute && !model_decides {
                         if !pre_muted || !x.dialog().muted() {
                             x.dialog().mute();
                             self.player.stop(true);
@@ -6287,6 +6724,11 @@ impl Engine {
                         x.dialog().unmute();
                         pre_muted = false;
                     }
+                }
+                // Команду приглушили, пока решали, а решать выпало модели: её ответ должен звучать.
+                if model_decides && pre_muted {
+                    x.dialog().unmute();
+                    pre_muted = false;
                 }
                 let quiet_for = self.st.lock().unwrap().last_loud.map(|time| time.elapsed()).unwrap_or(Duration::MAX);
                 let finalized = x.dialog().user_finalized();
@@ -6324,7 +6766,7 @@ impl Engine {
                     events.ended(if aborted { "stop" } else { "command" });
                     return None;
                 }
-                if settled && (recipient.is_none() || is_stop) {
+                if settled && !gated && (recipient.is_none() || is_stop) {
                     checked = id;
                     checked_text.clone_from(&text);
                     let local = self.tools.speaker_handles(&command);
@@ -6500,23 +6942,38 @@ impl Engine {
             let reply_complete = x.dialog().is_turn_complete() && x.dialog().user_turns() > 0;
             // Gemini and Classic signal turn completion. Some other engines only supply audio.
             let reply_finished = reply_complete || (p.engine != "gemini" && !p.is_classic());
-            let question = p.single_reply && p.listen_if_asked && reply_finished && x.dialog().asked();
+            let question = p.one_reply() && p.listen_if_asked && reply_finished && x.dialog().asked();
             aloud.turn(x.dialog().user_turns(), question, Instant::now());
-            let said_all = !waiting_for_reply && p.single_reply && reply_finished && waiting_for_audio && !speaking && !whispering && !working && !name.pending()
+            let reply_over = !waiting_for_reply && reply_finished && waiting_for_audio && !speaking && !whispering && !working && !name.pending()
                 && !x.dialog().awaiting_tool_reply()
                 && single_reply_drained(reply_complete, aloud.reply_voice(last_voice).map(|at| at.elapsed()));
+            let said_all = p.single_reply && reply_over;
             // Вопрос ли это, решаем, когда ответ дозвучал: «Знаешь, что смешно?» посреди него — ещё не вопрос.
             if question && said_all && aloud.open(x.dialog().user_turns()) {
                 x.dialog().allow_followups();
                 log::info!("разговор: задал вопрос — слушаю ответ без имени");
                 self.leds.set(Mode::Listening);
                 events.listening("after_reply", None, None);
-            } else if !waiting_for_reply && p.single_reply && !aloud.waiting() && (reply_complete || x.dialog().responding_to_user()) {
+            } else if !waiting_for_reply && p.one_reply() && !aloud.waiting() && (reply_complete || x.dialog().responding_to_user()) {
                 x.dialog().block_followups();
             }
+            // Окно считается от конца каждого ответа. «Слушаю» кольцо и события уже показали, когда ответ доиграл.
+            if window && answered && reply_over && follow.open(Instant::now(), x.dialog().user_turns(), x.dialog().asked()) {
+                log::info!("разговор: слушаю продолжение {idle:.0} с");
+                self.leds.set(Mode::Listening);
+            }
             let single_reply_finished = said_all && x.dialog().followups_blocked();
+            // Фразу в окне пропустили: разговор закрываем молча, как на чужую фразу.
+            let skipped = follow.spoke(x.dialog().user_turns()) && !follow.played;
             let silent = if waiting_for_reply {
                 ready_at.elapsed().as_secs_f64() > idle
+            } else if follow.active() {
+                let busy = speaking || whispering || working || x.dialog().awaiting_tool_reply();
+                let model_idle = !busy && reply_finished;
+                let edge_input = follow.edge().is_some_and(|at| x.dialog().heard_input_since(at));
+                let turn = x.dialog().user_turn_snapshot();
+                follow.heard(Instant::now(), turn.user_turns, turn.since_last_user_chunk);
+                follow.over(Instant::now(), x.dialog().user_turns(), edge_input, model_idle, busy, x.dialog().idle(idle))
             } else {
                 x.dialog().idle(idle)
             };
@@ -6527,13 +6984,18 @@ impl Engine {
                     log::warn!("разговор: голосовой выход ещё занят");
                 } else if single_reply_finished {
                     log::info!("разговор: один ответ — снова жду слово активации");
+                } else if follow.active() {
+                    log::info!("разговор: окно продолжения {idle:.0} с — {}",
+                        if skipped { "фразу пропустил молча" }
+                        else if follow.edge_only(x.dialog().user_turns()) { "у конца окна была речь, но без расшифровки" }
+                        else { "никто не продолжил" });
                 } else {
                     log::info!("разговор: тишина {idle:.0} с — окончен");
                 }
                 if !single_reply_finished && !answered && (!user_spoke || waiting_for_reply) {
                     // На вопрос плагина никто не ответил — вернуться в ожидание без сигнала.
                     if opening.is_none() { self.cancel_listening(); }
-                } else if !single_reply_finished && !name.waiting() {
+                } else if !single_reply_finished && !name.waiting() && !skipped {
                     self.end_chime_cue();
                 }
                 events.ended(if single_reply_finished { "single_reply" } else { "idle" });
@@ -8721,6 +9183,433 @@ mod tests {
             name.answer = Some(start);
             assert_eq!(name.look(at(2500), " ...", "Настя", false, writes), Some(!writes));
         }
+    }
+
+    #[test]
+    fn follow_window_rule_replaces_the_after_reply_paragraph() {
+        use super::{addressing_hint, rules};
+        let j = "Джарвис";
+        assert_eq!(addressing_hint(j, true, None), rules::addressing(j), "старые режимы — прежняя строка");
+        assert_eq!(addressing_hint(j, false, None), "");
+        let both = addressing_hint(j, true, Some(8.0));
+        assert!(both.starts_with(&rules::addressing_first(j)) && both.ends_with(&rules::follow_window(j, 8.0)));
+        assert!(!both.contains(rules::AFTER_REPLY));
+        assert_eq!(addressing_hint(j, false, Some(8.0)), rules::follow_window(j, 8.0));
+    }
+
+    #[test]
+    fn not_for_me_in_the_follow_window() {
+        use super::may_keep_quiet;
+        use crate::session::GateCell;
+        let j = "Джарвис";
+        let closed = GateCell::default();
+        let open = GateCell { from: 1, turn: 1, verdict: None, owed: false };
+        // Просьба по имени ещё без ответа, следом «мам, ты где?»: молча закончить нельзя, пока ответ не прозвучал.
+        let owed = GateCell { from: 1, turn: 3, verdict: Some(true), owed: true };
+        assert!(!may_keep_quiet(true, false, owed, 3, "мам, ты где?", "Джарвис"));
+        assert!(may_keep_quiet(true, false, GateCell { owed: false, ..owed }, 3, "мам, ты где?", "Джарвис"));
+        // Старые режимы — как раньше: отказ, только если позвали по имени.
+        assert!(may_keep_quiet(false, true, closed, 1, "Джарвис опять тупит", j));
+        assert!(!may_keep_quiet(false, true, closed, 1, "Джарвис, включи свет", j));
+        // Окно ещё не открыто: первая фраза без прежней проверки не пропускается.
+        assert!(!may_keep_quiet(true, false, closed, 1, "Джарвис опять тупит", j));
+        assert!(may_keep_quiet(true, true, closed, 1, "Джарвис опять тупит", j));
+        // В окне: чужая фраза — можно; по имени — отказ; прежний текст с именем не мешает.
+        assert!(may_keep_quiet(true, false, open, 2, "ты маме звонил?", j));
+        assert!(!may_keep_quiet(true, false, open, 2, "Джарвис, а в субботу?", j));
+        assert!(may_keep_quiet(true, false, open, 1, "Джарвис, какая погода?", j));
+    }
+
+    #[test]
+    fn follow_gate_lets_through_only_what_continues_the_talk() {
+        use super::{FollowGate, NameCheck, Said};
+        use crate::session::{FollowCell, GateCell};
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let gate = |on: bool, hold: Duration| {
+            let cell: FollowCell = std::sync::Arc::default();
+            (FollowGate::new(on, Duration::from_secs(8), hold, 1000, cell.clone()), cell)
+        };
+        let new = || gate(true, FollowGate::HOLD);
+        let j = "Джарвис";
+
+        // Режим выключен: окна нет.
+        let (mut f, cell) = gate(false, FollowGate::HOLD);
+        assert!(!f.open(start, 1, false) && !f.active() && !f.waiting());
+        assert!(!f.over(at(60_000), 1, false, true, false, true) && *cell.lock().unwrap() == GateCell::default());
+
+        // Окно — один раз на ответ, кончается по сроку; шум и чужая речь без реплики его не продлевают.
+        let (mut f, cell) = new();
+        assert!(f.open(start, 1, false));
+        assert_eq!(*cell.lock().unwrap(), GateCell { from: 1, turn: 1, verdict: None, owed: false });
+        assert!(!f.open(at(100), 1, false), "в окне ответа ещё не было");
+        assert!(!f.over(at(7999), 1, false, true, false, true));
+        assert!(f.over(at(8000), 1, false, true, false, true));
+
+        // Заговорили у самой границы: расшифровка у Gemini бывает позже конца окна. Ждём её до LOST от начала
+        // речи, а не секунду: иначе продолжение, сказанное ему, теряется.
+        let (mut f, _) = new();
+        f.open(start, 1, false);
+        assert!(!f.over(at(7600), 1, true, true, false, true), "окно ещё идёт");
+        assert!(!f.over(at(9000), 1, true, true, false, true), "расшифровки ещё нет — ждём");
+        assert!(f.edge_only(1));
+        assert_eq!(f.look(at(9200), 2, "а в суб", false, false, j), None);
+        assert!(!f.edge_only(2) && !f.over(at(9300), 2, true, true, false, true));
+        assert!(!f.over(at(9199) + NameCheck::LOST, 2, true, false, false, false));
+        assert!(f.over(at(9200) + NameCheck::LOST, 2, true, false, false, false));
+        // Речь у границы так и не стала фразой: ждём не дольше LOST от её начала.
+        let (mut f, _) = new();
+        f.open(start, 1, false);
+        assert!(!f.over(at(7600), 1, true, true, false, true));
+        assert!(!f.over(at(7599) + NameCheck::LOST, 1, true, true, false, true));
+        assert!(f.over(at(7600) + NameCheck::LOST, 1, true, true, false, true));
+
+        // Фраза, начатая в окне, держит его, пока решаем, но не дольше LOST.
+        let (mut f, _) = new();
+        f.open(start, 1, false);
+        assert_eq!(f.look(at(7000), 2, "а в суб", false, false, j), None);
+        assert!(!f.over(at(9000), 2, false, false, false, false));
+        assert!(f.over(at(7000) + NameCheck::LOST, 2, false, false, false, false));
+
+        // Неясная фраза: ответ придержан не меньше HOLD, потом звучит по порядку. Тишину до ответа не копим.
+        let (mut f, cell) = new();
+        f.open(start, 1, false);
+        f.hold(vec![0; 10], at(100));
+        assert!(f.held.is_empty() && f.answer.is_none());
+        assert!(f.holds(1, true) && !f.holds(1, false), "до расшифровки держим, если микрофон что-то слышал");
+        for level in [3000, 0, 4000] {
+            f.hold(vec![level; 10], at(1000));
+        }
+        assert!(f.pending() && f.ready().is_none());
+        assert_eq!(f.look(at(1100), 2, "а в субботу?", true, false, j), None, "модель ещё может промолчать");
+        assert_eq!(cell.lock().unwrap().verdict_for(2), None);
+        assert_eq!(f.look(at(1500), 2, "а в субботу?", true, false, j), Some(Said::Unclear));
+        assert_eq!(cell.lock().unwrap().verdict_for(2), Some(true));
+        assert_eq!([f.ready(), f.ready(), f.ready()].map(|pcm| pcm.unwrap()[0]), [3000, 0, 4000]);
+        assert!(f.ready().is_none());
+        // Ответ прозвучал: пока он звучит, окно не кончается, по его концу откроется заново на полный срок.
+        f.voiced();
+        assert!(!f.over(at(20_000), 2, false, true, false, false));
+        assert!(f.open(at(21_000), 2, false));
+        assert!(!f.over(at(28_999), 2, false, true, false, true) && f.over(at(29_000), 2, false, true, false, true));
+
+        // Чужая фраза: придержанное выброшено, разговор закрывается сразу.
+        let (mut f, cell) = new();
+        f.open(start, 1, false);
+        f.hold(vec![3000; 10], at(500));
+        assert_eq!(f.look(at(600), 2, "мам, ты поела?", true, false, j), Some(Said::About));
+        assert!(f.refused() && f.held.is_empty() && f.ready().is_none());
+        assert_eq!(cell.lock().unwrap().verdict_for(2), Some(false));
+        assert!(f.over(at(600), 2, false, false, false, false));
+        assert_eq!(f.look(at(700), 3, "Джарвис, а ты?", true, false, j), None, "решено: разговор закрывается");
+
+        // «Ну» — ещё не «спасибо»: решаем по договорённой фразе. Модель молчит — неясное решаем через секунду.
+        let (mut f, _) = new();
+        f.open(start, 1, false);
+        assert_eq!(f.look(at(100), 2, "ну", false, false, j), None);
+        assert_eq!(f.look(at(400), 2, "ну а в субботу?", true, false, j), None);
+        assert_eq!(f.look(at(1400), 2, "ну а в субботу?", true, false, j), Some(Said::Unclear));
+        // Модель так и промолчала: окно не продлевается и заново не открывается.
+        assert!(!f.open(at(3000), 2, false));
+        assert!(!f.over(at(7999), 2, false, true, false, true) && f.over(at(8000), 2, false, true, false, true));
+
+        // Имя решает сразу, короткий ответ на его вопрос — по договорённой фразе.
+        let (mut f, _) = new();
+        f.open(start, 1, false);
+        f.hold(vec![3000; 10], at(100));
+        assert_eq!(f.look(at(100), 2, "Джарвис, а в субботу?", false, false, j), Some(Said::Called));
+        assert!(f.ready().is_some());
+        let (mut f, _) = new();
+        f.open(start, 1, true);
+        assert_eq!(f.look(at(100), 2, "давай", false, false, j), None);
+        assert_eq!(f.look(at(300), 2, "давай", true, false, j), Some(Said::Called));
+
+        // Модель отвечает, а расшифровки нет дольше LATE: молчим. Прежнюю, уже отвеченную фразу не судим.
+        let (mut f, _) = new();
+        f.open(start, 1, false);
+        f.hold(vec![3000; 10], start);
+        assert_eq!(f.look(at(2000), 1, "Джарвис, какая погода?", true, false, j), None);
+        assert_eq!(f.look(start + NameCheck::LATE, 1, "Джарвис, какая погода?", true, false, j), Some(Said::About));
+        // Инструмент — тоже ответ.
+        let (mut f, _) = new();
+        f.open(start, 1, false);
+        assert_eq!(f.look(at(0), 2, "", false, true, j), None);
+        assert_eq!(f.look(start + NameCheck::LATE, 2, "", false, false, j), Some(Said::About));
+
+        // Новая реплика после решённой решается заново.
+        let (mut f, cell) = new();
+        f.open(start, 1, false);
+        assert_eq!(f.look(at(300), 2, "Джарвис, а завтра?", true, false, j), Some(Said::Called));
+        f.voiced();
+        assert!(!f.new_turn(at(800), 3, "мам, ты где?", j));
+        assert!(f.waiting() && !f.played && cell.lock().unwrap().verdict_for(3).is_none());
+        assert_eq!(f.look(at(900), 3, "мам, ты где?", true, false, j), Some(Said::About));
+        assert_eq!(cell.lock().unwrap().verdict_for(3), Some(false));
+
+        // Придержанного не больше 15 с звука.
+        let (mut f, _) = new();
+        f.open(start, 1, false);
+        for _ in 0..20 {
+            f.hold(vec![3000; 1000], at(100));
+        }
+        assert_eq!((f.held.len(), f.held_len), (15, 15_000));
+
+        // Окно открыли, пока ответ ещё звучал: откроем заново, когда он доиграет.
+        let (mut f, cell) = new();
+        f.open(start, 1, false);
+        f.resume();
+        assert!(!f.active() && *cell.lock().unwrap() == GateCell::default());
+        assert!(f.open(at(2000), 1, false));
+
+        // Classic: ответ звучит после расшифровки, неясное не держим.
+        let (mut f, _) = gate(true, Duration::ZERO);
+        f.open(start, 1, false);
+        assert_eq!(f.look(at(100), 2, "а в субботу?", true, false, j), Some(Said::Unclear));
+    }
+
+    #[test]
+    fn follow_window_is_not_stretched_by_new_phrases_after_its_end() {
+        use super::{FollowGate, Said};
+        use crate::session::FollowCell;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let j = "Джарвис";
+        let new = || {
+            let cell: FollowCell = std::sync::Arc::default();
+            (FollowGate::new(true, Duration::from_secs(8), FollowGate::HOLD, 1000, cell.clone()), cell)
+        };
+
+        // На 7-й секунде включили телевизор: фраза неясная, модель молчит.
+        let (mut f, cell) = new();
+        f.open(start, 1, false);
+        assert_eq!(f.look(at(7000), 2, "а что там с ценами?", true, false, j), None);
+        assert_eq!(f.look(at(8000), 2, "а что там с ценами?", true, false, j), Some(Said::Unclear));
+        assert!(!f.over(at(9000), 2, false, false, false, false));
+        // Следующая фраза после конца окна его не продлевает: она не ему, разговор закрывается.
+        assert!(f.new_turn(at(9500), 3, "а вот ещё", j));
+        assert!(f.refused() && f.over(at(9500), 3, false, false, false, false));
+        assert_eq!(cell.lock().unwrap().verdict_for(3), Some(false));
+        assert_eq!(f.look(at(9600), 4, "а вот ещё", true, false, j), None);
+
+        // То же, если по прежней фразе ещё не решили, а новую первым увидел look.
+        let (mut f, _) = new();
+        f.open(start, 1, false);
+        assert_eq!(f.look(at(7000), 2, "а что там", false, false, j), None);
+        assert_eq!(f.look(at(8500), 3, "и ещё одно", false, false, j), Some(Said::About));
+
+        // Первую фразу, начатую в окне, дослушиваем и после его конца.
+        let (mut f, _) = new();
+        f.open(start, 1, false);
+        assert!(!f.new_turn(at(9200), 2, "а что там", j) && f.waiting());
+    }
+
+    #[test]
+    fn follow_window_closes_when_the_engine_never_ends_the_turn() {
+        use super::{FollowGate, Said};
+        use crate::session::FollowCell;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let cell: FollowCell = std::sync::Arc::default();
+        let mut f = FollowGate::new(true, Duration::from_secs(8), FollowGate::HOLD, 1000, cell);
+        f.open(start, 1, false);
+        assert_eq!(f.look(at(1000), 2, "а что там с ценами?", true, false, "Джарвис"), None);
+        assert_eq!(f.look(at(2000), 2, "а что там с ценами?", true, false, "Джарвис"), Some(Said::Unclear));
+        // Модель промолчала, а конца хода нет: model_idle ложно всё время.
+        assert!(!f.over(at(9000), 2, false, false, false, false));
+        assert!(f.over(at(2000) + FollowGate::NO_END, 2, false, false, false, false));
+        // Обычная тишина разговора закрывает раньше.
+        assert!(f.over(at(9000), 2, false, false, false, true));
+        // Модель занята инструментом: ждём её.
+        assert!(!f.over(at(60_000), 2, false, false, true, false));
+    }
+
+    #[test]
+    fn late_phrase_does_not_drop_an_answer_to_him() {
+        use super::{FollowGate, Said};
+        use crate::session::FollowCell;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let j = "Джарвис";
+        let new = || {
+            let cell: FollowCell = std::sync::Arc::default();
+            (FollowGate::new(true, Duration::from_secs(8), FollowGate::HOLD, 1000, cell.clone()), cell)
+        };
+
+        // На 7,5 с позвали по имени, ответ ещё не прозвучал, а на 8,3 с пришла новая реплика: ответ не теряем.
+        let (mut f, cell) = new();
+        f.open(start, 1, false);
+        assert_eq!(f.look(at(7500), 2, "Джарвис, а в субботу?", false, false, j), Some(Said::Called));
+        assert!(!f.new_turn(at(8300), 3, "а вот ещё", j));
+        assert!(!f.refused() && cell.lock().unwrap().verdict_for(3).is_none());
+
+        // На неясную фразу модель уже зовёт инструмент: новая реплика после окна её ответ не глушит.
+        let (mut f, _) = new();
+        f.open(start, 1, false);
+        assert_eq!(f.look(at(7000), 2, "а что с погодой?", true, true, j), None);
+        assert_eq!(f.look(at(7600), 2, "а что с погодой?", true, true, j), Some(Said::Unclear));
+        assert!(!f.new_turn(at(8300), 3, "и в воскресенье", j) && !f.refused());
+
+        // Прежняя фраза была не точно ему и модель молчит, но в новой есть имя: решаем её, а не глушим.
+        let (mut f, _) = new();
+        f.open(start, 1, false);
+        assert_eq!(f.look(at(7000), 2, "а что там с ценами?", true, false, j), None);
+        assert_eq!(f.look(at(8000), 2, "а что там с ценами?", true, false, j), Some(Said::Unclear));
+        assert_eq!(f.look(at(9500), 3, "Джарвис, а в субботу?", false, false, j), Some(Said::Called));
+        assert!(!f.refused());
+    }
+
+    #[test]
+    fn long_request_by_name_is_not_cut_before_the_answer() {
+        use super::{FollowGate, Said};
+        use crate::session::FollowCell;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let cell: FollowCell = std::sync::Arc::default();
+        let mut f = FollowGate::new(true, Duration::from_secs(8), FollowGate::HOLD, 1000, cell);
+        f.open(start, 1, false);
+        // Имя решает фразу на первых словах, а человек договаривает до 9,5 с.
+        assert_eq!(f.look(at(3000), 2, "Джарвис, а в субботу?", false, false, "Джарвис"), Some(Said::Called));
+        f.heard(at(6000), 2, Duration::ZERO);
+        f.heard(at(9600), 2, Duration::from_millis(100));
+        // Нет расшифровки — время не двигаем.
+        f.heard(at(9700), 2, Duration::MAX);
+        // Модель ещё не начала: NO_END считаем от последних слов, а не от решения.
+        assert!(!f.over(at(11_300), 2, false, false, false, false));
+        assert!(!f.over(at(9499) + FollowGate::NO_END, 2, false, false, false, false));
+        assert!(f.over(at(9500) + FollowGate::NO_END, 2, false, false, false, false));
+    }
+
+    #[test]
+    fn unclear_phrase_with_endless_speech_still_closes() {
+        use super::{FollowGate, Said};
+        use crate::session::FollowCell;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let cell: FollowCell = std::sync::Arc::default();
+        let mut f = FollowGate::new(true, Duration::from_secs(8), FollowGate::HOLD, 1000, cell);
+        f.open(start, 1, false);
+        // На 4-й секунде телевизор: фраза неясная, модель молчит и конца хода не отмечает.
+        assert_eq!(f.look(at(4000), 2, "а это что такое", true, false, "Джарвис"), None);
+        assert_eq!(f.look(at(5000), 2, "а это что такое", true, false, "Джарвис"), Some(Said::Unclear));
+        let decided = at(5000);
+        // Телевизор говорит без пауз: чужая речь окно не продлевает.
+        let mut ms = 5000;
+        let mut closed = None;
+        while ms <= 60_000 {
+            f.heard(at(ms), 2, Duration::ZERO);
+            if closed.is_none() && f.over(at(ms), 2, false, false, false, false) {
+                closed = Some(at(ms));
+            }
+            ms += 200;
+        }
+        assert!(closed.is_some_and(|t| t <= decided + FollowGate::NO_END));
+
+        // И фразу по имени речь продлевает не бесконечно: не дольше LOST после конца окна.
+        let cell: FollowCell = std::sync::Arc::default();
+        let mut f = FollowGate::new(true, Duration::from_secs(8), FollowGate::HOLD, 1000, cell);
+        f.open(start, 1, false);
+        assert_eq!(f.look(at(3000), 2, "Джарвис, а в субботу?", false, false, "Джарвис"), Some(Said::Called));
+        let mut ms = 3000;
+        let mut closed = None;
+        while ms <= 60_000 {
+            f.heard(at(ms), 2, Duration::ZERO);
+            if closed.is_none() && f.over(at(ms), 2, false, false, false, false) {
+                closed = Some(at(ms));
+            }
+            ms += 200;
+        }
+        assert!(closed.is_some_and(|t| t <= at(8000) + super::NameCheck::LOST + FollowGate::NO_END));
+    }
+
+    #[test]
+    fn answer_owed_by_name_is_not_muted_by_the_next_phrase() {
+        use super::{FollowGate, Said};
+        use crate::session::FollowCell;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let j = "Джарвис";
+        let new = || {
+            let cell: FollowCell = std::sync::Arc::default();
+            (FollowGate::new(true, Duration::from_secs(8), FollowGate::HOLD, 1000, cell.clone()), cell)
+        };
+
+        // На 7,5 с позвали по имени, а на 8,3 с, до ответа, чужое «мам, ты где?»: ответ не глушим.
+        let (mut f, cell) = new();
+        f.open(start, 1, false);
+        assert_eq!(f.look(at(7500), 2, "Джарвис, а в субботу?", false, false, j), Some(Said::Called));
+        assert_ne!(f.look(at(8300), 3, "мам, ты где?", true, false, j), Some(Said::About));
+        assert_eq!(f.look(at(9300), 3, "мам, ты где?", true, false, j), Some(Said::Unclear));
+        assert!(!f.refused() && !f.over(at(9300), 3, false, false, false, false));
+        assert_eq!(cell.lock().unwrap().verdict_for(3), Some(true));
+        assert!(cell.lock().unwrap().owed, "модель не может молча закончить, пока ответ по имени не прозвучал");
+        // И следующая реплика после конца окна ответ по-прежнему не глушит.
+        assert!(!f.new_turn(at(9800), 4, "алло", j) && !f.refused());
+
+        // Внутри окна: «Джарвис, включи погоду», через секунду чужое «алло».
+        let (mut f, _) = new();
+        f.open(start, 1, false);
+        assert_eq!(f.look(at(2000), 2, "Джарвис, включи погоду", false, false, j), Some(Said::Called));
+        assert_eq!(f.look(at(3000), 3, "алло", true, false, j), None);
+        assert_eq!(f.look(at(4000), 3, "алло", true, false, j), Some(Said::Unclear));
+        assert!(!f.refused());
+
+        // Ответ прозвучал — долг снят: следующую чужую реплику решаем как обычно.
+        let (mut f, _) = new();
+        f.open(start, 1, false);
+        assert_eq!(f.look(at(2000), 2, "Джарвис, включи погоду", false, false, j), Some(Said::Called));
+        f.voiced();
+        assert!(f.open(at(4000), 2, false));
+        assert_eq!(f.look(at(5000), 3, "мам, ты где?", true, false, j), Some(Said::About));
+    }
+
+    #[test]
+    fn follow_window_runs_local_commands_only_when_surely_his() {
+        use super::{FollowGate, Said};
+        use crate::session::FollowCell;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let j = "Джарвис";
+        let new = || {
+            let cell: FollowCell = std::sync::Arc::default();
+            FollowGate::new(true, Duration::from_secs(8), FollowGate::HOLD, 1000, cell)
+        };
+
+        // Окна нет и первая фраза — как раньше.
+        let mut f = new();
+        assert!(f.local_allowed(2, false) && !f.model_decides(2));
+        f.open(start, 1, false);
+        assert!(f.local_allowed(1, false));
+        // «Выключи свет» без имени: пока решаем — не выполняем. Срочный «стоп» — всегда.
+        assert!(!f.local_allowed(2, false) && !f.model_decides(2));
+        assert!(f.local_allowed(2, true));
+        // Неясно: местную команду не выполняем, решает модель.
+        assert_eq!(f.look(at(100), 2, "выключи свет", true, false, j), None);
+        assert_eq!(f.look(at(1100), 2, "выключи свет", true, false, j), Some(Said::Unclear));
+        assert!(!f.local_allowed(2, false) && f.model_decides(2));
+
+        // Точно ему: по имени или коротким ответом на его вопрос.
+        let mut f = new();
+        f.open(start, 1, false);
+        assert_eq!(f.look(at(100), 2, "Джарвис, выключи свет", false, false, j), Some(Said::Called));
+        assert!(f.local_allowed(2, false) && !f.model_decides(2));
+        let mut f = new();
+        f.open(start, 1, true);
+        assert_eq!(f.look(at(300), 2, "да, выключи свет", true, false, j), Some(Said::Called));
+        assert!(f.local_allowed(2, false));
+
+        // Не ему.
+        let mut f = new();
+        f.open(start, 1, false);
+        assert_eq!(f.look(at(300), 2, "мам, выключи свет", true, false, j), Some(Said::About));
+        assert!(!f.local_allowed(2, false) && !f.model_decides(2));
     }
 
     #[test]

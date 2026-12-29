@@ -501,7 +501,7 @@ fn profiles_section(s: &crate::settings::Settings) -> String {
     for (i, p) in s.profiles.iter().enumerate() {
         let _ = writeln!(
             out,
-            "profile #{i}{}: engine={} mode={} classic={} live_model={} gemini_models=[{}] voice={} voice_fallback={} backend_model={} effort={} web_search={} priority={} idle_s={} stt_silence_s={}",
+            "profile #{i}{}: engine={} mode={} classic={} live_model={} gemini_models=[{}] voice={} voice_fallback={} backend_model={} effort={} web_search={} priority={} idle_s={} after_reply={} stt_silence_s={}",
             if p.id == active.id { " (активный)" } else { "" },
             p.engine,
             p.mode,
@@ -515,6 +515,7 @@ fn profiles_section(s: &crate::settings::Settings) -> String {
             p.web_search,
             p.priority,
             p.idle_s,
+            p.after_reply().as_str(),
             p.effective_stt_silence_s(),
         );
         let _ = writeln!(
@@ -1661,6 +1662,11 @@ mod tests {
         assert!(!text.contains("password_hash"));
         let profiles = profiles_section(&s);
         assert!(!profiles.contains("Тестоград"));
+        assert!(profiles.contains("after_reply=listen"));
+        s.profiles[0].single_reply = true;
+        s.profiles[0].listen_if_asked = true;
+        s.profiles[0].reply_window = true;
+        assert!(profiles_section(&s).contains("after_reply=window"));
     }
 
     #[test]

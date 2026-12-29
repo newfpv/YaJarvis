@@ -3434,6 +3434,21 @@ impl Engine {
         Some(answer)
     }
 
+    /// Алиса, бывает, слышит «стоп» на несколько секунд раньше нас и уже показывает паузу. Заканчиваем разговор сразу.
+    fn alice_heard_stop(self: &Arc<Self>, line: &str) {
+        let Some((_, said)) = line.split_once("Command phrase spotted: ") else { return };
+        if fastcmd::norm_text(said) != "стоп" || !self.talking() {
+            return;
+        }
+        // «Стоп» мог прозвучать и в самом ответе.
+        let live = self.st.lock().unwrap().live.clone();
+        if live.is_some_and(|live| says_stop(&live.dialog().spoken().1)) {
+            return;
+        }
+        log::info!("команды: «стоп» услышала Алиса");
+        self.on_command("стоп", None, Ear::Factory);
+    }
+
     /// Короткие команды встроенного распознавателя без слова активации.
     fn on_command(self: &Arc<Self>, phrase: &str, conf: Option<f32>, ear: Ear) {
         if self.mic.is_muted() { return; }
@@ -8207,6 +8222,7 @@ impl Engine {
                     *last_jarvis_req.lock().unwrap() = Some(Instant::now());
                 }
                 e.observe_alice_interaction(line, Instant::now());
+                e.alice_heard_stop(line);
                 if let Some((volume, button)) = parse_alice_volume(line) {
                     e.leds.lend_lamp(Some(ALICE_RING_VOLUME));
                     let before = last_volume.lock().unwrap().replace(volume);
@@ -11510,6 +11526,33 @@ end}"#).unwrap();
         assert!(!stopped());
         engine.on_command("стоп", Some(0.32), super::Ear::Keen);
         assert!(stopped());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Мини 2, 29.12: «стоп» первой услышала Алиса и нарисовала паузу, а разговор шёл ещё шесть секунд.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_heard_by_alice_ends_our_talk() {
+        use crate::session::Session;
+        let dir = std::env::temp_dir().join(format!("jarvis-stop2-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |said: &str| format!("[sdk] [info] [command_spotter_capability.cpp:309] Command phrase spotted: {said}");
+        for (reply, said, stops) in [
+            ("Сегодня в Москве снег", "стоп", true),
+            ("Сегодня в Москве снег", "громче", false),
+            ("Скажите «стоп», и я замолчу", "стоп", false),
+        ] {
+            let engine = new_test_engine(&dir);
+            let spy = SpySession::new(std::time::Instant::now());
+            {
+                let mut st = engine.st.lock().unwrap();
+                st.live = Some(spy.clone());
+                st.busy = true;
+            }
+            spy.dialog().on_bot(reply);
+            engine.alice_heard_stop(&line(said));
+            let stopped = { let st = engine.st.lock().unwrap(); st.aborted || st.live.is_none() || spy.dialog().stop_requested() };
+            assert_eq!(stopped, stops, "{reply} / {said}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

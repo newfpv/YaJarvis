@@ -2412,7 +2412,8 @@ impl St {
             // Будильник виден, даже если подсветка почти погашена.
             let bright = if self.mode == Mode::Alarm { self.bright_k.max(0.6) } else { self.bright_k };
             let level = self.talk_level(bright);
-            self.draw_alice_frame(&anim.frame_at(t), level, minute_edge);
+            let rewrite = minute_edge || self.alice_drew_on_clock();
+            self.draw_alice_frame(&anim.frame_at(t), level, rewrite);
             return;
         }
         let pal = self.palette.get(self.mode);
@@ -2453,6 +2454,14 @@ impl St {
                 .fold(0.0, f64::max);
         }
         self.read_clock().map_or(0.0, |time| gamma_brightness(f64::from(time.brightness) / 100.0, 100) as f64 / 100.0 * self.dim)
+    }
+
+    /// Алиса рисует на тех же часах, не спрашивая: новую минуту, «думаю», «паузу». Наши анимации эти сегменты
+    /// не зажигают, а в её цифрах и значках хотя бы один из них есть всегда.
+    fn alice_drew_on_clock(&self) -> bool {
+        self.clock.iter()
+            .filter(|c| c.last == 0 && matches!(c.color.as_str(), "b1" | "b2" | "b3" | "b4" | "plus1"))
+            .any(|c| read_int(&c.path) > 0)
     }
 
     /// Кадр анимации Алисы на часах Мини 2.
@@ -2510,7 +2519,8 @@ impl St {
         let frame = show.frame(at);
         if let Some(frame) = &frame {
             let level = self.show_level(show.over_alice);
-            self.draw_alice_frame(frame, level, false);
+            let rewrite = self.alice_drew_on_clock();
+            self.draw_alice_frame(frame, level, rewrite);
         }
         if self.mode == Mode::Off && !self.muted
             && let Some(px) = show.ring.as_ref().and_then(|ring| ring.sample(at.as_millis() as u64, crate::led_midi::RING))
@@ -3119,6 +3129,9 @@ impl Leds {
                             VOLUME_FRAME_INTERVAL
                         } else if st.midi.ring.is_some() || st.station2.is_some() || st.station3.as_ref().is_some_and(|s| s.face_active()) {
                             // Миди и Станция 2 выводят кадр одной записью во фреймбуфер.
+                            Duration::from_millis(20)
+                        } else if st.mini2_display() {
+                            // Анимации прошивки идут с таким шагом, и чужие цифры не успевают мелькнуть.
                             Duration::from_millis(20)
                         } else {
                             Duration::from_millis(40)
@@ -5753,6 +5766,12 @@ mod tests {
         st.frame();
         assert_eq!((value("minus"), value("degree"), value("b4")), (111, 111, 111), "не ярче цифр Алисы");
         assert_eq!((value("b1"), value("plus1")), (0, 0), "время закрыто");
+        // Посреди показа Алиса дорисовала новую минуту: следующий же кадр её закрывает.
+        for seg in ["b1", "c1", "c2", "plus2"] {
+            std::fs::write(dir.join(format!("mini2:white:clock-{seg}/brightness")), "111").unwrap();
+        }
+        st.frame();
+        assert_eq!(["b1", "c1", "c2", "plus2"].map(value), [0; 4], "два рисунка сразу не горят");
         assert!(st.draw_show(Instant::now() + Duration::from_secs(7)).is_none());
         assert!(alice(), "цифры Алисы вернулись");
 

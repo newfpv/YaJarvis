@@ -31,6 +31,7 @@
 
   let {
     clip,
+    phrase,
     visitToken = 0,
     remaining,
     autoplay,
@@ -357,7 +358,7 @@
       >{@html icon(gamify.soundEnabled ? "speaker" : "mute")}</button>
     </div>
 
-    <div class={styles.balanceTrack} title={`Джарвис: ${counts.pos || 0} · Не Джарвис: ${counts.false || 0} · Осталось: ${remaining}`}>
+    <div class={styles.balanceTrack} title={`${phrase}: ${counts.pos || 0} · Не ${phrase}: ${counts.false || 0} · Осталось: ${remaining}`}>
       <div class={styles.balPos} style:width={`${balPosPct}%`}></div>
       <div class={styles.balFalse} style:width={`${balFalsePct}%`}></div>
     </div>
@@ -468,21 +469,21 @@
     >Сначала (0.0 с) <kbd>R</kbd></button>
   </div>
 
-  <b class={styles.question}>Обращались к колонке словом «Джарвис»?</b>
-  <ReviewGuide />
+  <b class={styles.question}>Обращались к колонке фразой «{phrase}»?</b>
+  <ReviewGuide {phrase} />
   <div class={styles.answers}>
     <button
       class="btn primary {pressedKey === 'pos' ? styles.keyPulse : ''}"
       type="button"
       disabled={busy}
       onclick={(e) => handleAnswerClick(e, "pos")}
-    >Джарвис <kbd>1</kbd></button>
+    >{phrase} <kbd>1</kbd></button>
     <button
       class="btn {pressedKey === 'false' ? styles.keyPulse : ''}"
       type="button"
       disabled={busy}
       onclick={(e) => handleAnswerClick(e, "false")}
-    >Не Джарвис <kbd>2</kbd></button>
+    >Не {phrase} <kbd>2</kbd></button>
   </div>
 
   <div class={styles.actions}>

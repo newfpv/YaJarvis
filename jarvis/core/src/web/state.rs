@@ -308,6 +308,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "vless": vless,
         "vpn_subscriptions": vpn_subscriptions,
         "vpn_auto_switch": s.vpn_auto_switch,
+        "chatgpt_voice_transport": s.chatgpt_voice_transport,
         "youtube": super::music::youtube_state(&app).await,
         "yandex_music": yandex_music,
         "bio": app.bio.list_view(),
@@ -369,7 +370,7 @@ pub async fn state(State(app): State<App>) -> Json<Value> {
         "stt_plugins": app.plugins.stt_plugins(),
         "tts_plugins": app.plugins.tts_plugins(),
         "realtime_plugins": app.plugins.realtime_plugins(),
-        "repo": crate::DEFAULT_REPO,
+        "repo": crate::PLUGINS_REPO,
         "security": super::remote_access::checks(&app.data_dir).await,
     });
     let o = out.as_object_mut().unwrap();

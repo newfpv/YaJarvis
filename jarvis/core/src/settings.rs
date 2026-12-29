@@ -105,6 +105,12 @@ pub enum MusicDisplayStyle {
     #[default]
     #[serde(alias = "mirror")]
     Bars,
+    // Отдельные значения: старый дефолт Bars на Станции 3 оставляет часы.
+    OrionSpectrum,
+    OrionColumns,
+    OrionMirror,
+    OrionPulse,
+    OrionWave,
     /// Бегущая строка из названия текущего трека.
     Title,
     /// Глаза или человечек реагируют на ритм музыки.
@@ -119,6 +125,16 @@ pub enum MusicDisplayStyle {
     Off,
 }
 
+impl MusicDisplayStyle {
+    pub fn supported_on(self, model: &str) -> bool {
+        !self.orion_eq() || model == "station3"
+    }
+
+    pub fn orion_eq(self) -> bool {
+        matches!(self, Self::OrionSpectrum | Self::OrionColumns | Self::OrionMirror | Self::OrionPulse | Self::OrionWave)
+    }
+
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LedSettings {
@@ -296,6 +312,8 @@ pub struct Profile {
     pub web_search: bool,
     pub idle_s: f64,
     pub single_reply: bool,
+    /// Вместе с `single_reply`: задал вопрос сам — слушает ответ без имени.
+    pub listen_if_asked: bool,
     #[serde(default)]
     pub stt_silence_s: f64,
     pub prompt: String,
@@ -671,6 +689,15 @@ pub const ALICE_DUCK_DB: (i64, i64) = (6, 30);
 fn default_alice_duck() -> bool { true }
 fn default_alice_duck_db() -> i64 { DEFAULT_ALICE_DUCK_DB }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatGptVoiceTransport {
+    #[default]
+    Auto,
+    Tcp,
+    Udp,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -693,6 +720,7 @@ pub struct Settings {
     pub chatgpt_accounts: Vec<crate::chatgpt_accounts::Account>,
     pub chatgpt_active: String,
     pub chatgpt_auto_switch: bool,
+    pub chatgpt_voice_transport: ChatGptVoiceTransport,
     pub xiaomi: Value,
     pub tuya: Value,
     pub elevenlabs_key: String,
@@ -736,6 +764,10 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub voice_error_alice: bool,
     pub wake_profile: String,
+    /// Слово `wake_profile` уже назначено ассистенту (раньше оно срабатывало и без этого).
+    pub wake_profile_bound: bool,
+    /// Какому ассистенту его назначила колонка. Пусто — человек добавил слово сам, и смена «активной фразы» его не уберёт.
+    pub wake_profile_owner: String,
     pub wake_check: bool,
     pub wake_sensitivity: i64,
     /// Ноль означает общую чувствительность.
@@ -897,6 +929,7 @@ impl Default for Settings {
             grok_key: String::new(),
             chatgpt: Value::Object(Map::new()),
             chatgpt_accounts: vec![], chatgpt_active: String::new(), chatgpt_auto_switch: false,
+            chatgpt_voice_transport: ChatGptVoiceTransport::Auto,
             xiaomi: Value::Object(Map::new()),
             tuya: Value::Object(Map::new()),
             elevenlabs_key: String::new(),
@@ -937,6 +970,8 @@ impl Default for Settings {
             wake_reply_sound: "voice".into(),
             voice_error_alice: true,
             wake_profile: String::new(),
+            wake_profile_bound: false,
+            wake_profile_owner: String::new(),
             wake_check: false,
             wake_sensitivity: 5,
             wake_sensitivity_music: 0,
@@ -1233,7 +1268,14 @@ impl Settings {
         HOME_CHANNELS.iter().map(|ch| (ch.to_string(), self.use_home(ch))).collect()
     }
 
+    fn normalize_music_display(&mut self, model: &str) -> bool {
+        if self.led.music_display.supported_on(model) { return false; }
+        self.led.music_display = MusicDisplayStyle::default();
+        true
+    }
+
     pub fn normalize(&mut self) {
+        self.normalize_music_display(crate::hardware::station_model().id);
         self.migrate_wake_words();
         self.migrate_gemini_agent();
     }
@@ -1585,6 +1627,7 @@ pub const MIC_GAIN_DB: (i64, i64) = (0, 42);
 
 fn migrate(s: &mut Settings) -> bool {
     let mut dirty = crate::chatgpt_accounts::ensure(s);
+    dirty |= s.normalize_music_display(crate::hardware::station_model().id);
     let boost = s.mic_boost_db.clamp(MIC_BOOST_DB.0, MIC_BOOST_DB.1);
     if boost != s.mic_boost_db {
         s.mic_boost_db = boost;
@@ -1757,6 +1800,27 @@ mod tests {
         s.profiles[0].gemini_models.remove(0);
         migrate(&mut s);
         assert_eq!(s.profiles[0].gemini_models, ["gemini-3.8-live", "gemini-3.1-flash-live-preview"]);
+    }
+
+    #[test]
+    fn orion_tuning_import_respects_model() {
+        use MusicDisplayStyle::*;
+        let mut s = Settings::default();
+        for model in ["midi", "mini3pro", "station2", "unknown"] {
+            for style in [OrionSpectrum, OrionColumns, OrionMirror, OrionPulse, OrionWave] {
+                s.led.music_display = style;
+                assert!(!s.normalize_music_display("station3"));
+                assert_eq!(s.led.music_display, style);
+                assert!(s.normalize_music_display(model));
+                assert_eq!(s.led.music_display, Bars);
+                assert!(!s.normalize_music_display(model));
+            }
+            for style in [Off, Bars, Eyes, Title, Elapsed, Remaining] {
+                s.led.music_display = style;
+                assert!(!s.normalize_music_display(model));
+                assert_eq!(s.led.music_display, style);
+            }
+        }
     }
 
     #[test]

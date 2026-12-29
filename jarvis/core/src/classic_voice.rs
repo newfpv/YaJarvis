@@ -19,6 +19,23 @@ struct Context {
     gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,
     proxy:Option<Arc<crate::vpn::Proxy>>,
 }
+/// Распознаватели описывают звуки текстом: «(кашляет)», «[музыка]». Это не слова человека, и ответ из-за
+/// них обрываться не должен (#401).
+fn without_sound_tags(text:&str)->String{
+    let (mut out,mut rest,mut cut)=(String::new(),text.trim(),false);
+    while let Some(open)=rest.find(['(','[']){
+        let close=if rest.as_bytes()[open]==b'(' {')'} else {']'};
+        let Some(len)=rest[open..].find(close) else {break};
+        out.push_str(&rest[..open]);
+        rest=&rest[open+len+1..];
+        cut=true;
+    }
+    out.push_str(rest);
+    if !cut {return out;}
+    if !out.chars().any(char::is_alphanumeric) {return String::new();}
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn gemini_stt_body(audio_b64:&str,language:&str)->Value{
     let language=language.trim();
     let prompt=if language.is_empty(){
@@ -219,6 +236,7 @@ impl Classic {
                 _=actor.stop.notified()=>break,
                 Some(text)=messages.recv()=>{
                     hearing.abort_all();answered=phrases;tasks.abort_all();let generation=actor.generation.fetch_add(1,Ordering::SeqCst)+1;
+                    actor.dialog.working(1);
                     let me=actor.clone();let context=context.clone();tasks.spawn(async move{me.speak(&context,&text,generation).await});
                 },
                 result=tasks.join_next(),if !tasks.is_empty()=>{
@@ -326,9 +344,9 @@ impl Classic {
             },
         };
         crate::lat::mark("STT готов");
-        let text=response.as_str().or_else(||response["text"].as_str()).unwrap_or("").trim();
+        let text=without_sound_tags(response.as_str().or_else(||response["text"].as_str()).unwrap_or(""));
         if text.is_empty(){log::debug!("классический STT ({stt}): пустой результат");}
-        Ok(text.to_owned())
+        Ok(text)
     }
     async fn answer(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
         self.dialog.on_user_final(text);
@@ -349,6 +367,14 @@ impl Classic {
             return Ok(());
         }
         if crate::fastcmd::is_stop(command){
+            if self.dialog.user_turns() == 1 && let Some(timers) = &context.tools.timers
+                && !timers.is_ringing() && let Some(reply) = timers.stopwatch.short_stop(command)
+            {
+                self.dialog.annotate("секундомер", &reply);
+                self.dialog.finish_turn("");
+                self.dialog.request_close();
+                return Ok(());
+            }
             if crate::fastcmd::is_stop_all(command) {
                 self.dialog.request_stop_all();
             }
@@ -396,6 +422,16 @@ impl Classic {
             self.dialog.annotate("пропущенное", &answer);
             self.speak(context, &answer, generation).await?;
             self.dialog.finish_turn("");
+            return Ok(());
+        }
+        if let Some(timers) = &context.tools.timers
+            && let Some(action) = timers.stopwatch.command(command)
+        {
+            let answer = timers.stopwatch.apply(action);
+            self.dialog.annotate("секундомер", &answer);
+            self.speak(context, &answer, generation).await?;
+            self.dialog.finish_turn("");
+            if self.dialog.user_turns() == 1 { self.dialog.request_close(); }
             return Ok(());
         }
         if (context.settings.native_timers || context.settings.standalone_no_alice)
@@ -778,7 +814,7 @@ impl Capture {
 
     /// Фраза не начнётся, пока звучит отклик. Сам звук сохраняется: если человек заговорил
     /// поверх «Да?» и продолжает, начало его фразы не потеряется.
-    fn expect_echo(&mut self, samples: usize) {
+    pub(crate) fn expect_echo(&mut self, samples: usize) {
         if samples > 0 {
             self.echo = samples;
             self.quiet = 0;
@@ -883,6 +919,13 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
     let size=(pcm.len()*2) as u32;let mut out=Vec::with_capacity(size as usize+44);out.extend(b"RIFF");out.extend((size+36).to_le_bytes());out.extend(b"WAVEfmt ");out.extend(16u32.to_le_bytes());out.extend(1u16.to_le_bytes());out.extend(1u16.to_le_bytes());out.extend(16000u32.to_le_bytes());out.extend(32000u32.to_le_bytes());out.extend(2u16.to_le_bytes());out.extend(16u16.to_le_bytes());out.extend(b"data");out.extend(size.to_le_bytes());out.extend(pcm.iter().flat_map(|p|p.to_le_bytes()));out
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn speech_capture_is_bounded_and_wav_has_real_lengths(){let mut capture=Capture::default();for _ in 0..30{assert!(capture.feed(&[0;1600]).is_none());}assert_eq!(capture.preroll.len(),4800);assert!(capture.feed(&[2000;3200]).is_none());let data=capture.feed(&[0;11200]).unwrap();assert!(!capture.speaking);let encoded=wav(&data);assert_eq!(&encoded[..4],b"RIFF");assert_eq!(encoded.len(),44+data.len()*2);}
+    #[test]
+    fn coughs_are_not_words() {
+        for (heard, words) in [("(кашляет)", ""), ("[щелчок].", ""), ("(смех) (кашель)", ""), ("(кашляет) включи свет", "включи свет"),
+            ("включи [музыка] свет", "включи свет"), (" включи свет ", "включи свет"), ("скобка ( без пары", "скобка ( без пары")] {
+            assert_eq!(without_sound_tags(heard), words, "{heard}");
+        }
+    }
     #[test]fn resamples_16k_24k_and_48k_to_24k(){
         let s16:Vec<i16>=(0..1600).map(|i|(i*10) as i16).collect();
         let r16=resample_pcm(&s16,16000,24000);assert_eq!(r16.len(),2400);assert_eq!(r16[0],0);

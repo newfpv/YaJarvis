@@ -15,6 +15,8 @@ pub const NEXT: &str = "jarvisd.next-rust";
 pub const PREVIOUS: &str = "jarvisd.prev-rust";
 pub const PENDING: &str = "update-rust.json";
 pub const FAILURE: &str = "update-rust.error";
+/// Столько новая сборка на испытании: упадёт за это время трижды — возвращаем прежнюю.
+pub const PROBATION: std::time::Duration = std::time::Duration::from_secs(600);
 pub const MAX_BINARY: u64 = 32 << 20;
 // Стабильный идентификатор формата для OTA-обновлений с 0.10.x — менять нельзя.
 pub const IDENTITY: &str = "yajavis-rust-1";

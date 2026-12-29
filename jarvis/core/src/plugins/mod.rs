@@ -10,6 +10,7 @@ pub mod install;
 mod builtin;
 pub mod bridge;
 mod process;
+mod ring;
 mod official;
 pub(crate) mod modules;
 #[cfg(feature = "native-plugins")]
@@ -1324,14 +1325,14 @@ impl Host {
                 if let Some(mut st) = st {
                     if st.official
                         && st.source != "core"
-                        && !st.source.eq_ignore_ascii_case(crate::DEFAULT_REPO)
+                        && !st.source.eq_ignore_ascii_case(crate::PLUGINS_REPO)
                     {
                         log::info!(
                             "плагины: {id}: обновляю официальный источник {} -> {}",
                             st.source,
-                            crate::DEFAULT_REPO
+                            crate::PLUGINS_REPO
                         );
-                        st.source = crate::DEFAULT_REPO.into();
+                        st.source = crate::PLUGINS_REPO.into();
                     }
                     g.state.insert(id, st);
                 }
@@ -2447,7 +2448,7 @@ mod tests {
             ("plugin.json", r#"{"id":"chatgpt","name":"Old","version":"0.2.5","kind":"rust","category":"assistant","main":"plugin","api":1,"provides":["chatgpt"]}"#),
             ("plugin", "stub"),
         ]);
-        match host.install(&fake_zip, crate::DEFAULT_REPO, true).await {
+        match host.install(&fake_zip, crate::PLUGINS_REPO, true).await {
             Err(err) => assert!(err.contains("встроен"), "{err}"),
             Ok(_) => panic!("embedded provider zip must be rejected"),
         }
@@ -2510,14 +2511,14 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        assert_eq!(src_of("yandexhome"), crate::DEFAULT_REPO);
-        assert_eq!(src_of("weather"), crate::DEFAULT_REPO);
+        assert_eq!(src_of("yandexhome"), crate::PLUGINS_REPO);
+        assert_eq!(src_of("weather"), crate::PLUGINS_REPO);
         assert_eq!(src_of("custom"), "other/repo");
 
         let saved: BTreeMap<String, PluginState> =
             serde_json::from_slice(&std::fs::read(dir.join("plugins.json")).unwrap()).unwrap();
-        assert_eq!(saved["yandexhome"].source, crate::DEFAULT_REPO);
-        assert_eq!(saved["weather"].source, crate::DEFAULT_REPO);
+        assert_eq!(saved["yandexhome"].source, crate::PLUGINS_REPO);
+        assert_eq!(saved["weather"].source, crate::PLUGINS_REPO);
         assert_eq!(saved["custom"].source, "other/repo");
 
         host.stop_all().await;

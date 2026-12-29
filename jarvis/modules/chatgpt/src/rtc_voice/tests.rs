@@ -462,8 +462,23 @@ async fn direct_voice_reaches_a_tcp_only_peer_with_udp_enabled() {
     call_mode(json!({}), false, false, true).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forced_tcp_uses_tcp_with_a_peer_that_also_offers_udp() {
+    call_mode(json!({"voice_transport": "tcp"}), false, false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forced_udp_uses_udp_with_a_peer_that_also_offers_tcp() {
+    call_mode(json!({"voice_transport": "udp"}), false, false, false).await;
+}
+
 async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
     tokio::time::timeout(Duration::from_secs(25),async{
+        let transport = match network["voice_transport"].as_str() {
+            Some("tcp") => Some("tcp"),
+            Some("udp") => Some("udp"),
+            _ => None,
+        };
         let tcp_only = remote_tcp || (network["socks"].is_string() && network["udp"] == false);
         let (events,event_rx)=tokio::sync::mpsc::channel(128);let mut event_rx=event_rx;
         let reports=Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));let stats=reports.clone();
@@ -477,7 +492,7 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
         let (channels,mut channel_rx)=tokio::sync::mpsc::channel(1);let (audio,mut audio_rx)=tokio::sync::mpsc::channel(32);
         let gathered=Arc::new(tokio::sync::Notify::new());let handler=Arc::new(PeerHandler{gathered:gathered.clone(),channel:channels,audio});
         let mut media=MediaEngine::default();media.register_codec(RTCRtpCodecParameters{rtp_codec:RTCRtpCodec{mime_type:"audio/opus".into(),clock_rate:48000,channels:2,sdp_fmtp_line:"minptime=10;useinbandfec=1".into(),rtcp_feedback:vec![]},payload_type:111,..Default::default()},RtpCodecKind::Audio).unwrap();
-        let remote:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_media_engine(media).with_handler(handler).with_runtime(Arc::new(webrtc::runtime::TokioRuntime)).with_udp_addrs(if tcp_only { Vec::<String>::new() } else { vec!["0.0.0.0:0".into()] }).with_tcp_addrs(if remote_tcp { vec!["0.0.0.0:0".into()] } else if tcp_only { vec!["127.0.0.1:0".into()] } else { Vec::<String>::new() }).build().await.unwrap());
+        let remote:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_media_engine(media).with_handler(handler).with_runtime(Arc::new(webrtc::runtime::TokioRuntime)).with_udp_addrs(if tcp_only { Vec::<String>::new() } else { vec!["0.0.0.0:0".into()] }).with_tcp_addrs(if remote_tcp || transport.is_some() { vec!["0.0.0.0:0".into()] } else if tcp_only { vec!["127.0.0.1:0".into()] } else { Vec::<String>::new() }).build().await.unwrap());
         let remote_ssrc=0x54455354;
         let remote_codec=RTCRtpCodec{mime_type:"audio/opus".into(),clock_rate:48000,channels:2,sdp_fmtp_line:"minptime=10;useinbandfec=1".into(),rtcp_feedback:vec![]};
         let remote_track=Arc::new(TrackLocalStaticSample::new(Instant::now(),MediaStreamTrack::new("peer".into(),"audio".into(),"peer".into(),RtpCodecKind::Audio,vec![RTCRtpEncodingParameters{rtp_coding_parameters:RTCRtpCodingParameters{ssrc:Some(remote_ssrc),..Default::default()},codec:remote_codec,..Default::default()}])).unwrap());
@@ -512,7 +527,18 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
                 socket.write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{rejection}", rejection.len()).as_bytes()).await.unwrap();
                 continue;
             }
-            pc.set_remote_description(RTCSessionDescription::offer(body["sdp"].as_str().unwrap().to_string()).unwrap()).await.unwrap();let answer=pc.create_answer(None).await.unwrap();pc.set_local_description(answer).await.unwrap();let _=tokio::time::timeout(Duration::from_secs(3),gathered.notified()).await;let answer=pc.local_description().await.unwrap().sdp;
+            let offer = body["sdp"].as_str().unwrap();
+            let (tcp, udp) = candidate_counts(offer);
+            match transport {
+                Some("tcp") => assert!(tcp > 0 && udp == 0),
+                Some("udp") => assert!(udp > 0 && tcp == 0),
+                _ => {}
+            }
+            pc.set_remote_description(RTCSessionDescription::offer(offer.to_string()).unwrap()).await.unwrap();let answer=pc.create_answer(None).await.unwrap();pc.set_local_description(answer).await.unwrap();let _=tokio::time::timeout(Duration::from_secs(3),gathered.notified()).await;let answer=pc.local_description().await.unwrap().sdp;
+            if transport.is_some() {
+                let (tcp, udp) = candidate_counts(&answer);
+                assert!(tcp > 0 && udp > 0);
+            }
             let location = if dot { "Location: /v1/realtime/calls/rtc_1\r\n" } else { "" };
             socket.write_all(format!("HTTP/1.1 201 Created\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n{}",answer.len(),answer).as_bytes()).await.unwrap();
             }
@@ -546,6 +572,11 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
         let opened = provider.request("voice.open",json!({"id":"local-call","profile":{"voice":"aube","thread":"thread-stable"},"instructions":"You are Jarvis"})).await.unwrap();
         assert_eq!(opened["requested_model"], if fallback { LIVE_1 } else { LIVE_11 });
         server.await.unwrap();
+        if let Some(transport) = transport {
+            let pair = remote.sctp().await.unwrap().transport().ice_transport()
+                .get_selected_candidate_pair().await.unwrap().unwrap();
+            assert_eq!(pair.remote().protocol.to_string(), transport);
+        }
         let channel=channel_rx.recv().await.unwrap();
         let actual = "gpt-live-1.1-codex-test";
         channel.send_text(&json!({"type":"session.started","session":{"model":actual}}).to_string()).await.unwrap();

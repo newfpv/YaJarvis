@@ -69,21 +69,58 @@ struct ObservedTunnel {
     inner: protocol::BoxIo,
     health: Arc<Mutex<DialHealth>>,
     received: bool,
+    /// Сколько раз по туннелю что-то прошло.
+    moved: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Столько туннель молчит, прежде чем мы считаем его мёртвым. После обрыва Wi-Fi его никто не закроет,
+/// а мест всего 64: заняв их, такие соединения остановили бы весь VPN.
+const IDLE_CHECK: Duration = Duration::from_secs(5 * 60);
+
+#[cfg(test)]
+#[tokio::test]
+async fn silent_tunnel_gives_its_slot_back() {
+    let moved = Arc::<std::sync::atomic::AtomicU64>::default();
+    let idle = tokio::spawn(until_idle(moved.clone(), Duration::from_millis(100)));
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        moved.fetch_add(1, Ordering::Relaxed);
+    }
+    assert!(!idle.is_finished(), "данные идут");
+    tokio::time::timeout(Duration::from_secs(5), idle).await.expect("молчит").unwrap();
+}
+
+async fn until_idle(moved: Arc<std::sync::atomic::AtomicU64>, check: Duration) {
+    let mut last = moved.load(Ordering::Relaxed);
+    let mut quiet = 0;
+    while quiet < 3 {
+        tokio::time::sleep(check).await;
+        let now = moved.load(Ordering::Relaxed);
+        quiet = if now == last { quiet + 1 } else { 0 };
+        last = now;
+    }
 }
 impl AsyncRead for ObservedTunnel {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
         let before = buf.filled().len();
         let result = Pin::new(&mut *self.inner).poll_read(cx, buf);
-        if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before && !self.received {
-            self.health.lock().unwrap().record("traffic_ok");
-            self.received = true;
+        if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.moved.fetch_add(1, Ordering::Relaxed);
+            if !self.received {
+                self.health.lock().unwrap().record("traffic_ok");
+                self.received = true;
+            }
         }
         result
     }
 }
 impl AsyncWrite for ObservedTunnel {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut *self.inner).poll_write(cx, data)
+        let result = Pin::new(&mut *self.inner).poll_write(cx, data);
+        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
+            self.moved.fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut *self.inner).poll_flush(cx)
@@ -366,6 +403,10 @@ async fn connection(
             return;
         }
     };
-    let mut upstream = ObservedTunnel { inner: upstream, health, received: false };
-    let _ = copy_bidirectional(&mut socket, &mut upstream).await;
+    let moved = Arc::<std::sync::atomic::AtomicU64>::default();
+    let mut upstream = ObservedTunnel { inner: upstream, health, received: false, moved: moved.clone() };
+    tokio::select! {
+        _ = copy_bidirectional(&mut socket, &mut upstream) => {}
+        () = until_idle(moved, IDLE_CHECK) => {}
+    }
 }

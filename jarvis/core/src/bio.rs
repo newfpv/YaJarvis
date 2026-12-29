@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 pub const GUEST_THRESHOLD: f32 = 0.66;
@@ -94,13 +95,71 @@ pub struct Voiceprint {
     /// Id образцов, по одному на `embeddings`. Сам звук не хранится.
     #[serde(default)]
     pub sample_ids: Vec<String>,
+    /// Какой моделью записаны образцы. Пусто — до того, как ядро стало это запоминать.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
 }
+
+impl Voiceprint {
+    /// Слепки разных моделей сравнивать нельзя: числа значат разное.
+    fn fits(&self, voice: &BioAnalysis) -> bool {
+        // До меток программа знала только модель прошивки.
+        self.same_model(voice) && self.embeddings.iter().any(|e| e.len() == voice.emb.len())
+    }
+
+    fn same_model(&self, voice: &BioAnalysis) -> bool {
+        voice.model.is_empty() || if self.model.is_empty() { voice.stock } else { self.model == voice.model }
+    }
+}
+
+const OTHER_MODEL: &str = "Голоса записаны другой моделью, сравнить нельзя. Запишите образцы заново";
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct BioAnalysis {
     pub emb: Vec<f32>,
     pub age: f32,
     pub gender: f32,
+    /// Метка модели. Пусто, если программа старая или у модели метки нет.
+    #[serde(default)]
+    pub model: String,
+    /// Модель из прошивки: до меток другой быть не могло.
+    #[serde(default)]
+    pub stock: bool,
+}
+
+/// Почему программа не справилась.
+#[derive(Clone, Debug, PartialEq)]
+struct Failed {
+    text: String,
+    /// Не хватает библиотеки или модели: само это не пройдёт.
+    lasting: bool,
+    library: bool,
+}
+
+/// Что программа ответила и что сказала о трудностях. Библиотека пишет много своего, берём только наши строки.
+fn read_answer(code: Option<i32>, stdout: &[u8], stderr: &[u8]) -> Result<(Value, String), Failed> {
+    let text = String::from_utf8_lossy(stderr);
+    let notes: Vec<&str> = text.lines().filter_map(|l| l.trim().strip_prefix("jarvis-bio: ")).collect();
+    let notes = crate::plugins::clip(&notes.join("; "), 300);
+    let answer: Option<Value> = String::from_utf8_lossy(stdout).lines().rev()
+        .find(|l| l.starts_with('{')).and_then(|l| serde_json::from_str(l).ok());
+    if let Some(v) = answer.as_ref().filter(|v| code == Some(0) && v["ok"] == true) {
+        return Ok((v.clone(), notes));
+    }
+    let rc = answer.as_ref().and_then(|v| v["rc"].as_i64());
+    let library = code == Some(2);
+    Err(Failed {
+        library,
+        lasting: library || rc == Some(-2),
+        text: match code {
+            None => "Распознаватель голоса завис".into(),
+            _ if !notes.is_empty() => {
+                let mut letters = notes.chars();
+                letters.next().map(|c| c.to_uppercase().chain(letters).collect()).unwrap_or_default()
+            }
+            _ => format!("Не удалось разобрать голос, попробуйте ещё раз (код {}, {})", code.unwrap_or(-1), rc.unwrap_or(0)),
+        },
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -182,6 +241,38 @@ pub struct BioStore {
     bin: PathBuf,
     path: PathBuf,
     prints: Mutex<Vec<Voiceprint>>,
+    /// Последняя неустранимая беда и когда она случилась.
+    failure: Mutex<Option<(Failed, Instant)>>,
+    /// Последняя запись без звука и слепка: какой моделью колонка слушает сейчас.
+    current: Mutex<Option<BioAnalysis>>,
+}
+
+/// Столько после такой беды не запускаем программу на каждое слово активации.
+const RETRY: Duration = Duration::from_secs(600);
+/// Дольше программа голос не разбирает: разговор её ждёт.
+const LIMIT: Duration = Duration::from_secs(8);
+
+/// Отдать программе запись и дождаться ответа. Зависла — останавливаем: поток разговора ждёт её здесь.
+fn finish(mut child: std::process::Child, input: &[u8], limit: Duration) -> Option<std::process::Output> {
+    let (done, waiting) = std::sync::mpsc::channel::<()>();
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        std::thread::Builder::new().name("bio-limit".into()).stack_size(64 * 1024).spawn(move || {
+            if waiting.recv_timeout(limit) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                log::warn!("биометрия: распознаватель голоса завис, останавливаю");
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }).ok()?;
+    }
+    #[cfg(not(unix))]
+    drop(waiting);
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input);
+    }
+    let out = child.wait_with_output().ok();
+    drop(done);
+    out
 }
 
 impl BioStore {
@@ -195,7 +286,7 @@ impl BioStore {
         for p in &mut prints {
             p.sample_ids.resize_with(p.embeddings.len(), || rand_hex(6));
         }
-        Self { bin, path, prints: Mutex::new(prints) }
+        Self { bin, path, prints: Mutex::new(prints), failure: Mutex::default(), current: Mutex::default() }
     }
 
     pub fn available(&self) -> bool {
@@ -221,9 +312,15 @@ impl BioStore {
         let prints = self.prints.lock().unwrap();
         let list: Vec<Value> = prints
             .iter()
-            .map(|p| json!({"id": p.id, "name": p.name, "profile_id": p.profile_id, "samples": p.embeddings.len(), "sample_ids": p.sample_ids}))
+            .map(|p| json!({"id": p.id, "name": p.name, "profile_id": p.profile_id, "samples": p.embeddings.len(), "sample_ids": p.sample_ids, "other_model": self.outdated(p)}))
             .collect();
-        json!({"available": self.available(), "max_samples": MAX_SAMPLES, "voiceprints": list})
+        let error = self.failure.lock().unwrap().as_ref().map(|(f, _)| f.text.clone());
+        json!({"available": self.available(), "max_samples": MAX_SAMPLES, "voiceprints": list, "error": error})
+    }
+
+    /// Образцы записаны не той моделью, которой колонка слушает сейчас.
+    fn outdated(&self, person: &Voiceprint) -> bool {
+        self.current.lock().unwrap().as_ref().is_some_and(|voice| !person.same_model(voice))
     }
 
     /// Можно ли записать образец: проверка до записи звука.
@@ -236,16 +333,16 @@ impl BioStore {
         match (person, replace) {
             (Some(p), Some(id)) if p.sample_ids.iter().any(|s| s == id) => Ok(()),
             (_, Some(_)) => Err("Образец уже изменился, обновите страницу".into()),
-            (Some(p), None) if p.embeddings.len() >= MAX_SAMPLES => {
+            (Some(p), None) if p.embeddings.len() >= MAX_SAMPLES && !self.outdated(p) => {
                 Err(format!("Уже {MAX_SAMPLES} образцов. Перезапишите или удалите один из них"))
             }
             _ => Ok(()),
         }
     }
 
-    pub fn enroll(&self, name: &str, profile_id: &str, emb: Vec<f32>, replace: Option<&str>) -> Result<Value, String> {
+    pub fn enroll(&self, name: &str, profile_id: &str, voice: BioAnalysis, replace: Option<&str>) -> Result<Value, String> {
         let name = name.trim();
-        if emb.is_empty() {
+        if voice.emb.is_empty() {
             return Err("Нужно имя и голосовой слепок.".into());
         }
         self.can_enroll(name, replace)?;
@@ -259,6 +356,16 @@ impl BioStore {
             }
         };
         let person = &mut next[i];
+        if !person.fits(&voice) {
+            // Прежние образцы с этой моделью ни на что не годны.
+            person.embeddings.clear();
+            person.sample_ids.clear();
+            person.model.clear();
+        }
+        if !voice.model.is_empty() {
+            person.model.clone_from(&voice.model);
+        }
+        let emb = voice.emb;
         let sample = rand_hex(6);
         match replace.and_then(|id| person.sample_ids.iter().position(|s| s == id)) {
             Some(at) => {
@@ -313,77 +420,127 @@ impl BioStore {
         self.commit(&mut current, next)
     }
 
-    pub fn analyze(&self, pcm: &[i16]) -> Option<BioAnalysis> {
-        if !self.available() || pcm.len() < 8000 {
-            return None;
-        }
-        let mut child = Command::new(&self.bin)
-            .arg("--bio")
+    fn run(&self, mode: &str, input: &[u8], limit: Duration) -> Result<(Value, String), Failed> {
+        let odd = |text: String| Failed { text, lasting: false, library: false };
+        let child = Command::new(&self.bin)
+            .arg(mode)
             .env(
                 "LD_LIBRARY_PATH",
                 crate::cmdspot::quasar_ld_library_path(std::env::var("LD_LIBRARY_PATH").ok().as_deref()),
             )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
-            .ok()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let n = (pcm.len() as u32).to_le_bytes();
-            let _ = stdin.write_all(&n);
-            let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
-            let _ = stdin.write_all(&bytes);
+            .map_err(|e| odd(format!("Распознаватель голоса не запустился: {e}")))?;
+        let started = Instant::now();
+        let out = finish(child, input, limit).ok_or_else(|| odd("Распознаватель голоса не ответил".into()))?;
+        if out.status.code().is_none() && started.elapsed() < limit {
+            return Err(odd(format!("Распознаватель голоса аварийно завершился ({}), возможно, не хватило памяти", out.status)));
         }
-        let out = child.wait_with_output().ok()?;
-        if !out.status.success() {
-            return None;
+        read_answer(out.status.code(), &out.stdout, &out.stderr)
+    }
+
+    /// Запомнить беду, которая сама не пройдёт, и один раз написать о ней в журнал.
+    fn note(&self, failed: &Failed) {
+        let mut last = self.failure.lock().unwrap();
+        if last.as_ref().is_none_or(|(f, _)| f != failed) {
+            log::warn!("биометрия: {}", failed.text);
         }
-        let v: Value = serde_json::from_slice(&out.stdout).ok()?;
-        if v["ok"] != true {
-            return None;
+        if failed.lasting {
+            *last = Some((failed.clone(), Instant::now()));
         }
-        serde_json::from_value(v).ok()
+    }
+
+    /// Недавно выяснили, что голос не узнать: пока незачем запускать программу на каждое имя.
+    pub fn resting(&self) -> bool {
+        self.failure.lock().unwrap().as_ref().is_some_and(|(_, at)| at.elapsed() < RETRY)
+    }
+
+    pub fn analyze(&self, pcm: &[i16]) -> Result<BioAnalysis, String> {
+        if !self.available() {
+            return Err("Модуль биометрии jarvis-bio недоступен на этой системе".into());
+        }
+        if pcm.len() < 8000 {
+            return Err("Слишком короткая запись".into());
+        }
+        let mut input = (pcm.len() as u32).to_le_bytes().to_vec();
+        input.extend(pcm.iter().flat_map(|s| s.to_le_bytes()));
+        let (answer, _) = self.run("--bio", &input, LIMIT).map_err(|failed| {
+            self.note(&failed);
+            failed.text
+        })?;
+        let voice: BioAnalysis = serde_json::from_value(answer).map_err(|e| format!("Распознаватель голоса ответил непонятно: {e}"))?;
+        *self.failure.lock().unwrap() = None;
+        self.adopt(&voice);
+        let now = BioAnalysis { emb: vec![], ..voice.clone() };
+        let before = self.current.lock().unwrap().replace(now);
+        if before.is_none_or(|b| b.model != voice.model) && self.has_prints() && self.comparable(&voice).is_empty() {
+            log::warn!("биометрия: {OTHER_MODEL}");
+        }
+        Ok(voice)
+    }
+
+    /// Прежние образцы записаны моделью прошивки, другой программа тогда не знала. Запоминаем это, пока она та же.
+    fn adopt(&self, voice: &BioAnalysis) {
+        if !voice.stock || voice.model.is_empty() {
+            return;
+        }
+        let mut current = self.prints.lock().unwrap();
+        if !current.iter().any(|p| p.model.is_empty() && p.fits(voice)) { return; }
+        let mut next = current.clone();
+        for p in next.iter_mut().filter(|p| p.model.is_empty() && p.fits(voice)) {
+            p.model.clone_from(&voice.model);
+        }
+        if let Err(e) = self.commit(&mut current, next) {
+            log::warn!("биометрия: {e}");
+        }
     }
 
     pub fn counteractivation_score(&self, vqe: &[i16], raw: &[i16]) -> Option<f32> {
         if !self.available() || vqe.len() < 3200 || vqe.len() != raw.len() {
             return None;
         }
-        let mut child = Command::new(&self.bin)
-            .arg("--ca")
-            .env(
-                "LD_LIBRARY_PATH",
-                crate::cmdspot::quasar_ld_library_path(std::env::var("LD_LIBRARY_PATH").ok().as_deref()),
-            )
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let n = (vqe.len() as u32).to_le_bytes();
-            let _ = stdin.write_all(&n);
-            let mut bytes = Vec::with_capacity(vqe.len() * 4);
-            bytes.extend(vqe.iter().flat_map(|s| s.to_le_bytes()));
-            bytes.extend(raw.iter().flat_map(|s| s.to_le_bytes()));
-            let _ = stdin.write_all(&bytes);
-        }
-        let out = child.wait_with_output().ok()?;
-        if !out.status.success() {
+        // Без библиотеки не работает и это, а без модели голоса работает.
+        if self.failure.lock().unwrap().as_ref().is_some_and(|(f, at)| f.library && at.elapsed() < RETRY) {
             return None;
         }
-        let v: Value = serde_json::from_slice(&out.stdout).ok()?;
-        if v["ok"] != true {
-            return None;
+        let mut input = (vqe.len() as u32).to_le_bytes().to_vec();
+        input.extend(vqe.iter().chain(raw).flat_map(|s| s.to_le_bytes()));
+        match self.run("--ca", &input, LIMIT) {
+            Ok((answer, _)) => answer["score"].as_f64().map(|x| x as f32),
+            Err(failed) => {
+                if failed.library { self.note(&failed); }
+                None
+            }
         }
-        v["score"].as_f64().map(|x| x as f32)
+    }
+
+    /// Для диагностического отчёта: какая библиотека и модель открылись, а если нет, то почему.
+    pub fn report(&self) -> String {
+        let (people, samples, mut models) = {
+            let prints = self.prints.lock().unwrap();
+            (prints.len(), prints.iter().map(|p| p.embeddings.len()).sum::<usize>(),
+                prints.iter().map(|p| if p.model.is_empty() { "без метки" } else { &p.model }.to_string()).collect::<Vec<_>>())
+        };
+        models.sort();
+        models.dedup();
+        let voices = format!("голосов: {people}, образцов: {samples}, модели: [{}]", models.join(", "));
+        if !self.available() {
+            return format!("{voices}\nпрограмма jarvis-bio: нет");
+        }
+        match self.run("--selftest", &[], Duration::from_secs(20)) {
+            Ok((v, notes)) => format!("{voices}\nпроверка: работает, модель {}, размер {}, контрактивация {}\nбиблиотека: {}\nпапка модели: {}\nзамечания: {}",
+                v["model"], v["emb_dim"], if v["ca_rc"] == 0 { "есть" } else { "нет" }, v["lib"], v["dir"], if notes.is_empty() { "-" } else { &notes }),
+            Err(failed) => format!("{voices}\nпроверка: не работает: {}", failed.text),
+        }
     }
 
     /// Кто говорит: совпадение для плагинов и подсказка для ассистента.
-    pub fn hear(&self, emb: &[f32], threshold: f32) -> (Option<SpeakerMatch>, Heard) {
-        let found = self.match_speaker(emb, threshold);
-        let Some(m) = &found else { return (None, Heard::Unknown) };
-        let second = self.prints.lock().unwrap().iter().filter(|p| p.id != m.id).map(|p| best_score(p, emb)).fold(0.0, f32::max);
+    pub fn hear(&self, voice: &BioAnalysis, threshold: f32) -> (Option<SpeakerMatch>, Heard) {
+        let prints = self.comparable(voice);
+        let Some(m) = match_embedding(&prints, &voice.emb, threshold) else { return (None, Heard::Unknown) };
+        let second = prints.iter().filter(|p| p.id != m.id).map(|p| best_score(p, &voice.emb)).fold(0.0, f32::max);
         let heard = if m.confident {
             Heard::Known(m.name.clone())
         } else if m.score - second >= LIKELY_LEAD {
@@ -395,17 +552,20 @@ impl BioStore {
             "биометрия: голос «{}» (сходство {:.2}, порог {threshold:.2}, второй {second:.2}, уверен={})",
             m.name, m.score, m.confident
         );
-        (found, heard)
+        (Some(m), heard)
     }
 
-    pub fn match_speaker(&self, emb: &[f32], threshold: f32) -> Option<SpeakerMatch> {
-        let prints = self.prints.lock().unwrap();
-        match_embedding(&prints, emb, threshold)
+    /// Голоса, которые можно сравнить с этой записью.
+    fn comparable(&self, voice: &BioAnalysis) -> Vec<Voiceprint> {
+        self.prints.lock().unwrap().iter().filter(|p| p.fits(voice)).cloned().collect()
     }
 
     /// Ручная проверка из панели: сходство с каждым и почему узнан или нет.
-    pub fn check(&self, emb: &[f32], threshold: f32) -> Result<Value, String> {
-        let prints = self.prints.lock().unwrap();
+    pub fn check(&self, voice: &BioAnalysis, threshold: f32) -> Result<Value, String> {
+        let (prints, emb) = (self.comparable(voice), &voice.emb);
+        if prints.is_empty() && self.has_prints() {
+            return Err(OTHER_MODEL.into());
+        }
         let mut scores: Vec<(&str, f32)> =
             prints.iter().filter(|p| !p.embeddings.is_empty()).map(|p| (p.name.as_str(), best_score(p, emb))).collect();
         scores.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -483,6 +643,108 @@ pub fn is_child(age_prob: f32) -> bool {
 mod tests {
     use super::*;
 
+    fn voice(emb: &[f32]) -> BioAnalysis {
+        BioAnalysis { emb: emb.to_vec(), ..Default::default() }
+    }
+    fn heard_by(model: &str, stock: bool, emb: &[f32]) -> BioAnalysis {
+        BioAnalysis { model: model.into(), stock, ..voice(emb) }
+    }
+
+    /// Ответы программы с Мини 1 (отчёт от 28.12): раньше причина терялась.
+    #[test]
+    fn the_reason_reaches_the_owner() {
+        let lib = read_answer(Some(2), b"", "jarvis-bio: в прошивке этой колонки нет libtflite.so\n".as_bytes()).unwrap_err();
+        assert_eq!((lib.text.as_str(), lib.lasting, lib.library), ("В прошивке этой колонки нет libtflite.so", true, true));
+        let noise = "ERROR: Didn't find op for builtin opcode 'SPLIT_V'\n\nERROR: Registration failed.\njarvis-bio: модель голоса не открылась: /system не подходит\n";
+        let model = read_answer(Some(3), b"{\"ok\":false,\"rc\":-2}\n", noise.as_bytes()).unwrap_err();
+        assert_eq!((model.text.as_str(), model.lasting, model.library), ("Модель голоса не открылась: /system не подходит", true, false));
+        // Короткая запись, нехватка памяти или зависание — не навсегда.
+        for (code, rc) in [(Some(3), -1), (Some(3), -7), (None, 0)] {
+            let failed = read_answer(code, format!("{{\"ok\":false,\"rc\":{rc}}}").as_bytes(), b"").unwrap_err();
+            assert!(!failed.lasting && !failed.text.is_empty(), "{failed:?}");
+        }
+        // Старая программа пишет в stdout вперемешку с библиотекой.
+        let (v, notes) = read_answer(Some(0), b"ERROR: x\n{\"ok\":true,\"emb\":[1.0],\"age\":0.1,\"gender\":0.2}\n", b"").unwrap();
+        let old: BioAnalysis = serde_json::from_value(v).unwrap();
+        assert_eq!((old.emb.len(), old.model.as_str(), old.stock, notes.as_str()), (1, "", false, ""));
+        assert!(read_answer(Some(1), b"", "jarvis-bio: я".repeat(900).as_bytes()).unwrap_err().text.chars().count() <= 301);
+    }
+
+    #[test]
+    fn voices_of_another_model_are_not_compared() {
+        let (dir, st) = store();
+        // Образец записан до меток: модель прошивки его узнаёт и подписывает, другая модель — нет.
+        st.enroll("Анна", "p1", voice(&[1.0, 0.0]), None).unwrap();
+        let other = heard_by("next_v3", false, &[1.0, 0.0]);
+        assert!(st.hear(&other, 0.8).0.is_none(), "совпал только размер");
+        assert_eq!(st.check(&other, 0.8).unwrap_err(), OTHER_MODEL);
+        let stock = heard_by("stock-v1", true, &[1.0, 0.0]);
+        st.adopt(&other);
+        assert!(!std::fs::read_to_string(&st.path).unwrap().contains("\"model\""), "прежнее ядро прочитает файл как раньше");
+        st.adopt(&stock);
+        assert_eq!(st.hear(&stock, 0.8).1, Heard::Known("Анна".into()));
+        assert_eq!(BioStore::open(&dir).prints.lock().unwrap()[0].model, "stock-v1");
+        // Программу не обновили, меток она не знает: всё как раньше.
+        assert!(st.hear(&voice(&[1.0, 0.0]), 0.8).0.is_some());
+        // Модель сменилась. Новый образец заменяет прежние, привязка к ассистенту остаётся.
+        st.enroll("Анна", "", other.clone(), None).unwrap();
+        assert_eq!(st.hear(&other, 0.8).1, Heard::Known("Анна".into()));
+        assert_eq!(st.check(&stock, 0.8).unwrap_err(), OTHER_MODEL);
+        let view = st.list_view();
+        assert_eq!((&view["voiceprints"][0]["samples"], &view["voiceprints"][0]["profile_id"]), (&json!(1), &json!("p1")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Программа не может работать: запускаем её не на каждое имя, а панель пробует всегда.
+    #[cfg(unix)]
+    #[test]
+    fn a_hopeless_helper_is_left_alone_for_a_while() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, st) = store();
+        std::fs::create_dir_all(&dir).unwrap();
+        // Программу пишем один раз: запуск только что записанного файла в соседнем потоке может не удаться.
+        std::fs::write(&st.bin, format!("#!/bin/sh\ncat >/dev/null\necho run >> {0}/runs\n. {0}/answer\n", dir.display())).unwrap();
+        std::fs::set_permissions(&st.bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        while Command::new(&st.bin).stdin(Stdio::null()).stderr(Stdio::null()).status().is_err_and(|e| e.raw_os_error() == Some(libc::ETXTBSY)) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::remove_file(dir.join("runs")).unwrap();
+        let script = |text: &str| std::fs::write(dir.join("answer"), text).unwrap();
+        let runs = || std::fs::read_to_string(dir.join("runs")).unwrap_or_default().lines().count();
+        let pcm = vec![1i16; 16000];
+        script("echo 'jarvis-bio: нет libtflite.so' >&2; exit 2");
+        assert!(!st.resting());
+        assert_eq!(st.analyze(&pcm).unwrap_err(), "Нет libtflite.so");
+        assert!(st.resting());
+        assert_eq!(st.list_view()["error"], "Нет libtflite.so");
+        assert_eq!((st.counteractivation_score(&pcm, &pcm), runs()), (None, 1), "без библиотеки не запускаем и это");
+        assert!(st.report().contains("не работает: Нет libtflite.so"));
+        // Не хватает только модели голоса: контрактивации это не мешает.
+        script("echo 'jarvis-bio: модель голоса не открылась' >&2; echo '{\"ok\":false,\"rc\":-2}'; exit 3");
+        assert!(st.analyze(&pcm).is_err() && st.resting());
+        script("echo '{\"ok\":true,\"score\":0.7}'");
+        assert_eq!(st.counteractivation_score(&pcm, &pcm), Some(0.7));
+        // Владелец положил файлы и записал образец из панели.
+        script("echo '{\"ok\":true,\"emb\":[1.0,0.0],\"age\":0.1,\"gender\":0.2,\"model\":\"m\",\"stock\":false}'");
+        assert_eq!(st.analyze(&pcm).unwrap().model, "m");
+        assert!(!st.resting() && st.list_view()["error"].is_null());
+        // Сбой на один раз не отключает узнавание.
+        script("echo '{\"ok\":false,\"rc\":-7}'; exit 3");
+        assert!(st.analyze(&pcm).is_err() && !st.resting());
+        script("kill -KILL $$");
+        assert!(st.analyze(&pcm).unwrap_err().contains("аварийно"), "падение — не зависание");
+        // Модель сменилась, а мест для образцов нет: записать заново всё равно можно.
+        script("echo '{\"ok\":true,\"emb\":[1.0,0.0],\"age\":0.1,\"gender\":0.2,\"model\":\"m\",\"stock\":false}'");
+        for _ in 0..MAX_SAMPLES { st.enroll("Анна", "", heard_by("old", true, &[1.0, 0.0]), None).unwrap(); }
+        assert_eq!(st.list_view()["voiceprints"][0]["other_model"], true, "сейчас слушает «m»");
+        assert!(st.can_enroll("Анна", None).is_ok());
+        let fresh = st.analyze(&pcm).unwrap();
+        st.enroll("Анна", "", fresh, None).unwrap();
+        let person = st.list_view()["voiceprints"][0].clone();
+        assert_eq!((&person["other_model"], &person["samples"]), (&json!(false), &json!(1)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn voiceprint_matching_enforces_guest_and_margin_thresholds() {
         let vp1 = Voiceprint {
@@ -526,9 +788,9 @@ mod tests {
     #[test]
     fn enrollment_persists_to_disk() {
         let (dir, st) = store();
-        st.enroll("Тест", "p1", vec![1.0, 0.0], None).unwrap();
+        st.enroll("Тест", "p1", voice(&[1.0, 0.0]), None).unwrap();
         let st2 = BioStore::open(&dir);
-        assert!(st2.match_speaker(&[1.0, 0.0], CONFIDENCE_THRESHOLD).is_some());
+        assert!(st2.hear(&voice(&[1.0, 0.0]), CONFIDENCE_THRESHOLD).0.is_some());
         assert_eq!(samples(&st, 0), samples(&st2, 0));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -537,17 +799,17 @@ mod tests {
     fn samples_are_replaced_and_removed_one_by_one() {
         let (dir, st) = store();
         for _ in 0..MAX_SAMPLES {
-            st.enroll("Анна", "", vec![1.0, 0.0], None).unwrap();
+            st.enroll("Анна", "", voice(&[1.0, 0.0]), None).unwrap();
         }
         // Регистр не заводит второго человека, лишний образец не вытесняет старый молча.
-        assert!(st.enroll("анна", "", vec![1.0, 0.0], None).is_err());
+        assert!(st.enroll("анна", "", voice(&[1.0, 0.0]), None).is_err());
         let ids = samples(&st, 0);
-        st.enroll("Анна", "", vec![0.0, 1.0], Some(&ids[2])).unwrap();
+        st.enroll("Анна", "", voice(&[0.0, 1.0]), Some(&ids[2])).unwrap();
         let now = samples(&st, 0);
         assert_eq!(now.len(), MAX_SAMPLES);
         assert_ne!(now[2], ids[2]);
-        assert!(st.enroll("Анна", "", vec![0.0, 1.0], Some(&ids[2])).is_err(), "старый id уже не действует");
-        assert!(st.match_speaker(&[0.0, 1.0], CONFIDENCE_THRESHOLD).unwrap().confident);
+        assert!(st.enroll("Анна", "", voice(&[0.0, 1.0]), Some(&ids[2])).is_err(), "старый id уже не действует");
+        assert!(st.hear(&voice(&[0.0, 1.0]), CONFIDENCE_THRESHOLD).0.unwrap().confident);
         let id = st.list_view()["voiceprints"][0]["id"].as_str().unwrap().to_owned();
         for s in now {
             st.remove_sample(&id, &s).unwrap();
@@ -578,16 +840,16 @@ mod tests {
     #[test]
     fn check_explains_the_decision_with_the_assistant_threshold() {
         let (dir, st) = store();
-        assert!(st.check(&[1.0, 0.0], 0.8).is_err());
-        st.enroll("Иван", "", vec![1.0, 0.0], None).unwrap();
+        assert!(st.check(&voice(&[1.0, 0.0]), 0.8).is_err());
+        st.enroll("Иван", "", voice(&[1.0, 0.0]), None).unwrap();
         // Сходство 0.8
-        assert_eq!(st.check(&[0.8, 0.6], 0.75).unwrap()["winner"], "Иван");
-        let r = st.check(&[0.8, 0.6], 0.9).unwrap();
+        assert_eq!(st.check(&voice(&[0.8, 0.6]), 0.75).unwrap()["winner"], "Иван");
+        let r = st.check(&voice(&[0.8, 0.6]), 0.9).unwrap();
         assert!(r["winner"].is_null());
         assert_eq!(r["reason"], "Сходство ниже порога");
-        assert_eq!(st.check(&[0.0, 1.0], 0.9).unwrap()["reason"], "Голос не знаком");
-        st.enroll("Пётр", "", vec![1.0, 0.0], None).unwrap();
-        assert_eq!(st.check(&[1.0, 0.0], 0.8).unwrap()["reason"], "Два голоса слишком похожи");
+        assert_eq!(st.check(&voice(&[0.0, 1.0]), 0.9).unwrap()["reason"], "Голос не знаком");
+        st.enroll("Пётр", "", voice(&[1.0, 0.0]), None).unwrap();
+        assert_eq!(st.check(&voice(&[1.0, 0.0]), 0.8).unwrap()["reason"], "Два голоса слишком похожи");
         let mut s = crate::settings::Settings::default();
         assert_eq!(profile_threshold(&s, "p"), CONFIDENCE_THRESHOLD);
         s.bio_thresholds.insert("p".into(), 70.0);
@@ -599,17 +861,17 @@ mod tests {
     #[tokio::test]
     async fn a_clear_leader_below_the_threshold_is_a_guess_not_a_stranger() {
         let (dir, st) = store();
-        st.enroll("Иван", "", vec![1.0, 0.0, 0.0], None).unwrap();
-        st.enroll("Анна", "", vec![0.0, 1.0, 0.0], None).unwrap();
+        st.enroll("Иван", "", voice(&[1.0, 0.0, 0.0]), None).unwrap();
+        st.enroll("Анна", "", voice(&[0.0, 1.0, 0.0]), None).unwrap();
         // Сходство: Анна 0.8, Иван 0.1
         let anna = [0.1, 0.8, 0.591_6];
-        let (found, heard) = st.hear(&anna, 0.9);
+        let (found, heard) = st.hear(&voice(&anna), 0.9);
         assert!(!found.unwrap().confident, "плагины по-прежнему видят неуверенное совпадение");
         assert_eq!(heard, Heard::Likely("Анна".into()));
-        assert_eq!(st.hear(&anna, 0.75).1, Heard::Known("Анна".into()));
+        assert_eq!(st.hear(&voice(&anna), 0.75).1, Heard::Known("Анна".into()));
         // Двое рядом: угадывать нельзя.
-        assert_eq!(st.hear(&[0.71, 0.70, 0.0], 0.9).1, Heard::Unknown);
-        assert_eq!(st.hear(&[0.1, 0.1, 0.99], 0.9).1, Heard::Unknown);
+        assert_eq!(st.hear(&voice(&[0.71, 0.70, 0.0]), 0.9).1, Heard::Unknown);
+        assert_eq!(st.hear(&voice(&[0.1, 0.1, 0.99]), 0.9).1, Heard::Unknown);
         let (tx, rx) = tokio::sync::watch::channel(Heard::Pending);
         tx.send(Heard::Likely("Анна".into())).unwrap();
         let note = speaker_note(Some(rx)).await;
@@ -680,7 +942,7 @@ mod tests {
     #[test]
     fn voiceprint_profile_link_is_saved_without_re_recording() {
         let (dir, st) = store();
-        st.enroll("Иван", "", vec![1.0, 0.0], None).unwrap();
+        st.enroll("Иван", "", voice(&[1.0, 0.0]), None).unwrap();
         let id = st.list_view()["voiceprints"][0]["id"].as_str().unwrap().to_owned();
         assert_eq!(st.list_view()["voiceprints"][0]["profile_id"], "");
         st.set_profile(&id, "p1").unwrap();

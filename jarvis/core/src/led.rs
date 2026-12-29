@@ -263,6 +263,8 @@ struct Midi {
     display: Option<crate::led_midi::Display>,
     /// Разовая анимация Алисы на часах и кольце Мини 2.
     show: Option<crate::led_mini2::Show>,
+    /// Мини 2: в разговоре и для настроений на часах глазки Джарвиса вместо анимаций прошивки.
+    mini2_eyes: bool,
     music: Option<crate::led_midi::MusicLook>,
     meter: crate::music_meter::Meter,
     lights: crate::led_midi::Lights,
@@ -1856,6 +1858,52 @@ impl St {
     fn can_show_mood(&self) -> bool {
         self.midi.ring.is_some() || self.midi.display.is_some()
             || (self.station3.is_some() && self.eyes && !self.muted && self.read_clock().is_some())
+            || self.mini2_moods()
+    }
+
+    /// Мини 2 рисует на часах свои глазки (выбор «Анимация во время разговора» в панели).
+    fn mini2_eyes_on(&self) -> bool {
+        self.midi.mini2_eyes && !self.muted && !self.off && self.mini2_display()
+    }
+
+    /// Настроения на Мини 2 — только лицом: у волны из тирешек мимики нет (как на Миди).
+    fn mini2_moods(&self) -> bool {
+        self.mini2_eyes_on() && !self.wave
+    }
+
+    /// Лицо на часах Мини 2 в разговоре. Звонок будильника остаётся штатным: он важнее мимики.
+    fn mini2_dialogue_face(&self) -> Option<crate::led_face::Expression> {
+        if !self.mini2_eyes_on() {
+            return None;
+        }
+        match self.mode {
+            Mode::Off | Mode::Alarm => None,
+            mode => Some(crate::led_face::Expression::Mode(mode)),
+        }
+    }
+
+    /// Кадр глазок для часов Мини 2 (0..100). `started` — когда началось это выражение:
+    /// новое выражение или новый показ — глаза открываются заново.
+    fn mini2_face_frame(&mut self, expression: crate::led_face::Expression, started: Instant) -> crate::led_midi::Frame {
+        let now = Instant::now();
+        let dt = self.midi.tick.replace(now)
+            .map_or(1.0 / 60.0, |last| now.saturating_duration_since(last).as_secs_f64().clamp(0.001, 0.1));
+        let since = match self.midi.expression {
+            Some((shown, at)) if shown == expression && at >= started => now.saturating_duration_since(at).as_secs_f64(),
+            _ => {
+                self.midi.expression = Some((expression, now));
+                self.midi.face.reset();
+                0.0
+            }
+        };
+        self.midi.face.mini2 = true;
+        let t = self.since.elapsed().as_secs_f64();
+        let voice = (self.mode == Mode::Speaking).then(|| self.speech_level(t));
+        if let crate::led_face::Expression::Mode(mode) = expression && self.wave {
+            return Self::wave_frame(mode, voice.unwrap_or(self.level), self.hear, 1.0, t);
+        }
+        // Яркость кадра полная: её задаёт уровень, с которым кадр выводится на часы.
+        self.midi.face.frame(expression, since, dt, voice, self.hear, 1.0)
     }
 
     fn next_frame_wait(&self, usual: Duration) -> Duration {
@@ -2408,6 +2456,15 @@ impl St {
 
     /// Старая анимация состояний на часах — когда глазки выключены.
     fn draw_clock_mode(&mut self, t: f64, minute_edge: bool) {
+        if let Some(expression) = self.mini2_dialogue_face() {
+            // Свои глазки вместо анимации прошивки; Алиса может дописать на часы своё — тогда перерисуем всё.
+            let level = self.talk_level(self.bright_k);
+            let rewrite = minute_edge || self.alice_drew_on_clock();
+            let started = self.since;
+            let frame = self.mini2_face_frame(expression, started);
+            self.draw_alice_frame(&frame, level, rewrite);
+            return;
+        }
         if self.mini2_display() && let Some(anim) = crate::led_mini2::mode_clock(self.mode) {
             // Будильник виден, даже если подсветка почти погашена.
             let bright = if self.mode == Mode::Alarm { self.bright_k.max(0.6) } else { self.bright_k };
@@ -2507,7 +2564,15 @@ impl St {
             self.end_show();
             return None;
         };
-        let frame = show.frame(at);
+        // Будильник, ошибка и выключенный микрофон важнее мимики — как на Миди.
+        if show.expression().is_some() && (matches!(self.mode, Mode::Alarm | Mode::Error) || self.muted) {
+            self.end_show();
+            return None;
+        }
+        let frame = match show.expression() {
+            Some(expression) => Some(self.mini2_face_frame(expression, show.started())),
+            None => show.frame(at),
+        };
         if let Some(frame) = &frame {
             let level = self.show_level(show.over_alice);
             self.draw_alice_frame(frame, level, false);
@@ -3011,6 +3076,7 @@ impl Leds {
                     },
                     // Display validates its own layout. Pickle digits start at 0, Midi at 1.
                     display: crate::led_midi::Display::discover_at(sys),
+                    mini2_eyes: initial.mini2_eyes,
                     playback: PlaybackDisplayState {
                         style: initial.music_display.into(),
                         active: None,
@@ -3168,7 +3234,9 @@ impl Leds {
             "eyes_enabled": st.eyes,
             "eye_style": if st.wave { "wave" } else if st.midi.face.small { "small" } else { "big" },
             "alice_animations": st.firmware,
-            "eyes_visible": st.midi.xfade.kind == Some(Shown::Face) || st.station3.as_ref().is_some_and(|s| s.face_active()),
+            "mini2_eyes": st.midi.mini2_eyes,
+            "eyes_visible": st.midi.xfade.kind == Some(Shown::Face) || st.station3.as_ref().is_some_and(|s| s.face_active())
+                || st.mini2_dialogue_face().is_some() || st.midi.show.as_ref().is_some_and(|s| s.expression().is_some()),
             "display_clip": st.midi.display.as_ref().and_then(|d| d.owner()).is_some(),
             "color_matrix": !st.matrix.is_identity(),
             "station2_panel": st.station2.is_some(),
@@ -3200,6 +3268,20 @@ impl Leds {
 
     pub fn has_mini2_display(&self) -> bool {
         self.inner.st.lock().unwrap().mini2_display()
+    }
+
+    /// Проверка глазок из панели на часах Мини 2: `eye_style` — какой вид показать.
+    pub fn preview_mini2_eyes(&self, eye_style: &str, duration: Duration) -> bool {
+        let mut st = self.inner.st.lock().unwrap();
+        if st.off || !st.mini2_display() {
+            return false;
+        }
+        st.wave = eye_style == "wave";
+        st.midi.face.small = eye_style != "big";
+        st.start_show(crate::led_mini2::Show::face(crate::led_face::Expression::Mode(Mode::Listening), duration));
+        drop(st);
+        self.inner.wake.notify_one();
+        true
     }
 
     /// Есть ли на колонке экран часов (Миди, Мини 3, Мини 2 с часами, Станция 3).
@@ -3537,6 +3619,7 @@ impl Leds {
             st.eyes = s.eyes;
             st.wave = s.eye_style == "wave";
             st.midi.face.small = s.eye_style != "big";
+            st.midi.mini2_eyes = s.mini2_eyes;
             st.auto_dim = s.auto_brightness;
             let global_display: crate::music::PluginDisplayMode = s.music_display.into();
             if st.midi.playback.style != global_display {
@@ -3975,6 +4058,16 @@ impl Inner {
         }
         let now = Instant::now();
         let duration = duration.clamp(Duration::from_secs(1), Duration::from_secs(15));
+        if st.mini2_moods() {
+            // Мини 2: настроение — разовый показ глазок поверх часов; потом время вернётся само.
+            if matches!(st.mode, Mode::Alarm | Mode::Error) {
+                return false;
+            }
+            st.start_show(crate::led_mini2::Show::face(crate::led_face::Expression::Mood(mood), duration));
+            log::info!("подсветка: настроение «{}» на часах на {:.0} с", mood.title(), duration.as_secs_f64());
+            self.wake.notify_one();
+            return true;
+        }
         st.mood = Some(MoodShow { mood, start: now, until: now + duration });
         log::info!("подсветка: настроение «{}» на {:.0} с", mood.title(), duration.as_secs_f64());
         self.wake.notify_one();
@@ -4010,6 +4103,7 @@ impl Inner {
             st.eyes = s.eyes;
             st.wave = s.eye_style == "wave";
             st.midi.face.small = s.eye_style != "big";
+            st.midi.mini2_eyes = s.mini2_eyes;
             st.auto_dim = s.auto_brightness;
         }
         if force && mode == Mode::Off && st.mode == Mode::Off {
@@ -5778,6 +5872,181 @@ mod tests {
         st.start_show(crate::led_mini2::Show::temperature(-1));
         st.frame();
         assert!(names.iter().all(|seg| value(seg) == 0));
+        drop(st);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mini2_face_knows_exactly_the_mini2_segments() {
+        // Лицо на Мини 2 не должно зажигать то, чего у неё нет, и должно уметь всё, что есть.
+        let names: Vec<String> = (1..=4).flat_map(|d| "abcdefg".chars().map(move |l| format!("{l}{d}")))
+            .chain(["plus1", "plus2", "minus", "degree"].map(String::from)).collect();
+        let known: std::collections::HashSet<usize> = names.iter().filter_map(|n| mini2_index(n)).collect();
+        for i in 0..crate::led_midi::SEGMENTS.len() {
+            assert_eq!(crate::led_face::mini2_has(i), known.contains(&i), "{}", crate::led_midi::SEGMENTS[i]);
+        }
+    }
+
+    #[test]
+    fn mini2_eyes_are_chosen_in_settings_and_step_aside_for_alarm() {
+        use crate::led_face::Expression;
+        let mut st = state_with_clock((1..=4).map(|i| mini2_segment(&format!("mini2:white:clock-g{i}"), &format!("g{i}"))).collect());
+        st.mode = Mode::Listening;
+        // по умолчанию — анимации прошивки, как было
+        assert!(!crate::settings::default_led().mini2_eyes);
+        assert_eq!(st.mini2_dialogue_face(), None);
+        assert!(!st.can_show_mood());
+        st.midi.mini2_eyes = true;
+        for mode in [Mode::Listening, Mode::Thinking, Mode::Speaking, Mode::Error] {
+            st.mode = mode;
+            assert_eq!(st.mini2_dialogue_face(), Some(Expression::Mode(mode)));
+        }
+        st.mode = Mode::Alarm;
+        assert_eq!(st.mini2_dialogue_face(), None, "будильник звенит штатно");
+        st.mode = Mode::Speaking;
+        assert!(st.can_show_mood());
+        st.wave = true;
+        assert!(st.mini2_dialogue_face().is_some() && !st.can_show_mood(), "у волны нет мимики");
+        st.wave = false;
+        st.muted = true;
+        assert_eq!(st.mini2_dialogue_face(), None);
+        // на Миди и других часах ничего не меняется
+        let mut other = state_with_clock(vec![mini2_segment("aux:white:clock-a1", "a1")]);
+        other.midi.mini2_eyes = true;
+        other.mode = Mode::Listening;
+        assert_eq!(other.mini2_dialogue_face(), None);
+    }
+
+    /// Часы Мини 2 со всеми сегментами, на них Алиса показывает 11:11.
+    #[cfg(unix)]
+    fn mini2_alice_clock(dir: &Path) -> (Vec<Chan>, Vec<String>) {
+        let names: Vec<String> = (1..=4).flat_map(|d| "abcdefg".chars().map(move |l| format!("{l}{d}")))
+            .chain(["plus1", "plus2", "minus", "degree"].map(String::from)).collect();
+        let clock = names.iter().map(|seg| {
+            let folder = dir.join(format!("mini2:white:clock-{seg}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("brightness");
+            std::fs::write(&path, mini2_alice_time(seg).to_string()).unwrap();
+            Chan { path, color: seg.clone(), color_idx: 3, max: 255, group: 0, last: -1, trig: String::new() }
+        }).collect();
+        (clock, names)
+    }
+
+    #[cfg(unix)]
+    fn mini2_alice_time(seg: &str) -> i64 {
+        if seg.starts_with(['b', 'c']) || seg.starts_with("plus") { 111 } else { 0 }
+    }
+
+    /// Кадр подсветки так, будто между кадрами прошло 0,1 с: лицо успевает открыть глаза.
+    #[cfg(unix)]
+    fn mini2_face_step(st: &mut St) {
+        let back = Duration::from_millis(100);
+        st.midi.tick = Some(Instant::now() - back);
+        if let Some((shown, at)) = st.midi.expression {
+            st.midi.expression = Some((shown, at - back));
+        }
+        st.frame();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mini2_eyes_replace_alice_animation_while_talking_and_give_the_clock_back() {
+        use crate::led_face::Expression;
+        let dir = std::env::temp_dir().join(format!("mini2-eyes-{}", crate::settings::rand_hex(6)));
+        let (clock, names) = mini2_alice_clock(&dir);
+        let value = |seg: &str| read_int(&dir.join(format!("mini2:white:clock-{seg}/brightness")));
+        let alice = || names.iter().all(|seg| value(seg) == mini2_alice_time(seg));
+        let mut st = state_with_clock(clock);
+        st.auto_dim = false;
+        let inner = Inner {
+            st: Mutex::new(st),
+            wake: Condvar::new(),
+            source: Box::new(|| LedSettings { mini2_eyes: true, eye_style: "big".into(), auto_brightness: false, ..crate::settings::default_led() }),
+        };
+        inner.set_inner(Mode::Listening, false);
+        {
+            let mut st = inner.st.lock().unwrap();
+            assert!(st.midi.mini2_eyes && !st.midi.face.small);
+            // лицо считается от начала состояния: отодвигаем его, чтобы шаги назад не начинали лицо заново
+            st.since = Instant::now().checked_sub(Duration::from_secs(5)).unwrap_or(st.since);
+            for _ in 0..8 {
+                mini2_face_step(&mut st);
+            }
+            assert_eq!(st.midi.expression.map(|(e, _)| e), Some(Expression::Mode(Mode::Listening)));
+            // большие глаза — «0» в крайних цифрах, середина тёмная: это лицо, а не время и не анимация прошивки
+            for d in [1, 4] {
+                assert!(["a", "d", "e"].iter().all(|l| value(&format!("{l}{d}")) > 0), "глаз в цифре {d}");
+            }
+            assert!(["a2", "b2", "c2", "a3", "b3", "c3", "plus1", "plus2", "minus"].iter().all(|seg| value(seg) == 0));
+            // Алиса дописала минуту поверх лица — следующий кадр её стирает
+            for seg in ["b2", "c3", "plus2"] {
+                std::fs::write(dir.join(format!("mini2:white:clock-{seg}/brightness")), "111").unwrap();
+            }
+            mini2_face_step(&mut st);
+            assert_eq!(["b2", "c3", "plus2"].map(value), [0; 3], "два рисунка сразу не горят");
+        }
+        inner.set_inner(Mode::Off, false);
+        assert!(alice(), "после разговора на часах снова время Алисы");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mini2_without_eyes_keeps_the_old_animation() {
+        let dir = std::env::temp_dir().join(format!("mini2-no-eyes-{}", crate::settings::rand_hex(6)));
+        let (clock, names) = mini2_alice_clock(&dir);
+        let value = |seg: &str| read_int(&dir.join(format!("mini2:white:clock-{seg}/brightness")));
+        let mut st = state_with_clock(clock);
+        st.auto_dim = false;
+        let inner = Inner {
+            st: Mutex::new(st),
+            wake: Condvar::new(),
+            source: Box::new(|| LedSettings { auto_brightness: false, ..crate::settings::default_led() }),
+        };
+        inner.set_inner(Mode::Listening, false);
+        {
+            let mut st = inner.st.lock().unwrap();
+            for _ in 0..4 {
+                st.frame();
+            }
+            assert!(!st.midi.mini2_eyes);
+            assert!(st.midi.expression.is_none(), "глазки не рисуются");
+            assert!(!st.can_show_mood());
+        }
+        inner.set_inner(Mode::Off, false);
+        assert!(names.iter().all(|seg| value(seg) == mini2_alice_time(seg)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mini2_shows_a_mood_on_the_clock_and_returns_the_time() {
+        use crate::led_face::{Expression, Mood};
+        let dir = std::env::temp_dir().join(format!("mini2-mood-{}", crate::settings::rand_hex(6)));
+        let (clock, names) = mini2_alice_clock(&dir);
+        let value = |seg: &str| read_int(&dir.join(format!("mini2:white:clock-{seg}/brightness")));
+        let mut st = state_with_clock(clock);
+        st.auto_dim = false;
+        st.midi.mini2_eyes = true;
+        st.midi.face.small = false;
+        let inner = Inner { st: Mutex::new(st), wake: Condvar::new(), source: Box::new(crate::settings::default_led) };
+        assert!(inner.mood(Mood::Happy, Duration::from_secs(3)));
+        let mut st = inner.st.lock().unwrap();
+        assert!(st.mood.is_none(), "на Мини 2 настроение — показ на часах");
+        assert_eq!(st.midi.show.as_ref().and_then(|s| s.expression()), Some(Expression::Mood(Mood::Happy)));
+        for _ in 0..6 {
+            mini2_face_step(&mut st);
+        }
+        // радость — глаза-арки «∩» в крайних цифрах, время Алисы закрыто и не ярче её цифр
+        for d in [1, 4] {
+            assert!(["a", "b", "f"].iter().all(|l| value(&format!("{l}{d}")) > 0), "арка в цифре {d}");
+            assert!(["c", "d", "e", "g"].iter().all(|l| value(&format!("{l}{d}")) == 0), "арка в цифре {d}");
+        }
+        assert!(names.iter().all(|seg| value(seg) <= 111));
+        assert_eq!((value("b2"), value("plus1")), (0, 0), "время закрыто");
+        // показ закончился — часы Алисы вернулись
+        assert!(st.draw_show(Instant::now() + Duration::from_secs(20)).is_none());
+        assert!(names.iter().all(|seg| value(seg) == mini2_alice_time(seg)));
         drop(st);
         let _ = std::fs::remove_dir_all(dir);
     }

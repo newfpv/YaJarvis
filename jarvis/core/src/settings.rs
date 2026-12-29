@@ -255,6 +255,9 @@ pub struct LedSettings {
     /// "wave" — волна из тирешек вместо глаз, как в 0.10.39.
     #[serde(default = "default_eye_style")]
     pub eye_style: String,
+    /// Мини 2: во время разговора и для настроений на часах свои глазки Джарвиса (вид — `eye_style`)
+    /// вместо анимаций Алисы из прошивки. По умолчанию выключено: как было до этой настройки.
+    pub mini2_eyes: bool,
     /// Джарвис может показывать настроение подсветкой (злой, добрый, похуист…).
     #[serde(default = "default_true")]
     pub moods: bool,
@@ -293,6 +296,7 @@ pub fn default_led() -> LedSettings {
         alice_preset: AliceSpectrum::default(),
         eyes: true,
         eye_style: default_eye_style(),
+        mini2_eyes: false,
         moods: true,
         auto_brightness: true,
         alice_animations: true,

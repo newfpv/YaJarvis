@@ -36,6 +36,8 @@ pub fn mode_clock(mode: Mode) -> Option<Arc<ClockAnim>> {
 pub enum Picture {
     Anim(Arc<ClockAnim>),
     Still(Frame),
+    /// Лицо Джарвиса: кадры рисует `led_face::Face`, ему нужно своё состояние (моргание, взгляд).
+    Face(crate::led_face::Expression),
 }
 
 /// Разовый показ поверх часов и кольца.
@@ -60,6 +62,23 @@ impl Show {
         Self::new(clock(name), crate::led_scene::system_pattern(&format!("oknix/{name}.led")))
     }
 
+    /// Глазки Джарвиса на часах: настроение или проверка из панели.
+    pub fn face(expression: crate::led_face::Expression, lasts: Duration) -> Self {
+        Self { clock: Some(Picture::Face(expression)), ring: None, over_alice: false, start: Instant::now(), lasts }
+    }
+
+    /// Лицо, если показ — глазки.
+    pub fn expression(&self) -> Option<crate::led_face::Expression> {
+        match self.clock {
+            Some(Picture::Face(expression)) => Some(expression),
+            _ => None,
+        }
+    }
+
+    pub fn started(&self) -> Instant {
+        self.start
+    }
+
     pub fn temperature(t: i32) -> Self {
         Self { clock: Some(Picture::Still(temperature_frame(t))), ring: None, over_alice: false, start: Instant::now(), lasts: TEMPERATURE }
     }
@@ -73,6 +92,8 @@ impl Show {
         Some(match self.clock.as_ref()? {
             Picture::Anim(anim) => anim.frame_at(at.as_secs_f64()),
             Picture::Still(frame) => *frame,
+            // кадр лица рисует подсветка сама
+            Picture::Face(_) => return None,
         })
     }
 }

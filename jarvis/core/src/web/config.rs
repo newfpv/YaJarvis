@@ -404,12 +404,30 @@ async fn apply_dns(app: &App, v: &Value) -> Result<(), String> {
     patch_settings(&mut next, v).map_err(|e| e.to_string())?;
     let data_dir = app.data_dir.clone();
     tokio::task::spawn_blocking(move || {
+        // Режим и серверы панель сохраняет разными запросами: применяем их строго по очереди,
+        // иначе откат одного вернул бы пересыльщику DoH серверы другого.
+        static DNS_APPLY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = DNS_APPLY.lock().unwrap_or_else(|e| e.into_inner());
         let mode = crate::dns::Mode::effective(&next.dns_mode, &next.dns_servers);
         let entries = crate::dns::servers(&next.dns_servers);
+        crate::dns::check_supported(mode, &entries)?;
         if mode == crate::dns::Mode::Custom {
             crate::dns::answers(&entries)?;
         }
-        crate::dns::apply(&data_dir, mode, &entries)
+        // Пересыльщик DoH настраивается до Unbound: проверка после применения идёт уже через него.
+        let doh = crate::dns::wants_doh(mode, &entries);
+        let prev = crate::doh::snapshot();
+        let res = (|| {
+            if doh {
+                crate::doh::configure(&entries, &data_dir)
+                    .map_err(|e| format!("DoH не включился: {e}. Настройка не изменилась."))?;
+            }
+            crate::dns::apply_verified(&data_dir, mode, &entries)
+        })();
+        if res.is_err() && doh {
+            crate::doh::restore(prev);
+        }
+        res
     })
     .await
     .map_err(|_| "внутренняя ошибка".to_string())?

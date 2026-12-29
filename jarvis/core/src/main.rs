@@ -38,6 +38,7 @@ mod hardware;
 #[cfg(target_os = "linux")]
 mod cradle;
 mod dns;
+mod doh;
 mod mini1;
 mod home;
 mod jlog;

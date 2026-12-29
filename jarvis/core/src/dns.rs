@@ -72,15 +72,156 @@ impl Mode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
+    /// Адрес сервера. Для DoH — IP первого подключения (из URL или после #).
     pub ip: IpAddr,
     /// Some(имя) — DoT через `tls://IP#имя`; None — обычный DNS по IP.
     pub tls_name: Option<String>,
+    /// Some(URL без #) — DoH через `https://хост[:порт]/путь#IP`.
+    pub doh: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Plain,
+    Tls,
+    Doh,
 }
 
 impl Entry {
     fn is_tls(&self) -> bool {
         self.tls_name.is_some()
     }
+
+    pub fn kind(&self) -> Kind {
+        if self.doh.is_some() {
+            Kind::Doh
+        } else if self.is_tls() {
+            Kind::Tls
+        } else {
+            Kind::Plain
+        }
+    }
+}
+
+const MIX_ERROR: &str = "Нельзя смешивать обычные IP, tls:// и https:// в одном списке";
+const NEED_DOH_IP: &str = "Для DoH укажите IP сервера: https://dns.example/dns-query#203.0.113.1";
+const ANDROID_SECURE: &str = "DoT и DoH не поддерживаются системным DNS Android 6";
+
+/// Включён ли DoH: тогда Unbound пересылает запросы в локальный пересыльщик doh.rs.
+pub fn wants_doh(mode: Mode, entries: &[Entry]) -> bool {
+    mode == Mode::Custom && entries.first().is_some_and(|e| e.kind() == Kind::Doh)
+}
+
+/// Системный DNS Android 6 знает только обычные IP.
+fn android_refuses(mode: Mode, entries: &[Entry]) -> bool {
+    mode == Mode::Custom && entries.iter().any(|e| e.kind() != Kind::Plain)
+}
+
+/// Отказ заранее, до проверки серверов: на Android незачем ждать DoH-запрос, который всё равно не применится.
+pub fn check_supported(mode: Mode, entries: &[Entry]) -> Result<(), String> {
+    if cfg!(target_os = "android") && android_refuses(mode, entries) {
+        return Err(ANDROID_SECURE.into());
+    }
+    Ok(())
+}
+
+/// Адреса, которые ведут в саму колонку или никуда: петля через Unbound, панель или локальные службы.
+fn forbidden_ip(ip: IpAddr) -> bool {
+    let v4 = match ip {
+        IpAddr::V4(a) => Some(a),
+        IpAddr::V6(a) => a.to_ipv4_mapped(),
+    };
+    if let Some(a) = v4 {
+        return a.is_loopback() || a.is_unspecified() || a.is_multicast() || a.is_link_local() || a.is_broadcast();
+    }
+    match ip {
+        IpAddr::V6(a) => a.is_loopback() || a.is_unspecified() || a.is_multicast() || a.is_unicast_link_local(),
+        IpAddr::V4(_) => false,
+    }
+}
+
+fn check_ip(ip: IpAddr) -> Result<IpAddr, String> {
+    if forbidden_ip(ip) {
+        Err("Адрес DNS не может указывать на саму колонку".into())
+    } else {
+        Ok(ip)
+    }
+}
+
+/// IP известных DoH-провайдеров: запись без #IP не требует DNS для первого подключения.
+fn known_doh_ip(host: &str) -> Option<IpAddr> {
+    let ip = match host {
+        "cloudflare-dns.com" => "1.1.1.1",
+        "dns.google" => "8.8.8.8",
+        "dns.quad9.net" => "9.9.9.9",
+        "dns.adguard-dns.com" => "94.140.14.14",
+        _ => return None,
+    };
+    ip.parse().ok()
+}
+
+/// Хост из сохранённого URL DoH: «https://хост[:порт]/путь» → «хост» (IPv6 — в скобках).
+pub(crate) fn doh_host(url: &str) -> &str {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")).unwrap_or(url);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if authority.starts_with('[') {
+        return authority.split_inclusive(']').next().unwrap_or(authority);
+    }
+    authority.split(':').next().unwrap_or(authority)
+}
+
+/// IP, если хост URL сам является адресом.
+pub(crate) fn host_ip(host: &str) -> Option<IpAddr> {
+    host.trim_start_matches('[').trim_end_matches(']').parse().ok()
+}
+
+fn parse_doh(token: &str) -> Result<Entry, String> {
+    let bad = || format!("«{token}» — некорректный адрес DoH. Пример: https://cloudflare-dns.com/dns-query");
+    let url = reqwest::Url::parse(token).map_err(|_| bad())?;
+    if url.scheme() != "https" {
+        return Err(bad());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!("«{token}» — в адресе DoH не должно быть логина и пароля"));
+    }
+    if url.query().is_some() {
+        return Err(format!("«{token}» — в адресе DoH не должно быть параметров после «?»"));
+    }
+    let raw_host = url.host_str().ok_or_else(bad)?;
+    let (host, ip_in_url) = match host_ip(raw_host) {
+        Some(IpAddr::V6(a)) => (format!("[{a}]"), Some(IpAddr::V6(a))),
+        Some(IpAddr::V4(a)) => (a.to_string(), Some(IpAddr::V4(a))),
+        None => {
+            let name = raw_host.trim_end_matches('.').to_ascii_lowercase();
+            if !valid_host(&name) {
+                return Err(bad());
+            }
+            (name, None)
+        }
+    };
+    let pin = match url.fragment().map(|f| f.trim().trim_matches(|c| c == '[' || c == ']')).filter(|f| !f.is_empty()) {
+        Some(f) => Some(
+            f.parse::<IpAddr>()
+                .map_err(|_| format!("«{token}» — после # нужен IP-адрес сервера DoH"))?,
+        ),
+        None => None,
+    };
+    let ip = match (ip_in_url, pin) {
+        // Для адреса-IP сертификат проверяется по нему же: другой IP после # не нужен.
+        (Some(a), Some(b)) if a != b => {
+            return Err(format!("«{token}» — в адресе уже есть IP, после # укажите тот же или ничего"));
+        }
+        (Some(a), _) => a,
+        (None, Some(b)) => b,
+        (None, None) => known_doh_ip(&host).ok_or_else(|| NEED_DOH_IP.to_string())?,
+    };
+    let ip = check_ip(ip)?;
+    let path = match url.path() {
+        "" | "/" => "/dns-query",
+        p => p,
+    };
+    let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Ok(Entry { ip, tls_name: None, doh: Some(format!("https://{host}{port}{path}")) })
 }
 
 fn valid_host(name: &str) -> bool {
@@ -98,6 +239,13 @@ fn valid_host(name: &str) -> bool {
 }
 
 fn parse_entry(token: &str) -> Result<Entry, String> {
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return parse_doh(token);
+    }
+    if lower.starts_with("http://") {
+        return Err(format!("«{token}» — DoH работает только по https://"));
+    }
     if let Some(rest) = token.strip_prefix("tls://") {
         let (ip_part, name) = rest
             .split_once('#')
@@ -109,16 +257,20 @@ fn parse_entry(token: &str) -> Result<Entry, String> {
         if !valid_host(&name) {
             return Err(format!("«{token}» — некорректное имя сервера для проверки сертификата"));
         }
-        Ok(Entry { ip, tls_name: Some(name) })
+        Ok(Entry { ip: check_ip(ip)?, tls_name: Some(name), doh: None })
     } else {
         let ip: IpAddr = token
             .parse()
             .map_err(|_| format!("«{token}» — не IP-адрес. Пример: 1.1.1.1, 8.8.8.8"))?;
-        Ok(Entry { ip, tls_name: None })
+        Ok(Entry { ip: check_ip(ip)?, tls_name: None, doh: None })
     }
 }
 
 fn entry_text(e: &Entry) -> String {
+    if let Some(url) = &e.doh {
+        // IP после # нужен, только если в URL имя, а не сам адрес.
+        return if host_ip(doh_host(url)) == Some(e.ip) { url.clone() } else { format!("{url}#{}", e.ip) };
+    }
     match &e.tls_name {
         Some(name) => format!("tls://{}#{name}", e.ip),
         None => e.ip.to_string(),
@@ -131,8 +283,8 @@ pub fn normalize_text(text: &str) -> Result<String, String> {
     for word in text.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()) {
         let entry = parse_entry(word)?;
         if let Some(first) = out.first() {
-            if first.is_tls() != entry.is_tls() {
-                return Err("Нельзя смешивать обычные IP и tls:// в одном списке".into());
+            if first.kind() != entry.kind() {
+                return Err(MIX_ERROR.into());
             }
         }
         if !out.contains(&entry) {
@@ -164,16 +316,94 @@ pub fn answers(entries: &[Entry]) -> Result<(), String> {
     for entry in entries.iter().cloned() {
         let found = found.clone();
         std::thread::spawn(move || {
-            let ok = if entry.is_tls() { dot_answers(entry.ip) } else { udp_answers((entry.ip, 53).into()) };
-            let _ = found.send(ok);
+            let res = match entry.kind() {
+                Kind::Doh => crate::doh::probe_blocking(&entry),
+                Kind::Tls => dot_answers(entry.ip).then_some(()).ok_or_else(String::new),
+                Kind::Plain => udp_answers((entry.ip, 53).into()).then_some(()).ok_or_else(String::new),
+            };
+            let _ = found.send(res);
         });
     }
     drop(found);
-    if wait.iter().any(|ok| ok) {
-        return Ok(());
+    let mut detail = String::new();
+    for res in wait.iter() {
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) if detail.is_empty() => detail = e,
+            Err(_) => {}
+        }
     }
-    let list = entries.iter().map(|e| e.ip.to_string()).collect::<Vec<_>>().join(", ");
-    Err(format!("DNS не ответил: {list}. Проверьте адрес, настройка не изменилась."))
+    match entries.first().map(Entry::kind) {
+        Some(Kind::Doh) => {
+            let list = entries.iter().filter_map(|e| e.doh.clone()).collect::<Vec<_>>().join(", ");
+            let detail = if detail.is_empty() { String::new() } else { format!(" ({detail})") };
+            Err(format!(
+                "DoH-сервер не ответил: {list}{detail}. Проверьте адрес и время на колонке, настройка не изменилась."
+            ))
+        }
+        Some(Kind::Tls) => {
+            let list = entries.iter().map(|e| e.ip.to_string()).collect::<Vec<_>>().join(", ");
+            Err(format!("DoT-сервер {list}: порт 853 недоступен. Настройка не изменилась."))
+        }
+        _ => {
+            let list = entries.iter().map(|e| e.ip.to_string()).collect::<Vec<_>>().join(", ");
+            Err(format!("DNS не ответил: {list}. Проверьте адрес, настройка не изменилась."))
+        }
+    }
+}
+
+/// Случайный ID запроса: чужой или запоздавший ответ не примем за свой.
+pub(crate) fn random_id() -> u16 {
+    let mut b = [0u8; 2];
+    let _ = getrandom::fill(&mut b);
+    u16::from_be_bytes(b)
+}
+
+/// DNS-запрос A-записи с флагом RD.
+pub(crate) fn dns_query(id: u16, name: &str) -> Vec<u8> {
+    let mut q = id.to_be_bytes().to_vec();
+    q.extend_from_slice(&[1, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in name.split('.').filter(|l| !l.is_empty()) {
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.extend_from_slice(&[0, 0, 1, 0, 1]);
+    q
+}
+
+/// Имя разрешилось: ответ на наш ID с NOERROR или NXDOMAIN. SERVFAIL и REFUSED — провал.
+pub(crate) fn reply_resolved(id: u16, r: &[u8]) -> bool {
+    r.len() >= 12 && r[..2] == id.to_be_bytes() && r[2] & 0x80 != 0 && matches!(r[3] & 0x0f, 0 | 3)
+}
+
+/// Разрешает ли имена сам Unbound колонки. Случайное имя — чтобы не ответил кеш.
+#[cfg(target_os = "linux")]
+fn local_resolves() -> bool {
+    let Ok(socket) = std::net::UdpSocket::bind("127.0.0.1:0") else { return false };
+    if socket.connect("127.0.0.1:53").is_err()
+        || socket.set_read_timeout(Some(std::time::Duration::from_millis(1500))).is_err()
+    {
+        return false;
+    }
+    let id = random_id();
+    let query = dns_query(id, &format!("j{}.ya.ru", crate::settings::rand_hex(4)));
+    let mut reply = [0u8; 1500];
+    (0..3).any(|_| socket.send(&query).is_ok() && socket.recv(&mut reply).is_ok_and(|n| reply_resolved(id, &reply[..n])))
+}
+
+/// После перезапуска Unbound нужно несколько секунд, поэтому проверяем повторно до предела.
+#[cfg(target_os = "linux")]
+fn local_resolves_within(limit: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        if local_resolves() {
+            return true;
+        }
+        if start.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }
 
 fn dot_answers(ip: IpAddr) -> bool {
@@ -227,7 +457,7 @@ fn record_dns_result(data_dir: &std::path::Path, result: Result<(), String>) -> 
 
 pub fn info(data_dir: &std::path::Path) -> serde_json::Value {
     #[cfg(target_os = "android")]
-    let mut out = serde_json::json!({"backend": "android", "dot": false});
+    let mut out = serde_json::json!({"backend": "android", "dot": false, "doh": false});
     #[cfg(target_os = "linux")]
     let mut out = {
         static DOT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -235,10 +465,12 @@ pub fn info(data_dir: &std::path::Path) -> serde_json::Value {
         serde_json::json!({
             "backend": if unbound { "unbound" } else { "none" },
             "dot": unbound && *DOT.get_or_init(|| ca_bundle().is_some() && unbound_tls_supported()),
+            // TLS для DoH делает ядро, от сборки Unbound он не зависит.
+            "doh": unbound,
         })
     };
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let mut out = serde_json::json!({"backend": "none", "dot": false});
+    let mut out = serde_json::json!({"backend": "none", "dot": false, "doh": false});
     if let Some(error) = read_dns_error(data_dir) {
         out["error"] = error.into();
     }
@@ -437,8 +669,25 @@ fn has_old_marker(text: &str) -> bool {
         .any(|m| text.lines().any(|l| l.trim() == *m))
 }
 
+const DOH_SERVER_LINES: &[&str] = &["do-not-query-localhost: no", "infra-host-ttl: 60"];
+
+/// Один и тот же параметр Unbound: совпадает имя до двоеточия.
+fn same_key(line: &str, option: &str) -> bool {
+    fn key(s: &str) -> Option<&str> {
+        s.trim().split_once(':').map(|(k, _)| k.trim())
+    }
+    key(line).is_some_and(|k| Some(k) == key(option))
+}
+
 fn forwarder_lines(entries: &[Entry], indent: &str) -> Vec<String> {
     let mut out = Vec::new();
+    if entries.first().is_some_and(|e| e.kind() == Kind::Doh) {
+        // Unbound не умеет DoH: шлёт в локальный пересыльщик ядра. Если тот молчит или
+        // ответил SERVFAIL, forward-first даёт Unbound найти адрес самому, колонка не остаётся без DNS.
+        out.push(format!("{indent}forward-addr: 127.0.0.1@{}", crate::doh::PORT));
+        out.push(format!("{indent}forward-first: yes"));
+        return out;
+    }
     if entries.first().is_some_and(Entry::is_tls) {
         out.push(format!("{indent}forward-tls-upstream: yes"));
     }
@@ -617,7 +866,7 @@ fn render_conf(
         }
         ind.unwrap_or_else(|| "    ".to_string())
     };
-    let first_tls = entries.first().is_some_and(Entry::is_tls);
+    let first_kind = entries.first().map_or(Kind::Plain, Entry::kind);
     if mode == Mode::Custom {
         if entries.len() > MAX_SERVERS {
             return Err(format!("Можно указать не больше {MAX_SERVERS} DNS-серверов"));
@@ -625,14 +874,15 @@ fn render_conf(
         if entries.is_empty() {
             return Err("Укажите хотя бы один DNS-сервер".into());
         }
-        if entries.iter().any(|e| e.is_tls() != first_tls) {
-            return Err("Нельзя смешивать обычные IP и tls:// в одном списке".into());
+        if entries.iter().any(|e| e.kind() != first_kind) {
+            return Err(MIX_ERROR.into());
         }
     }
     if mode == Mode::Dhcp && dhcp.servers.is_empty() {
         return Err("DNS из DHCP не найден — не удалось определить серверы для режима DHCP".into());
     }
-    let need_ca = mode == Mode::Custom && first_tls;
+    let doh = mode == Mode::Custom && first_kind == Kind::Doh;
+    let need_ca = mode == Mode::Custom && first_kind == Kind::Tls;
     let ca_path = if need_ca {
         let ca = ca.ok_or_else(|| "DoT недоступен: не найден CA-сертификат для проверки TLS".to_string())?;
         let has_ca = lines.iter().any(|l| {
@@ -646,15 +896,22 @@ fn render_conf(
         None
     };
 
+    // Строки для секции server:. Для DoH: без do-not-query-localhost: no Unbound не шлёт
+    // запросы на 127.0.0.1, а короткий infra-host-ttl быстрее возвращает его к пересыльщику после перезапуска ядра.
+    let mut server_extra: Vec<String> = Vec::new();
+    if let Some(ca) = ca_path {
+        server_extra.push(format!("tls-cert-bundle: \"{ca}\""));
+    }
+    if doh {
+        server_extra.extend(DOH_SERVER_LINES.iter().map(|l| l.to_string()));
+    }
     let has_server_section = lines.iter().any(|l| section_keyword(l).as_deref() == Some("server"));
     let mut out: Vec<String> = Vec::new();
-    if let Some(ca) = ca_path {
-        if !has_server_section {
-            out.push("server:".to_string());
-            out.push(format!("{indent}tls-cert-bundle: \"{ca}\""));
-        }
+    if !server_extra.is_empty() && !has_server_section {
+        out.push("server:".to_string());
+        out.extend(server_extra.iter().map(|l| format!("{indent}{l}")));
     }
-    let mut ca_inserted = ca_path.is_none() || !has_server_section;
+    let mut extra_inserted = server_extra.is_empty() || !has_server_section;
     let mut i = 0;
     let mut inserted = false;
     while i < lines.len() {
@@ -663,7 +920,11 @@ fn render_conf(
             out.push(lines[s].to_string());
             for line in &lines[s + 1..e] {
                 let t = line.trim();
-                if t.starts_with("forward-addr:") || t.starts_with("forward-tls-upstream:") {
+                if t.starts_with("forward-addr:")
+                    || t.starts_with("forward-tls-upstream:")
+                    || t.starts_with("forward-ssl-upstream:")
+                    || (doh && t.starts_with("forward-first:"))
+                {
                     continue;
                 }
                 out.push((*line).to_string());
@@ -681,12 +942,15 @@ fn render_conf(
             i = e;
             continue;
         }
+        // Свои значения из head заменяем нашими, чтобы не было двух разных.
+        if doh && DOH_SERVER_LINES.iter().any(|l| same_key(lines[i], l)) {
+            i += 1;
+            continue;
+        }
         out.push(lines[i].to_string());
-        if !ca_inserted && section_keyword(lines[i]).as_deref() == Some("server") {
-            if let Some(ca) = ca_path {
-                out.push(format!("{indent}tls-cert-bundle: \"{ca}\""));
-                ca_inserted = true;
-            }
+        if !extra_inserted && section_keyword(lines[i]).as_deref() == Some("server") {
+            out.extend(server_extra.iter().map(|l| format!("{indent}{l}")));
+            extra_inserted = true;
         }
         i += 1;
     }
@@ -1066,6 +1330,43 @@ fn read_dhcp_state(data_dir: &std::path::Path) -> DhcpState {
     DhcpState::default()
 }
 
+/// DNS из DHCP для запасного пути DoH. Читается при каждом запасном запросе, чтобы после смены
+/// Wi-Fi не спрашивать роутер прошлой сети; кеш по времени изменения dhcp.json.
+#[cfg(target_os = "linux")]
+pub fn dhcp_servers(data_dir: &std::path::Path) -> Vec<IpAddr> {
+    use std::sync::Mutex;
+    use std::time::SystemTime;
+    static CACHE: Mutex<Option<(std::path::PathBuf, SystemTime, Vec<IpAddr>)>> = Mutex::new(None);
+    let path = dhcp_state_path(data_dir);
+    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    if let Some(mtime) = mtime
+        && let Ok(cache) = CACHE.lock()
+        && let Some((p, t, list)) = cache.as_ref()
+        && *p == path
+        && *t == mtime
+    {
+        return list.clone();
+    }
+    let list: Vec<IpAddr> = read_dhcp_state(data_dir)
+        .servers
+        .iter()
+        .filter_map(|s| s.parse().ok())
+        .filter(|ip| !forbidden_ip(*ip))
+        .collect();
+    if let Some(mtime) = mtime
+        && let Ok(mut cache) = CACHE.lock()
+    {
+        *cache = Some((path, mtime, list.clone()));
+    }
+    list
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn dhcp_servers(data_dir: &std::path::Path) -> Vec<IpAddr> {
+    let _ = data_dir;
+    Vec::new()
+}
+
 #[cfg(target_os = "linux")]
 fn save_dhcp_state(data_dir: &std::path::Path, state: &DhcpState) -> Result<(), String> {
     let dir = data_dir.join("dns");
@@ -1391,8 +1692,10 @@ fn filter_conf_file(data_dir: &std::path::Path, conf_path: &std::path::Path, use
     Ok(warning)
 }
 
+/// verify — сохранение из панели: после перезапуска Unbound проверяем, что имена находятся, иначе возвращаем прежний DNS.
+/// При запуске ядра проверки нет: сети может ещё не быть, а настройку никто не менял.
 #[cfg(target_os = "linux")]
-fn sync_unbound(data_dir: &std::path::Path, mode: Mode, entries: &[Entry]) -> Result<(), String> {
+fn sync_unbound(data_dir: &std::path::Path, mode: Mode, entries: &[Entry], verify: bool) -> Result<(), String> {
     if mode == Mode::Auto {
         let hook = hook_path().and_then(|path| std::fs::read_to_string(path).ok());
         let old_hooks = old_hook_paths().any(|path| path.exists());
@@ -1437,6 +1740,19 @@ fn sync_unbound(data_dir: &std::path::Path, mode: Mode, entries: &[Entry]) -> Re
             let _ = write_system_file(conf_path, current_conf.as_bytes(), 0o644);
             let _ = reload_unbound();
             return Err(e);
+        }
+        // Свои серверы включаем, только если имена действительно находятся; иначе прежний конфиг.
+        if verify && mode == Mode::Custom && !local_resolves_within(std::time::Duration::from_secs(12)) {
+            let _ = write_system_file(conf_path, current_conf.as_bytes(), 0o644);
+            let _ = reload_unbound();
+            return Err(match entries.first().map(Entry::kind) {
+                Some(Kind::Doh) => "После включения DoH колонка не находит адреса сайтов. Прежний DNS возвращён.",
+                Some(Kind::Tls) => {
+                    "DoT-серверы не отвечают через TLS (проверьте имя сертификата и время на колонке). Прежний DNS возвращён."
+                }
+                _ => "DNS-серверы не отвечают после применения. Прежний DNS возвращён.",
+            }
+            .into());
         }
         write_res?;
     }
@@ -1580,8 +1896,8 @@ mod android {
         let (active, auto_path, lock_path) = files(data_dir);
         let _lock = fs::OpenOptions::new().create(true).read(true).write(true).open(lock_path).ok();
         let want_servers = if mode == Mode::Custom { entries } else { &[] };
-        if want_servers.iter().any(Entry::is_tls) {
-            return Err("DoT не поддерживается системным DNS Android 6".into());
+        if android_refuses(mode, entries) {
+            return Err(ANDROID_SECURE.into());
         }
         if want_servers.is_empty() {
             if !active.is_file() {
@@ -1691,7 +2007,18 @@ pub fn cli_filter(
 
 #[cfg(target_os = "linux")]
 pub fn apply(data_dir: &std::path::Path, mode: Mode, entries: &[Entry]) -> Result<(), String> {
-    record_dns_result(data_dir, sync_unbound(data_dir, mode, entries))
+    record_dns_result(data_dir, sync_unbound(data_dir, mode, entries, false))
+}
+
+/// Сохранение из панели: то же, но с проверкой, что после применения имена находятся.
+#[cfg(target_os = "linux")]
+pub fn apply_verified(data_dir: &std::path::Path, mode: Mode, entries: &[Entry]) -> Result<(), String> {
+    record_dns_result(data_dir, sync_unbound(data_dir, mode, entries, true))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn apply_verified(data_dir: &std::path::Path, mode: Mode, entries: &[Entry]) -> Result<(), String> {
+    apply(data_dir, mode, entries)
 }
 
 #[cfg(target_os = "android")]
@@ -1728,6 +2055,12 @@ pub fn init(store: crate::settings::Store, data_dir: std::path::PathBuf) {
         let entries = servers(&servers_text);
         // Перезапуск Unbound занимает секунды, запуск ядра его не ждёт.
         let _ = std::thread::Builder::new().name("dns".into()).stack_size(256 * 1024).spawn(move || {
+            // Пересыльщик нужен раньше проверки после применения: Unbound пойдёт в него сразу.
+            if wants_doh(mode, &entries)
+                && let Err(e) = crate::doh::configure(&entries, &data_dir)
+            {
+                log::warn!("DoH: {e}");
+            }
             if let Err(e) = apply(&data_dir, mode, &entries) {
                 log::warn!("DNS: {e}");
             }
@@ -1808,6 +2141,155 @@ forward-zone:
             normalize_text("tls://1.1.1.1#cloudflare-dns.com, tls://8.8.8.8#dns.google").unwrap(),
             "tls://1.1.1.1#cloudflare-dns.com, tls://8.8.8.8#dns.google"
         );
+    }
+
+    #[test]
+    fn normalizes_doh_and_round_trips() {
+        assert_eq!(
+            normalize_text("https://Cloudflare-DNS.com/dns-query").unwrap(),
+            "https://cloudflare-dns.com/dns-query#1.1.1.1"
+        );
+        assert_eq!(normalize_text("https://dns.google./dns-query").unwrap(), "https://dns.google/dns-query#8.8.8.8");
+        assert_eq!(normalize_text("https://1.1.1.1").unwrap(), "https://1.1.1.1/dns-query");
+        assert_eq!(normalize_text("HTTPS://1.1.1.1/dns-query#1.1.1.1").unwrap(), "https://1.1.1.1/dns-query");
+        for text in [
+            "https://cloudflare-dns.com/dns-query#1.1.1.1, https://cloudflare-dns.com/dns-query#1.0.0.1",
+            "https://dns.example:8443/q#203.0.113.5",
+            "https://[2606:4700:4700::1111]/dns-query",
+            "https://dns.example/dns-query#2001:db8::53",
+            "https://adguard.lan/dns-query#192.168.1.2",
+            "tls://2606:4700:4700::1111#cloudflare-dns.com, tls://1.1.1.1#cloudflare-dns.com",
+            "2606:4700:4700::1111, 1.1.1.1",
+        ] {
+            let saved = normalize_text(text).unwrap();
+            assert_eq!(saved, text);
+            assert_eq!(normalize_text(&saved).unwrap(), saved);
+            let list = servers(&saved);
+            assert_eq!(list.iter().map(entry_text).collect::<Vec<_>>().join(", "), saved);
+        }
+        let list = servers("https://cloudflare-dns.com/dns-query#1.0.0.1");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].kind(), Kind::Doh);
+        assert_eq!(list[0].ip.to_string(), "1.0.0.1");
+        assert_eq!(list[0].doh.as_deref(), Some("https://cloudflare-dns.com/dns-query"));
+        assert!(wants_doh(Mode::Custom, &list));
+        assert!(!wants_doh(Mode::Auto, &list));
+        assert!(!wants_doh(Mode::Custom, &entries("tls://1.1.1.1#cloudflare-dns.com")));
+    }
+
+    #[test]
+    fn rejects_bad_doh() {
+        for bad in [
+            "http://1.1.1.1/dns-query",
+            "https://u:p@dns.google/dns-query",
+            "https://dns.google/dns-query?x=1",
+            "https://unknown.example/dns-query",
+            "https://dns.google/dns-query#not-ip",
+            "https://1.1.1.1/dns-query#8.8.8.8",
+            "https://",
+            "https://bad_host/dns-query#1.2.3.4",
+        ] {
+            assert!(normalize_text(bad).is_err(), "{bad}");
+        }
+        assert_eq!(normalize_text("https://unknown.example/dns-query").unwrap_err(), NEED_DOH_IP);
+        assert_eq!(normalize_text("1.1.1.1 https://dns.google/dns-query").unwrap_err(), MIX_ERROR);
+        assert_eq!(
+            normalize_text("tls://8.8.8.8#dns.google https://dns.google/dns-query").unwrap_err(),
+            MIX_ERROR
+        );
+        assert!(
+            normalize_text(
+                "https://dns.google/dns-query#8.8.8.8 https://dns.google/dns-query#8.8.4.4 \
+                 https://dns.quad9.net/dns-query https://cloudflare-dns.com/dns-query"
+            )
+            .is_err()
+        );
+        let mixed = servers("1.1.1.1 https://dns.google/dns-query");
+        assert_eq!(render_conf(HEAD, Mode::Custom, &mixed, &DhcpState::default(), None).unwrap_err(), MIX_ERROR);
+    }
+
+    #[test]
+    fn rejects_addresses_of_the_speaker_itself() {
+        for bad in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "::1",
+            "::",
+            "224.0.0.251",
+            "169.254.1.1",
+            "255.255.255.255",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "tls://127.0.0.1#dns.example",
+            "https://127.0.0.1/dns-query",
+            "https://[::1]/dns-query",
+            "https://dns.example/dns-query#127.0.0.1",
+            "https://dns.google/dns-query#0.0.0.0",
+        ] {
+            assert_eq!(normalize_text(bad).unwrap_err(), "Адрес DNS не может указывать на саму колонку", "{bad}");
+        }
+        assert!(normalize_text("192.168.1.2, 10.0.0.1").is_ok());
+        assert!(normalize_text("tls://192.168.1.2#adguard.lan").is_ok());
+    }
+
+    #[test]
+    fn reply_resolved_classifies_rcode() {
+        let q = dns_query(0x594a, "ya.ru");
+        assert_eq!(q, b"\x59\x4a\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x02ya\x02ru\x00\x00\x01\x00\x01");
+        let reply = |flags: u8, rcode: u8| {
+            let mut r = q.clone();
+            r[2] = flags;
+            r[3] = 0x80 | rcode;
+            r
+        };
+        assert!(reply_resolved(0x594a, &reply(0x81, 0)), "NOERROR");
+        assert!(reply_resolved(0x594a, &reply(0x81, 3)), "NXDOMAIN");
+        assert!(!reply_resolved(0x594a, &reply(0x81, 2)), "SERVFAIL");
+        assert!(!reply_resolved(0x594a, &reply(0x81, 5)), "REFUSED");
+        assert!(!reply_resolved(0x1111, &reply(0x81, 0)), "чужой ID");
+        assert!(!reply_resolved(0x594a, &reply(0x01, 0)), "QR=0");
+        assert!(!reply_resolved(0x594a, &reply(0x81, 0)[..11]), "короче 12 байт");
+    }
+
+    #[test]
+    fn renders_doh_conf() {
+        let list = entries("https://cloudflare-dns.com/dns-query");
+        let dhcp = DhcpState { servers: vec!["192.168.1.1".into()], domains: vec!["lan".into()] };
+        let conf = render_conf(HEAD, Mode::Custom, &list, &dhcp, None).unwrap();
+        assert!(conf.contains("name: \".\"\n    forward-addr: 127.0.0.1@5053\n    forward-first: yes\n"), "{conf}");
+        assert!(conf.contains("server:\n    do-not-query-localhost: no\n    infra-host-ttl: 60\n"), "{conf}");
+        assert_eq!(conf.matches("server:").count(), 1);
+        assert!(!conf.contains("77.88.8.1"));
+        assert!(!conf.contains("forward-tls-upstream"));
+        assert!(conf.contains("local-zone: \"clck.yandex.net.\" refuse"));
+        assert!(conf.contains("name: \"lan\"\n    forward-addr: 192.168.1.1\n"));
+        let stock = "server:\n    do-not-query-localhost: yes\n    infra-host-ttl: 900\nforward-zone:\n    name: \".\"\n    forward-first: no\n    forward-ssl-upstream: no\n    forward-tls-upstream: no\n    forward-addr: 77.88.8.1\n    forward-addr: 8.8.8.8@853#dns.google\n";
+        let conf = render_conf(stock, Mode::Custom, &list, &DhcpState::default(), None).unwrap();
+        assert_eq!(conf.matches("forward-first:").count(), 1, "{conf}");
+        assert!(conf.contains("forward-first: yes"));
+        assert!(!conf.contains("ssl-upstream"));
+        assert!(!conf.contains("tls-upstream"));
+        assert_eq!(conf.matches("forward-addr:").count(), 1);
+        assert_eq!(conf.matches("do-not-query-localhost:").count(), 1);
+        assert!(!conf.contains("do-not-query-localhost: yes"));
+        assert!(!conf.contains("infra-host-ttl: 900"));
+        let no_server = "forward-zone:\n    name: \".\"\n    forward-addr: 77.88.8.1\n";
+        let conf = render_conf(no_server, Mode::Custom, &list, &DhcpState::default(), None).unwrap();
+        assert!(conf.starts_with("server:\n    do-not-query-localhost: no\n    infra-host-ttl: 60\n"), "{conf}");
+        assert_eq!(conf.matches("server:").count(), 1);
+        // Для обычного DNS свои значения head не трогаются.
+        let conf = render_conf(stock, Mode::Custom, &entries("1.1.1.1"), &DhcpState::default(), None).unwrap();
+        assert!(conf.contains("do-not-query-localhost: yes"));
+        assert!(conf.contains("forward-first: no"));
+    }
+
+    #[test]
+    fn android_refuses_dot_and_doh() {
+        assert!(android_refuses(Mode::Custom, &entries("https://dns.google/dns-query")));
+        assert!(android_refuses(Mode::Custom, &entries("tls://1.1.1.1#cloudflare-dns.com")));
+        assert!(!android_refuses(Mode::Custom, &entries("1.1.1.1")));
+        assert!(!android_refuses(Mode::Auto, &entries("https://dns.google/dns-query")));
+        assert!(check_supported(Mode::Custom, &entries("1.1.1.1")).is_ok());
     }
 
     #[test]

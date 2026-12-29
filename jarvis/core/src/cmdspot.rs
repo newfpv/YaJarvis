@@ -15,7 +15,40 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub type OnHit = Arc<dyn Fn(String, Option<f32>) + Send + Sync>;
+pub type OnHit = Arc<dyn Fn(String, Option<f32>, Ear) + Send + Sync>;
+
+/// С какими порогами модель команд слушает «стоп» и «пауза».
+///
+/// Модель сообщает о слове сразу, как уверенность дошла до порога, и начинает счёт заново. Поэтому
+/// число в ответе всегда чуть выше порога и не показывает, насколько ясно слово прозвучало: поднять
+/// планку потом нельзя, её выбирают при запуске (#409).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Ear {
+    /// Джарвис говорит или звенит таймер: остановить важнее, чем ослышаться.
+    #[default]
+    Keen,
+    /// Играет музыка: слово из песни не должно её выключать.
+    Music,
+    /// Тишина: пороги завода.
+    Factory,
+}
+
+impl Ear {
+    pub fn now(talking: bool, ringing: bool, music: impl FnOnce() -> bool) -> Self {
+        if talking || ringing { Ear::Keen } else if music() { Ear::Music } else { Ear::Factory }
+    }
+
+    fn thresholds(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Ear::Keen => Some(("0.30", "0.45")),
+            Ear::Music => Some(("0.55", "0.55")),
+            Ear::Factory => None,
+        }
+    }
+}
+
+/// Столько тихо, прежде чем модель перезапустится со строгими порогами.
+const STRICTER_AFTER: Duration = Duration::from_secs(2);
 
 pub(crate) fn parse_hit_line(line: &str) -> Option<(String, Option<f32>)> {
     let rest = line.strip_prefix("HIT ")?;
@@ -40,6 +73,9 @@ struct St {
     last_on: Option<Instant>,
     broken: Option<Instant>, // последний неудачный запуск: не перезапускать с нарастающей задержкой
     fail_streak: u32,
+    /// С какими порогами запущена (или запустится) программа и с каких пор хватило бы более строгих.
+    ear: Ear,
+    stricter_since: Option<Instant>,
     /// Запущенный распознаватель ждёт три канала (основной, BNR, сырой), а не один.
     ch3: bool,
     /// Какую из моделей-кандидатов сейчас пробуем.
@@ -357,6 +393,49 @@ mod tests {
     }
 
     #[test]
+    fn talk_and_alarm_come_before_music() {
+        assert_eq!(Ear::now(true, false, || true), Ear::Keen);
+        assert_eq!(Ear::now(false, true, || true), Ear::Keen);
+        assert_eq!(Ear::now(false, false, || true), Ear::Music);
+        assert_eq!(Ear::now(false, false, || false), Ear::Factory);
+    }
+
+    /// Программа получает пороги при запуске. Чуткие нужны сразу, строгие подождут: вдруг разговор продолжится.
+    #[cfg(unix)]
+    #[test]
+    fn thresholds_follow_what_is_happening() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("jarvis-ear-spot-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("spotcmd");
+        std::fs::write(&path, "#!/bin/sh\nprintf 'HIT %s/%s\\t0.5\\n' \"$JARVIS_SPOT_STOP_THR\" \"$JARVIS_SPOT_PAUSE_THR\"\nexec cat >/dev/null\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let spot = CmdSpotter {
+            path, models: Arc::default(), label: "команды", words: None,
+            on_hit: Arc::new(move |started, _, ear| { let _ = tx.lock().unwrap().send((started, ear)); }),
+            st: Arc::default(), active: Arc::default(), ch3: false, tune_stop: true,
+        };
+        let started = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        spot.feed(&[0; 320], Ear::Music);
+        assert_eq!(started(), ("0.55/0.55".into(), Ear::Music));
+        spot.feed(&[0; 320], Ear::Keen);
+        assert_eq!(started(), ("0.30/0.45".into(), Ear::Keen));
+        for _ in 0..3 { spot.feed(&[0; 320], Ear::Factory); }
+        spot.feed(&[0; 320], Ear::Keen);
+        // Разговор продолжился: прежняя пауза уже не считается.
+        std::thread::sleep(STRICTER_AFTER);
+        spot.feed(&[0; 320], Ear::Factory);
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "на короткую паузу модель не перезапускаем");
+        std::thread::sleep(STRICTER_AFTER);
+        spot.feed(&[0; 320], Ear::Factory);
+        assert_eq!(started(), ("/".into(), Ear::Factory));
+        drop(spot);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn parse_hit_line_extracts_phrase_and_optional_confidence() {
         assert_eq!(parse_hit_line("HIT стоп"), Some(("стоп".into(), None)));
         assert_eq!(parse_hit_line("HIT стоп\t0.4840"), Some(("стоп".into(), Some(0.484))));
@@ -589,8 +668,30 @@ impl CmdSpotter {
     }
 
     /// Кадр микрофона, пока Джарвис занят. Запускает распознаватель, если он ещё не работает.
-    pub fn feed(&self, pcm: &[i16]) {
+    pub fn feed(&self, pcm: &[i16], ear: Ear) {
+        self.listen_as(ear);
         self.feed_multi(pcm, None);
+    }
+
+    /// Пороги меняются только с перезапуском. Пока новая модель открывается, звук копится во входе программы.
+    fn listen_as(&self, ear: Ear) {
+        if !self.tune_stop {
+            return;
+        }
+        let mut st = self.st.lock().unwrap();
+        if ear == st.ear {
+            st.stricter_since = None;
+            return;
+        }
+        if st.child.is_some() && ear > st.ear
+            && st.stricter_since.get_or_insert_with(Instant::now).elapsed() < STRICTER_AFTER {
+            return;
+        }
+        st.ear = ear;
+        st.stricter_since = None;
+        // Прежняя программа дослушает то, что уже получила, и выйдет: вход закрыт.
+        st.child = None;
+        st.feed = None;
     }
 
     /// То же с тремя каналами Яндекса (основной, BNR, сырой), если они есть.
@@ -634,9 +735,10 @@ impl CmdSpotter {
         if self.ch3 {
             cmd.env("JARVIS_SPOT_CH3", "1");
         }
-        if self.tune_stop {
-            cmd.env("JARVIS_SPOT_STOP_THR", "0.30");
-            cmd.env("JARVIS_SPOT_PAUSE_THR", "0.45");
+        let ear = st.ear;
+        if let Some((stop, pause)) = ear.thresholds().filter(|_| self.tune_stop) {
+            cmd.env("JARVIS_SPOT_STOP_THR", stop);
+            cmd.env("JARVIS_SPOT_PAUSE_THR", pause);
         }
         cmd.env(
             "LD_LIBRARY_PATH",
@@ -724,7 +826,7 @@ impl CmdSpotter {
         let _ = std::thread::Builder::new().name("spotcmd-out".into()).stack_size(128 * 1024).spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Some((phrase, conf)) = parse_hit_line(&line) {
-                    on_hit(phrase, conf);
+                    on_hit(phrase, conf, ear);
                 }
             }
             let status = child.wait();

@@ -999,7 +999,8 @@ impl Tools {
     /// Realtime models can call a tool before the destination at the end of
     /// the transcript arrives. Only the local command loop owns these actions.
     pub(crate) fn speaker_handles(&self, text: &str) -> bool {
-        crate::multiroom::house::matches(text)
+        crate::stopwatch::parse(text, self.timers.as_ref().map(|tm| &tm.stopwatch)).is_some()
+            || crate::multiroom::house::matches(text)
             || self.local_vacuum_room(text)
             || crate::led_scene::lamp_command(text).is_some()
             || crate::delayed::matches(text, &self.store.now())
@@ -1900,6 +1901,14 @@ mod tests {
         ctx.user_turn = { let d = dialog.clone(); Arc::new(move || d.user_turn_snapshot()) };
         ctx.claim_schedule = { let d = dialog.clone(); Arc::new(move |key| d.claim_cloud_schedule(key)) };
         let _guard = tools.enter_voice_session(ctx);
+
+        // GPT Live может начать делегирование до завершения локального разбора.
+        dialog.on_streamed_user_final("Джарвис Включи секундомер");
+        dialog.note_tool_call();
+        assert!(tools.speaker_handles("Включи секундомер"));
+        assert!(tools.taken_by_speaker("schedule", args).await.is_some());
+        assert!(dialog.claim_local_schedule());
+        dialog.finish_for_readback();
 
         // модель первая, повтор того же вызова не ставит второй таймер
         dialog.on_streamed_user_final("поставь таймер на пять минут");

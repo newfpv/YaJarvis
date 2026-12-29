@@ -317,12 +317,12 @@ impl Host {
         {
             let request = InstallRequest {
                 id: id.into(),
-                repo: crate::DEFAULT_REPO.into(),
+                repo: crate::PLUGINS_REPO.into(),
                 expected_version: String::new(),
                 update: false,
             };
             return self
-                .install_reader(std::io::Cursor::new(raw), crate::DEFAULT_REPO, true, Some(&request), || true)
+                .install_reader(std::io::Cursor::new(raw), crate::PLUGINS_REPO, true, Some(&request), || true)
                 .await;
         }
         // An offline maintenance build can pin one trusted training ZIP.
@@ -332,11 +332,11 @@ impl Host {
         }) {
             let request = InstallRequest {
                 id: "training".into(),
-                repo: crate::DEFAULT_REPO.into(),
+                repo: crate::PLUGINS_REPO.into(),
                 expected_version: String::new(),
                 update: false,
             };
-            return self.install_reader(std::io::Cursor::new(raw), crate::DEFAULT_REPO, true, Some(&request), || true).await;
+            return self.install_reader(std::io::Cursor::new(raw), crate::PLUGINS_REPO, true, Some(&request), || true).await;
         }
         if source == "file" && !official {
             if let Ok(mut zr) = open_archive(std::io::Cursor::new(raw))
@@ -363,12 +363,12 @@ impl Host {
                 if bundled || is_original(&plan.manifest, &asset, &actual, KNOWN_SUMS, &base).await? {
                     let request = InstallRequest {
                         id,
-                        repo: crate::DEFAULT_REPO.into(),
+                        repo: crate::PLUGINS_REPO.into(),
                         expected_version: ver,
                         update: false,
                     };
                     return self
-                        .install_reader(std::io::Cursor::new(raw), crate::DEFAULT_REPO, true, Some(&request), || true)
+                        .install_reader(std::io::Cursor::new(raw), crate::PLUGINS_REPO, true, Some(&request), || true)
                         .await;
                 }
                 return Err(format!(
@@ -413,7 +413,7 @@ impl Host {
             return Err(format!("«{}» уже встроен в ядро Джарвиса", m.id));
         }
         let official_pkg = official
-            && source == crate::DEFAULT_REPO
+            && source == crate::PLUGINS_REPO
             && m.provides == [m.id.clone()]
             && ((m.kind == "rust" && (super::modules::official_rust(&m.id) || super::modules::official_lua_service(&m.id)))
                 || (m.kind == "lua" && super::modules::official_lua_service(&m.id)));
@@ -554,12 +554,12 @@ impl Host {
     /// Ищется jarvis-plugin-<arch>.zip, иначе jarvis-plugin.zip. Официальные плагины живут каждый
     /// в своём репозитории (`newfpv/yajarvis-plugin-<id>`), версия — из каталога ядра.
     pub async fn install_repo(self: &Arc<Self>, request: &InstallRequest, can_apply: impl Fn() -> bool + Send) -> Result<Installation, String> {
-        let repo = if request.repo.is_empty() { crate::DEFAULT_REPO } else { &request.repo };
+        let repo = if request.repo.is_empty() { crate::PLUGINS_REPO } else { &request.repo };
         let id = request.id.as_str();
         if !super::catalog::valid_repo(repo) {
             return Err("репозиторий — вида owner/name".into());
         }
-        let official = repo.eq_ignore_ascii_case(crate::DEFAULT_REPO);
+        let official = repo.eq_ignore_ascii_case(crate::PLUGINS_REPO);
         if official {
             if !valid_id(id) {
                 return Err("не указан плагин".into());
@@ -573,7 +573,7 @@ impl Host {
             let _guard = TempFile(tmp_path.clone());
             download_official(id, item, &tmp_path).await?;
             let file = std::fs::File::open(&tmp_path).map_err(|e| e.to_string())?;
-            return self.install_reader(std::io::BufReader::new(file), crate::DEFAULT_REPO, true, Some(request), can_apply).await;
+            return self.install_reader(std::io::BufReader::new(file), crate::PLUGINS_REPO, true, Some(request), can_apply).await;
         }
         let names: Vec<String> = vec![format!("jarvis-plugin-{}.zip", super::arch()), "jarvis-plugin.zip".into()];
         let api = super::catalog::github_api();

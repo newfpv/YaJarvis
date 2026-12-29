@@ -189,7 +189,11 @@ pub struct Home {
     log: Mutex<VecDeque<(i64, String)>>,
     pub(crate) hooks: OnceLock<Hooks>,
     signals: Mutex<Option<mpsc::Sender<Signal>>>,
+    /// Когда записать накопленные показания.
     dirty: Mutex<Option<Instant>>,
+    frozen: AtomicBool,
+    /// Пишем по одному: временный файл у всех общий, и две записи сразу испортили бы список устройств.
+    saving: Mutex<()>,
     me: OnceLock<Weak<Home>>,
 }
 
@@ -197,6 +201,21 @@ static HOME: OnceLock<Arc<Home>> = OnceLock::new();
 
 pub fn get() -> Option<Arc<Home>> {
     HOME.get().cloned()
+}
+
+/// Ядро останавливается: дописать последние показания.
+pub fn save_now() {
+    if let Some(h) = HOME.get().filter(|h| h.dirty.lock().unwrap().is_some()) {
+        h.save_devices();
+    }
+}
+
+/// Колонку готовят к продаже: стёртые устройства не должны записаться снова.
+pub fn stop_saving() {
+    if let Some(h) = HOME.get() {
+        let _one = h.saving.lock().unwrap(); // начатая запись пусть закончится до стирания
+        h.frozen.store(true, Ordering::SeqCst);
+    }
 }
 
 fn now_s() -> i64 {
@@ -245,6 +264,8 @@ impl Home {
             hooks: OnceLock::new(),
             signals: Mutex::new(None),
             dirty: Mutex::new(None),
+            frozen: AtomicBool::new(false),
+            saving: Mutex::new(()),
             me: OnceLock::new(),
         });
         let _ = h.me.set(Arc::downgrade(&h));
@@ -265,7 +286,7 @@ impl Home {
             loop {
                 std::thread::sleep(Duration::from_secs(5));
                 let Some(h) = w.upgrade() else { return };
-                let due = h.dirty.lock().unwrap().is_some_and(|t| t.elapsed() > Duration::from_secs(20));
+                let due = h.dirty.lock().unwrap().is_some_and(|at| at <= Instant::now());
                 if due {
                     h.save_devices();
                 }
@@ -340,21 +361,26 @@ impl Home {
     }
 
     fn save_devices(&self) {
+        let _one = self.saving.lock().unwrap();
         *self.dirty.lock().unwrap() = None;
+        if self.frozen.load(Ordering::SeqCst) { return; }
         let store = Store { devices: self.devices.lock().unwrap().clone() };
         if let Ok(b) = serde_json::to_vec_pretty(&store) {
             let _ = write_atomic(&self.dir.join("home-devices.json"), &b, 0o600);
         }
     }
 
-    fn mark_dirty(&self) {
+    fn mark_dirty(&self, wait: Duration) {
+        let at = Instant::now() + wait;
         let mut d = self.dirty.lock().unwrap();
-        if d.is_none() {
-            *d = Some(Instant::now());
+        if d.is_none_or(|earlier| at < earlier) {
+            *d = Some(at);
         }
     }
 
     pub(crate) fn save_scenarios(&self) {
+        let _one = self.saving.lock().unwrap();
+        if self.frozen.load(Ordering::SeqCst) { return; }
         let list = self.scenarios.lock().unwrap().clone();
         if let Ok(b) = serde_json::to_vec_pretty(&list) {
             let _ = write_atomic(&self.dir.join("home-scenarios.json"), &b, 0o600);
@@ -504,7 +530,12 @@ impl Home {
                 }
             }
         }
-        self.mark_dirty();
+        if !changed.is_empty() {
+            // Розетка присылает мощность каждые несколько секунд, а запись изнашивает флеш-память. А вот
+            // дверь о себе напомнит, только когда её снова откроют.
+            let measured = !local && changed.iter().all(|(_, v)| v.is_number());
+            self.mark_dirty(Duration::from_secs(if measured { 600 } else { 20 }));
+        }
         for (property, value) in changed {
             self.signal(Signal::Changed { device: id.to_string(), property, value });
         }
@@ -781,6 +812,56 @@ mod tests {
         assert_eq!(infer_kind(&d), "sensor");
         d.kind = "sensor".into();
         assert_eq!(default_name(&d), "Датчик климата");
+    }
+
+    /// Сохраняют сразу из нескольких потоков, а список устройств каждый раз разной длины.
+    #[test]
+    fn devices_file_survives_saves_from_many_threads() {
+        let dir = std::env::temp_dir().join(format!("jarvis-home-save-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = Home::open(dir.clone());
+        std::thread::scope(|s| {
+            for t in 0..6 {
+                let h = &h;
+                s.spawn(move || for i in 0..20 {
+                    let id = format!("zb:{t}");
+                    let mut ds = h.devices.lock().unwrap();
+                    if i % 2 == 0 { ds.insert(id.clone(), Device { id, name: "Лампа ".repeat(200), ..Default::default() }); } else { ds.remove(&id); }
+                    drop(ds);
+                    h.save_devices();
+                    let _one = h.saving.lock().unwrap();
+                    let text = std::fs::read(h.dir.join("home-devices.json")).unwrap();
+                    assert!(serde_json::from_slice::<Store>(&text).is_ok(), "файл испорчен");
+                });
+            }
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Мощность розетки может подождать, а открытую дверь и выключенный свет записываем скоро.
+    #[test]
+    fn only_measurements_wait_to_be_saved() {
+        let dir = std::env::temp_dir().join(format!("jarvis-home-dirty-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let h = Home::open(dir.clone());
+        h.devices.lock().unwrap().insert("zb:1".into(), Device { id: "zb:1".into(), ieee: "1".into(), ..Default::default() });
+        let wait = |patch: Value, local: bool| {
+            h.merge_state("zb:1", patch.as_object().unwrap().clone(), None, local);
+            h.dirty.lock().unwrap().map(|at| at.saturating_duration_since(Instant::now()).as_secs())
+        };
+        assert_eq!(wait(json!({}), false), None);
+        assert!(wait(json!({"power": 12.5}), false).is_some_and(|s| s > 500));
+        assert!(wait(json!({"contact": false}), false).is_some_and(|s| s <= 20));
+        assert!(wait(json!({"power": 13.5}), false).is_some_and(|s| s <= 20), "скорую запись измерение не откладывает");
+        h.save_devices();
+        assert_eq!(wait(json!({"power": 13.5}), false), None);
+        assert!(wait(json!({"brightness": 40}), true).is_some_and(|s| s <= 20));
+        // Подготовка к продаже: файл стёрли, и он не появляется снова.
+        h.frozen.store(true, Ordering::SeqCst);
+        std::fs::remove_file(dir.join("home-devices.json")).unwrap();
+        h.save_devices();
+        assert!(!dir.join("home-devices.json").exists());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

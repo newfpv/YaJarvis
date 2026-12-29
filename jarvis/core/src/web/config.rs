@@ -51,6 +51,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "wake_check",
         "vpn",
         "vpn_auto_switch",
+        "chatgpt_voice_transport",
         "wake_sensitivity",
         "mic_boost_db",
         "mic_gain_db",
@@ -168,6 +169,12 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                 }
                 out[k][name] = on.clone();
             }
+        } else if ["modes", "night", "memory", "alarm_prep"].contains(&k.as_str()) && v.is_object() && out[k].is_object() {
+            // Меняем только присланное. Вкладка, открытая с утра, иначе вернула бы всё, что с тех пор
+            // поменяли голосом: «не беспокоить», ночной режим, яркость часов.
+            for (name, value) in v.as_object().into_iter().flatten() {
+                out[k][name] = value.clone();
+            }
         } else if k == "led" {
             let obj = v.as_object().ok_or_else(|| invalid("Ожидался объект led"))?;
             let mut updated = false;
@@ -237,7 +244,7 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     }
     let mut next: Settings = serde_json::from_value(out)?;
     timezone(&next.timezone)?;
-    if !["", "ru", "en", "uk"].contains(&next.language.as_str()) {
+    if !["", "ru", "en", "uk", "kk"].contains(&next.language.as_str()) {
         return Err(invalid("Неизвестный язык"));
     }
     if !["voice", "alice"].contains(&next.wake_reply_sound.as_str()) {
@@ -645,6 +652,20 @@ mod tests {
     }
 
     #[test]
+    fn chatgpt_voice_transport_defaults_to_auto_and_can_be_changed() {
+        use crate::settings::ChatGptVoiceTransport::{Auto, Tcp, Udp};
+
+        let mut settings: Settings = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(settings.chatgpt_voice_transport, Auto);
+        for (mode, expected) in [("tcp", Tcp), ("udp", Udp), ("auto", Auto)] {
+            patch_settings(&mut settings, &json!({"chatgpt_voice_transport": mode})).unwrap();
+            assert_eq!(settings.chatgpt_voice_transport, expected);
+        }
+        assert!(patch_settings(&mut settings, &json!({"chatgpt_voice_transport": "quic"})).is_err());
+        assert_eq!(settings.chatgpt_voice_transport, Auto);
+    }
+
+    #[test]
     fn fallback_points_only_to_another_existing_assistant() {
         let dir = std::env::temp_dir();
         let mut s = Settings::default();
@@ -670,6 +691,18 @@ mod tests {
             assert!(patch_settings(&mut s, &json!({"double_tap_scene": bad})).is_err(), "{bad}");
         }
         assert_eq!(s.double_tap_scene, "scene.evening");
+    }
+
+    /// Вкладка открыта с утра, а «не беспокоить» включили голосом: смена яркости часов его не выключает.
+    #[test]
+    fn one_mode_does_not_roll_back_the_others() {
+        let mut s = Settings::default();
+        s.modes.dnd = true;
+        s.night.enabled = true;
+        patch_settings(&mut s, &json!({"modes": {"brightness": 40}, "night": {"bright": 20}, "memory": {"separate": true}})).unwrap();
+        assert!(s.modes.dnd && s.night.enabled && s.memory.separate);
+        assert_eq!((s.modes.brightness, s.night.bright), (40, 20));
+        assert!(patch_settings(&mut s, &json!({"modes": 5})).is_err());
     }
 
     #[test]

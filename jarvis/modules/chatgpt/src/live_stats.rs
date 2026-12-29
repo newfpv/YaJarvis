@@ -76,9 +76,14 @@ impl Meter {
     pub fn background(self: &Arc<Self>) {
         let meter = self.clone();
         tokio::spawn(async move {
-            loop {
-                meter.flush().await;
-                if meter.state.lock().unwrap().closed {
+            // Каждый отчёт ядро пишет во флеш вместе со всеми настройками: посреди звонка хватит раза в 10 минут,
+            // а итог уйдёт при закрытии.
+            for minute in 0u64.. {
+                let closed = meter.state.lock().unwrap().closed;
+                if closed || minute % 10 == 0 {
+                    meter.flush().await;
+                }
+                if closed {
                     break;
                 }
                 tokio::time::sleep(Duration::from_secs(60)).await;

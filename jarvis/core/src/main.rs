@@ -71,6 +71,7 @@ mod quasar_state;
 mod rules;
 mod session;
 mod settings;
+mod stopwatch;
 mod timers;
 mod tools;
 mod updates;
@@ -91,6 +92,13 @@ use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc};
 
 pub const DEFAULT_REPO: &str = match option_env!("JARVIS_REPO") {
+    Some(r) => r,
+    None => "newfpv/YaJarvis",
+};
+
+/// Откуда официальные плагины: список в этом репозитории, сами плагины — в соседних у того же владельца.
+/// Не `DEFAULT_REPO`: у сборки из форка он свой, а репозитории плагинов есть только у автора.
+pub const PLUGINS_REPO: &str = match option_env!("JARVIS_PLUGINS_REPO") {
     Some(r) => r,
     None => "newfpv/YaJarvis",
 };
@@ -533,6 +541,7 @@ async fn run(f: Flags, store: settings::Store) {
         let host = host.clone();
         tokio::spawn(async move {
             let _ = tokio::signal::ctrl_c().await;
+            home::save_now();
             host.stop_all().await;
             led::release_for_exit();
             std::process::exit(0);
@@ -545,6 +554,7 @@ async fn run(f: Flags, store: settings::Store) {
             if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
                 s.recv().await;
                 log::info!("завершаюсь: останавливаю плагины");
+                home::save_now();
                 host.stop_all().await;
                 led::release_for_exit();
                 std::process::exit(0);
@@ -568,6 +578,9 @@ async fn run(f: Flags, store: settings::Store) {
     }
     #[cfg(unix)]
     alice::watch_mic(mic.clone());
+    if let Err(e) = wake_profiles::bind_selected(&f.data, &store) {
+        log::warn!("Не удалось назначить слово активации ассистенту: {e}");
+    }
     let (listener, det) = wake::Listener::new(&f.data, &store, host.wake_training());
     mini1::setup(&f.data);
     let player = {
@@ -620,7 +633,8 @@ async fn run(f: Flags, store: settings::Store) {
         }));
         leds.set_clock_source(Box::new(move || {
             let (items, timer_elapsed) = t.display_items();
-            if timer_elapsed.is_none() && alice::clock_belongs_to_alice(own_display) {
+            let stopwatch = t.stopwatch.digits();
+            if stopwatch.is_none() && timer_elapsed.is_none() && alice::clock_belongs_to_alice(own_display) {
                 return None;
             }
             let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs_f64();
@@ -635,7 +649,7 @@ async fn run(f: Flags, store: settings::Store) {
             st_clock.with(|s| {
                 let now = s.now();
                 let m = &s.modes;
-                let visible = timer_elapsed.is_some() || clock_requested || preview.is_some() || left.is_some() || (m.clock && (m.clock_in_dnd || !m.quiet(&now)));
+                let visible = stopwatch.is_some() || timer_elapsed.is_some() || clock_requested || preview.is_some() || left.is_some() || (m.clock && (m.clock_in_dnd || !m.quiet(&now)));
                 let auto_ceiling = if !visible { 0 } else if s.is_night() {
                     s.night.bright.clamp(1, 100) as u8
                 } else { 100 };
@@ -652,8 +666,8 @@ async fn run(f: Flags, store: settings::Store) {
                     _ => timers::item_clock_hm(i.deadline(), now.time_zone()),
                 });
                 let digits = digits.or_else(||clock_requested.then_some((now.hour() as u8,now.minute() as u8)));
-                let (hh,mm) = digits.or_else(|| left.map(timer_digits)).unwrap_or((now.hour() as u8,now.minute() as u8));
-                Some(led::ClockReading {hh,mm,brightness,auto_ceiling,dot,timer:left.is_some() && digits.is_none(),preview:digits.is_some(),timer_elapsed})
+                let (hh,mm) = digits.or(stopwatch).or_else(|| left.map(timer_digits)).unwrap_or((now.hour() as u8,now.minute() as u8));
+                Some(led::ClockReading {hh,mm,brightness,auto_ceiling,dot,timer:(stopwatch.is_some() || left.is_some()) && digits.is_none(),preview:digits.is_some(),timer_elapsed})
             })
         }));
     }
@@ -673,7 +687,7 @@ async fn run(f: Flags, store: settings::Store) {
     }
     if leds.available() {
         // Кто рисует кольцо, громкость и музыку: сама Алиса или Джарвис.
-        let (l, st, m) = (leds.clone(), store.clone(), music.clone());
+        let (l, st, m, t) = (leds.clone(), store.clone(), music.clone(), timers.clone());
         tokio::spawn(async move {
             let mut draws = false;
             for tick in 0u64.. {
@@ -682,6 +696,7 @@ async fn run(f: Flags, store: settings::Store) {
                     draws = tokio::task::spawn_blocking(move || alice::ring_owner(wanted)).await.unwrap_or(false);
                 }
                 l.set_firmware(draws, draws && m.alice_playing());
+                l.set_stopwatch(t.stopwatch.light());
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
         });
@@ -1042,7 +1057,7 @@ async fn run(f: Flags, store: settings::Store) {
     memory.set_summarizer(Some(engine.summarizer()));
     log::info!("запуск: включаю распознавание");
     engine.run(det);
-    mic_stats::spawn_watch();
+    mic_stats::spawn_watch(store.clone());
     mp3_stream::set_eq(store.with(|s| s.music_eq));
     mp3_stream::set_room(store.with(|s|s.room_eq));
     log::info!("запуск: готовлю веб-панель");

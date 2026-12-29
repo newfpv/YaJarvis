@@ -10,6 +10,7 @@ mod station2;
 mod station3;
 
 use crate::settings::{LedSettings, MusicLedMode};
+use crate::stopwatch::Light as StopwatchLight;
 use std::{
     collections::{BTreeMap, HashMap},
     f64::consts::PI,
@@ -226,7 +227,8 @@ struct St {
     ring_clip: Option<crate::led_scene::RingClip>,
     /// Температура на дисплее, пока идёт анимация погоды.
     weather: Option<(i32, Instant)>,
-    /// Сколько осталось до ближайшего таймера — для отсчёта на кольце.
+    stopwatch: Option<StopwatchLight>,
+    /// Сколько осталось до ближайшего таймера на кольце.
     countdown_fn: Option<CountdownSource>,
     countdown_at: Option<Instant>,
     /// Текущее приглушение по освещённости (1 — как есть).
@@ -1086,7 +1088,51 @@ fn current_trigger(raw: &str) -> &str {
     raw.split_whitespace().find(|f| f.starts_with('[') && f.ends_with(']')).map(|f| f.trim_matches(['[', ']'])).unwrap_or("")
 }
 
+impl StopwatchLight {
+    fn ring_frame(self, now: Instant, midi: bool) -> ([crate::led_midi::Rgb; crate::led_midi::RING], crate::led_midi::Rgb) {
+        use crate::led_midi::RING;
+        if midi && let Self::Running(start) = self {
+            let phase = now.saturating_duration_since(start).subsec_nanos() as f64 / 1e9;
+            let position = phase * RING as f64;
+            let i = position as usize;
+            let mut ring = [[0.0; 3]; RING];
+            let color = [0.0, 0.8, 0.66];
+            ring[i] = color.map(|v| v * (1.0 - position.fract()));
+            ring[(i + 1) % RING] = color.map(|v| v * position.fract());
+            return (ring, if phase < 0.2 { color } else { [0.0; 3] });
+        }
+        (std::array::from_fn(|i| self.pixel(now, i, RING)), [0.0; 3])
+    }
+
+    fn pixel(self, now: Instant, index: usize, count: usize) -> [f64; 3] {
+        let n = count.max(1);
+        match self {
+            Self::Paused => {
+                if index == 0 || index == n / 2 { [0.65, 0.39, 0.0] } else { [0.0; 3] }
+            }
+            Self::Running(start) => {
+                let t = now.saturating_duration_since(start).as_secs_f64();
+                let k = if n == 1 {
+                    0.48 + 0.20 * (PI * t).cos()
+                } else {
+                    // Один оборот за минуту, с плавным переходом между соседними диодами.
+                    let d = (t / 60.0 - index as f64 / n as f64 + 0.5).rem_euclid(1.0) - 0.5;
+                    let width = (1.3 / n as f64).max(0.06);
+                    let span = if d < 0.0 { width } else { width * 2.0 };
+                    0.8 * (1.0 - d.abs() / span).max(0.0)
+                };
+                [0.0, k, 0.83 * k]
+            }
+        }
+    }
+}
+
 impl St {
+    fn stopwatch_light(&self) -> Option<StopwatchLight> {
+        self.stopwatch.filter(|_| !self.off && self.bright_k > 0.0 && !self.muted
+            && self.mode == Mode::Off && !self.firmware_music && self.lamp.is_none())
+    }
+
     fn available(&self) -> bool {
         !self.chans.is_empty() || !self.clock.is_empty() || self.midi.ring.is_some() || self.midi.display.is_some() || self.mini1.is_some()
             || self.station2.is_some() || self.station3.is_some()
@@ -1782,6 +1828,7 @@ impl St {
             let urgent_mode = matches!(self.mode, Mode::Alarm | Mode::Error);
             let clip = clip.filter(|_| !urgent_mode);
             let lamp = self.lamp.as_ref().filter(|_| self.mode.allows_lamp());
+            let watch = self.stopwatch_light();
             let kind = if volume.is_some() {
                 1
             } else if urgent_mode {
@@ -1798,6 +1845,8 @@ impl St {
                 3
             } else if self.mode != Mode::Off {
                 10 + self.mode as u8
+            } else if let Some(light) = watch {
+                if light == StopwatchLight::Paused { 7 } else { 6 }
             } else {
                 0
             };
@@ -1859,6 +1908,10 @@ impl St {
                 true
             } else if self.mode != Mode::Off {
                 self.midi_mode_lights(t, dt, fresh);
+                true
+            } else if let Some(light) = watch {
+                let (ring, logo) = light.ring_frame(now, crate::hardware::station_model().id == "midi");
+                self.midi_paint(&self.calibrate(ring), &self.calibrate([logo; crate::led_midi::LOGO]), self.bright_k);
                 true
             } else {
                 false
@@ -2341,6 +2394,32 @@ impl St {
         }
     }
 
+    fn paint_stopwatch(&mut self, light: StopwatchLight, now: Instant) {
+        let k = self.dim * self.bright_k;
+        let matrix = self.matrix;
+        let pixel = |i, n| {
+            let [r, g, b] = light.pixel(now, i, n);
+            let (r, g, b) = matrix.apply(r, g, b);
+            [r * k, g * k, b * k]
+        };
+        if let Some(panel) = &mut self.station2 {
+            panel.stopwatch(rgb_pwm(pixel(0, 1)), now);
+        } else if let Some(mini) = &mut self.mini1 {
+            mini.paint(std::array::from_fn(|i| rgb_pwm(pixel(i, crate::mini1::PIXELS))));
+        } else if self.plum_ring() {
+            let ring = self.calibrate(std::array::from_fn(|i| light.pixel(now, i, crate::led_midi::RING)));
+            self.paint_sysfs_ring(&ring, self.bright_k);
+        } else if !self.chans.is_empty() {
+            self.begin_idle_overlay();
+            let mono = self.chans.len() == self.groups;
+            for c in &mut self.chans {
+                let rgb = pixel(c.group, self.groups);
+                let value = if mono { rgb[0].max(rgb[1]) } else { rgb.get(c.color_idx).copied().unwrap_or(0.0) };
+                c.write_segment(gamma_brightness(value, c.max), false);
+            }
+        }
+    }
+
     fn frame(&mut self) {
         self.dim = self.ambient_dim(Instant::now());
         if let Some(display) = &mut self.midi.display {
@@ -2358,7 +2437,7 @@ impl St {
         let now = Instant::now();
         if self.alice_owns_ring(now) || (self.plum_ring() && self.mode == Mode::Off && self.firmware_music) {
             self.end_show();
-            if self.plum_ring() { self.finish_idle_overlay(); }
+            if self.plum_ring() || self.stopwatch.is_some() { self.finish_idle_overlay(); }
             self.yield_midi_lights();
             if let Some(mini1) = &mut self.mini1 {
                 mini1.release();
@@ -2455,8 +2534,9 @@ impl St {
                 if !clock_busy && !self.clock.is_empty() { self.draw_clock_time(); }
                 return;
             }
+            let watch = self.stopwatch_light().filter(|_| sound.is_none());
             if let Some(panel) = &mut self.station2 {
-                if self.muted {
+                if self.muted || (watch.is_none() && !panel.exiting()) {
                     panel.release();
                 } else {
                     panel.step_exit(now);
@@ -2479,6 +2559,8 @@ impl St {
             } else if self.sysfs_ring() && self.lamp.is_some() {
                 let (ring, _) = self.lamp.as_ref().unwrap().frame(now);
                 self.paint_sysfs_ring(&self.calibrate(ring), 1.0);
+            } else if let Some(light) = watch {
+                self.paint_stopwatch(light, now);
             } else {
                 if sound.is_none() { self.finish_idle_overlay(); }
                 if let Some(mini1) = &mut self.mini1 {
@@ -2734,6 +2816,7 @@ impl Leds {
                 backlight: false,
                 ring_clip: None,
                 weather: None,
+                stopwatch: None,
                 countdown_fn: None,
                 countdown_at: None,
                 dim: 1.0,
@@ -2769,7 +2852,7 @@ impl Leds {
                     loop {
                         if st.stopped {
                             st.end_show();
-                            if st.plum_ring() { st.finish_idle_overlay(); }
+                            st.finish_idle_overlay();
                             st.restore_midi();
                             if let Some(mini1) = &mut st.mini1 { mini1.release(); }
                             if let Some(panel) = &mut st.station2 { panel.release(); }
@@ -2800,6 +2883,17 @@ impl Leds {
                                 let wait = st.next_frame_wait(if st.plum_ring() { Duration::from_millis(32) } else { crate::music_meter::FRAME });
                                 let (guard, _) = inner.wake.wait_timeout(st, wait).unwrap();
                                 st = guard;
+                                continue;
+                            }
+                            let has_lights = st.midi.ring.is_some() || st.station2.is_some()
+                                || st.mini1.is_some() || !st.chans.is_empty();
+                            if has_lights && let Some(light) = st.stopwatch_light() {
+                                st.frame();
+                                let ms = if light == StopwatchLight::Paused { 500 }
+                                    else if crate::hardware::station_model().id == "midi" { 25 }
+                                    else { 50 };
+                                let wait = st.next_frame_wait(Duration::from_millis(ms));
+                                st = inner.wake.wait_timeout(st, wait).unwrap().0;
                                 continue;
                             }
                             let auto = st.auto_dim && st.ambient.available();
@@ -3159,6 +3253,14 @@ impl Leds {
         self.inner.st.lock().unwrap().midi.wall_fn = Some(f);
     }
 
+    pub fn set_stopwatch(&self, light: Option<StopwatchLight>) {
+        let mut st = self.inner.st.lock().unwrap();
+        if st.stopwatch == light { return; }
+        st.stopwatch = light;
+        if st.mode == Mode::Off { st.frame(); }
+        self.inner.wake.notify_one();
+    }
+
     pub fn set_clock_source(&self, f: ClockSource) {
         self.inner.st.lock().unwrap().clock_fn = Some(f);
         self.inner.wake.notify_one();
@@ -3270,6 +3372,7 @@ impl Leds {
             if !s.enabled {
                 st.mood = None;
             }
+            if st.stopwatch.is_some() && st.mode == Mode::Off { st.frame(); }
         }
         if !s.enabled {
             self.inner.set_inner(Mode::Off, true);
@@ -3371,6 +3474,8 @@ impl Leds {
         if st.plum_ring() && st.mode == Mode::Off && st.firmware_music {
             st.finish_idle_overlay();
             st.yield_midi_lights();
+        } else if st.stopwatch.is_some() && st.mode == Mode::Off {
+            st.frame();
         }
         self.inner.wake.notify_one();
     }
@@ -3791,6 +3896,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn midi_stopwatch_blinks_and_laps_once_per_second() {
+        let start = Instant::now();
+        let running = StopwatchLight::Running(start);
+        let frame = |ms| running.ring_frame(start + Duration::from_millis(ms), true);
+        let (ring, logo) = frame(0);
+        assert!(logo[1] > 0.0 && ring[0] == logo);
+        assert_eq!(frame(199).1, logo);
+        assert_eq!(frame(200).1, [0.0; 3]);
+        for q in 0..4 {
+            assert_eq!(frame(q * 250).0[q as usize * 6], logo);
+        }
+        assert_eq!(frame(1000), frame(0));
+        assert_eq!(running.ring_frame(start, false).1, [0.0; 3]);
+        assert_eq!(StopwatchLight::Paused.ring_frame(start, true).1, [0.0; 3]);
+    }
+
+    #[test]
+    fn stopwatch_light_tracks_seconds_and_yields_to_station_modes() {
+        let start = Instant::now();
+        let running = StopwatchLight::Running(start);
+        for n in [1, 3, 6, 16, 24] {
+            let at = |s| start + Duration::from_secs(s);
+            for s in 0..60 {
+                assert!((0..n).any(|i| running.pixel(at(s), i, n)[1] > 0.1));
+            }
+            assert_eq!(running.pixel(start, 0, n), running.pixel(at(60), 0, n));
+            assert_ne!(running.pixel(start, 0, n), running.pixel(at(15), 0, n));
+            let paused = StopwatchLight::Paused;
+            assert_eq!(paused.pixel(start, 0, n), paused.pixel(at(15), 0, n));
+            assert_eq!((0..n).filter(|&i| paused.pixel(start, i, n)[0] > 0.0).count(), n.min(2));
+        }
+        let mut st = state_with_clock(vec![]);
+        st.stopwatch = Some(running);
+        assert_eq!(st.stopwatch_light(), Some(running));
+        for mode in [Mode::Listening, Mode::Thinking, Mode::Speaking, Mode::Alarm, Mode::Error, Mode::Bluetooth] {
+            st.mode = mode;
+            assert!(st.stopwatch_light().is_none());
+        }
+        st.mode = Mode::Off;
+        st.muted = true;
+        assert!(st.stopwatch_light().is_none());
+        st.muted = false;
+        st.off = true;
+        assert!(st.stopwatch_light().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopwatch_releases_plum_zones_and_station2_logo() {
+        let (dir, leds) = plum_fixture();
+        leds.set_stopwatch(Some(StopwatchLight::Running(Instant::now())));
+        assert!(leds.inner.st.lock().unwrap().midi.plum_owned);
+        leds.set_stopwatch(Some(StopwatchLight::Paused));
+        assert!(read_int(&dir.join("plum:red:ring1/brightness")) > 0);
+        leds.set_stopwatch(None);
+        assert!(leds.inner.st.lock().unwrap().idle_overlay.is_none());
+        assert_eq!(read_int(&dir.join("plum:white:clock-a1/brightness")), 77);
+        drop(leds);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let (dir, fb) = station2_fixture();
+        let mut st = state_with_clock(vec![]);
+        st.station2 = station2::Panel::open("station2", &dir, &fb);
+        st.stopwatch = Some(StopwatchLight::Paused);
+        st.frame();
+        assert_eq!(st.station2.as_mut().unwrap().lit_pixels(), Some(5));
+        st.stopwatch = None;
+        st.frame();
+        assert_eq!(st.station2.as_mut().unwrap().lit_pixels(), Some(0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn lamp_stays_visible_during_dialogue_but_yields_to_alerts() {
         for mode in [Mode::Listening, Mode::Thinking, Mode::Speaking, Mode::Off] {
             assert!(mode.allows_lamp());
@@ -4142,6 +4320,7 @@ mod tests {
                 backlight: false,
                 ring_clip: None,
                 weather: None,
+                stopwatch: None,
                 countdown_fn: None,
                 countdown_at: None,
                 dim: 1.0,
@@ -4238,6 +4417,7 @@ mod tests {
                 backlight: false,
                 ring_clip: None,
                 weather: None,
+                stopwatch: None,
                 countdown_fn: None,
                 countdown_at: None,
                 dim: 1.0,
@@ -4353,6 +4533,7 @@ mod tests {
                 backlight: false,
                 ring_clip: None,
                 weather: None,
+                stopwatch: None,
                 countdown_fn: None,
                 countdown_at: None,
                 dim: 1.0,
@@ -4459,6 +4640,7 @@ mod tests {
                     backlight: false,
                     ring_clip: None,
                     weather: None,
+                    stopwatch: None,
                     countdown_fn: None,
                     countdown_at: None,
                     dim: 1.0,
@@ -4560,6 +4742,7 @@ mod tests {
                     backlight: false,
                     ring_clip: None,
                     weather: None,
+                    stopwatch: None,
                     countdown_fn: None,
                     countdown_at: None,
                     dim: 1.0,
@@ -4754,6 +4937,7 @@ mod tests {
             backlight: false,
             ring_clip: None,
             weather: None,
+            stopwatch: None,
             countdown_fn: None,
             countdown_at: None,
             dim: 1.0,

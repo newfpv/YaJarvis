@@ -2,6 +2,7 @@
   // Каталог плагинов: всё бесплатно, ставится в одно нажатие.
   import { installConnectionPlugin, refreshConnectionCatalog, updateConnectionPlugin, updateConnectionPlugins, uploadConnectionPlugin } from "#state/connections.js";
   import { icon, plural } from "#helpers/core.js";
+  import { matchesPlugin } from "#helpers/pluginSearch.js";
   import { plIcon, plSize } from "#state/plugins.js";
   import PluginName from "./PluginName.svelte";
 
@@ -21,17 +22,14 @@
   let busy = $state("");
   let filePicker = $state();
 
-  const norm = (value) => String(value || "").toLowerCase().replaceAll("ё", "е");
   let items = $derived.by(() => {
-    const words = norm(query).split(/\s+/).filter(Boolean);
     const list = (catalog?.plugins || []).filter((plugin) => {
       const x = plugin.x;
       if (source === "official" && !x.official) return false;
       if (source === "community" && x.official) return false;
       if (source === "installed" && !x.inst) return false;
       if (category && (x.category || "other") !== category) return false;
-      const text = norm([plugin.name, plugin.about, x.author, x.id].join(" "));
-      return words.every((word) => text.includes(word));
+      return matchesPlugin(plugin, query);
     });
     const by = {
       popular: (a, b) => (Number(b.x.stars) || 0) - (Number(a.x.stars) || 0),

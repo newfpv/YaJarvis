@@ -26,6 +26,9 @@ impl Engine {
             fastcmd::command_for_phrase(text, &phrase)
         };
         let command = command.as_str();
+        if let Some(answer) = self.stopwatch_short_command(command, None) {
+            return Ok(answer);
+        }
         if !crate::multiroom::house::matches(command) && fastcmd::is_stop(command) {
             let e = self.clone();
             let all = fastcmd::is_stop_all(command);
@@ -67,6 +70,9 @@ impl Engine {
         let work = async {
             if crate::hardware::has_battery() && crate::hardware::asks_battery(command) {
                 return tokio::task::spawn_blocking(crate::hardware::battery_status).await.map_err(|e| e.to_string());
+            }
+            if let Some(action) = self.timers.stopwatch.command(command) {
+                return Ok(self.timers.stopwatch.apply(action));
             }
             if fastcmd::no_schedule_action(command) {
                 return Ok("Ничего не менял.".into());

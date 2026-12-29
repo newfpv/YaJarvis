@@ -347,6 +347,9 @@ impl Dialog {
     /// Очередной кусочек расшифровки речи человека.
     pub fn on_user(&self, d: &str) {
         let mut st = self.st.lock().unwrap();
+        if st.reading_saved_answer && self.followups_blocked() {
+            return;
+        }
         let now = Instant::now();
         self.begin_user_fragment(&mut st, now);
         st.user_finalized = false;
@@ -375,7 +378,17 @@ impl Dialog {
 
     fn finish_transcript(&self, d: &str, streamed: bool) {
         let mut st = self.st.lock().unwrap();
+        if st.reading_saved_answer && self.followups_blocked() {
+            return;
+        }
         let now = Instant::now();
+        // Запоздалое подтверждение GPT-Live во время озвучки уже обработанной команды.
+        if streamed && st.reading_saved_answer && st.turn == 0 && !st.user_finalized
+            && crate::fastcmd::norm_text(d) == crate::fastcmd::norm_text(&st.turn_user)
+        {
+            st.user_finalized = true;
+            return;
+        }
         let correcting = streamed && st.turn != 0 && !st.user_finalized && !st.turn_user.is_empty();
         if !correcting {
             self.begin_user_fragment(&mut st, now);
@@ -874,6 +887,7 @@ mod tests {
         d.on_user("какая погода");
         d.annotate("погода", "−2 градуса, снег 60%");
         d.finish_for_readback();
+        d.on_streamed_user_final("Какая погода?");
         d.on_bot("Минус два");
         d.on_bot(" градуса");
         d.finish_turn("");
@@ -883,6 +897,22 @@ mod tests {
         d.on_bot("Ясно");
         d.finish_turn("");
         assert_eq!(j.history()[1].answer, "Ясно");
+    }
+
+    #[test]
+    fn closing_readback_ignores_later_transcript_and_reply() {
+        let j = Arc::new(Journal::default());
+        let d = Dialog::new(j.clone(), "GPT-Live", "m");
+        d.on_streamed_user_final("Джарвис, сколько времени на секундомере");
+        d.annotate("секундомер", "На секундомере 9 секунд.");
+        d.block_followups();
+        d.finish_for_readback();
+        d.on_user("Джарвис, сколько времени");
+        d.on_streamed_user_final("Сколько времени на секундомере?");
+        d.on_bot("Смотрю на секундомер.");
+        d.finish_turn("");
+        assert_eq!(j.items(10).len(), 1);
+        assert_eq!(j.history()[0].answer, "На секундомере 9 секунд.");
     }
 
     #[test]

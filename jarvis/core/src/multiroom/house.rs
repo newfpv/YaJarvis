@@ -16,6 +16,8 @@ type ResultMsg<T> = Result<T, String>;
 struct Identity {
     id: String,
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +46,9 @@ struct Home {
     /// Синхронизировать громкость между физическими колонками стереопары/дома.
     #[serde(default)]
     sync_volume: bool,
+    /// Пользовательский порядок колонок в меню вывода (физические и виртуальные).
+    #[serde(default)]
+    output_order: Vec<String>,
 }
 #[derive(Clone)]
 struct Peer {
@@ -239,6 +244,7 @@ pub fn start(app: &App) {
                 me: Identity {
                     id: hex::encode(id),
                     name: "Колонка".into(),
+                    model: None,
                 },
                 key: None,
                 hints: vec![],
@@ -246,6 +252,7 @@ pub fn start(app: &App) {
                 auto: false,
                 left: false,
                 sync_volume: false,
+                output_order: vec![],
             };
             if save(app, &h).is_err() {
                 return;
@@ -335,10 +342,33 @@ fn beacon_key(key: &[u8; 16]) -> aead::LessSafeKey {
         aead::UnboundKey::new(&aead::CHACHA20_POLY1305, derived.as_ref()).unwrap(),
     )
 }
+fn local_identity_with_model(me: &Identity) -> Identity {
+    let mut id = me.clone();
+    id.model = Some(crate::hardware::station_model().id.to_string());
+    id
+}
+
+fn sanitize_output_order(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let s = item.trim();
+        let valid_id = s == "station"
+            || (s.starts_with("house:") && s.len() > 6)
+            || (s.starts_with("node:") && s.len() > 5);
+        if valid_id && s.len() <= 80 && !out.iter().any(|x: &String| x == s) {
+            out.push(s.to_string());
+            if out.len() >= 64 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn beacon(h: &Home) -> io::Result<Vec<u8>> {
     let key = beacon_key(&h.key.ok_or_else(invalid)?);
     let nonce: [u8; 12] = random()?[..12].try_into().unwrap();
-    let mut body = serde_json::to_vec(&h.me)?;
+    let mut body = serde_json::to_vec(&local_identity_with_model(&h.me))?;
     key.seal_in_place_append_tag(
         aead::Nonce::assume_unique_for_key(nonce),
         aead::Aad::empty(),
@@ -439,7 +469,7 @@ impl Link {
             Cipher::new(sub.as_ref()[..16].try_into().unwrap(), &challenge)
         };
         let (mut tx, mut rx) = (derive(server), derive(!server));
-        tx.send(&mut s, serde_json::to_vec(&h.me)?).await?;
+        tx.send(&mut s, serde_json::to_vec(&local_identity_with_model(&h.me))?).await?;
         let peer: Identity = serde_json::from_slice(&rx.read(&mut s).await?)?;
         if !valid(&peer) || peer.id == h.me.id {
             return Err(invalid());
@@ -1850,24 +1880,43 @@ pub(crate) fn physical_snapshot() -> Value {
             json!({
                 "id": p.who.id,
                 "name": p.who.name,
+                "model": p.who.model,
                 "online": online,
                 "active": active,
             })
         })
         .collect();
-    let sync_volume = home().is_some_and(|h| h.sync_volume);
+    let (sync_volume, output_order) = home()
+        .map(|h| (h.sync_volume, h.output_order))
+        .unwrap_or_default();
+    let local_model = crate::hardware::station_model().id;
     json!({
         "local_name": local_name,
+        "model": local_model,
         "local_active": local_active,
         "is_follower": is_follower,
         "lead_name": lead_name,
         "stereo_side": stereo_side,
         "stereo_partner_id": stereo_partner_id,
         "sync_volume": sync_volume,
+        "output_order": output_order,
         "can_stereo": !is_follower && has_online_peer,
         "active_peers": active_ids,
         "peers": peer_rows,
     })
+}
+
+pub(crate) async fn set_output_order(raw: &[String]) -> ResultMsg<Value> {
+    let app = app().ok_or_else(|| LOST.to_string())?;
+    let order = sanitize_output_order(raw);
+    let _guard = EDIT.lock().await;
+    let mut h = home().ok_or_else(|| LOST.to_string())?;
+    h.output_order = order;
+    save(&app, &h).map_err(|_| LOST.to_string())?;
+    if let Some(n) = NET.lock().unwrap().as_mut() {
+        n.home.output_order = h.output_order;
+    }
+    Ok(physical_snapshot())
 }
 
 pub(crate) async fn disconnect_group(app: &App) -> ResultMsg<String> {
@@ -3059,6 +3108,7 @@ mod tests {
             me: Identity {
                 name: name.into(),
                 id: hex::encode([id; 16]),
+                model: None,
             },
             key: Some([key; 16]),
             hints: vec![],
@@ -3066,6 +3116,7 @@ mod tests {
             auto: false,
             left: false,
             sync_volume: false,
+            output_order: vec![],
         }
     }
     #[test]
@@ -3091,6 +3142,31 @@ mod tests {
         assert!(!is_recent_remote_volume(60));
         let old: Home = serde_json::from_str(r#"{"id":"00000000000000000000000000000000","name":"Кухня","key":null}"#).unwrap();
         assert!(!old.sync_volume);
+        assert!(old.output_order.is_empty());
+        assert_eq!(old.me.model, None);
+    }
+    #[test]
+    fn output_order_and_identity_model_are_backwards_compatible() {
+        let raw_order = vec![
+            "house:abc".to_string(),
+            "station".to_string(),
+            "house:abc".to_string(),
+            "bad".to_string(),
+            "node:pc1".to_string(),
+            "house:".to_string(),
+        ];
+        assert_eq!(
+            sanitize_output_order(&raw_order),
+            vec!["house:abc", "station", "node:pc1"]
+        );
+        let id_with_model = Identity {
+            id: hex::encode([7; 16]),
+            name: "Зал".into(),
+            model: Some("mini3pro".into()),
+        };
+        let encoded = serde_json::to_vec(&id_with_model).unwrap();
+        let decoded: Identity = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.model.as_deref(), Some("mini3pro"));
     }
     #[test]
     fn media_request_roundtrip_and_snapshot_stereo_defaults() {

@@ -671,6 +671,15 @@ pub const ALICE_DUCK_DB: (i64, i64) = (6, 30);
 fn default_alice_duck() -> bool { true }
 fn default_alice_duck_db() -> i64 { DEFAULT_ALICE_DUCK_DB }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatGptVoiceTransport {
+    #[default]
+    Auto,
+    Tcp,
+    Udp,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -693,6 +702,7 @@ pub struct Settings {
     pub chatgpt_accounts: Vec<crate::chatgpt_accounts::Account>,
     pub chatgpt_active: String,
     pub chatgpt_auto_switch: bool,
+    pub chatgpt_voice_transport: ChatGptVoiceTransport,
     pub xiaomi: Value,
     pub tuya: Value,
     pub elevenlabs_key: String,
@@ -736,6 +746,10 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub voice_error_alice: bool,
     pub wake_profile: String,
+    /// Слово `wake_profile` уже назначено ассистенту (раньше оно срабатывало и без этого).
+    pub wake_profile_bound: bool,
+    /// Какому ассистенту его назначила колонка. Пусто — человек добавил слово сам, и смена «активной фразы» его не уберёт.
+    pub wake_profile_owner: String,
     pub wake_check: bool,
     pub wake_sensitivity: i64,
     /// Ноль означает общую чувствительность.
@@ -897,6 +911,7 @@ impl Default for Settings {
             grok_key: String::new(),
             chatgpt: Value::Object(Map::new()),
             chatgpt_accounts: vec![], chatgpt_active: String::new(), chatgpt_auto_switch: false,
+            chatgpt_voice_transport: ChatGptVoiceTransport::Auto,
             xiaomi: Value::Object(Map::new()),
             tuya: Value::Object(Map::new()),
             elevenlabs_key: String::new(),
@@ -937,6 +952,8 @@ impl Default for Settings {
             wake_reply_sound: "voice".into(),
             voice_error_alice: true,
             wake_profile: String::new(),
+            wake_profile_bound: false,
+            wake_profile_owner: String::new(),
             wake_check: false,
             wake_sensitivity: 5,
             wake_sensitivity_music: 0,

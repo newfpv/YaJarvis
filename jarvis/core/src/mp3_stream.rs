@@ -21,6 +21,11 @@ const TARGET_RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
 const BYTES_PER_SEC: f64 = (TARGET_RATE as usize * CHANNELS * 2) as f64;
 const MIN_BUFFER_BYTES: usize = 24 * 1024;
+/// Сколько раз за трек возобновляется оборвавшийся поток: узлы-кэши CDN в сетях провайдеров
+/// закрывают соединение посреди трека, а запрос с полученного байта продолжает его. Перед
+/// повтором — короткая пауза, чтобы узел успел закрыть прежнее соединение.
+const MAX_STREAM_REOPENS: u8 = 5;
+const STREAM_REOPEN_PAUSE: Duration = Duration::from_millis(150);
 const LEAD: Duration = Duration::from_millis(350);
 /// Смена трека вручную, пока играл прежний (веб, голос, свайп): старый уходит по косинусу, новый
 /// входит по синусу (постоянная мощность). Пользователь просил минимум — только чтобы не щёлкнуло.
@@ -845,9 +850,13 @@ async fn stream_mp3(
                     }
                 }
                 Some(Err(e)) => {
-                    if reopened < 1 && decoded_secs > 1.0 && bytes_received > 0 {
+                    if reopened < MAX_STREAM_REOPENS && decoded_secs > 1.0 && bytes_received > 0 {
                         reopened += 1;
-                        log::info!("аудиопоток: обрыв на {:.1} с, дочитываю с байта {bytes_received}", decoded_secs);
+                        log::info!(
+                            "аудиопоток: обрыв на {:.1} с, дочитываю с байта {bytes_received} ({reopened}/{MAX_STREAM_REOPENS})",
+                            decoded_secs
+                        );
+                        tokio::time::sleep(STREAM_REOPEN_PAUSE).await;
                         if let Some((http, url, allowed)) = source
                             && let Ok(r) = open_stream_response(http, url, allowed, Some(bytes_received)).await
                             && r.status() == StatusCode::PARTIAL_CONTENT
@@ -879,8 +888,13 @@ async fn stream_mp3(
                     continue;
                 }
                 Some(Err(e)) => {
-                    if reopened < 1 && decoded_secs > 1.0 && bytes_received > 0 {
+                    if reopened < MAX_STREAM_REOPENS && decoded_secs > 1.0 && bytes_received > 0 {
                         reopened += 1;
+                        log::info!(
+                            "аудиопоток: обрыв на {:.1} с, дочитываю с байта {bytes_received} ({reopened}/{MAX_STREAM_REOPENS})",
+                            decoded_secs
+                        );
+                        tokio::time::sleep(STREAM_REOPEN_PAUSE).await;
                         if let Some((http, url, allowed)) = source
                             && let Ok(r) = open_stream_response(http, url, allowed, Some(bytes_received)).await
                             && r.status() == StatusCode::PARTIAL_CONTENT

@@ -3,7 +3,7 @@
 
 use crate::{
     settings::{Profile, write_atomic},
-    voice_error::{FailureKind, Stage, VoiceFailure, format_local_hhmm},
+    voice_error::{FailureKind, GOOGLE_SUSPENDED, Stage, VoiceFailure, format_local_hhmm},
 };
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,7 @@ const SUSPECTED_COOLDOWN_S: i64 = 90;
 const SUSPECTED_ESCALATION_WINDOW_S: i64 = 15 * 60;
 const MODEL_UNAVAILABLE_COOLDOWN_S: i64 = 10 * 60;
 const ACCESS_DENIED_COOLDOWN_S: i64 = 5 * 60;
+const SUSPENDED_WHY: &str = "Google заблокировал проект ключа";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -351,7 +352,7 @@ impl GeminiPool {
                 let cd = Cooldown {
                     kind: LimitKind::KeyInvalid,
                     until: 0,
-                    why: "ключ отклонён (неверный или отозван)".into(),
+                    why: if failure.action == GOOGLE_SUSPENDED { SUSPENDED_WHY } else { "ключ отклонён (неверный или отозван)" }.into(),
                     hits: 1,
                     updated_at: now,
                 };
@@ -486,8 +487,9 @@ impl GeminiPool {
                     updated_at: now,
                 };
                 let msg = format!(
-                    "ключ #{} ({tail}): модель {model} недоступна (пауза 10 мин)",
-                    key_index + 1
+                    "ключ #{} ({tail}): модель {model} недоступна (пауза 10 мин): {}",
+                    key_index + 1,
+                    failure.detail
                 );
                 (false, cd, msg)
             }
@@ -553,6 +555,7 @@ impl GeminiPool {
         let data = self.data.lock().unwrap();
         let mut earliest_timed: Option<(usize, String, String, Cooldown)> = None;
         let mut any_invalid = false;
+        let mut suspended = true; // все отклонённые ключи — из заблокированных проектов
         let mut any_zero = false;
         let mut any_model_unavail = false;
 
@@ -562,7 +565,10 @@ impl GeminiPool {
             for model in models {
                 let Some(cd) = Self::active_cooldown(kq, model, now) else { continue };
                 match cd.kind {
-                    LimitKind::KeyInvalid => any_invalid = true,
+                    LimitKind::KeyInvalid => {
+                        any_invalid = true;
+                        suspended &= cd.why == SUSPENDED_WHY;
+                    }
                     LimitKind::QuotaZero => any_zero = true,
                     LimitKind::ModelUnavailable => any_model_unavail = true,
                     LimitKind::Minute | LimitKind::Suspected | LimitKind::Daily | LimitKind::AccessDenied => {
@@ -663,7 +669,7 @@ impl GeminiPool {
                 models: models.to_vec(),
                 has_other_models,
                 detail: format!("Все ключи Gemini ({key_count}) отклонены (неверный ключ или запрещён доступ)"),
-                action: "Проверьте ключи Gemini в «Подключениях».".into(),
+                action: if suspended { GOOGLE_SUSPENDED } else { "Проверьте ключи Gemini в «Подключениях»." }.into(),
                 retryable: false,
                 expected: false,
             };
@@ -1020,6 +1026,22 @@ mod tests {
         assert_eq!(selected_live_models(&p), vec!["gemini-3.8-live"]);
         p.gemini_models = vec!["gemini-3.8-live".into(), "gemini-3.1-flash-live-preview".into()];
         assert_eq!(selected_live_models(&p), vec!["gemini-3.8-live", "gemini-3.1-flash-live-preview"]);
+    }
+
+    /// Единственный ключ, а его проект заблокирован: совет «проверьте ключ» тут не поможет (#396).
+    #[test]
+    fn suspended_project_is_named_when_no_key_is_left() {
+        let dir = std::env::temp_dir().join(format!("jarvis-gpool-suspended-{}", crate::settings::rand_hex(6)));
+        let path = dir.join("quota.json");
+        let (tz, now) = (TimeZone::UTC, now_unix());
+        let (keys, models) = (["test-key".to_string()], ["gemini-4-live".to_string()]);
+        let closed = classify("gemini", Stage::Connect, "The bound service account is deleted or disabled.", Some(1008), false);
+        GeminiPool::load(path.clone()).record_failure(&keys[0], 0, &models[0], &closed, now, &tz).unwrap();
+        // И после перезапуска колонки.
+        let failure = GeminiPool::load(path).all_exhausted_failure(&keys, &models, now, &tz);
+        assert_eq!(failure.kind, FailureKind::AuthInvalid);
+        assert_eq!(failure.action, GOOGLE_SUSPENDED);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -301,6 +301,8 @@
           ? (value ? `DNS сохранён: ${value}` : "DNS снова берётся из системы")
           : value ? `Колонка стоит: ${value}` : "Комната колонки не задана";
     if (key === "dns_servers") {
+      // Свои серверы вписаны руками: прежний выбор шифрования к ним не относится.
+      dnsKindPick = "";
       void save("dns_servers", () => ({ dns_servers: value, dns_mode: value ? "custom" : "auto" }), message);
       return;
     }
@@ -323,11 +325,9 @@
 
   function pickDnsKind(event) {
     const select = event.currentTarget;
-    if (!dnsPreset) {
-      dnsKindPick = select.value;
-      return;
-    }
-    applyDnsPreset(select, dnsPreset.provider, select.value, () => dnsKind);
+    // Выбор запоминаем всегда: он пригодится, когда сервер выберут заново.
+    dnsKindPick = select.value;
+    if (dnsPreset) applyDnsPreset(select, dnsPreset.provider, select.value, () => dnsKind);
   }
 
   function saveDnsMode(event) {
@@ -533,7 +533,7 @@
             <option value={kind.id}>{kind.title}</option>
           {/each}
         </select>
-        <small>С шифрованием провайдер не видит, какие адреса запрашивает колонка, и не может подменить ответ. DoT надёжнее; DoH выручает, если DoT в вашей сети закрыт.{#if !dnsPreset}{" "}Действует для готовых серверов: применится, когда выберете сервер выше.{/if}</small>
+        <small>С шифрованием провайдер обычно не видит, какие адреса запрашивает колонка. DoT надёжнее. DoH выручает, если DoT в вашей сети закрыт; когда сервер DoH медлит или недоступен, колонка спрашивает DNS роутера без шифрования, чтобы не остаться без интернета.{#if !dnsPreset}{" "}Действует для готовых серверов: применится, когда выберете сервер выше.{/if}</small>
       </div>
     {/if}
   {/if}

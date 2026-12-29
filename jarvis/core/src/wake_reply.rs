@@ -622,7 +622,8 @@ pub(super) fn continues(before: &[i16], after: &[i16]) -> bool {
     let mut name = levels.clone();
     name.sort_by(f32::total_cmp);
     let at = |share: usize| name.get(start * share / 10).copied().unwrap_or(0.0);
-    let floor = (at(1) * 1.8).max(at(9) * 0.15).max(16.0);
+    // Имя сказали издалека — и команда будет тихой: порог ниже, но не до шороха пустого микрофона.
+    let floor = (at(1) * 1.8).max(at(9) * 0.15).max((at(9) * 0.4).clamp(4.0, 16.0));
     levels.extend(after.chunks_exact(FRAME).map(level));
     let mut run = 0;
     for i in start.max(1)..levels.len() {

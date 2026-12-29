@@ -46,6 +46,12 @@ pub fn phrase_before(preroll: &[i16]) -> Option<usize> {
     (spoken >= SPEECH_FRAMES).then(|| ((end + 3) * FRAME).min(preroll.len()))
 }
 
+/// Перед именем была тишина: так зовут, а в чужом разговоре оно слышится посреди речи.
+/// Сомнительное имя засчитывают сразу или на 0,6 с позже самого слова: пробуем и с этим хвостом, и без него.
+pub fn after_silence(heard: &[i16]) -> bool {
+    [0, MIC_RATE as usize * 3 / 5].iter().any(|&tail| phrase_before(&heard[..heard.len().saturating_sub(tail)]).is_none())
+}
+
 /// О ком фраза с именем.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Said {
@@ -100,6 +106,12 @@ const QUESTIONS: &[&str] = &[
     "зачем", "чей", "который", "можешь", "можно", "есть", "будет", "это", "из",
 ];
 
+/// О чём просят колонку одними словами: «погода на завтра», «таймер на пять минут».
+const TOPICS: &[&str] = &[
+    "погода", "погоду", "время", "курс", "новости", "таймер", "будильник", "напоминание", "музыка", "музыку", "песню",
+    "радио", "громкость", "свет", "лампу", "расписание",
+];
+
 enum Form {
     /// «Джарвис»: так и зовут, и рассказывают.
     Plain,
@@ -123,6 +135,12 @@ fn form(word: &str, name: &str, jarvis: bool) -> Option<Form> {
         .filter_map(|end| word.strip_suffix(end))
         .any(|w| stem.map_or_else(|| is_name(w), |stem| w == stem))
         .then_some(Form::Other)
+}
+
+/// Похоже на просьбу или вопрос к нам: «какая погода», «включи свет», «ты слышишь?». «Жарко сегодня» — нет.
+pub fn asks(text: &str) -> bool {
+    text.contains('?') || norm_text(text).split_whitespace().take(4)
+        .any(|w| REQUESTS.contains(&w) || QUESTIONS.contains(&w) || YOU.contains(&w) || TOPICS.contains(&w))
 }
 
 /// Есть ли в тексте имя, в любом падеже.
@@ -211,6 +229,16 @@ mod tests {
         assert_eq!(judged(talk, "Джарвис", true), Said::About);
         assert_eq!(judged(talk, "Джарвис", false), Said::Called);
         assert_eq!(judged("Джарвис, включи свет", "Джарвис", false), Said::Called);
+    }
+
+    #[test]
+    fn requests_and_questions_are_told_from_talk() {
+        for text in ["Какая сегодня погода", "включи свет на кухне", "А сколько времени", "Уже поздно?", "ты меня слышишь", "погода на завтра"] {
+            assert!(asks(text), "{text}");
+        }
+        for text in ["Жарко сегодня", "Я жарила котлеты", "Он пришёл домой вчера вечером", "", "..."] {
+            assert!(!asks(text), "{text}");
+        }
     }
 
     #[test]

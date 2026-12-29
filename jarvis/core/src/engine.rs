@@ -2821,10 +2821,10 @@ impl Engine {
                                 if !turn_bio_session
                                     .as_ref()
                                     .and_then(std::sync::Weak::upgrade)
-                                    .is_some_and(|prev| same(&prev, live))
+                                    .is_some_and(|prev| same(&prev, &live))
                                 {
                                     turn_bio.reset();
-                                    turn_bio_session = Some(Arc::downgrade(live));
+                                    turn_bio_session = Some(Arc::downgrade(&live));
                                 }
                                 if e.bio.available()
                                     && e.bio.has_recognizable()

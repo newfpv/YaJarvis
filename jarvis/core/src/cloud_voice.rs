@@ -999,9 +999,12 @@ impl Voice {
                     let can_note_speaker = self.prompt_access.is_none()
                         && !self.dialog.responding_to_user()
                         && (!gemini || self.dialog.is_turn_complete());
-                    if can_note_speaker
-                        && let Some(note) = self.pending_speaker.lock().unwrap().take()
-                    {
+                    let pending_note = if can_note_speaker {
+                        self.pending_speaker.lock().unwrap().take()
+                    } else {
+                        None
+                    };
+                    if let Some(note) = pending_note {
                         let _ = send(&mut socket, speaker_note_message(&self.id, &note)).await;
                     }
                     let mut pcm = take_mic(&mut self.pending.lock().unwrap(), max_samples_per_tick);

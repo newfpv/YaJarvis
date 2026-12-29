@@ -179,10 +179,12 @@ impl Provider {
             #[cfg(feature = "openai")]
             ("openai", "text") => client
                 .post(self.base.join("v1/responses").unwrap())
+                .timeout(text_timeout(params))
                 .json(&params["body"]),
             #[cfg(feature = "grok")]
             ("grok", "text") => client
                 .post(self.base.join("v1/chat/completions").unwrap())
+                .timeout(text_timeout(params))
                 .json(&params["body"]),
             #[cfg(feature = "gemini")]
             ("gemini", "text" | "tts" | "stt") => {
@@ -259,6 +261,10 @@ impl Provider {
                         if self.id == "openai" { "language" } else { "language_code" },
                         language.to_string(),
                     );
+                }
+                if self.id == "elevenlabs" {
+                    // Иначе кашель и смех приходят текстом: «(кашляет)» (#401).
+                    form = form.text("tag_audio_events", "false");
                 }
                 client.post(self.base.join(path).unwrap()).multipart(form)
             }
@@ -400,6 +406,102 @@ impl Provider {
         }
         Ok(value)
     }
+}
+
+#[cfg(feature = "gemini")]
+impl Provider {
+    /// Речь Gemini по мере готовности: куски моно PCM 24 кГц уходят в `sound`, пока фраза ещё озвучивается.
+    pub async fn speak(&self, params: Value, network: Value, mut sound: impl FnMut(Vec<u8>) + Send) -> Result<(), String> {
+        let key = params["key"].as_str().unwrap_or("").trim();
+        if key.is_empty() || key.len() > 4096 || key.bytes().any(|b| b < 33 || b > 126) {
+            return Err("Неверный API-ключ".into());
+        }
+        let via_vpn = network["socks"].as_str().is_some();
+        let client = self.client_for(&network, false)?;
+        let request = || self.build_request(&client, "interactions.create", &params, "", None).map(|(request, _)| request);
+        let failed = |e: reqwest::Error| classify_net_error_with_route("Нет соединения с провайдером", &e, via_vpn);
+        let mut response = self.authenticate(request()?, key).send().await.map_err(failed)?;
+        if !response.status().is_success() {
+            let mut bytes = read_body(&mut response, 64 * 1024).await?;
+            if gemini_rejected_key(response.status(), &bytes) {
+                response = request()?.query(&[("key", key)]).send().await.map_err(failed)?;
+                bytes = if response.status().is_success() { vec![] } else { read_body(&mut response, 64 * 1024).await? };
+            }
+            if !response.status().is_success() {
+                let detail = format_http_error_detail(key, header_retry_after(response.headers()), &bytes);
+                return Err(format!("gemini ответил {}: {detail}", response.status().as_u16()));
+            }
+        }
+        let (mut events, mut odd, mut any) = (Events::default(), Vec::new(), false);
+        while let Some(chunk) = response.chunk().await.map_err(|_| "Оборван ответ провайдера")? {
+            for data in events.feed(&chunk)? {
+                if data == "[DONE]" {
+                    return if any { Ok(()) } else { Err("Gemini не вернул аудио".into()) };
+                }
+                let event: Value = serde_json::from_str(&data).map_err(|_| "Провайдер вернул неверный JSON")?;
+                odd.extend(gemini_sound(&event)?);
+                let whole = odd.len() & !1;
+                if whole > 0 {
+                    any = true;
+                    let rest = odd.split_off(whole);
+                    sound(std::mem::replace(&mut odd, rest));
+                }
+            }
+        }
+        if any { Ok(()) } else { Err("Gemini не вернул аудио".into()) }
+    }
+}
+
+/// События SSE: строки `data:` до пустой строки.
+#[cfg(feature = "gemini")]
+#[derive(Default)]
+struct Events {
+    line: Vec<u8>,
+    data: String,
+}
+
+#[cfg(feature = "gemini")]
+impl Events {
+    fn feed(&mut self, bytes: &[u8]) -> Result<Vec<String>, String> {
+        let mut ready = vec![];
+        for &b in bytes {
+            if b != b'\n' {
+                if self.line.len() >= 4 * 1024 * 1024 {
+                    return Err("Слишком большой ответ провайдера".into());
+                }
+                self.line.push(b);
+                continue;
+            }
+            let line = String::from_utf8_lossy(&std::mem::take(&mut self.line)).trim_end_matches('\r').to_owned();
+            if line.is_empty() {
+                if !self.data.is_empty() {
+                    ready.push(std::mem::take(&mut self.data));
+                }
+            } else if let Some(data) = line.strip_prefix("data:") {
+                self.data.push_str(data.trim_start());
+            }
+        }
+        Ok(ready)
+    }
+}
+
+/// Звук из события потока, если он там есть.
+#[cfg(feature = "gemini")]
+fn gemini_sound(event: &Value) -> Result<Vec<u8>, String> {
+    if event["event_type"] == "error" || event["error"].is_object() {
+        let field = |name: &str| event["error"][name].as_str().map(str::to_owned).unwrap_or_else(|| event["error"][name].to_string());
+        return Err(format!("gemini ответил {}: {}", field("code"), field("message")));
+    }
+    let delta = &event["delta"];
+    if delta["type"] != "audio" {
+        return Ok(vec![]);
+    }
+    let bytes = STANDARD.decode(delta["data"].as_str().unwrap_or("")).map_err(|_| "Gemini вернул некорректное аудио")?;
+    let plain = delta["sample_rate"].as_u64().is_none_or(|rate| rate == 24000) && delta["channels"].as_u64().is_none_or(|n| n == 1);
+    if !plain || bytes.starts_with(b"RIFF") {
+        return Err("Gemini прислал поток в другом формате".into());
+    }
+    Ok(bytes)
 }
 
 #[cfg(feature = "gemini")]
@@ -553,6 +655,11 @@ fn wav_pcm(bytes: &[u8]) -> Result<(Vec<u8>, usize), String> {
     downmix_pcm(data, channels, rate)
 }
 
+/// Конспект памяти большая модель пишет дольше минуты; обычному ответу хватает её.
+#[cfg(any(feature = "openai", feature = "grok"))]
+fn text_timeout(params: &Value) -> Duration {
+    Duration::from_secs(params["timeout"].as_u64().unwrap_or(60).clamp(1, 120))
+}
 fn build_client(network: &Value, force_http1_fresh: bool) -> Result<reqwest::Client, String> {
     if let Some(error) = network["error"].as_str() {
         return Err(error.into());
@@ -950,6 +1057,25 @@ mod gemini_tests {
             br#"{"error":{"message":"Unknown name parameters"}}"#));
     }
 
+    #[tokio::test]
+    async fn text_waits_as_long_as_the_caller_asked() {
+        for (limit, ok) in [(json!(1), false), (Value::Null, true)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut provider = Provider::new("openai").unwrap();
+            provider.base = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+            let server = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let _ = read_http_request(&mut socket).await;
+                    tokio::time::sleep(Duration::from_millis(1600)).await;
+                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"output\":[]}").await;
+                }
+            });
+            let result = provider.request(json!({"op":"text","key":"test-key","model":"gpt","timeout":limit,"body":{}}), json!({})).await;
+            assert_eq!(result.is_ok(), ok, "{result:?}");
+            server.abort();
+        }
+    }
+
     #[test]
     fn extracts_retry_after_and_quota_ids_without_leaking_key() {
         let body = br#"{
@@ -1027,6 +1153,56 @@ mod gemini_tests {
             .unwrap();
         assert_eq!(res, json!({"audio":"AQACAA==","rate":24000}));
         server.await.unwrap();
+    }
+
+    /// Сервер, который отдаёт поток кусками, рвущимися посреди строки и отсчёта.
+    async fn stream_reply(status: &'static str, pieces: Vec<String>) -> (Provider, tokio::task::JoinHandle<Value>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut provider = Provider::new("gemini").unwrap();
+        provider.base = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (head, body) = read_http_request(&mut socket).await;
+            assert!(head.starts_with("POST /v1beta/interactions "), "{head}");
+            assert!(head.to_ascii_lowercase().contains("x-goog-api-key: test-key"), "{head}");
+            socket.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            for piece in pieces {
+                socket.write_all(piece.as_bytes()).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            serde_json::from_slice(&body).unwrap()
+        });
+        (provider, server)
+    }
+
+    #[tokio::test]
+    async fn gemini_speech_arrives_in_pieces_while_it_is_made() {
+        let audio = |bytes: &[u8]| format!("event: step.delta\r\ndata: {}\r\n\r\n", json!({"index":0,"delta":{"type":"audio","data":STANDARD.encode(bytes)},"event_type":"step.delta"}));
+        let all = [
+            "event: interaction.created\ndata: {\"event_type\":\"interaction.created\",\"interaction\":{}}\n\n".to_owned(),
+            audio(&[1, 0, 2]), audio(&[0, 3, 0]),
+            "event: interaction.completed\ndata: {\"event_type\":\"interaction.completed\"}\n\nevent: done\ndata: [DONE]\n\n".to_owned(),
+        ].concat();
+        let (provider, server) = stream_reply("200 OK", vec![all[..150].into(), all[150..].into()]).await;
+        let mut got = vec![];
+        provider.speak(json!({"key":"test-key","body":{"stream":true}}), json!({}), |pcm| got.push(pcm)).await.unwrap();
+        assert_eq!(got, [vec![1, 0], vec![2, 0, 3, 0]], "отсчёт, разорванный между событиями, склеен");
+        assert_eq!(server.await.unwrap()["stream"], true);
+    }
+
+    #[tokio::test]
+    async fn gemini_speech_stream_reports_failures() {
+        let error = "event: error\ndata: {\"error\":{\"message\":\"Deadline expired\",\"code\":\"gateway_timeout\"},\"event_type\":\"error\"}\n\n";
+        for (status, piece, expected) in [
+            ("200 OK", error, "gateway_timeout: Deadline expired"),
+            ("200 OK", "data: [DONE]\n\n", "не вернул аудио"),
+            ("404 Not Found", "{\"error\":{\"message\":\"no such model\"}}", "gemini ответил 404"),
+        ] {
+            let (provider, server) = stream_reply(status, vec![piece.into()]).await;
+            let err = provider.speak(json!({"key":"test-key","body":{}}), json!({}), |_| panic!("звука нет")).await.unwrap_err();
+            assert!(err.contains(expected), "{err}");
+            server.await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -1271,6 +1447,28 @@ mod tests {
         });
         let b64 = STANDARD.encode(b"OGGBYT");
         let res=provider.request(json!({"key":"test-key","op":"stt","model":"gpt-4o-mini-transcribe","format":"ogg","audio":b64}),json!({})).await.unwrap();
+        assert_eq!(res["text"],"привет");
+        server.await.unwrap();
+    }
+    #[cfg(feature = "elevenlabs")]
+    #[tokio::test]
+    async fn elevenlabs_does_not_describe_coughs(){
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();
+        let mut provider=Provider::new("elevenlabs").unwrap();provider.base=format!("http://{addr}/").parse().unwrap();
+        let server=tokio::spawn(async move {
+            let (mut socket,_)=listener.accept().await.unwrap();
+            let (mut req,mut buf)=(Vec::new(),[0u8;4096]);
+            while !String::from_utf8_lossy(&req).trim_end().ends_with("--") {
+                let n=socket.read(&mut buf).await.unwrap();
+                if n==0 { break; }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let text=String::from_utf8_lossy(&req);
+            assert!(text.contains("name=\"tag_audio_events\"\r\n\r\nfalse"), "{text}");
+            socket.write_all("HTTP/1.1 200 OK\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"text\":\"привет\"}".as_bytes()).await.unwrap();
+        });
+        let res=provider.request(json!({"key":"test-key","op":"stt","model":"scribe_v2","language":"ru","audio":STANDARD.encode(b"WAVBYT")}),json!({})).await.unwrap();
         assert_eq!(res["text"],"привет");
         server.await.unwrap();
     }

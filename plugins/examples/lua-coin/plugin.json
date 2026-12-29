@@ -7,6 +7,7 @@
   "main": "main.lua",
   "api": 1,
   "category": "fun",
+  "types": ["tools"],
   "permissions": ["tools", "commands"],
   "settings": [{"key": "heads", "label": "Название орла", "type": "text", "default": "орёл"}]
 }

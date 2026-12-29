@@ -2,13 +2,18 @@
  * Read mono S16_LE on stdin; keep the volume and mixing of Alice's default PCM. */
 #include <dlfcn.h>
 #include <errno.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ipc.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct snd_pcm pcm_t;
@@ -102,6 +107,36 @@ static int master(void *library, const char *request, int out_fd) {
     return 0;
 }
 
+/* Jarvis interrupts playback with SIGINT. Without a handler the process died with the
+ * mixer still open, and every later player hung on what it left behind. */
+static volatile sig_atomic_t stopping;
+static void on_stop(int sig) {
+    (void)sig;
+    stopping = 1;
+    alarm(2); /* a stuck driver must not keep the process forever */
+}
+
+/* A player killed with SIGKILL leaves dmix shared memory that nobody is attached to.
+ * libasound 1.2.1.2 does not reset it and the next snd_pcm_writei never returns.
+ * Memory in use (Alice, another player) or created just now is left alone. */
+static int orphaned(int id, struct shmid_ds *ds) {
+    return shmctl(id, IPC_STAT, ds) == 0 && ds->shm_nattch == 0 && time(NULL) - ds->shm_ctime > 1;
+}
+static void drop_orphans(void) {
+    static const key_t keys[] = { 0x400, 0x401 }; /* dmix and dsnoop of the station's asound.conf */
+    for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); ++i) {
+        struct shmid_ds ds;
+        int id = shmget(keys[i], 0, 0);
+        if (id < 0 || !orphaned(id, &ds)) continue;
+        usleep(20000);
+        if (shmget(keys[i], 0, 0) != id || !orphaned(id, &ds)) continue;
+        int sem = semget(keys[i], 0, 0);
+        shmctl(id, IPC_RMID, NULL);
+        if (sem >= 0) semctl(sem, 0, IPC_RMID);
+        fprintf(stderr, "ALSA: removed abandoned mixer memory 0x%x\n", (unsigned)keys[i]);
+    }
+}
+
 int main(int argc, char **argv) {
     if ((argc == 2 || argc == 3) && !strcmp(argv[1], "master")) {
         alarm(3);
@@ -128,6 +163,7 @@ int main(int argc, char **argv) {
     long (*snd_pcm_writei)(pcm_t *, const void *, unsigned long);
     int (*snd_pcm_recover)(pcm_t *, int, int);
     int (*snd_pcm_drain)(pcm_t *);
+    int (*snd_pcm_drop)(pcm_t *);
     int (*snd_pcm_close)(pcm_t *);
     const char *(*snd_strerror)(int);
     LOAD(snd_pcm_open);
@@ -135,9 +171,14 @@ int main(int argc, char **argv) {
     LOAD(snd_pcm_writei);
     LOAD(snd_pcm_recover);
     LOAD(snd_pcm_drain);
+    LOAD(snd_pcm_drop);
     LOAD(snd_pcm_close);
     LOAD(snd_strerror);
 
+    struct sigaction stop = { .sa_handler = on_stop }; /* no SA_RESTART: a blocked read or write returns */
+    sigaction(SIGINT, &stop, NULL);
+    sigaction(SIGTERM, &stop, NULL);
+    drop_orphans();
     pcm_t *pcm;
     int err = snd_pcm_open(&pcm, "default", PLAYBACK, 0);
     if (err < 0) {
@@ -161,11 +202,11 @@ int main(int argc, char **argv) {
     if (err < 0) goto done;
     int16_t mono[480], stereo[960];
     size_t frames;
-    while ((frames = fread(mono, sizeof(*mono), 480, stdin)) > 0) {
+    while (!stopping && (frames = fread(mono, sizeof(*mono), 480, stdin)) > 0) {
         for (size_t i = 0; i < frames; ++i) {
             stereo[2 * i] = stereo[2 * i + 1] = mono[i];
         }
-        for (size_t i = 0; i < frames;) {
+        for (size_t i = 0; i < frames && !stopping;) {
             long written = snd_pcm_writei(pcm, stereo + 2 * i, frames - i);
             if (written > 0) {
                 if (ref_fd >= 0) {
@@ -179,8 +220,12 @@ int main(int argc, char **argv) {
             }
         }
     }
-    err = ferror(stdin) ? -EIO : snd_pcm_drain(pcm);
+    if (!stopping) err = ferror(stdin) ? -EIO : snd_pcm_drain(pcm);
 done:
+    if (stopping) {
+        snd_pcm_drop(pcm);
+        err = 0;
+    }
     if (ref_fd >= 0) close(ref_fd);
     if (err < 0) fprintf(stderr, "ALSA playback: %s\n", snd_strerror(err));
     snd_pcm_close(pcm);

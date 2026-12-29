@@ -4,6 +4,7 @@
   import { api, icon, plural, toast } from "#helpers/core.js";
   import { reload } from "#state/panelState.js";
   import Archive from "./Archive/Archive.svelte";
+  import ContextEditor from "./ContextEditor.svelte";
   import styles from "./Memory.module.css";
 
   const providers = [
@@ -27,6 +28,7 @@
   let newFact = $state("");
   let memory = $derived(data?.memory || {});
   let settings = $derived(data?.settings || {});
+  let context = $derived(data?.context || {});
   let facts = $derived((memory.profile || "").split("\n").map((line) => line.trim())
     .filter(Boolean).map((line) => line.replace(/^[-•*]\s*/, "")));
   let chronicle = $derived((memory.chronicle || []).slice().reverse());
@@ -108,6 +110,17 @@
     save("/api/memory", { summary: draft }, "Конспект сохранён");
   }
 
+  function saveFamily(event) {
+    event.preventDefault();
+    if (busy || draft === editor.original) return;
+    save("/api/memory", { family: draft }, draft.trim() ? "Семейная память сохранена" : "Семейная память очищена");
+  }
+
+  function clearFamily() {
+    if (busy || !confirm("Очистить семейную память? Она общая для всех ассистентов.")) return;
+    save("/api/memory", { family: "" }, "Семейная память очищена");
+  }
+
   function saveMonth(event, month) {
     event.preventDefault();
     if (busy || draft.trim() === editor.original.trim()) return;
@@ -122,9 +135,18 @@
   }
 
   function changeSettings(changes, message = "Сохранено") {
-    const next = { off: !!settings.off, separate: !!settings.separate, provider, model: settings.model || "", ...changes };
     void run(async () => {
-      await api("PUT", "/api/settings", { memory: next });
+      await api("PUT", "/api/settings", { memory: changes });
+      if (signal.aborted) return;
+      await reload();
+      await loadMemory();
+      toast(message);
+    });
+  }
+
+  function saveContext(next, message = "Настройки контекста сохранены") {
+    void run(async () => {
+      await api("PUT", "/api/settings", { context: next });
       if (signal.aborted) return;
       await reload();
       await loadMemory();
@@ -182,7 +204,7 @@
 
 <svelte:window onkeydown={(event) => { if (event.key === "Escape") cancelEdit(); }} />
 
-<header class="ph"><h1>Память</h1><p class="sub">{settings.separate ? "Память выбранного ассистента." : "Общая память ассистентов."} Любую запись можно исправить или удалить.</p></header>
+<header class="ph"><h1>Память</h1><p class="sub">{settings.people ? "Общие настройки и семейная память." : settings.separate ? "Память выбранного ассистента и общая семейная." : "Общая память ассистентов и семейная."} Любую запись можно исправить или удалить.</p></header>
 
 {#snippet editorActions(small = false)}
   <div class="row">
@@ -203,13 +225,17 @@
     <div class="sec-b">
       <div class="f">
         <label for="mem-mode">Запоминать разговоры</label>
-        <SettingSelect id="mem-mode" label="Запоминать разговоры" value={settings.off ? "off" : settings.separate ? "separate" : "shared"}
-          options={[["shared", "Общая для всех ассистентов"], ["separate", "Своя у каждого ассистента"], ["off", "Не запоминать"]]}
+        <SettingSelect id="mem-mode" label="Запоминать разговоры"
+          value={settings.off ? "off" : settings.people ? "people" : settings.separate ? "separate" : "shared"}
+          options={[["shared", "Общая для всех ассистентов"], ["separate", "Своя у каждого ассистента"], ["people", "Своя у каждого человека (по голосу)"], ["off", "Не запоминать"]]}
           disabled={busy || !!editor} onchange={(mode) => changeSettings({
-            off: mode === "off", separate: mode === "off" ? !!settings.separate : mode === "separate"
+            off: mode === "off",
+            separate: mode === "separate" || (mode === "off" ? !!settings.separate : false),
+            people: mode === "people" || (mode === "off" ? !!settings.people : false)
           })} />
         <small>
           {#if settings.off}Каждый разговор начинается с чистого листа. Записанное осталось — его можно смотреть и править.
+          {:else if settings.people}Гости не запоминаются.
           {:else}{facts.length} {plural(facts.length, "факт", "факта", "фактов")} · {archiveCount} {plural(archiveCount, "реплика", "реплики", "реплик")} в архиве{memory.archive_since ? " с " + dateFormat.format(memory.archive_since * 1000) : ""} · {memory.turns || 0} в текущем чате{/if}
         </small>
       </div>
@@ -245,6 +271,9 @@
     </div>
   </section>
 
+  <ContextEditor {context} {busy} onsave={saveContext} />
+
+  {#if !settings.people}
   <section class="sec">
     <div class="sec-h"><h2>Что Джарвис знает о вас</h2><p>Он видит это в начале каждого разговора. Пополняется само, когда разговор сжимается.</p></div>
     <div class="sec-b">
@@ -277,7 +306,36 @@
       </form>
     </div>
   </section>
+  {/if}
 
+  <section class="sec">
+    <div class="sec-h"><h2>Семейная память</h2><p>Общая для всех ассистентов и людей дома: связи, общие события и договорённости. Пополняется при сжатии разговоров; личные факты остаются в досье {settings.separate ? "выбранного ассистента" : "ассистентов"}.</p></div>
+    <div class="sec-b">
+      {#if editor?.kind === "family"}
+        <form class={styles.editText} onsubmit={saveFamily}>
+          <textarea rows="8" aria-label="Семейная память" bind:value={draft} use:focus disabled={busy}></textarea>
+          {@render editorActions()}
+        </form>
+      {:else if memory.family}
+        <div class={styles.text}>{memory.family}</div>
+        <div class="f">
+          <span class="ctl">
+            <button class="btn" type="button" disabled={busy} onclick={() => edit("family", memory.family)}>Изменить</button>
+            <button class="btn ghost danger" type="button" disabled={busy} onclick={clearFamily}>Очистить</button>
+          </span>
+        </div>
+      {:else}
+        <p class="muted">Пока пусто: общие факты о семье и связях появятся после сжатия разговоров — или добавьте сами.</p>
+        <div class="f">
+          <span class="ctl">
+            <button class="btn" type="button" disabled={busy} onclick={() => edit("family", "")}>Добавить</button>
+          </span>
+        </div>
+      {/if}
+    </div>
+  </section>
+
+  {#if !settings.people}
   <section class="sec">
     <div class="sec-h"><h2>Конспект недавних разговоров</h2><p>{memory.summary_at ? "Обновлён " + summaryFormat.format(memory.summary_at * 1000) + "." : "Кто что сказал и когда — сжато."}</p></div>
     <div class="sec-b">
@@ -306,8 +364,9 @@
       {/if}
     </div>
   </section>
+  {/if}
 
-  {#if chronicle.length}
+  {#if !settings.people && chronicle.length}
     <section class="sec">
       <div class="sec-h"><h2>Летопись</h2><p>Разговоры старше архива, сжатые по месяцам.</p></div>
       <div class="sec-b">
@@ -337,8 +396,11 @@
     </section>
   {/if}
 
+  {#if !settings.people}
   <Archive bind:this={archiveView} {busy} {run} onforget={loadMemory} />
+  {/if}
 
+  {#if !settings.people}
   <section class="sec">
     <div class="sec-h"><h2>Начать заново</h2></div>
     <div class="sec-b">
@@ -356,4 +418,5 @@
       </div>
     </div>
   </section>
+  {/if}
 {/if}

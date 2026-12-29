@@ -91,6 +91,7 @@ const PRESERVE_JARVIS_FILES: &[&str] = &[
 
 const WIPE_JARVIS_ITEMS: &[&str] = &[
     "settings.json",
+    "secrets.key",
     "settings.json.tmp",
     "speaker-group.json",
     "speaker-home.json",
@@ -100,6 +101,7 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "settings.json.bak",
     "seed.json",
     "chatgpt-chat.json",
+    "chatgpt-chat.bak.json",
     "chatgpt-chat-archive.jsonl",
     "profile-memory",
     "gemini-quota.json",
@@ -107,9 +109,15 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "delayed.json",
     "timers-missed.json",
     "voiceprints.json",
+    "libtflite.so",
+    "bio_lingware",
     "music-recent.json",
     "counter.json",
     "restore-plugins.json",
+    ".restore-transaction",
+    "home-devices.json",
+    "home-scenarios.json",
+    "zigbee-devices",
     "update-rust.json",
     "update-rust.error",
     "wake-profiles.json",
@@ -482,6 +490,7 @@ pub(crate) async fn execute_sale_prep(
                 stop_quasar_daemons().await;
             }
             let wpa_conf = crate::wifi::detect_wpa_conf_path();
+            crate::home::stop_saving();
             let report = tokio::task::spawn_blocking(move || {
                 run_sale_wipes(
                     &data_dir,
@@ -684,6 +693,7 @@ mod tests {
         }
         for secret in [
             "settings.json",
+            "secrets.key",
             "seed.json",
             "chatgpt-chat.json",
             "timers.json",
@@ -789,6 +799,22 @@ mod tests {
         assert!(errors2.is_empty());
         assert!(!root.join("plugins").exists());
         assert!(!root.join("plugins.json").exists());
+    }
+
+    #[test]
+    fn smart_home_and_leftovers_do_not_reach_the_new_owner() {
+        let dir = std::env::temp_dir().join(format!("jarvis-sale-home-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(dir.join("zigbee-devices")).unwrap();
+        std::fs::create_dir_all(dir.join(".restore-transaction")).unwrap();
+        for name in ["home-devices.json", "home-scenarios.json", "zigbee-devices/my.json", ".restore-transaction/old-0"] {
+            std::fs::write(dir.join(name), "личное").unwrap();
+        }
+        std::fs::write(dir.join("jarvisd"), "программа").unwrap();
+        let (_, errors) = wipe_jarvis_data(&dir, &SalePrepOptions { reset_alice: false, reset_wifi: false, remove_plugins: false });
+        assert!(errors.is_empty(), "{errors:?}");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        assert_eq!(left, ["jarvisd"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

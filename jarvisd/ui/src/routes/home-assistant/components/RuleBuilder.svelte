@@ -10,6 +10,7 @@
     WEEKDAY_LABELS,
     deviceActionsFor,
     domain,
+    effectsOf,
     formatConditionRu,
     formatStepRu,
     formatTriggerRu,
@@ -133,7 +134,7 @@
         kind: "service",
         service: st.service || "",
         entity_id: st.entity_id || "",
-        data: st.data ? structuredClone(st.data) : null,
+        data: st.data ? $state.snapshot(st.data) : null,
       };
     });
 
@@ -507,7 +508,7 @@
         kind: "service",
         service: "script.turn_on",
         entity_id: r.entity,
-        data: hasData ? { variables: structuredClone(r.service_data) } : null,
+        data: hasData ? { variables: $state.snapshot(r.service_data) } : null,
       };
     } else if (d === "notify") {
       step = {
@@ -612,7 +613,7 @@
   function patchStepData(idx, updater) {
     const cur = steps[idx];
     if (!cur) return;
-    const next = cur.data ? structuredClone(cur.data) : {};
+    const next = cur.data ? $state.snapshot(cur.data) : {};
     updater(next);
     for (const k of Object.keys(next)) {
       if (next[k] === undefined || next[k] === null || next[k] === "") {
@@ -711,7 +712,7 @@
   function toggleEffect(idx, enabled, ent) {
     patchStepData(idx, (next) => {
       if (enabled) {
-        next.effect = ent?.attributes?.effect || ent?.attributes?.effect_list?.[0] || "colorloop";
+        next.effect = ent?.attributes?.effect || effectsOf(ent)[0] || "colorloop";
       } else {
         delete next.effect;
       }
@@ -1562,7 +1563,7 @@
                     {/if}
 
                     {#if st.data?.effect}
-                      {@const effectList = Array.isArray(ent?.attributes?.effect_list) ? ent.attributes.effect_list : []}
+                      {@const effectList = effectsOf(ent)}
                       <div class="le-row">
                         <span class="le-lbl">Эффект</span>
                         <select
@@ -1786,7 +1787,7 @@
     background: var(--acc-soft); color: var(--acc-ink); border: 1px solid color-mix(in srgb, var(--acc) 35%, transparent); font-size: 13px; }
   .ph-chip button { display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 50%;
     background: none; color: inherit; cursor: pointer; }
-  .ph-chip button:hover { background: rgb(255 255 255 / .12); }
+  .ph-chip button:hover { background: color-mix(in srgb,var(--fg) 12%,transparent); }
 
   .time-row { display: flex; flex-wrap: wrap; gap: 14px; align-items: flex-start; }
   .days { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
@@ -1834,10 +1835,10 @@
   .color-pick { position: relative; display: inline-flex; align-items: center; gap: 7px; padding: 3px 9px 3px 5px;
     border-radius: 999px; border: 1px solid var(--line2); background: var(--raise); cursor: pointer; }
   .color-pick input[type="color"] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
-  .swatch-cur { width: 16px; height: 16px; border-radius: 50%; border: 1px solid rgb(255 255 255 / .22); flex: none; }
+  .swatch-cur { width: 16px; height: 16px; border-radius: 50%; border: 1px solid color-mix(in srgb,var(--fg) 24%,transparent); flex: none; }
   .color-pick code { font-size: 11px; color: var(--fg2); }
   .swatches { display: flex; flex-wrap: wrap; gap: 6px; }
-  .swatch { width: 22px; height: 22px; padding: 0; border-radius: 50%; background: var(--sw); border: 2px solid rgb(255 255 255 / .16);
+  .swatch { width: 22px; height: 22px; padding: 0; border-radius: 50%; background: var(--sw); border: 2px solid color-mix(in srgb,var(--fg) 18%,transparent);
     cursor: pointer; transition: transform .12s var(--ease), border-color .12s var(--ease); }
   .swatch:hover { transform: scale(1.12); border-color: var(--fg); }
   .swatch.on { border-color: var(--fg); box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--fg); }

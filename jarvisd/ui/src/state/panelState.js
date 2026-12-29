@@ -34,13 +34,12 @@ export async function reload(signal) {
   speaker.set(state);
 }
 
+/** Ядро колонки обновилось, а вкладка открыта со старым. Перезагружает её App, когда нет несохранённых правок. */
+export let coreUpdated = false;
+
 export async function readJournal(signal) {
   const data = await api("GET", "/api/journal", undefined, { signal });
-  if (data.version && S.version && data.version !== S.version) {
-    location.reload();
-    return false;
-  }
-
+  coreUpdated = !!(data.version && S.version && data.version !== S.version);
   journal = data.items || [];
   journalHasMore = !!data.has_more;
   S.speaker.mic = data.mic;
@@ -59,7 +58,6 @@ export async function readJournal(signal) {
     S.active = data.active;
     speaker.set({ ...S });
   }
-  return true;
 }
 
 export function profileWakeWords(profile) {
@@ -196,5 +194,5 @@ export function readSidebar(state) {
       detail: parts.join(" · "), active: p.id === state.active,
     };
   });
-  return { profiles, version: state.version, training: Boolean(state.settings.wake_training), updateAvailable: Boolean(state.update_available) };
+  return { profiles, version: state.version, training: Boolean(state.settings.wake_training), updateAvailable: Boolean(state.update_available), menu: state.panel?.menu };
 }

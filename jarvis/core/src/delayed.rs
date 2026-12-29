@@ -5,7 +5,7 @@
 
 use crate::{
     settings::{rand_hex, write_atomic},
-    timers::{format_duration_spoken_ru, parse_duration_slice, reminder_fire, timer_clock},
+    timers::{format_duration_spoken_ru, given, parse_duration_slice, reminder_fire, timer_clock},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -196,7 +196,7 @@ impl Delayed {
                 if ahead > MAX_AHEAD_S {
                     return "Откладываю не дальше недели.".into();
                 }
-                self.run(Cmd::Set { command, fire_at, relative_s: args["time"].is_null().then_some(ahead) }, now)
+                self.run(Cmd::Set { command, fire_at, relative_s: given(args, "time").is_none().then_some(ahead) }, now)
             }
             "list" => json!(self.list().iter().map(|a| json!({
                 "id": a.id, "command": a.command, "at": when(a.fire_at, now),
@@ -698,6 +698,19 @@ mod tests {
         let (due, late) = store.take_due(t + 3600 + LATE_LIMIT_S + 1);
         assert_eq!((due.len(), late.len()), (0, 1));
         assert!(store.list().is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn model_tool_with_every_field_filled() {
+        // Аргументы из журнала #350: ChatGPT по подписке присылает и пустые поля.
+        let path = file();
+        let store = Delayed::open(&path);
+        for (seconds, minutes) in [(60, 0), (0, 1)] {
+            assert_eq!(store.handle_tool(&json!({"action":"set","command":"закрой окно в зимнем саду","seconds":seconds,"minutes":minutes,
+                "hours":0,"time":"","date":"","id":"","all":false}), &now()), "Запланировал: закрыть окно в зимнем саду через 1 минуту.");
+        }
+        assert_eq!(store.list().len(), 1, "та же команда на то же время не двоится");
         let _ = std::fs::remove_file(path);
     }
 

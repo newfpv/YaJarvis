@@ -8,7 +8,7 @@
   overscroll-behavior: contain;
   border: 1px solid var(--soft-line);
   border-radius: 26px;
-  background: #1c1c24;
+  background: var(--card);
   box-shadow: 0 30px 80px -20px rgb(0 0 0 / .8);
   color: var(--fg);
 }

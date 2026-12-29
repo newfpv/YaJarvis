@@ -120,6 +120,16 @@ pub(crate) fn louder(pcm: &[i16], gain: f32) -> Vec<i16> {
     pcm.iter().map(|&v| jarvis_dsp::audio::soft_clip_f32(f32::from(v) * gain)).collect()
 }
 
+/// Эти сервисы сами решают, где началась речь, и на тихом микрофоне Мини 2 и Мини 3 её не слышат.
+fn boosts_quiet_mic(engine: &str) -> bool {
+    matches!(engine, "elevenlabs" | "grok")
+}
+
+/// Порог речи у xAI по умолчанию 0,85: с метра от колонки сервер не замечал, что с ним говорят.
+fn grok_session(instructions: &str, voice: &str, defs: &[Value]) -> Value {
+    json!({"type":"session.update","session":{"instructions":instructions,"voice":voice,"turn_detection":{"type":"server_vad","threshold":0.5},"audio":{"input":{"format":{"type":"audio/pcm","rate":24000}},"output":{"format":{"type":"audio/pcm","rate":24000}}},"tools":defs}})
+}
+
 /// None — голоса ещё не было, усиливать пока нечего: поднялся бы только шум комнаты.
 fn quiet_mic_gain(pcm: &[i16]) -> Option<f32> {
     const FRAME: usize = crate::audio::MIC_RATE as usize / 50;
@@ -314,7 +324,7 @@ impl Voice {
             &p.voice
         };
         let start = match self.id.as_str() {
-            "grok" => json!({"type":"session.update","session":{"instructions":format!("{instructions}\n{context}"),"voice":voice,"turn_detection":{"type":"server_vad"},"audio":{"input":{"format":{"type":"audio/pcm","rate":24000}},"output":{"format":{"type":"audio/pcm","rate":24000}}},"tools":defs}}),
+            "grok" => grok_session(&format!("{instructions}\n{context}"), voice, &defs),
             _ => {
                 let mut backend = defs.clone();
                 if p.web_search {
@@ -580,7 +590,7 @@ impl Voice {
                 &cand.model,
                 voice,
                 &p.voice_fallback,
-                &format!("{instructions}\n{context}"),
+                &format!("{instructions}\n{context}{}", crate::rules::model_note(&cand.model)),
                 &settings.language,
                 &defs,
                 search,
@@ -642,6 +652,10 @@ impl Voice {
                     if search && crate::gemini::is_quota_error(&err_msg) {
                         crate::gemini::block_search(&cand.model);
                         search = false;
+                        continue;
+                    }
+                    // код языка не подошёл модели: тот же ключ и модель, но без него
+                    if crate::gemini::is_language_error(&err_msg) && crate::gemini::relax_language(&cand.model, &settings.language) {
                         continue;
                     }
                     let failure = classify("gemini", Stage::Connect, &err_msg, ws_code, vpn_blocked());
@@ -752,7 +766,13 @@ impl Voice {
                     self.dialog.working(-1);
                     let (name, args, outcome, value) = match result.ok_or("Вызов инструмента завершился")? {
                         Ok(item) => item,
-                        Err(e) if e.is_cancelled() => continue,
+                        Err(e) if e.is_cancelled() => {
+                            // Отменили последний вызов, а ответы остальных уже готовы: модель их ждёт.
+                            if tasks.is_empty() && !gemini_responses.is_empty() {
+                                send(&mut socket, json!({"toolResponse": {"functionResponses": std::mem::take(&mut gemini_responses)}})).await?;
+                            }
+                            continue;
+                        }
                         Err(e) => return Err(e.to_string()),
                     };
                     let id = value
@@ -769,7 +789,7 @@ impl Voice {
                     }
                     music_turn.observe_tool(&name, &args, &outcome);
                     if tasks.is_empty() && self.dialog.user_turns()==1
-                        && matches!(name.as_str(),"set_lamp" | "set_speaker_volume" | "bluetooth" | "schedule" | "delayed_action" | "smart_home" | "alice_command")
+                        && matches!(name.as_str(),"set_lamp" | "set_speaker_volume" | "get_speaker_volume" | "bluetooth" | "schedule" | "delayed_action" | "smart_home" | "alice_command")
                         && !outcome.starts_with("Команду обрабатывает") && !outcome.ends_with('?')
                         && !crate::music::wants_keep_talking(&self.dialog.utterance().1)
                     {
@@ -878,6 +898,7 @@ impl Voice {
                     }
                     let event = message["event"].take();
                     for id in event.pointer("/toolCallCancellation/ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        gemini_responses.retain(|r: &Value| r["id"] != id);
                         if let Some(handle) = handles.remove(id) {
                             handle.abort();
                         }
@@ -1612,6 +1633,20 @@ mod tests {
     }
 
     #[test]
+    fn grok_hears_a_quiet_microphone() {
+        // На тихом микрофоне Grok за всю сессию ни разу не прислал speech_started: порог по умолчанию 0,85.
+        assert!(boosts_quiet_mic("grok") && boosts_quiet_mic("elevenlabs"));
+        assert!(!boosts_quiet_mic("gemini") && !boosts_quiet_mic("openai"));
+        let start = grok_session("Ты Джарвис", "Ara", &[json!({"type":"function","name":"lights"})]);
+        let session = &start["session"];
+        assert_eq!(session["turn_detection"], json!({"type":"server_vad","threshold":0.5}));
+        assert_eq!(session["voice"], "Ara");
+        assert_eq!(session["instructions"], "Ты Джарвис");
+        assert_eq!(session["tools"][0]["name"], "lights");
+        assert_eq!(session["audio"]["input"]["format"]["rate"], 24000);
+    }
+
+    #[test]
     fn speech_started_does_not_mute_initial_turn_before_model_speaks() {
         let ev = json!({"type": "input_audio_buffer.speech_started"});
         assert!(!should_interrupt_on_event("input_audio_buffer.speech_started", false, &ev));
@@ -1740,7 +1775,7 @@ impl Session for Voice {
         if self.id == "elevenlabs" { 0.35 } else { 1.0 }
     }
     fn feed(&self, pcm: &[i16]) {
-        let gain = if self.id == "elevenlabs" {
+        let gain = if boosts_quiet_mic(&self.id) {
             self.mic_level.lock().unwrap().gain(&self.id, pcm)
         } else {
             1.0

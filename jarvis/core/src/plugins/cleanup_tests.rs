@@ -32,7 +32,7 @@ fn files(dir: &Path) -> Vec<String> {
         for entry in std::fs::read_dir(next).unwrap().flatten() {
             if entry.path().is_dir() {
                 queue.push(entry.path());
-            } else {
+            } else if entry.file_name() != "secrets.key" {
                 out.push(entry.path().strip_prefix(dir).unwrap().to_string_lossy().into_owned());
             }
         }

@@ -20,24 +20,91 @@ pub(crate) fn block_search(model: &str) {
     log::info!("Gemini: на {model} поиск в интернете недоступен по квоте — отвечаю без него (YouTube, музыка и дом работают)");
 }
 
+/// Сколько подсказок языка убрать из setup для модели: 0 — ни одной, 1 — язык голоса, 2 — и язык расшифровки.
+/// Список кодов у Gemini Live не описан: незнакомый код закрывает сессию, и тогда разговор открываем без него.
+static LANGUAGE_RELAXED: LazyLock<Mutex<HashMap<String, u8>>> = LazyLock::new(Mutex::default);
+
+/// Отказ из-за кода языка (а не ключа, квоты или сети).
+pub(crate) fn is_language_error(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    !m.contains("api key") && (m.contains("language") || m.contains("invalid argument"))
+}
+
+/// Убрать следующую подсказку языка для модели. `false` — убирать больше нечего.
+pub(crate) fn relax_language(model: &str, language: &str) -> bool {
+    if language_code(language).is_none() {
+        return false;
+    }
+    let mut relaxed = LANGUAGE_RELAXED.lock().unwrap();
+    let level = relaxed.entry(format!("{model}/{language}")).or_default();
+    // У моделей без каталога голосов язык голоса и так не передаём.
+    let next = if *level == 0 && has_voice_catalog(model) { 1 } else { 2 };
+    if *level >= next {
+        return false;
+    }
+    *level = next;
+    log::warn!(
+        "Gemini: {model} не принял код языка «{language}» — открываю разговор без {}",
+        if next == 1 { "языка голоса" } else { "подсказки языка" }
+    );
+    true
+}
+
+fn language_code(language: &str) -> Option<&'static str> {
+    match language {
+        "ru" => Some("ru-RU"),
+        "en" => Some("en-US"),
+        "uk" => Some("uk-UA"),
+        "kk" => Some("kk-KZ"),
+        _ => None,
+    }
+}
+
 /// Отказ по квоте/тарифу (а не сеть или ключ).
 pub(crate) fn is_quota_error(msg: &str) -> bool {
     let m = msg.to_lowercase();
     m.contains("exceeded your current quota") || m.contains("resource_exhausted") || m.contains("check your plan")
 }
 
+pub(crate) fn text_body(contents: &[Value], instructions: &str, defs: &[Value], web_search: bool) -> Value {
+    let mut body = json!({"contents": contents, "systemInstruction": {"parts": [{"text": instructions}]}});
+    let functions = declarations(defs);
+    // generateContent требует этот флаг только при совмещении поиска с вызовами функций.
+    if web_search && !functions.is_empty() {
+        body["toolConfig"] = json!({"includeServerSideToolInvocations": true});
+    }
+    let mut tools = Vec::new();
+    if !functions.is_empty() {
+        tools.push(json!({"functionDeclarations": functions}));
+    }
+    if web_search {
+        tools.push(json!({"googleSearch": {}}));
+    }
+    if !tools.is_empty() {
+        body["tools"] = tools.into();
+    }
+    body
+}
+
 /// Убрать googleSearch из списка инструментов запроса, оставив функции (YouTube, дом и т. д.).
 pub(crate) fn strip_search(body: &mut Value) -> bool {
+    let Some(body) = body.as_object_mut() else { return false };
     let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else { return false };
     let before = tools.len();
     tools.retain(|t| t.get("googleSearch").is_none());
-    let removed = tools.len() != before;
-    if tools.is_empty()
-        && let Some(obj) = body.as_object_mut()
-    {
-        obj.remove("tools");
+    if tools.len() == before {
+        return false;
     }
-    removed
+    if tools.is_empty() {
+        body.remove("tools");
+    }
+    if let Some(config) = body.get_mut("toolConfig").and_then(Value::as_object_mut) {
+        config.remove("includeServerSideToolInvocations");
+        if config.is_empty() {
+            body.remove("toolConfig");
+        }
+    }
+    true
 }
 
 pub(crate) fn declarations(tools: &[Value]) -> Vec<Value> {
@@ -105,16 +172,11 @@ pub(crate) fn live_setup(model: &str, voice: &str, fallback_voice: &str, instruc
         "inputAudioTranscription": {},
         "outputAudioTranscription": {}
     });
-    let language_code = match language {
-        "ru" => Some("ru-RU"),
-        "en" => Some("en-US"),
-        "uk" => Some("uk-UA"),
-        _ => None,
-    };
-    if let Some(code) = language_code {
+    let relaxed = LANGUAGE_RELAXED.lock().unwrap().get(&format!("{model}/{language}")).copied().unwrap_or(0);
+    if let Some(code) = language_code(language).filter(|_| relaxed < 2) {
         setup["inputAudioTranscription"]["languageCodes"] = json!([code]);
         // Gemini 4 без кода языка настраивает голос на американский английский и даёт акцент.
-        if has_voice_catalog(model) {
+        if has_voice_catalog(model) && relaxed < 1 {
             setup["generationConfig"]["speechConfig"]["languageCode"] = json!(code);
         }
     }
@@ -135,6 +197,38 @@ pub(crate) fn live_setup(model: &str, voice: &str, fallback_voice: &str, instruc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_combines_search_and_functions_and_can_retry_without_search() {
+        let defs = [json!({"type": "function", "name": "get_time", "description": "Time"})];
+        let mut body = text_body(&[], "test", &defs, true);
+        assert_eq!(body["tools"][0]["functionDeclarations"][0]["name"], "get_time");
+        assert_eq!(body["tools"][1], json!({"googleSearch": {}}));
+        assert_eq!(body["toolConfig"]["includeServerSideToolInvocations"], true);
+
+        assert!(strip_search(&mut body));
+        assert_eq!(body, text_body(&[], "test", &defs, false));
+        assert!(body.get("toolConfig").is_none());
+        assert!(!strip_search(&mut body));
+    }
+
+    #[test]
+    fn text_omits_tool_config_without_functions() {
+        let mut body = text_body(&[], "test", &[json!({"type": "web_search"})], true);
+        assert_eq!(body["tools"], json!([{"googleSearch": {}}]));
+        assert!(body.get("toolConfig").is_none());
+        assert!(strip_search(&mut body));
+        assert!(body.get("tools").is_none());
+        assert_eq!(body, text_body(&[], "test", &[], false));
+    }
+
+    #[test]
+    fn stripping_search_preserves_function_calling_config() {
+        let mut body = text_body(&[], "test", &[json!({"type": "function", "name": "get_time"})], true);
+        body["toolConfig"]["functionCallingConfig"] = json!({"mode": "AUTO"});
+        assert!(strip_search(&mut body));
+        assert_eq!(body["toolConfig"], json!({"functionCallingConfig": {"mode": "AUTO"}}));
+    }
 
     #[test]
     fn live_setup_keeps_nested_json_schema_constraints() {
@@ -181,6 +275,35 @@ mod tests {
             live_setup("model", "voice", "", "instructions", "", &[], false)["setup"]["inputAudioTranscription"],
             json!({}),
         );
+    }
+
+    #[test]
+    fn kazakh_hints_are_sent_and_dropped_one_by_one() {
+        let setup = |model: &str| live_setup(model, "Charon", "", "i", "kk", &[], false)["setup"].clone();
+        let voice_code = |s: &Value| s["generationConfig"]["speechConfig"].get("languageCode").cloned();
+        let model = "gemini-4-test-kk";
+        let first = setup(model);
+        assert_eq!(first["inputAudioTranscription"], json!({"languageCodes": ["kk-KZ"]}));
+        assert_eq!(voice_code(&first), Some(json!("kk-KZ")));
+        assert!(relax_language(model, "kk"));
+        let second = setup(model);
+        assert_eq!(second["inputAudioTranscription"], json!({"languageCodes": ["kk-KZ"]}));
+        assert_eq!(voice_code(&second), None);
+        assert!(relax_language(model, "kk"));
+        let third = setup(model);
+        assert_eq!(third["inputAudioTranscription"], json!({}));
+        assert_eq!(voice_code(&third), None);
+        assert!(!relax_language(model, "kk"), "a third refusal is a real error");
+        // Без каталога голосов убирать нужно только язык расшифровки.
+        assert!(relax_language("gemini-3.8-test-kk", "kk"));
+        assert!(!relax_language("gemini-3.8-test-kk", "kk"));
+        assert!(!relax_language(model, ""));
+        // Другие языки не затронуты.
+        assert_eq!(live_setup(model, "Charon", "", "i", "ru", &[], false)["setup"]["inputAudioTranscription"], json!({"languageCodes": ["ru-RU"]}));
+        assert!(is_language_error("gemini: Unsupported language code 'kk-KZ' for model"));
+        assert!(is_language_error("gemini: Request contains an invalid argument."));
+        assert!(!is_language_error("API key not valid. Please pass a valid API key."));
+        assert!(!is_language_error("You exceeded your current quota"));
     }
 
     #[test]

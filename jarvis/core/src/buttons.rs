@@ -695,6 +695,46 @@ pub fn persist_mic_muted(data_dir: &std::path::Path, hardware: Option<bool>, mut
     }
 }
 
+/// Сохранённый запрет микрофона при запуске. `mic-adc-cut` значит, что его поставила не команда,
+/// а пропавший звук в режиме без Алисы. Рядом с Алисой за звуком никто не следит и снять запрет некому,
+/// а сама кнопка на Мини и так отключает вход, поэтому такой запрет не переносим (#444, #377).
+pub fn saved_mute(data_dir: &std::path::Path, hardware: Option<bool>) -> bool {
+    let (flag, cut) = (data_dir.join("mic-muted"), data_dir.join("mic-adc-cut"));
+    if cut.is_file() && hardware != Some(true) && !data_dir.join("no-alice").exists() {
+        for file in [&flag, &cut] {
+            let _ = std::fs::remove_file(file);
+        }
+        log::info!("Микрофон: запрет остался от режима без Алисы, снимаю");
+        return false;
+    }
+    std::fs::read(flag).is_ok_and(|v| v == b"1")
+}
+
+#[test]
+fn automatic_cut_does_not_outlive_the_mode_without_alice() {
+    let dir = std::env::temp_dir().join(format!("jarvis-adc-cut-{}", crate::settings::rand_hex(6)));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (flag, cut) = (dir.join("mic-muted"), dir.join("mic-adc-cut"));
+    let set = |f: &std::path::Path| std::fs::write(f, b"1").unwrap();
+    // Без Алисы запрет держится, пока звук не вернётся.
+    set(&flag);
+    set(&cut);
+    std::fs::write(dir.join("no-alice"), b"").unwrap();
+    assert!(saved_mute(&dir, None));
+    assert!(flag.exists() && cut.exists());
+    // Рядом с Алисой снять его некому: кнопка на Мини не шлёт событий.
+    std::fs::remove_file(dir.join("no-alice")).unwrap();
+    assert!(!saved_mute(&dir, None));
+    assert!(!flag.exists() && !cut.exists());
+    // Запрет командой или переключателем остаётся.
+    set(&flag);
+    assert!(saved_mute(&dir, None));
+    set(&cut);
+    assert!(saved_mute(&dir, Some(true)));
+    assert!(flag.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn reset_switch_does_not_override_privacy_on_boot() {
     for id in ["midi", "mini1", "mini2"] {

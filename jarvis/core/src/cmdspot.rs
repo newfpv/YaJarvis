@@ -15,7 +15,56 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub type OnHit = Arc<dyn Fn(String) + Send + Sync>;
+pub type OnHit = Arc<dyn Fn(String, Option<f32>, Ear) + Send + Sync>;
+
+/// С какими порогами модель команд слушает «стоп» и «пауза».
+///
+/// Модель сообщает о слове сразу, как уверенность дошла до порога, и начинает счёт заново. Поэтому
+/// число в ответе всегда чуть выше порога и не показывает, насколько ясно слово прозвучало: поднять
+/// планку потом нельзя, её выбирают при запуске (#409).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Ear {
+    /// Джарвис говорит или звенит таймер: остановить важнее, чем ослышаться.
+    #[default]
+    Keen,
+    /// Играет музыка: слово из песни не должно её выключать.
+    Music,
+    /// Тишина: пороги завода.
+    Factory,
+}
+
+impl Ear {
+    pub fn now(talking: bool, ringing: bool, music: impl FnOnce() -> bool) -> Self {
+        if talking || ringing { Ear::Keen } else if music() { Ear::Music } else { Ear::Factory }
+    }
+
+    fn thresholds(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Ear::Keen => Some(("0.30", "0.45")),
+            Ear::Music => Some(("0.55", "0.55")),
+            Ear::Factory => None,
+        }
+    }
+}
+
+/// Столько тихо, прежде чем модель перезапустится со строгими порогами.
+const STRICTER_AFTER: Duration = Duration::from_secs(2);
+
+pub(crate) fn parse_hit_line(line: &str) -> Option<(String, Option<f32>)> {
+    let rest = line.strip_prefix("HIT ")?;
+    let (raw_phrase, raw_conf) = match rest.split_once('\t') {
+        Some((p, c)) => (p, Some(c)),
+        None => (rest, None),
+    };
+    let phrase = raw_phrase.trim();
+    if phrase.is_empty() {
+        return None;
+    }
+    let conf = raw_conf
+        .and_then(|c| c.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    Some((phrase.to_string(), conf))
+}
 
 #[derive(Default)]
 struct St {
@@ -24,6 +73,9 @@ struct St {
     last_on: Option<Instant>,
     broken: Option<Instant>, // последний неудачный запуск: не перезапускать с нарастающей задержкой
     fail_streak: u32,
+    /// С какими порогами запущена (или запустится) программа и с каких пор хватило бы более строгих.
+    ear: Ear,
+    stricter_since: Option<Instant>,
     /// Запущенный распознаватель ждёт три канала (основной, BNR, сырой), а не один.
     ch3: bool,
     /// Какую из моделей-кандидатов сейчас пробуем.
@@ -256,6 +308,48 @@ mod tests {
     }
 
     #[test]
+    fn activation_models_skip_vad_submodels_on_midi_layout() {
+        // Реальная раскладка Миди: alisa/multiflags.txt (с «human-vad» в version),
+        // alisa/0 — модель «алиса», alisa/1 — seam-vad-decoder (<speech_started>/<speech_finished>).
+        let root = std::env::temp_dir().join(format!("jarvis-midi-vad-{}", crate::settings::rand_hex(6)));
+        let alisa = root.join("activation/alisa");
+        std::fs::create_dir_all(alisa.join("0")).unwrap();
+        std::fs::create_dir_all(alisa.join("1")).unwrap();
+        std::fs::create_dir_all(alisa.join("2")).unwrap();
+        std::fs::write(
+            alisa.join("multiflags.txt"),
+            "n-configs 2\nversion ru-RU-cucumber-alisa-04Apr24-verifier-human-vad-50k\n",
+        ).unwrap();
+        std::fs::write(
+            alisa.join("0/flags.txt"),
+            "spotter-type chen14\nuse-vad false\nversion ru-RU-minispeakers-alisa-23May23-attention-fp16\n",
+        ).unwrap();
+        std::fs::write(alisa.join("0/words.txt"), "filler 0\nалиса 1\n").unwrap();
+        // 1/ отсеивается и по spotter-type/version, и по words.txt
+        std::fs::write(
+            alisa.join("1/flags.txt"),
+            "spotter-type seam-vad-decoder\nversion vad-human-detector-20Oct23-50k-rt\n",
+        ).unwrap();
+        std::fs::write(alisa.join("1/words.txt"), "<speech_finished> 0\n<speech_started> 1\n").unwrap();
+        // 2/ отсеивается только по words.txt со служебными тегами
+        std::fs::write(alisa.join("2/flags.txt"), "spotter-type chen14\n").unwrap();
+        std::fs::write(alisa.join("2/words.txt"), "filler 0\n<speech_started> 1\n").unwrap();
+
+        assert_eq!(
+            activation_model_dirs_in("alisa", &[], &[&root]),
+            vec![alisa.clone(), alisa.join("0")]
+        );
+        // Даже если spotter.json прямо укажет на VAD-подмодель, она не попадёт в кандидаты.
+        let cfg = root.join("spotter.json");
+        std::fs::write(&cfg, serde_json::json!({"models":[{"type":"activation/alisa","path":alisa.join("1")}]}).to_string()).unwrap();
+        assert_eq!(
+            activation_model_dirs_in("alisa", &[&cfg], &[&root]),
+            vec![alisa.clone(), alisa.join("0")]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn detects_userland_arch_across_quasar_fallbacks() {
         let dir = std::env::temp_dir().join(format!("jarvis-spot-arch-{}", crate::settings::rand_hex(6)));
         let libs = dir.join("libs");
@@ -297,6 +391,64 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn talk_and_alarm_come_before_music() {
+        assert_eq!(Ear::now(true, false, || true), Ear::Keen);
+        assert_eq!(Ear::now(false, true, || true), Ear::Keen);
+        assert_eq!(Ear::now(false, false, || true), Ear::Music);
+        assert_eq!(Ear::now(false, false, || false), Ear::Factory);
+    }
+
+    /// Программа получает пороги при запуске. Чуткие нужны сразу, строгие подождут: вдруг разговор продолжится.
+    #[cfg(unix)]
+    #[test]
+    fn thresholds_follow_what_is_happening() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("jarvis-ear-spot-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("spotcmd");
+        std::fs::write(&path, "#!/bin/sh\nprintf 'HIT %s/%s\\t0.5\\n' \"$JARVIS_SPOT_STOP_THR\" \"$JARVIS_SPOT_PAUSE_THR\"\nexec cat >/dev/null\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        let spot = CmdSpotter {
+            path, models: Arc::default(), label: "команды", words: None,
+            on_hit: Arc::new(move |started, _, ear| { let _ = tx.lock().unwrap().send((started, ear)); }),
+            st: Arc::default(), active: Arc::default(), ch3: false, tune_stop: true,
+        };
+        let started = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        spot.feed(&[0; 320], Ear::Music);
+        assert_eq!(started(), ("0.55/0.55".into(), Ear::Music));
+        spot.feed(&[0; 320], Ear::Keen);
+        assert_eq!(started(), ("0.30/0.45".into(), Ear::Keen));
+        for _ in 0..3 { spot.feed(&[0; 320], Ear::Factory); }
+        spot.feed(&[0; 320], Ear::Keen);
+        // Разговор продолжился: прежняя пауза уже не считается.
+        std::thread::sleep(STRICTER_AFTER);
+        spot.feed(&[0; 320], Ear::Factory);
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "на короткую паузу модель не перезапускаем");
+        std::thread::sleep(STRICTER_AFTER);
+        spot.feed(&[0; 320], Ear::Factory);
+        assert_eq!(started(), ("/".into(), Ear::Factory));
+        drop(spot);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parse_hit_line_extracts_phrase_and_optional_confidence() {
+        assert_eq!(parse_hit_line("HIT стоп"), Some(("стоп".into(), None)));
+        assert_eq!(parse_hit_line("HIT стоп\t0.4840"), Some(("стоп".into(), Some(0.484))));
+        assert_eq!(
+            parse_hit_line("HIT  включи свет \t0.9123 "),
+            Some(("включи свет".into(), Some(0.9123)))
+        );
+        assert_eq!(parse_hit_line("HIT стоп\tbad"), Some(("стоп".into(), None)));
+        assert_eq!(parse_hit_line("HIT стоп\t-1.0"), Some(("стоп".into(), None)));
+        assert_eq!(parse_hit_line("HIT стоп\tNaN"), Some(("стоп".into(), None)));
+        assert_eq!(parse_hit_line("OTHER стоп"), None);
+        assert_eq!(parse_hit_line("HIT "), None);
+    }
 }
 
 const IDLE_STOP: Duration = Duration::from_secs(120);
@@ -313,6 +465,8 @@ pub struct CmdSpotter {
     active: Arc<AtomicBool>,
     /// spotcmd умеет три канала (JARVIS_SPOT_CH3): модели слова Яндекса получают их как у Алисы.
     ch3: bool,
+    /// Подстраивать пороги «стоп»/«пауза» только для встроенного распознавателя команд.
+    tune_stop: bool,
 }
 
 /// Новый spotcmd понимает JARVIS_SPOT_CH3; старый (с прежней установки) — только моно.
@@ -459,6 +613,7 @@ impl CmdSpotter {
             st: Arc::default(),
             active: Arc::new(AtomicBool::new(false)),
             ch3: false,
+            tune_stop: true,
         })
     }
 
@@ -489,6 +644,7 @@ impl CmdSpotter {
             on_hit,
             st: Arc::default(),
             active: Arc::new(AtomicBool::new(false)),
+            tune_stop: false,
         })
     }
 
@@ -512,8 +668,30 @@ impl CmdSpotter {
     }
 
     /// Кадр микрофона, пока Джарвис занят. Запускает распознаватель, если он ещё не работает.
-    pub fn feed(&self, pcm: &[i16]) {
+    pub fn feed(&self, pcm: &[i16], ear: Ear) {
+        self.listen_as(ear);
         self.feed_multi(pcm, None);
+    }
+
+    /// Пороги меняются только с перезапуском. Пока новая модель открывается, звук копится во входе программы.
+    fn listen_as(&self, ear: Ear) {
+        if !self.tune_stop {
+            return;
+        }
+        let mut st = self.st.lock().unwrap();
+        if ear == st.ear {
+            st.stricter_since = None;
+            return;
+        }
+        if st.child.is_some() && ear > st.ear
+            && st.stricter_since.get_or_insert_with(Instant::now).elapsed() < STRICTER_AFTER {
+            return;
+        }
+        st.ear = ear;
+        st.stricter_since = None;
+        // Прежняя программа дослушает то, что уже получила, и выйдет: вход закрыт.
+        st.child = None;
+        st.feed = None;
     }
 
     /// То же с тремя каналами Яндекса (основной, BNR, сырой), если они есть.
@@ -556,6 +734,11 @@ impl CmdSpotter {
         }
         if self.ch3 {
             cmd.env("JARVIS_SPOT_CH3", "1");
+        }
+        let ear = st.ear;
+        if let Some((stop, pause)) = ear.thresholds().filter(|_| self.tune_stop) {
+            cmd.env("JARVIS_SPOT_STOP_THR", stop);
+            cmd.env("JARVIS_SPOT_PAUSE_THR", pause);
         }
         cmd.env(
             "LD_LIBRARY_PATH",
@@ -642,8 +825,8 @@ impl CmdSpotter {
             (self.on_hit.clone(), self.st.clone(), self.active.clone(), self.models.clone());
         let _ = std::thread::Builder::new().name("spotcmd-out".into()).stack_size(128 * 1024).spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if let Some(p) = line.strip_prefix("HIT ") {
-                    on_hit(p.trim().to_string());
+                if let Some((phrase, conf)) = parse_hit_line(&line) {
+                    on_hit(phrase, conf, ear);
                 }
             }
             let status = child.wait();
@@ -709,13 +892,61 @@ pub(crate) fn model_ready(dir: &Path) -> bool {
     dir.join("multiflags.txt").is_file() || dir.join("flags.txt").is_file()
 }
 
+/// Проверяет, что каталог содержит именно модель слова активации, а не вспомогательный
+/// детектор речи (например, `activation/alisa/1` на Миди — `seam-vad-decoder` с `<speech_started>`).
+fn is_activation_model(dir: &Path) -> bool {
+    if dir.join("multiflags.txt").is_file() {
+        return true;
+    }
+    let flags_path = dir.join("flags.txt");
+    if !flags_path.is_file() {
+        return false;
+    }
+    if let Ok(flags) = std::fs::read_to_string(&flags_path) {
+        for line in flags.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(key), Some(val)) = (parts.next(), parts.next()) else { continue };
+            let val_lc = val.to_ascii_lowercase();
+            if key.eq_ignore_ascii_case("spotter-type")
+                && (val_lc.contains("vad") || val_lc.contains("intonation"))
+            {
+                return false;
+            }
+            if key.eq_ignore_ascii_case("version") && val_lc.starts_with("vad-") {
+                return false;
+            }
+        }
+    }
+    if let Ok(words) = std::fs::read_to_string(dir.join("words.txt")) {
+        let mut saw_any = false;
+        let mut has_real_word = false;
+        for line in words.lines() {
+            let Some(word) = line.split_whitespace().next() else { continue };
+            let lower = word.to_ascii_lowercase();
+            if matches!(lower.as_str(), "filler" | "sil" | "<sil>") {
+                continue;
+            }
+            saw_any = true;
+            if !(word.starts_with('<') && word.ends_with('>')) {
+                has_real_word = true;
+                break;
+            }
+        }
+        if saw_any && !has_real_word {
+            return false;
+        }
+    }
+    true
+}
+
 // Some firmware stores the actual models under activation/{alisa,yandex}/{0,1}.
-// Do not accept verifier-model or counteractivation-features as wake detectors.
+// Do not accept verifier-model, counteractivation-features, or VAD submodels
+// (such as activation/alisa/1 seam-vad-decoder on Midi) as wake detectors.
 // The directory itself goes first: with multiflags.txt its numbered parts are not
 // standalone models, and the library refuses them.
 fn activation_variants(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if model_ready(dir) {
+    if is_activation_model(dir) {
         out.push(dir.to_path_buf());
     }
     let mut numbered: Vec<(u32, PathBuf)> = std::fs::read_dir(dir)
@@ -725,7 +956,7 @@ fn activation_variants(dir: &Path) -> Vec<PathBuf> {
         .filter_map(|e| {
             let n = e.file_name().to_str()?.parse::<u32>().ok()?;
             let p = e.path();
-            model_ready(&p).then_some((n, p))
+            is_activation_model(&p).then_some((n, p))
         })
         .collect();
     numbered.sort();

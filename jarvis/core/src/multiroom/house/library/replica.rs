@@ -277,7 +277,7 @@ impl Replica {
             }
             let next = ordered(&source, live(&merged.facts));
             if next != source {
-                memory.set_profile_if_current(Some(&source), &next).map_err(|_| invalid())?;
+                memory.copy_profile(Some(&source), &next).map_err(|_| invalid())?;
             }
             persist(&self.path("facts"), &index(&merged.facts)?)?;
         }

@@ -1,14 +1,21 @@
 //! Classic STT → tools/LLM → TTS, without a Go process.
 use crate::{plugins::Host,settings::{Settings,Profile},tools::Tools,journal::Journal,session::{Session,Dialog}};
-use std::{sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering},mpsc::{Receiver,SyncSender,sync_channel}},time::Duration};
+use std::{future::Future,sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering},mpsc::{Receiver,SyncSender,sync_channel}},time::Duration};
 use tokio::sync::mpsc;
 use serde_json::{Value,json};
+mod streaming;
+
 use base64::{Engine as _,engine::general_purpose::STANDARD as B64};
 
 pub struct Classic {
     dialog:Dialog,frames:mpsc::Sender<Vec<i16>>,say:mpsc::Sender<String>,
     out:Mutex<Option<SyncSender<Vec<i16>>>>,audio:Mutex<Option<Receiver<Vec<i16>>>>,
     closed:AtomicBool,generation:AtomicU64,interrupted:AtomicBool,sounding:AtomicBool,stop:tokio::sync::Notify,
+    streaming_stt: bool,
+    lost_pcm: AtomicBool,
+    capture_overflow: tokio::sync::Notify,
+    capture_queued: AtomicU64,
+    capture_peak: AtomicU64,
     reply_echo:std::sync::atomic::AtomicUsize,
     last_failure:Mutex<Option<crate::voice_error::VoiceFailure>>,
 }
@@ -19,6 +26,23 @@ struct Context {
     gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,
     proxy:Option<Arc<crate::vpn::Proxy>>,
 }
+/// Распознаватели описывают звуки текстом: «(кашляет)», «[музыка]». Это не слова человека, и ответ из-за
+/// них обрываться не должен (#401).
+fn without_sound_tags(text:&str)->String{
+    let (mut out,mut rest,mut cut)=(String::new(),text.trim(),false);
+    while let Some(open)=rest.find(['(','[']){
+        let close=if rest.as_bytes()[open]==b'(' {')'} else {']'};
+        let Some(len)=rest[open..].find(close) else {break};
+        out.push_str(&rest[..open]);
+        rest=&rest[open+len+1..];
+        cut=true;
+    }
+    out.push_str(rest);
+    if !cut {return out;}
+    if !out.chars().any(char::is_alphanumeric) {return String::new();}
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn gemini_stt_body(audio_b64:&str,language:&str)->Value{
     let language=language.trim();
     let prompt=if language.is_empty(){
@@ -45,13 +69,117 @@ fn gemini_tts_body(text:&str,voice:&str)->Value{
         }
     })
 }
-async fn gemini_voice_request(context:&Context,op:&str,model:&str,body:Value,timeout:Duration)->Result<Value,String>{
+/// Чем сходить за распознаванием или синтезом Gemini.
+struct GeminiVoice<'a> {
+    host:&'a Host,settings:&'a Settings,
+    pool:Option<&'a crate::gemini_pool::GeminiPool>,
+    proxy:Option<&'a crate::vpn::Proxy>,
+}
+impl Context {
+    fn gemini(&self)->GeminiVoice<'_>{
+        GeminiVoice{host:&self.host,settings:&self.settings,pool:self.gemini_pool.as_deref(),proxy:self.proxy.as_deref()}
+    }
+}
+/// Синтез, который умеет шептать: на Мини 2 первый отвечает за 2,5 с, второй за 4,3 с, лимиты у них разные.
+pub(crate) const WHISPER_MODELS:[&str;2]=["gemini-3.8-flash-lite-tts","gemini-3.8-flash-tts"];
+fn whisper_body(text:&str,voice:&str)->Value{
+    json!({
+        "contents":[{"role":"user","parts":[{"text":text,"speech_metadata":{"style":"whispering, soft and calm"}}]}],
+        "generationConfig":{
+            "responseModalities":["AUDIO"],
+            "speechConfig":{"voiceConfig":{"voice":voice}}
+        }
+    })
+}
+/// То же для потока: звук приходит, пока фраза ещё озвучивается.
+fn gemini_stream_body(model:&str,text:&str,voice:&str,style:Option<&str>)->Value{
+    let mut content=json!({"type":"text","text":text});
+    if let Some(style)=style{content["annotations"]=json!([{"type":"speech_metadata","style":style}]);}
+    json!({
+        "model":model,"stream":true,"store":false,
+        "input":[{"type":"user_input","content":[content]}],
+        "response_format":{"type":"audio"},
+        "generation_config":{"speech_config":[{"voice":voice}]}
+    })
+}
+/// Модели, у которых потока нет, а обычный запрос работает: больше не пробуем, чтобы не терять время на каждой фразе.
+static NO_STREAM:Mutex<std::collections::BTreeSet<String>>=Mutex::new(std::collections::BTreeSet::new());
+fn streams(model:&str)->bool{!NO_STREAM.lock().unwrap().contains(model)}
+/// Обычный запрос сработал после отказа потока `why`.
+fn stream_refused(model:&str,why:&str){
+    if why.contains("400")||why.contains("404"){NO_STREAM.lock().unwrap().insert(model.to_owned());}
+}
+/// Речь Gemini потоком, куски 24 кГц уходят в `sound`. Ошибка снаружи — не прозвучало ничего, внутри — фраза оборвалась.
+async fn gemini_stream(gemini:&GeminiVoice<'_>,model:&str,body:Value,timeout:Duration,sound:&mpsc::UnboundedSender<Vec<i16>>)->Result<Result<(),String>,String>{
+    let provider=gemini.host.provider("gemini")?;
+    let (provider,body)=(&provider,&body);
+    with_gemini_key(gemini,model,|key|async move{
+        let mut heard=false;
+        let result=provider.speak(json!({"key":key,"body":body}),timeout,|pcm|{
+            heard=true;
+            let _=sound.send(pcm.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])).collect());
+        }).await;
+        // Часть фразы уже прозвучала: начинать её заново другим ключом нельзя.
+        match result {Err(err) if !heard=>Err(err),result=>Ok(result)}
+    }).await
+}
+/// Текст шёпотом, куски 24 кГц уходят в `sound`. Голоса каталога и обычные называются по-разному: не подошёл первый, берём следующий.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn whisper(host:&Host,settings:&Settings,pool:Option<&crate::gemini_pool::GeminiPool>,proxy:Option<&crate::vpn::Proxy>,model:&str,voices:&[&str],text:&str,sound:&mpsc::UnboundedSender<Vec<i16>>)->Result<(),String>{
+    let gemini=GeminiVoice{host,settings,pool,proxy};
+    let mut why=String::from("не выбран голос");
+    for voice in voices.iter().filter(|v|!v.is_empty()) {
+        let streaming=streams(model);
+        if streaming {
+            let body=gemini_stream_body(model,text,voice,Some("whispering, soft and calm"));
+            let result=gemini_stream(&gemini,model,body,Duration::from_secs(20),sound).await;
+            match result {
+                Ok(done)=>{
+                    if let Err(err)=done{log::warn!("шёпот: фраза оборвалась ({err})");}
+                    return Ok(());
+                }
+                Err(err)=>why=err,
+            }
+            if why.contains("429")||why.contains("лимит"){break;}
+            log::info!("шёпот: поток не открылся ({}), прошу фразу целиком",why.chars().take(160).collect::<String>());
+        }
+        match gemini_voice_request(&gemini,"tts",model,whisper_body(text,voice),Duration::from_secs(20)).await {
+            Ok(result)=>{
+                if streaming{stream_refused(model,&why);}
+                let _=sound.send(tts_samples(&result)?);
+                return Ok(());
+            }
+            Err(err)=>{
+                let voice_refused=err.contains("400")||err.contains("INVALID_ARGUMENT");
+                why=err;
+                if !voice_refused{break;}
+            }
+        }
+    }
+    Err(why)
+}
+fn tts_samples(result:&Value)->Result<Vec<i16>,String>{
+    let b64=result["audio"].as_str().or_else(||result["audio_b64"].as_str()).ok_or("Нет голоса TTS")?;
+    let bytes=B64.decode(b64).map_err(|_|"Неверный голос TTS")?;
+    let rate=result["rate"].as_u64().unwrap_or(24000) as usize;
+    if !matches!(rate,16000|24000|48000) || bytes.len()%2!=0{return Err("Неверный формат TTS".into());}
+    let samples:Vec<i16>=bytes.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])).collect();
+    Ok(resample_pcm(&samples,rate,24000))
+}
+async fn gemini_voice_request(context:&GeminiVoice<'_>,op:&str,model:&str,body:Value,timeout:Duration)->Result<Value,String>{
+    let provider=context.host.provider("gemini")?;
+    let (provider,body)=(&provider,&body);
+    with_gemini_key(context,model,|key|async move{
+        provider.request("gemini",json!({"op":op,"key":key,"model":model,"body":body}),timeout).await
+    }).await
+}
+/// Сходить в Gemini ключом, у которого ещё есть лимит; кончился — следующим.
+async fn with_gemini_key<T,F:Future<Output=Result<T,String>>>(context:&GeminiVoice<'_>,model:&str,call:impl Fn(String)->F)->Result<T,String>{
     let all_keys=crate::gemini_pool::effective_keys(&context.settings.gemini_keys,&context.settings.gemini_key);
     if all_keys.is_empty(){return Err("Добавьте ключ Gemini в «Подключениях»".into());}
-    let provider=context.host.provider("gemini")?;
     let models=vec![model.to_string()];
     let now=crate::gemini_pool::now_unix();
-    let candidates=match context.gemini_pool.as_ref(){
+    let candidates=match context.pool{
         Some(pool)=>pool.candidates(&all_keys,&context.settings.gemini_key,&models,now),
         None=>all_keys.iter().enumerate().map(|(key_index,key)| crate::gemini_pool::Candidate{
             key_index,key:key.clone(),tail:crate::gemini_pool::key_tail(key),model:model.to_string(),
@@ -59,22 +187,22 @@ async fn gemini_voice_request(context:&Context,op:&str,model:&str,body:Value,tim
     };
     let tz=jiff::tz::TimeZone::get(&context.settings.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
     if candidates.is_empty(){
-        if let Some(pool)=context.gemini_pool.as_ref(){
+        if let Some(pool)=context.pool{
             return Err(pool.all_exhausted_failure(&all_keys,&models,now,&tz).detail);
         }
         return Err("Нет доступных ключей Gemini".into());
     }
-    let vpn_blocked=context.proxy.as_ref().is_some_and(|p| matches!(p.route("gemini"),crate::vpn::Route::Blocked(_)));
+    let vpn_blocked=context.proxy.is_some_and(|p| matches!(p.route("gemini"),crate::vpn::Route::Blocked(_)));
     let mut last_err:Option<String>=None;
     for (i,cand) in candidates.iter().enumerate(){
-        match provider.request("gemini",json!({"op":op,"key":&cand.key,"model":&cand.model,"body":&body}),timeout).await{
+        match call(cand.key.clone()).await{
             Ok(value)=>{
-                if let Some(pool)=context.gemini_pool.as_ref(){pool.record_success(&cand.key,&cand.model);}
+                if let Some(pool)=context.pool{pool.record_success(&cand.key,&cand.model);}
                 return Ok(value);
             }
             Err(err)=>{
                 let overloaded=err.contains("503")||err.contains("UNAVAILABLE")||err.contains("overloaded")||err.contains("не ответил вовремя");
-                if let Some(pool)=context.gemini_pool.as_ref(){
+                if let Some(pool)=context.pool{
                     if !overloaded{
                         let failure=crate::voice_error::classify("gemini",crate::voice_error::Stage::Connect,&err,None,vpn_blocked);
                         if pool.record_failure(&cand.key,cand.key_index,&cand.model,&failure,crate::gemini_pool::now_unix(),&tz).is_some(){
@@ -93,6 +221,14 @@ async fn gemini_voice_request(context:&Context,op:&str,model:&str,body:Value,tim
     }
     Err(last_err.unwrap_or_else(||"Все ключи Gemini в лимите".into()))
 }
+fn tts_voice(context:&Context)->&str{
+    let provider=context.profile.effective_tts_engine();
+    if !context.profile.tts_voice.is_empty(){context.profile.tts_voice.as_str()}else if provider=="gemini"{crate::settings::GEMINI_TTS_DEFAULT_VOICE}else if !context.profile.voice.is_empty(){context.profile.voice.as_str()}else if provider=="openai"{"alloy"}else{""}
+}
+/// Модель озвучки Gemini.
+fn tts_model(context:&Context)->&str{
+    if context.profile.tts_model.is_empty(){crate::settings::GEMINI_TTS_DEFAULT_MODEL}else{&context.profile.tts_model}
+}
 /// Голос ответа уже отдаётся в плеер. Снимается и при отмене задачи.
 struct Sounding<'a>(&'a AtomicBool);
 impl<'a> Sounding<'a> {
@@ -109,7 +245,8 @@ impl Classic {
     pub fn open_with(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,journal:Arc<Journal>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32,speaker:Option<crate::bio::Speaker>)->Arc<Self>{
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
-        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),reply_echo:Default::default(),last_failure:Mutex::new(None)});
+        let streaming_stt = host.stt_stream_peer(profile.effective_stt_engine()).is_some();
+        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model),frames,say,out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),streaming_stt, lost_pcm: AtomicBool::new(false),capture_overflow: Default::default(),capture_queued: Default::default(),capture_peak: Default::default(),reply_echo:Default::default(),last_failure:Mutex::new(None)});
         let single_reply = profile.single_reply;
         let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let barge=settings.voice_barge_in;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,history:Mutex::new(Vec::new()),gemini_pool,proxy});
         rt.spawn(async move {
@@ -118,11 +255,35 @@ impl Classic {
             let mut tasks=tokio::task::JoinSet::new();
             let mut hearing=tokio::task::JoinSet::<(u64,Result<String,String>)>::new();
             let (mut phrases,mut answered)=(0u64,0u64);
+            let mut stream: Option<streaming::Turn> = None;
+            let mut pending_phrase = None;
+            let mut deferred_open = false;
+            let stream_serial = Arc::new(tokio::sync::Mutex::new(()));
+            let mut pending_stream_pcm = Vec::new();
             loop {tokio::select! {
                 biased;
                 _=actor.stop.notified()=>break,
+                _=actor.capture_overflow.notified(), if actor.streaming_stt=>{
+                    log::debug!(
+                        "Classic streaming STT: outcome=stream_capture_overflow capture_queued_samples={} capture_peak_samples={}",
+                        actor.capture_queued.load(Ordering::Relaxed), actor.capture_peak.load(Ordering::Relaxed),
+                    );
+                    actor.dialog.finish_turn("stream_capture_overflow");
+                    break;
+                },
                 Some(text)=messages.recv()=>{
+                    if actor.streaming_stt {
+                        stream.take();
+                        pending_phrase = None;
+                        deferred_open = false;
+                        vad.preroll.clear();
+                        vad.speech.clear();
+                        vad.speaking = false;
+                        vad.echo = 0;
+                        vad.quiet = ECHO_GAP;
+                    }
                     hearing.abort_all();answered=phrases;tasks.abort_all();let generation=actor.generation.fetch_add(1,Ordering::SeqCst)+1;
+                    actor.dialog.working(1);
                     let me=actor.clone();let context=context.clone();tasks.spawn(async move{me.speak(&context,&text,generation).await});
                 },
                 result=tasks.join_next(),if !tasks.is_empty()=>{
@@ -140,6 +301,14 @@ impl Classic {
                 heard=hearing.join_next(),if !hearing.is_empty()=>{
                     actor.dialog.working(-1);
                     let Some(Ok((phrase,heard)))=heard else { continue };
+                    if actor.streaming_stt {
+                        if pending_phrase != Some(phrase) || actor.closed.load(Ordering::SeqCst)
+                            || actor.lost_pcm.load(Ordering::Acquire)
+                        {
+                            continue;
+                        }
+                        pending_phrase = None;
+                    }
                     match heard {
                         // Более новая фраза уже получила ответ: опоздавшая старая не нужна.
                         Ok(_) if phrase<answered => {},
@@ -163,34 +332,113 @@ impl Classic {
                     }
                 },
                 Some(pcm)=input.recv()=>{
+                    if actor.streaming_stt {
+                        actor.capture_queued.fetch_sub(pcm.len() as u64, Ordering::Relaxed);
+                    }
                     if single_reply && actor.dialog.followups_blocked() {
                         continue;
                     }
                     vad.expect_echo(actor.reply_echo.swap(0,Ordering::SeqCst));
-                    let (started,finished)=vad.feed_chunks(&pcm);
-                    if vad.speaking {
-                        actor.dialog.confirmed_speech(std::time::Instant::now());
-                    }
-                    if started && barge && actor.sounding.load(Ordering::SeqCst) {
-                        tasks.abort_all();
-                        actor.generation.fetch_add(1,Ordering::SeqCst);
-                        actor.interrupted.store(true,Ordering::SeqCst);
-                    }
-                    for utt in finished {
-                        crate::lat::mark("конец фразы (VAD)");
-                        if single_reply {
-                            actor.dialog.block_followups();
+                    let chunk_size = if actor.streaming_stt { 320 } else { pcm.len().max(1) };
+                    'input: for chunk in pcm.chunks(chunk_size) {
+                        let was_speaking = vad.speaking;
+                        let was_confirmed = was_speaking && vad.voiced_frames >= 2;
+                        let (started, finished) = vad.feed_chunks(chunk);
+                        let confirmed = (vad.speaking && vad.voiced_frames >= 2) || !finished.is_empty();
+                        if actor.streaming_stt {
+                            if started {
+                                deferred_open = pending_phrase.is_some();
+                            }
+                            let open_now = (started && !deferred_open) || (deferred_open && confirmed);
+                            if open_now {
+                                if deferred_open {
+                                    // This candidate now meets the same voiced-frame rule as a
+                                    // completed phrase. Only now can it replace the old final.
+                                    pending_phrase = None;
+                                    hearing.abort_all();
+                                    deferred_open = false;
+                                }
+                                stream = context.host.stt_stream_peer(context.profile.effective_stt_engine())
+                                    .map(|peer| streaming::Turn::open(
+                                        peer, context.profile.stt_model.clone(), context.settings.language.clone(),
+                                        stream_serial.clone(),
+                                    ));
+                                if let Some(turn) = stream.as_mut() {
+                                    // Capture already holds the pre-roll and the current chunk.
+                                    turn.push(finished.first().unwrap_or(&vad.speech));
+                                }
+                            } else if was_speaking && let Some(turn) = stream.as_mut() {
+                                pending_stream_pcm.extend_from_slice(chunk);
+                                if pending_stream_pcm.len() >= jarvis_plugin_sdk::streaming_stt::MAX_FRAME_SAMPLES as usize || !vad.speaking {
+                                    turn.push(&pending_stream_pcm);
+                                    pending_stream_pcm.clear();
+                                }
+                            }
+                            if !vad.speaking && finished.is_empty() && was_speaking {
+                                stream.take();
+                                deferred_open = false;
+                            }
                         }
-                        phrases+=1;
-                        let me=actor.clone();let context=context.clone();let phrase=phrases;
-                        actor.dialog.working(1);hearing.spawn(async move{(phrase,me.recognize(&context,utt).await)});
-                        if single_reply {
-                            break;
+                        if vad.speaking && (!actor.streaming_stt || confirmed) {
+                            actor.dialog.confirmed_speech(std::time::Instant::now());
+                        }
+                        let barge_start = if actor.streaming_stt { confirmed && !was_confirmed } else { started };
+                        if barge_start && barge && actor.sounding.load(Ordering::SeqCst) {
+                            tasks.abort_all();
+                            actor.generation.fetch_add(1,Ordering::SeqCst);
+                            actor.interrupted.store(true,Ordering::SeqCst);
+                        }
+                        for utt in finished {
+                            crate::lat::mark("конец фразы (VAD)");
+                            if single_reply {
+                                actor.dialog.block_followups();
+                            }
+                            phrases+=1;
+                            let me=actor.clone();let context=context.clone();let phrase=phrases;
+                            let finalizing = stream.take().map(streaming::Turn::finish);
+                            if actor.streaming_stt {
+                                pending_phrase = Some(phrase);
+                                log::debug!(
+                                    "Classic streaming STT: VAD end capture_queued_samples={} capture_peak_samples={}",
+                                    actor.capture_queued.load(Ordering::Relaxed),
+                                    actor.capture_peak.swap(0, Ordering::Relaxed),
+                                );
+                            }
+                            actor.dialog.working(1);
+                            hearing.spawn(async move {
+                                let result = match finalizing {
+                                    Some(result) => match result.await {
+                                        Ok(streaming::Outcome::Final(text)) => Ok(text),
+                                        Ok(streaming::Outcome::Wav) => me.recognize(&context, utt).await,
+                                        Err(error) => Err(error),
+                                    },
+                                    None if me.streaming_stt => {
+                                        log::debug!("Classic streaming STT: outcome=stream_unavailable");
+                                        Err("stream_unavailable".into())
+                                    }
+                                    None => me.recognize(&context, utt).await,
+                                };
+                                (phrase, result)
+                            });
+                            if single_reply {
+                                break 'input;
+                            }
                         }
                     }
+                    if let Some(turn) = stream.as_mut() {
+                        turn.push(&pending_stream_pcm);
+                    }
+                    pending_stream_pcm.clear();
                 },
             }}
-            hearing.shutdown().await;tasks.shutdown().await;actor.out.lock().unwrap().take();
+            drop(stream);
+            let abandoned = hearing.len() + tasks.len();
+            hearing.shutdown().await;
+            tasks.shutdown().await;
+            if actor.streaming_stt && abandoned != 0 {
+                actor.dialog.working(-(abandoned as i32));
+            }
+            actor.out.lock().unwrap().take();
         });me
     }
     fn record_failure(&self, context: &Context, provider: &str, stage: crate::voice_error::Stage, err: &str) {
@@ -219,7 +467,7 @@ impl Classic {
             "gemini"=>{
                 let model=crate::settings::batch_stt_model("gemini",&context.profile.stt_model);
                 let body=gemini_stt_body(&wav_b64,&context.settings.language);
-                match gemini_voice_request(context,"stt",model,body,Duration::from_secs(45)).await {
+                match gemini_voice_request(&context.gemini(),"stt",model,body,Duration::from_secs(45)).await {
                     Ok(v) => v,
                     Err(e) => { log::warn!("классический STT (gemini): {e}"); self.record_failure(context, "gemini", crate::voice_error::Stage::Connect, &e); return Err(e); }
                 }
@@ -230,9 +478,9 @@ impl Classic {
             },
         };
         crate::lat::mark("STT готов");
-        let text=response.as_str().or_else(||response["text"].as_str()).unwrap_or("").trim();
+        let text=without_sound_tags(response.as_str().or_else(||response["text"].as_str()).unwrap_or(""));
         if text.is_empty(){log::debug!("классический STT ({stt}): пустой результат");}
-        Ok(text.to_owned())
+        Ok(text)
     }
     async fn answer(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
         self.dialog.on_user_final(text);
@@ -253,6 +501,14 @@ impl Classic {
             return Ok(());
         }
         if crate::fastcmd::is_stop(command){
+            if self.dialog.user_turns() == 1 && let Some(timers) = &context.tools.timers
+                && !timers.is_ringing() && let Some(reply) = timers.stopwatch.short_stop(command)
+            {
+                self.dialog.annotate("секундомер", &reply);
+                self.dialog.finish_turn("");
+                self.dialog.request_close();
+                return Ok(());
+            }
             if crate::fastcmd::is_stop_all(command) {
                 self.dialog.request_stop_all();
             }
@@ -300,6 +556,16 @@ impl Classic {
             self.dialog.annotate("пропущенное", &answer);
             self.speak(context, &answer, generation).await?;
             self.dialog.finish_turn("");
+            return Ok(());
+        }
+        if let Some(timers) = &context.tools.timers
+            && let Some(action) = timers.stopwatch.command(command)
+        {
+            let answer = timers.stopwatch.apply(action);
+            self.dialog.annotate("секундомер", &answer);
+            self.speak(context, &answer, generation).await?;
+            self.dialog.finish_turn("");
+            if self.dialog.user_turns() == 1 { self.dialog.request_close(); }
             return Ok(());
         }
         if (context.settings.native_timers || context.settings.standalone_no_alice)
@@ -543,7 +809,69 @@ impl Classic {
                 )
                 .await;
         }
-        let voice=if !context.profile.tts_voice.is_empty(){context.profile.tts_voice.as_str()}else if provider=="gemini"{crate::settings::GEMINI_TTS_DEFAULT_VOICE}else if !context.profile.voice.is_empty(){context.profile.voice.as_str()}else if provider=="openai"{"alloy"}else{""};
+        // У Gemini звук идёт потоком: один запрос, а речь начинается сразу. Дробить ответ незачем, лимит там по запросам.
+        let mut refused=None;
+        if provider=="gemini"{
+            let model=tts_model(context);
+            if streams(model){
+                match self.speak_stream(context,model,text,generation).await{
+                    Ok(())=>return Ok(()),
+                    // Минуту уже промолчали: вторую на обычный запрос не тратим.
+                    Err(why) if why.contains("вовремя")=>{self.record_failure(context,"gemini",crate::voice_error::Stage::Connect,&why);return Err(why);}
+                    Err(why)=>{
+                        log::info!("озвучка: поток не открылся ({}), прошу ответ целиком",why.chars().take(160).collect::<String>());
+                        refused=Some((model,why));
+                    }
+                }
+            }
+        }
+        let parts=if provider=="gemini"{vec![text.to_owned()]}else{crate::speech_parts::split(text)};
+        // Ответ считается звучащим и между частями: перебить его можно в любой момент.
+        let (asked,sounding)=(AtomicU64::new(0),std::sync::OnceLock::new());
+        crate::speech_parts::speak(parts,|part|{
+            let start=asked.fetch_add(1,Ordering::SeqCst)==0;
+            async move{
+                let sound=self.synthesize(context,&part).await;
+                // Начало ответа уже звучит: это не сбой, из-за которого закрывают разговор.
+                if sound.is_err()&&!start{*self.last_failure.lock().unwrap()=None;}
+                sound
+            }
+        },|samples|{
+            sounding.get_or_init(||{
+                crate::lat::mark("TTS: синтез готов, отдаю в плеер");
+                if let Some((model,why))=&refused{stream_refused(model,why);}
+                Sounding::new(&self.sounding)
+            });
+            self.play_samples(samples,generation)
+        }).await
+    }
+    /// Озвучить ответ потоком Gemini. Ошибка — не прозвучало ничего, и ответ можно попросить целиком.
+    async fn speak_stream(&self,context:&Context,model:&str,text:&str,generation:u64)->Result<(),String>{
+        let (sound,mut pieces)=mpsc::unbounded_channel();
+        let gemini=context.gemini();
+        let body=gemini_stream_body(model,text,tts_voice(context),None);
+        self.play_stream(async move{gemini_stream(&gemini,model,body,Duration::from_secs(60),&sound).await},&mut pieces,generation).await
+    }
+    /// Отдавать в плеер куски, пока запрос `make` их присылает. Ответ перебили — запрос отменяется.
+    async fn play_stream(&self,make:impl Future<Output=Result<Result<(),String>,String>>,pieces:&mut mpsc::UnboundedReceiver<Vec<i16>>,generation:u64)->Result<(),String>{
+        let play=async{
+            let mut sounding=None;
+            while let Some(pcm)=pieces.recv().await{
+                sounding.get_or_insert_with(||{crate::lat::mark("TTS: первый звук, отдаю в плеер");Sounding::new(&self.sounding)});
+                if !matches!(self.play_samples(pcm,generation).await,Ok(Some(_))){return Err(None);}
+            }
+            Ok(())
+        };
+        match tokio::try_join!(async{make.await.map_err(Some)},play){
+            Ok((Err(why),()))=>{log::warn!("озвучка: конец ответа не прозвучал ({why})");Ok(())}
+            Ok(_)|Err(None)=>Ok(()),
+            Err(Some(why))=>Err(why),
+        }
+    }
+    /// Озвучить текст выбранным синтезом: 24 кГц моно.
+    async fn synthesize(&self,context:&Context,text:&str)->Result<Vec<i16>,String>{
+        let provider=context.profile.effective_tts_engine();
+        let voice=tts_voice(context);
         let result=match provider {
             "openai"=>{
                 let model=if context.profile.tts_model.is_empty(){"gpt-4o-mini-tts"}else{&context.profile.tts_model};
@@ -562,9 +890,9 @@ impl Classic {
                 }
             },
             "gemini"=>{
-                let model=if context.profile.tts_model.is_empty(){crate::settings::GEMINI_TTS_DEFAULT_MODEL}else{&context.profile.tts_model};
+                let model=tts_model(context);
                 let body=gemini_tts_body(text,voice);
-                match gemini_voice_request(context,"tts",model,body,Duration::from_secs(60)).await {
+                match gemini_voice_request(&context.gemini(),"tts",model,body,Duration::from_secs(60)).await {
                     Ok(v) => v,
                     Err(e) => { self.record_failure(context, "gemini", crate::voice_error::Stage::Connect, &e); return Err(e); }
                 }
@@ -574,29 +902,45 @@ impl Classic {
                 Err(e) => { self.record_failure(context, id, crate::voice_error::Stage::Connect, &e); return Err(e); }
             },
         };
-        let b64=result["audio"].as_str().or_else(||result["audio_b64"].as_str()).ok_or("Нет голоса TTS")?;
-        let bytes=B64.decode(b64).map_err(|_|"Неверный голос TTS")?;
-        let rate=result["rate"].as_u64().unwrap_or(24000) as usize;
-        if !matches!(rate,16000|24000|48000) || bytes.len()%2!=0{return Err("Неверный формат TTS".into());}
-        let samples:Vec<i16>=bytes.chunks_exact(2).map(|b|i16::from_le_bytes([b[0],b[1]])).collect();
-        let samples=resample_pcm(&samples,rate,24000);
-        crate::lat::mark("TTS: синтез готов, отдаю в плеер");
-        let _sounding=Sounding::new(&self.sounding);
+        tts_samples(&result)
+    }
+    /// Отдать звук в плеер. `None` — ответ перебили или разговор закрыт.
+    async fn play_samples(&self,samples:Vec<i16>,generation:u64)->Result<Option<Duration>,String>{
         for chunk in samples.chunks(1200){
             let mut pcm=chunk.to_vec();
             loop {
-                if self.closed.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst)!=generation{return Ok(());}
+                if self.closed.load(Ordering::SeqCst) || self.generation.load(Ordering::SeqCst)!=generation{return Ok(None);}
                 let tx=self.out.lock().unwrap().clone().ok_or("Разговор закрыт")?;
-                match tx.try_send(pcm){Ok(())=>break,Err(std::sync::mpsc::TrySendError::Full(data))=>pcm=data,Err(_)=>return Ok(())}
+                match tx.try_send(pcm){Ok(())=>break,Err(std::sync::mpsc::TrySendError::Full(data))=>pcm=data,Err(_)=>return Ok(None)}
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
-        Ok(())
+        Ok(Some(Duration::from_secs_f64(samples.len() as f64/24000.0)))
     }
 }
 impl Session for Classic {
     fn handles_commands(&self)->bool{true}
-    fn feed(&self,pcm:&[i16]){if !self.closed.load(Ordering::SeqCst){let _=self.frames.try_send(pcm.to_vec());}}
+    fn feed(&self,pcm:&[i16]){
+        if self.closed.load(Ordering::SeqCst) { return; }
+        if !self.streaming_stt {
+            let _ = self.frames.try_send(pcm.to_vec());
+            return;
+        }
+        if self.dialog.followups_blocked() || self.lost_pcm.load(Ordering::Acquire) || pcm.is_empty() {
+            return;
+        }
+        if pcm.len() <= jarvis_plugin_sdk::streaming_stt::MAX_SAMPLES as usize
+            && let Ok(slot) = self.frames.try_reserve()
+        {
+            let samples = pcm.len() as u64;
+            let queued = self.capture_queued.fetch_add(samples, Ordering::Relaxed) + samples;
+            self.capture_peak.fetch_max(queued, Ordering::Relaxed);
+            slot.send(pcm.to_vec());
+            return;
+        }
+        self.lost_pcm.store(true, Ordering::Release);
+        self.capture_overflow.notify_one();
+    }
     fn expect_reply_echo(&self,samples:usize){self.reply_echo.store(samples,Ordering::SeqCst);}
     fn take_audio(&self)->Option<Receiver<Vec<i16>>>{self.audio.lock().unwrap().take()}
     fn rate(&self)->usize{24000}
@@ -666,7 +1010,7 @@ impl Capture {
 
     /// Фраза не начнётся, пока звучит отклик. Сам звук сохраняется: если человек заговорил
     /// поверх «Да?» и продолжает, начало его фразы не потеряется.
-    fn expect_echo(&mut self, samples: usize) {
+    pub(crate) fn expect_echo(&mut self, samples: usize) {
         if samples > 0 {
             self.echo = samples;
             self.quiet = 0;
@@ -694,8 +1038,10 @@ impl Capture {
         Some((&self.speech, self.silence))
     }
 
-    pub(crate) fn seed_local(&mut self, tail: &[i16]) {
-        self.preroll.extend_from_slice(&tail[tail.len().saturating_sub(1600)..]);
+    /// Имя целиком: останется в записи, если команда сказана слитно с ним, и уйдёт после первой паузы.
+    pub(crate) fn seed_local(&mut self, name: &[i16]) {
+        self.preroll.extend_from_slice(name);
+        self.quiet = 0;
     }
 
     pub(crate) fn feed_chunks(&mut self, pcm: &[i16]) -> (bool, Vec<Vec<i16>>) {
@@ -769,6 +1115,13 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
     let size=(pcm.len()*2) as u32;let mut out=Vec::with_capacity(size as usize+44);out.extend(b"RIFF");out.extend((size+36).to_le_bytes());out.extend(b"WAVEfmt ");out.extend(16u32.to_le_bytes());out.extend(1u16.to_le_bytes());out.extend(1u16.to_le_bytes());out.extend(16000u32.to_le_bytes());out.extend(32000u32.to_le_bytes());out.extend(2u16.to_le_bytes());out.extend(16u16.to_le_bytes());out.extend(b"data");out.extend(size.to_le_bytes());out.extend(pcm.iter().flat_map(|p|p.to_le_bytes()));out
 }
 #[cfg(test)]mod tests{use super::*;#[test]fn speech_capture_is_bounded_and_wav_has_real_lengths(){let mut capture=Capture::default();for _ in 0..30{assert!(capture.feed(&[0;1600]).is_none());}assert_eq!(capture.preroll.len(),4800);assert!(capture.feed(&[2000;3200]).is_none());let data=capture.feed(&[0;11200]).unwrap();assert!(!capture.speaking);let encoded=wav(&data);assert_eq!(&encoded[..4],b"RIFF");assert_eq!(encoded.len(),44+data.len()*2);}
+    #[test]
+    fn coughs_are_not_words() {
+        for (heard, words) in [("(кашляет)", ""), ("[щелчок].", ""), ("(смех) (кашель)", ""), ("(кашляет) включи свет", "включи свет"),
+            ("включи [музыка] свет", "включи свет"), (" включи свет ", "включи свет"), ("скобка ( без пары", "скобка ( без пары")] {
+            assert_eq!(without_sound_tags(heard), words, "{heard}");
+        }
+    }
     #[test]fn resamples_16k_24k_and_48k_to_24k(){
         let s16:Vec<i16>=(0..1600).map(|i|(i*10) as i16).collect();
         let r16=resample_pcm(&s16,16000,24000);assert_eq!(r16.len(),2400);assert_eq!(r16[0],0);
@@ -805,6 +1158,84 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         sess.close();host.stop_all().await;std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Плагин озвучки отвечает звуком, по которому видно номер запроса; третий запрос не удаётся.
+    #[cfg(feature="lua")]
+    #[tokio::test]
+    async fn long_answer_is_spoken_in_parts(){
+        let dir=std::env::temp_dir().join(format!("jarvis-classic-parts-{}",crate::settings::rand_hex(6)));
+        let pdir=dir.join("plugins/my-tts");std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("plugin.json"),json!({"id":"my-tts","name":"my-tts","version":"1","kind":"lua","category":"assistant","main":"main.lua","provides":["tts"]}).to_string()).unwrap();
+        let sound=|n:i16|B64.encode(n.to_le_bytes().repeat(2400));
+        std::fs::write(pdir.join("main.lua"),format!(r#"local n=0;local sounds={{'{}','{}'}};return {{speak=function(req) n=n+1;assert(#req.text<600);if n>2 then error('лимит') end;return {{audio=sounds[n],rate=24000}} end}}"#,sound(1),sound(2))).unwrap();
+        let host=Host::new(dir.clone(),crate::plugins::Hooks::default());host.load().await;
+        let store=crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let tools=Arc::new(Tools::new(host.clone(),store));
+        let profile=Profile{mode:"classic".into(),engine:"classic".into(),tts_engine:"my-tts".into(),..Default::default()};
+        let sess=Classic::open(&tokio::runtime::Handle::current(),host.clone(),tools.clone(),Arc::new(Journal::default()),Settings::default(),profile.clone(),"inst".into(),"Джарвис".into());
+        let rx=sess.take_audio().unwrap();
+        let ctx=Context{host:host.clone(),tools,settings:Settings::default(),profile,instructions:"inst".into(),phrase:"Джарвис".into(),speaker:None,history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None};
+        let text="Завтра в Москве облачно и прохладно. ".to_owned()+&"Днём около минус пяти градусов, к вечеру пойдёт снег. ".repeat(8);
+        sess.speak(&ctx,&text,0).await.unwrap();
+        let mut heard=vec![];while let Ok(pcm)=rx.try_recv(){heard.extend(pcm);}
+        assert_eq!(heard,[vec![1i16;2400],vec![2;2400]].concat(),"две части по порядку");
+        assert!(!sess.sounding.load(Ordering::SeqCst),"ответ кончился");
+        assert!(sess.last_failure().is_none(),"конец не озвучен, но разговор продолжается");
+        // Начало не озвучилось совсем — это сбой, как и раньше.
+        assert!(sess.speak(&ctx,"Привет.",0).await.is_err());
+        assert!(sess.last_failure().is_some());
+        sess.close();host.stop_all().await;std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn streamed_answer_sounds_at_once_and_stops_with_the_request() {
+        let dir=std::env::temp_dir().join(format!("jarvis-classic-stream-{}",crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let host=Host::new(dir.clone(),crate::plugins::Hooks::default());
+        let tools=Arc::new(Tools::new(host.clone(),crate::settings::Store::open(dir.join("settings.json")).unwrap()));
+        let sess=Classic::open(&tokio::runtime::Handle::current(),host,tools,Arc::new(Journal::default()),Settings::default(),Profile::default(),"inst".into(),"Джарвис".into());
+        let rx=sess.take_audio().unwrap();
+        let ms=Duration::from_millis;
+        // Первый кусок слышно, пока остальное ещё готовится; обрыв в середине ответ не повторяет.
+        let (sound,mut pieces)=mpsc::unbounded_channel();
+        let sess=&sess;
+        let make=async move{
+            sound.send(vec![1i16;10]).unwrap();tokio::time::sleep(ms(200)).await;
+            assert_eq!(rx.try_recv().unwrap(),vec![1;10],"первый кусок не ждёт второго");
+            assert!(sess.sounding.load(Ordering::SeqCst),"между кусками ответ тоже звучит");
+            sound.send(vec![2;10]).unwrap();drop(sound);tokio::time::sleep(ms(50)).await;
+            assert_eq!(rx.try_recv().unwrap(),vec![2;10]);
+            Ok(Err("оборвалось".to_owned()))
+        };
+        assert_eq!(sess.play_stream(make,&mut pieces,0).await,Ok(()));
+        assert!(!sess.sounding.load(Ordering::SeqCst),"ответ кончился");
+        // Ничего не прозвучало: ошибка, ответ можно попросить целиком.
+        let (sound,mut pieces)=mpsc::unbounded_channel();
+        assert_eq!(sess.play_stream(async move{let _sound=sound;Err("404".to_owned())},&mut pieces,0).await,Err("404".into()));
+        // Ответ перебили: запрос не дослушиваем.
+        let (sound,mut pieces)=mpsc::unbounded_channel();
+        let make=async move{sound.send(vec![3i16;10]).unwrap();std::future::pending().await};
+        sess.generation.store(1,Ordering::SeqCst);
+        assert_eq!(tokio::time::timeout(ms(500),sess.play_stream(make,&mut pieces,0)).await,Ok(Ok(())));
+        sess.close();std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gemini_stream_asks_for_a_style_only_when_there_is_one() {
+        let plain=gemini_stream_body("m","Привет","Kore",None);
+        assert_eq!((&plain["stream"],&plain["store"]),(&json!(true),&json!(false)));
+        assert_eq!(plain["input"][0]["content"][0],json!({"type":"text","text":"Привет"}));
+        assert_eq!(plain["generation_config"]["speech_config"][0]["voice"],"Kore");
+        assert_eq!(gemini_stream_body("m","Привет","Kore",Some("whispering"))["input"][0]["content"][0]["annotations"][0]["style"],"whispering");
+    }
+
+    #[test]
+    fn only_a_refused_model_loses_its_stream() {
+        stream_refused("test-limited","gemini ответил 429: лимит");
+        assert!(streams("test-limited"),"лимит пройдёт");
+        stream_refused("test-old","gemini ответил 404: model not found");
+        assert!(!streams("test-old")&&streams("test-new"));
+    }
+
     fn sine_wave(samples: usize, amp: i16) -> Vec<i16> {
         (0..samples)
             .map(|i| ((i as f64 * 2.0 * std::f64::consts::PI * 300.0 / 16000.0).sin() * amp as f64).round() as i16)
@@ -820,7 +1251,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         assert!(capture.feed_chunks(&[0; 2880]).1.is_empty());
         let (prefix, gap) = capture.local_audio().unwrap();
         assert_eq!(gap, 2880);
-        assert!(prefix.starts_with(&[3; 1600]));
+        assert!(prefix.starts_with(&[3; 2400]));
         let first = prefix.to_vec();
         capture.feed_chunks(&sine_wave(6400, 800));
         assert_eq!(capture.local_audio().unwrap().1, 0);
@@ -828,6 +1259,24 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         assert_eq!(full.len(), 1);
         assert!(full[0].starts_with(&first));
         assert!(capture.local_audio().is_none());
+    }
+
+    /// Слитная фраза: распознаватель на колонке получает имя целиком. От хвоста «…вис» он слышал
+    /// «включи» вместо «выключи», а в шуме терял глагол.
+    #[test]
+    fn local_capture_keeps_the_whole_name_of_a_joined_command() {
+        let name = sine_wave(16_000, 900);
+        let mut joined = Capture::local(0.55, 24., 0);
+        joined.seed_local(&name);
+        joined.feed_chunks(&[3; 1280]); // 80 мс между словами: всё ещё одна фраза
+        joined.feed_chunks(&sine_wave(6400, 800));
+        assert!(joined.local_audio().unwrap().0.starts_with(&name));
+        // После имени пауза: распознаватель получает только саму команду.
+        let mut paused = Capture::local(0.55, 24., 0);
+        paused.seed_local(&name);
+        paused.feed_chunks(&[3; 6400]);
+        paused.feed_chunks(&sine_wave(6400, 800));
+        assert_eq!(paused.local_audio().unwrap().0.len(), 1600 + 6400);
     }
 
     #[test]

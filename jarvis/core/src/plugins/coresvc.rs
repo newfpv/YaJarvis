@@ -172,7 +172,14 @@ impl CoreServices {
                 if service == "homeassistant" {
                     return Ok(json!({}));
                 }
-                Ok(self.proxy.network_reply(service))
+                let mut network = self.proxy.network_reply(service);
+                if service == "chatgpt" {
+                    let transport = self.store.with(|s| s.chatgpt_voice_transport);
+                    if transport != crate::settings::ChatGptVoiceTransport::Auto {
+                        network["voice_transport"] = json!(transport);
+                    }
+                }
+                Ok(network)
             }
             "config.get" => {
                 let s = self.store.get();

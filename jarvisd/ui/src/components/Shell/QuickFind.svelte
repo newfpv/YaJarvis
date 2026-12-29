@@ -49,7 +49,7 @@
 </dialog>
 <style>
   .find-top,.results a{display:flex;align-items:center;gap:10px}
-  dialog{width:min(94vw,540px);margin:10dvh auto auto;border:1px solid var(--line2);border-radius:21px;padding:0;background:#1a1b21;color:var(--fg);box-shadow:0 25px 100px #0009}
+  dialog{width:min(94vw,540px);margin:10dvh auto auto;border:1px solid var(--line2);border-radius:21px;padding:0;background:var(--card);color:var(--fg);box-shadow:0 25px 100px #0006}
   dialog::backdrop{background:#07080bbd;backdrop-filter:blur(8px)}
   .find-top{padding:10px 18px;border-bottom:1px solid var(--line)}
   .find-top input{flex:1;background:none;border:none;box-shadow:none;padding:0;min-width:0;font-size:16px}

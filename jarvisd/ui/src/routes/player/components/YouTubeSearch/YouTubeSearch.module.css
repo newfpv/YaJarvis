@@ -42,7 +42,7 @@
   padding: 0 12px;
   border: 1px solid var(--line2);
   border-radius: 10px;
-  background: rgb(0 0 0 / .25);
+  background: var(--field-bg, rgb(0 0 0 / .25));
   color: var(--fg3);
   transition: border-color .15s, box-shadow .15s;
 }
@@ -108,7 +108,7 @@
   padding: 0 12px;
   border: 1px solid var(--line2);
   border-radius: 9px;
-  background: rgb(0 0 0 / .2);
+  background: var(--field-bg, rgb(0 0 0 / .2));
   color: var(--fg2);
   font-size: 13px;
   font-weight: 600;
@@ -231,7 +231,7 @@
 }
 
 .tools {display:flex;align-items:center;gap:7px;margin-left:auto}
-.tools .toggleChip {height:38px;border-color:var(--soft-line);background:#ffffff08}
+.tools .toggleChip {height:38px;border-color:var(--soft-line);background:color-mix(in srgb,var(--fg) 4%,transparent)}
 .tools .toggleChip:is(:hover,.on) {background:var(--raise);color:var(--fg)}
 .tools .toggleChip.on {color:var(--acc-ink);background:var(--acc-soft)}
 .tools .sort {position:relative;width:38px;justify-content:center;padding:0}
@@ -247,8 +247,8 @@
 .popup .select {width:100%;color:var(--fg)}
 .popup .toggleChip {justify-self:start}
 .popup footer {border-top:1px solid var(--soft-line);padding-top:16px}
-.scrollList .mixed {background-color:rgb(255 255 255 / var(--service-tone));border-top-color:transparent}
-.scrollList .mixed:is(:hover,:focus-within) {background-color:rgb(255 255 255 / calc(var(--service-tone) + .04))}
+.scrollList .mixed {background-color:color-mix(in srgb,var(--fg) calc(var(--service-tone)*100%),transparent);border-top-color:transparent}
+.scrollList .mixed:is(:hover,:focus-within) {background-color:color-mix(in srgb,var(--fg) calc(var(--service-tone)*100% + 4%),transparent)}
 
 .searchWrap {position:relative}
 .suggestList {position:absolute;left:0;right:0;top:calc(100% - 6px);z-index:30;margin:0;padding:4px;list-style:none;border:1px solid var(--line2);border-radius:12px;background:#1d1d24;box-shadow:0 16px 40px #0009}
@@ -258,7 +258,7 @@
 .suggestItem:hover,.suggestActive {background:var(--raise);color:var(--fg)}
 .chipsRow {display:flex;flex-wrap:nowrap;overflow-x:auto;gap:6px;margin-top:8px;padding-bottom:2px;scrollbar-width:none}
 .chipsRow::-webkit-scrollbar {display:none}
-.ytChip {flex:none;height:30px;padding:0 11px;border:1px solid var(--soft-line);border-radius:9px;background:#ffffff08;color:var(--fg2);font-size:12.5px;font-weight:550;cursor:pointer;white-space:nowrap;transition:background-color .15s,border-color .15s,color .15s}
+.ytChip {flex:none;height:30px;padding:0 11px;border:1px solid var(--soft-line);border-radius:9px;background:color-mix(in srgb,var(--fg) 4%,transparent);color:var(--fg2);font-size:12.5px;font-weight:550;cursor:pointer;white-space:nowrap;transition:background-color .15s,border-color .15s,color .15s}
 .ytChip:hover {background:var(--raise);color:var(--fg);border-color:var(--line3)}
 .ytChip.on {border-color:var(--acc);background:var(--acc-soft);color:var(--acc-ink)}
 .correctionBar {display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:8px;font-size:12.5px;color:var(--fg2)}

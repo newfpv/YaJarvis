@@ -6,18 +6,30 @@
  *   --bio : stdin [u32_le n][s16le 16кГц mono] или raw s16le -> JSON {"ok":true,"emb":[...],"age":...,"gender":...,"frames":...}
  *   --ca [<raw_pcm>] : без аргумента — stdin [u32_le n][vqe n*i16][raw n*i16]; с файлом — stdin (vqe) + raw_pcm -> JSON {"ok":true,"score":...}
  *   --selftest : проверка загрузки и инференса всех моделей, вывод форм тензоров в JSON.
+ * Если в прошивке нет библиотеки или модель ей не подходит, берёт libtflite.so и bio_lingware/ рядом с собой
+ * и модель, которую скачала Алиса. Почему не вышло, пишет в stderr строкой «jarvis-bio: …».
  */
 #define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define QUASAR_LIBS "/system/vendor/quasar/libs/"
+#ifndef DEFAULT_BIO_DIR
 #define DEFAULT_BIO_DIR "/system/vendor/quasar/bio_lingware"
+#endif
+/* Сюда Алиса скачивает модель поновее, в папку со случайным именем. */
+#ifndef CUSTOM_BIO_DIR
+#define CUSTOM_BIO_DIR "/data/quasar/data/custom_bio_lingware"
+#endif
+#define FRONTEND "/tflite-online-ecapa-tdnn-frontend"
 #define DEFAULT_CA_MODEL "/system/vendor/quasar/spotter_models/counteractivation/counteractivation-features/local-ab1-tiny-husky-53.tflite"
 
 typedef void *TfModel;
@@ -72,12 +84,30 @@ static const char *const LIB_DIRS[] = {
     NULL,
 };
 
+/* Ответ программы. Библиотека пишет свои ошибки и в stdout, поэтому ответ идёт отдельно от них. */
+static FILE *out;
+/* Папка самой программы: туда владелец может положить свою библиотеку и модель. */
+static char own_dir[400];
+static char lib_path[512], lib_error[400];
+
+static void find_own_dir(void) {
+    ssize_t n = readlink("/proc/self/exe", own_dir, sizeof(own_dir) - 1);
+    own_dir[n > 0 ? n : 0] = '\0';
+    char *slash = strrchr(own_dir, '/');
+    if (slash) *slash = '\0';
+}
+
 static void *open_lib_in(const char *dir, const char *name) {
     if (!dir || !*dir) return NULL;
     char p[512];
     snprintf(p, sizeof(p), "%s/%s", dir, name);
     if (access(p, R_OK) != 0) return NULL;
-    return dlopen(p, RTLD_NOW | RTLD_GLOBAL);
+    void *lib = dlopen(p, RTLD_NOW | RTLD_GLOBAL);
+    if (strcmp(name, "libtflite.so") == 0) {
+        if (lib) snprintf(lib_path, sizeof(lib_path), "%s", p);
+        else if (!lib_error[0]) snprintf(lib_error, sizeof(lib_error), "%s", dlerror());
+    }
+    return lib;
 }
 
 static int load_tflite(void) {
@@ -96,14 +126,17 @@ static int load_tflite(void) {
             fprintf(stderr, "jarvis-bio: dlopen %s: %s\n", override, dlerror());
             return -1;
         }
+        snprintf(lib_path, sizeof(lib_path), "%s", override);
     } else {
         if (dir && *dir) lib = open_lib_in(dir, "libtflite.so");
         for (int i = 0; !lib && LIB_DIRS[i]; i++) {
             lib = open_lib_in(LIB_DIRS[i], "libtflite.so");
         }
-        if (!lib) lib = dlopen("libtflite.so", RTLD_NOW | RTLD_GLOBAL);
+        if (!lib && (lib = dlopen("libtflite.so", RTLD_NOW | RTLD_GLOBAL))) snprintf(lib_path, sizeof(lib_path), "libtflite.so");
+        if (!lib) lib = open_lib_in(own_dir, "libtflite.so");
         if (!lib) {
-            fprintf(stderr, "jarvis-bio: dlopen libtflite.so: %s\n", dlerror());
+            if (lib_error[0]) fprintf(stderr, "jarvis-bio: libtflite.so не открылась: %s\n", lib_error);
+            else fprintf(stderr, "jarvis-bio: в прошивке этой колонки нет libtflite.so, без неё голос не узнать. Свою можно положить в %s\n", own_dir);
             return -1;
         }
     }
@@ -180,6 +213,126 @@ static int tf_bundle_open(tf_bundle_t *b, const char *path, const char *resolver
         return -4;
     }
     return 0;
+}
+
+typedef struct {
+    char dir[400];
+    char tag[65]; /* метка модели: голоса, записанные разными моделями, сравнивать нельзя */
+    int stock;    /* модель из прошивки */
+} bio_model_t;
+
+static size_t read_text(const char *dir, const char *name, char *buf, size_t cap) {
+    char p[512];
+    snprintf(p, sizeof(p), "%s%s", dir, name);
+    FILE *f = fopen(p, "rb");
+    size_t n = f ? fread(buf, 1, cap - 1, f) : 0;
+    if (f) fclose(f);
+    buf[n] = '\0';
+    return n;
+}
+
+/* Значение ключа в плоском JSON из прошивки. NULL, если ключа нет. */
+static const char *json_value(const char *text, const char *key) {
+    char quoted[64];
+    snprintf(quoted, sizeof(quoted), "\"%s\"", key);
+    const char *at = strstr(text, quoted);
+    at = at ? strchr(at + strlen(quoted), ':') : NULL;
+    return at ? at + 1 + strspn(at + 1, " \t\r\n") : NULL;
+}
+
+static void read_tag(bio_model_t *m) {
+    char text[4096];
+    read_text(m->dir, FRONTEND "/config.json", text, sizeof(text));
+    const char *v = json_value(text, "compatibility-tag");
+    size_t n = 0;
+    if (v && *v == '"') {
+        for (v++; n < sizeof(m->tag) - 1 && (isalnum((unsigned char)*v) || strchr("._-", *v)) && *v; v++) m->tag[n++] = *v;
+    }
+    m->tag[n] = '\0';
+}
+
+/* Кадры считаем только по 40 мс через 24 мс: с другими модель вернёт бессмыслицу. */
+static int frames_fit(const char *dir) {
+    char text[4096];
+    read_text(dir, "/features_config.json", text, sizeof(text));
+    const char *length = json_value(text, "frame-length"), *shift = json_value(text, "frame-shift");
+    return (!length || strtod(length, NULL) == 40.0) && (!shift || strtod(shift, NULL) == 24.0);
+}
+
+static int has_models(const char *dir) {
+    char p[512];
+    snprintf(p, sizeof(p), "%s" FRONTEND "/body.tflite", dir);
+    if (access(p, R_OK) != 0) return 0;
+    snprintf(p, sizeof(p), "%s" FRONTEND "/head.tflite", dir);
+    return access(p, R_OK) == 0;
+}
+
+/* Самая новая модель из скачанных Алисой. */
+static void newest_custom(char *dir, size_t cap) {
+    dir[0] = '\0';
+    DIR *d = opendir(CUSTOM_BIO_DIR);
+    if (!d) return;
+    time_t newest = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        char p[400];
+        struct stat st;
+        if (strcmp(e->d_name, "..") == 0) continue;
+        if (snprintf(p, sizeof(p), "%s/%s", CUSTOM_BIO_DIR, e->d_name) >= (int)sizeof(p)) continue;
+        if (!has_models(p) || stat(p, &st) != 0 || (dir[0] && st.st_mtime <= newest)) continue;
+        newest = st.st_mtime;
+        snprintf(dir, cap, "%s", p);
+    }
+    closedir(d);
+}
+
+/* Открыть первую подходящую модель: владельца, прошивки, скачанную Алисой. На колонке, где всё работало,
+ * папки владельца нет, и модель остаётся прежней.
+ * 0 — открыта, -2 — подходящей нет, -7 — не хватило памяти: другую модель из-за этого не берём. */
+static int open_models(const char *only, bio_model_t *m, tf_bundle_t *body, tf_bundle_t *head) {
+    char dirs[3][400] = {{0}};
+    char why[600] = "";
+    int count = 1;
+    if (only) {
+        snprintf(dirs[0], sizeof(dirs[0]), "%s", only);
+    } else {
+        count = 3;
+        if (own_dir[0]) snprintf(dirs[0], sizeof(dirs[0]), "%.380s/bio_lingware", own_dir);
+        snprintf(dirs[1], sizeof(dirs[1]), "%s", DEFAULT_BIO_DIR);
+        newest_custom(dirs[2], sizeof(dirs[2]));
+    }
+    for (int i = 0; i < count; i++) {
+        const char *dir = dirs[i], *reason = NULL;
+        if (!dir[0] || !has_models(dir)) continue;
+        int stock = strcmp(dir, DEFAULT_BIO_DIR) == 0;
+        if (!only && !stock && !frames_fit(dir)) {
+            reason = "рассчитана на другие кадры";
+        } else {
+            char p[512];
+            snprintf(p, sizeof(p), "%.380s" FRONTEND "/body.tflite", dir);
+            int rc = tf_bundle_open(body, p, "next");
+            snprintf(p, sizeof(p), "%.380s" FRONTEND "/head.tflite", dir);
+            if (rc == 0) rc = tf_bundle_open(head, p, "next");
+            const void *in = rc == 0 ? tf_in_tensor(body->interp, 0) : NULL;
+            if (rc == 0 && (stock || (tf_t_ndims(in) > 0 && tf_t_dim(in, tf_t_ndims(in) - 1) == 80))) {
+                snprintf(m->dir, sizeof(m->dir), "%.380s", dir);
+                m->stock = stock;
+                read_tag(m);
+                return 0;
+            }
+            tf_bundle_free(body);
+            tf_bundle_free(head);
+            if (rc == -4) {
+                fprintf(stderr, "jarvis-bio: модели голоса не хватило памяти\n");
+                return -7;
+            }
+            reason = rc == 0 ? "ждёт другой звук" : "не подходит этой libtflite.so";
+        }
+        size_t used = strlen(why);
+        snprintf(why + used, sizeof(why) - used, "%s%.150s %s", used ? "; " : "", dir, reason);
+    }
+    fprintf(stderr, "jarvis-bio: модель голоса не открылась: %s\n", why[0] ? why : "на колонке её нет");
+    return -2;
 }
 
 /* Калибровочное / Kaldi log-mel Fbank преобразование для 16 кГц моно. */
@@ -396,27 +549,23 @@ static void l2_normalize(float *v, size_t n) {
     }
 }
 
-static int run_bio_pipeline(const char *bio_dir, const int16_t *pcm, size_t samples,
+static int run_bio_pipeline(const char *bio_dir, bio_model_t *model, const int16_t *pcm, size_t samples,
                             float **out_emb, size_t *out_emb_dim,
                             float *out_age, float *out_gender, int *out_frames) {
-    char p_body[512], p_head[512], p_age[512], p_gen[512];
-    snprintf(p_body, sizeof(p_body), "%s/tflite-online-ecapa-tdnn-frontend/body.tflite", bio_dir);
-    snprintf(p_head, sizeof(p_head), "%s/tflite-online-ecapa-tdnn-frontend/head.tflite", bio_dir);
-    snprintf(p_age, sizeof(p_age), "%s/tflite-linear-age-classifier/age_classifier.tflite", bio_dir);
-    snprintf(p_gen, sizeof(p_gen), "%s/tflite-linear-gender-classifier/gender_classifier.tflite", bio_dir);
+    tf_bundle_t body = {0}, head = {0}, age = {0}, gen = {0};
+    int opened = open_models(bio_dir, model, &body, &head);
+    if (opened != 0) return opened;
+
+    char p_age[512], p_gen[512];
+    snprintf(p_age, sizeof(p_age), "%s/tflite-linear-age-classifier/age_classifier.tflite", model->dir);
+    snprintf(p_gen, sizeof(p_gen), "%s/tflite-linear-gender-classifier/gender_classifier.tflite", model->dir);
 
     float *feats = NULL;
     int frames = 0;
     if (compute_fbank(pcm, samples, 640, 384, 80, 20.0f, 7600.0f, &feats, &frames) <= 0 || !feats) {
-        return -1;
-    }
-
-    tf_bundle_t body = {0}, head = {0}, age = {0}, gen = {0};
-    if (tf_bundle_open(&body, p_body, "next") != 0 || tf_bundle_open(&head, p_head, "next") != 0) {
-        free(feats);
         tf_bundle_free(&body);
         tf_bundle_free(&head);
-        return -2;
+        return -1;
     }
 
     /* По ECAPA frontend config: чанки по 20 кадров ([1, 20, 80] -> [1, 20, 128]), затем head([1, T, 128] -> [1, 512]). */
@@ -474,8 +623,10 @@ static int run_bio_pipeline(const char *bio_dir, const int16_t *pcm, size_t samp
     const void *head_in0 = tf_in_tensor(head.interp, 0);
     if (tf_t_ndims(head_in0) == 3 && tf_t_dim(head_in0, 1) != total_body_frames) {
         int32_t hdims[3] = {1, total_body_frames, mid_dim};
-        if (tf_resize(head.interp, 0, hdims, 3) == 0) {
-            tf_alloc(head.interp);
+        if (tf_resize(head.interp, 0, hdims, 3) == 0 && tf_alloc(head.interp) != 0) {
+            free(mid_all);
+            tf_bundle_free(&head);
+            return -7;
         }
     }
     TfTensor hi0 = tf_in_tensor(head.interp, 0);
@@ -485,6 +636,7 @@ static int run_bio_pipeline(const char *bio_dir, const int16_t *pcm, size_t samp
     if (actual_head_frames == 1 && total_body_frames > 1 && hi0_bytes == (size_t)mid_dim * sizeof(float)) {
         /* Если вход head фиксирован как [1, 1, 128], усредняем чанки body по времени. */
         float *mean_mid = calloc((size_t)mid_dim, sizeof(float));
+        if (!mean_mid) { free(mid_all); tf_bundle_free(&head); return -7; }
         for (int t = 0; t < total_body_frames; t++) {
             for (int d = 0; d < mid_dim; d++) {
                 mean_mid[d] += mid_all[(size_t)t * (size_t)mid_dim + (size_t)d];
@@ -497,6 +649,7 @@ static int run_bio_pipeline(const char *bio_dir, const int16_t *pcm, size_t samp
         tf_t_copy_in(hi0, mid_all, hi0_bytes);
     } else {
         void *tmp = calloc(1, hi0_bytes);
+        if (!tmp) { free(mid_all); tf_bundle_free(&head); return -7; }
         memcpy(tmp, mid_all, mid_bytes);
         tf_t_copy_in(hi0, tmp, hi0_bytes);
         free(tmp);
@@ -640,72 +793,82 @@ static int run_ca_pipeline(const char *ca_model, const int16_t *vqe_pcm, size_t 
 static void print_tensor_shapes(const char *tag, const char *path, const char *resolver_tag) {
     tf_bundle_t b;
     int rc = tf_bundle_open(&b, path, resolver_tag);
-    printf("\"%s\":{\"rc\":%d", tag, rc);
+    fprintf(out, "\"%s\":{\"rc\":%d", tag, rc);
     if (rc == 0) {
-        printf(",\"in\":[");
+        fprintf(out, ",\"in\":[");
         int32_t ic = tf_in_count(b.interp);
         for (int32_t i = 0; i < ic; i++) {
             const void *t = tf_in_tensor(b.interp, i);
-            printf("%s{\"type\":%d,\"dims\":[", i ? "," : "", tf_t_type(t));
+            fprintf(out, "%s{\"type\":%d,\"dims\":[", i ? "," : "", tf_t_type(t));
             int32_t nd = tf_t_ndims(t);
-            for (int32_t d = 0; d < nd; d++) printf("%s%d", d ? "," : "", tf_t_dim(t, d));
-            printf("]}");
+            for (int32_t d = 0; d < nd; d++) fprintf(out, "%s%d", d ? "," : "", tf_t_dim(t, d));
+            fprintf(out, "]}");
         }
-        printf("],\"out\":[");
+        fprintf(out, "],\"out\":[");
         int32_t oc = tf_out_count(b.interp);
         for (int32_t i = 0; i < oc; i++) {
             const void *t = tf_out_tensor(b.interp, i);
-            printf("%s{\"type\":%d,\"dims\":[", i ? "," : "", tf_t_type(t));
+            fprintf(out, "%s{\"type\":%d,\"dims\":[", i ? "," : "", tf_t_type(t));
             int32_t nd = tf_t_ndims(t);
-            for (int32_t d = 0; d < nd; d++) printf("%s%d", d ? "," : "", tf_t_dim(t, d));
-            printf("]}");
+            for (int32_t d = 0; d < nd; d++) fprintf(out, "%s%d", d ? "," : "", tf_t_dim(t, d));
+            fprintf(out, "]}");
         }
-        printf("]");
+        fprintf(out, "]");
         tf_bundle_free(&b);
     }
-    printf("}");
+    fprintf(out, "}");
+}
+
+/* Путь в JSON. С непривычными символами не печатаем: ответ должен остаться разборчивым. */
+static void print_path(const char *key, const char *path) {
+    int plain = 1;
+    for (const char *c = path; *c; c++) plain &= isalnum((unsigned char)*c) || strchr("/._-", *c) != NULL;
+    fprintf(out, "\"%s\":\"%s\",", key, plain ? path : "?");
 }
 
 static int do_selftest(const char *bio_dir, const char *ca_model) {
-    char p_body[512], p_head[512], p_age[512], p_gen[512];
-    snprintf(p_body, sizeof(p_body), "%s/tflite-online-ecapa-tdnn-frontend/body.tflite", bio_dir);
-    snprintf(p_head, sizeof(p_head), "%s/tflite-online-ecapa-tdnn-frontend/head.tflite", bio_dir);
-    snprintf(p_age, sizeof(p_age), "%s/tflite-linear-age-classifier/age_classifier.tflite", bio_dir);
-    snprintf(p_gen, sizeof(p_gen), "%s/tflite-linear-gender-classifier/gender_classifier.tflite", bio_dir);
-
-    printf("{");
-    fflush(stdout);
-    print_tensor_shapes("body", p_body, "next"); printf(","); fflush(stdout);
-    print_tensor_shapes("head", p_head, "next"); printf(","); fflush(stdout);
-    print_tensor_shapes("age", p_age, "BIO_CLASSIFIER"); printf(","); fflush(stdout);
-    print_tensor_shapes("gender", p_gen, "BIO_CLASSIFIER"); printf(","); fflush(stdout);
-    print_tensor_shapes("ca", ca_model, "COUNTERACTIVATION"); fflush(stdout);
-
-    int16_t *pcm = malloc(16000 * 3 * sizeof(int16_t));
-    for (int i = 0; i < 16000 * 3; i++) {
+    size_t n = 16000 * 3;
+    int16_t *pcm = malloc(n * sizeof(int16_t));
+    if (!pcm) return 4;
+    for (size_t i = 0; i < n; i++) {
         pcm[i] = (int16_t)(8000.0f * sinf(2.0f * 3.14159265f * 220.0f * (float)i / 16000.0f));
     }
 
+    bio_model_t model = {0};
     float *emb = NULL;
     size_t emb_dim = 0;
     float age_p = 0.0f, gen_p = 0.0f, ca_score = -1.0f;
     int frames = 0;
-    fprintf(stderr, "selftest: running bio pipeline...\n");
-    int bio_rc = run_bio_pipeline(bio_dir, pcm, 16000 * 3, &emb, &emb_dim, &age_p, &gen_p, &frames);
+    int bio_rc = run_bio_pipeline(bio_dir, &model, pcm, n, &emb, &emb_dim, &age_p, &gen_p, &frames);
     free(emb);
-    fprintf(stderr, "selftest: running ca pipeline...\n");
-    int ca_rc = run_ca_pipeline(ca_model, pcm, 16000 * 3, pcm, 16000 * 3, &ca_score);
+    int ca_rc = run_ca_pipeline(ca_model, pcm, n, pcm, n, &ca_score);
     free(pcm);
 
-    printf(",\"bio_rc\":%d,\"emb_dim\":%u,\"frames\":%d,\"age_prob\":%.4f,\"gender_prob\":%.4f,"
+    const char *dir = model.dir[0] ? model.dir : bio_dir ? bio_dir : DEFAULT_BIO_DIR;
+    char path[512];
+    fprintf(out, "{");
+    snprintf(path, sizeof(path), "%.380s" FRONTEND "/body.tflite", dir);
+    print_tensor_shapes("body", path, "next"); fprintf(out, ",");
+    snprintf(path, sizeof(path), "%.380s" FRONTEND "/head.tflite", dir);
+    print_tensor_shapes("head", path, "next"); fprintf(out, ",");
+    snprintf(path, sizeof(path), "%.380s/tflite-linear-age-classifier/age_classifier.tflite", dir);
+    print_tensor_shapes("age", path, "BIO_CLASSIFIER"); fprintf(out, ",");
+    snprintf(path, sizeof(path), "%.380s/tflite-linear-gender-classifier/gender_classifier.tflite", dir);
+    print_tensor_shapes("gender", path, "BIO_CLASSIFIER"); fprintf(out, ",");
+    print_tensor_shapes("ca", ca_model, "COUNTERACTIVATION"); fprintf(out, ",");
+    print_path("lib", lib_path);
+    print_path("dir", model.dir);
+
+    /* Контрактивация — отдельная возможность: без её модели голос узнаётся как обычно. */
+    int ok = bio_rc == 0 && emb_dim >= 128;
+    fprintf(out, "\"model\":\"%s\",\"bio_rc\":%d,\"emb_dim\":%u,\"frames\":%d,\"age_prob\":%.4f,\"gender_prob\":%.4f,"
            "\"ca_rc\":%d,\"ca_score\":%.4f,\"ok\":%s}\n",
-           bio_rc, (unsigned)emb_dim, frames, age_p, gen_p, ca_rc, ca_score,
-           (bio_rc == 0 && emb_dim >= 128 && ca_rc == 0) ? "true" : "false");
-    return (bio_rc == 0 && emb_dim >= 128 && ca_rc == 0) ? 0 : 4;
+           model.tag, bio_rc, (unsigned)emb_dim, frames, age_p, gen_p, ca_rc, ca_score, ok ? "true" : "false");
+    return ok ? 0 : 4;
 }
 
 int main(int argc, char **argv) {
-    const char *bio_dir = DEFAULT_BIO_DIR;
+    const char *bio_dir = NULL;
     const char *ca_model = DEFAULT_CA_MODEL;
     const char *ca_raw_path = NULL;
     int mode_bio = 0, mode_ca = 0, mode_selftest = 0;
@@ -726,6 +889,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    int answer = dup(STDOUT_FILENO);
+    out = answer >= 0 ? fdopen(answer, "w") : NULL;
+    if (!out) return 1;
+    dup2(STDERR_FILENO, STDOUT_FILENO);
+    find_own_dir();
     if (load_tflite() != 0) return 2;
     if (mode_selftest) return do_selftest(bio_dir, ca_model);
 
@@ -736,16 +904,18 @@ int main(int argc, char **argv) {
         size_t dim = 0;
         float age_p = 0.0f, gen_p = 0.0f;
         int frames = 0;
-        int rc = (n > 0) ? run_bio_pipeline(bio_dir, pcm, n, &emb, &dim, &age_p, &gen_p, &frames) : -1;
+        bio_model_t model = {0};
+        int rc = (n > 0) ? run_bio_pipeline(bio_dir, &model, pcm, n, &emb, &dim, &age_p, &gen_p, &frames) : -1;
         free(pcm);
         if (rc != 0 || !emb) {
             free(emb);
-            printf("{\"ok\":false,\"rc\":%d}\n", rc);
+            fprintf(out, "{\"ok\":false,\"rc\":%d}\n", rc);
             return 3;
         }
-        printf("{\"ok\":true,\"emb\":[");
-        for (size_t i = 0; i < dim; i++) printf("%s%.6f", i ? "," : "", emb[i]);
-        printf("],\"age\":%.4f,\"gender\":%.4f,\"frames\":%d}\n", age_p, gen_p, frames);
+        fprintf(out, "{\"ok\":true,\"emb\":[");
+        for (size_t i = 0; i < dim; i++) fprintf(out, "%s%.6f", i ? "," : "", emb[i]);
+        fprintf(out, "],\"age\":%.4f,\"gender\":%.4f,\"frames\":%d,\"model\":\"%s\",\"stock\":%s}\n",
+                age_p, gen_p, frames, model.tag, model.stock ? "true" : "false");
         free(emb);
         return 0;
     }
@@ -756,11 +926,11 @@ int main(int argc, char **argv) {
         if (ca_raw_path) {
             vn = read_bio_pcm(stdin, &vqe_pcm);
             FILE *rf = fopen(ca_raw_path, "rb");
-            if (!rf) { free(vqe_pcm); printf("{\"ok\":false}\n"); return 3; }
+            if (!rf) { free(vqe_pcm); fprintf(out, "{\"ok\":false}\n"); return 3; }
             rn = read_bio_pcm(rf, &raw_pcm);
             fclose(rf);
         } else if (read_ca_stdin(stdin, &vqe_pcm, &vn, &raw_pcm, &rn) != 0) {
-            printf("{\"ok\":false}\n");
+            fprintf(out, "{\"ok\":false}\n");
             return 3;
         }
         float score = 0.0f;
@@ -768,10 +938,10 @@ int main(int argc, char **argv) {
         free(vqe_pcm);
         free(raw_pcm);
         if (rc != 0) {
-            printf("{\"ok\":false,\"rc\":%d}\n", rc);
+            fprintf(out, "{\"ok\":false,\"rc\":%d}\n", rc);
             return 4;
         }
-        printf("{\"ok\":true,\"score\":%.4f}\n", score);
+        fprintf(out, "{\"ok\":true,\"score\":%.4f}\n", score);
         return 0;
     }
 

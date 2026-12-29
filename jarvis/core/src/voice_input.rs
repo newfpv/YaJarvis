@@ -14,6 +14,8 @@ pub(super) struct EchoSummary {
     pub avg_out_rms: f64,
     pub delay_ms: i32,
     pub triggers: u32,
+    pub echo_vetos: u32,
+    pub spectral_vetos: u32,
 }
 
 pub(super) fn rms(pcm: &[i16]) -> f64 {
@@ -60,6 +62,8 @@ pub(super) struct DoubleTalkDetector {
     triggered: bool,
     frames_seen: u32,
     triggers: u32,
+    echo_vetos: u32,
+    spectral_vetos: u32,
     in_rms_sum: f64,
     out_rms_sum: f64,
     erle_sum: f64,
@@ -76,6 +80,8 @@ impl Default for DoubleTalkDetector {
             triggered: false,
             frames_seen: 0,
             triggers: 0,
+            echo_vetos: 0,
+            spectral_vetos: 0,
             in_rms_sum: 0.0,
             out_rms_sum: 0.0,
             erle_sum: 0.0,
@@ -173,6 +179,19 @@ impl DoubleTalkDetector {
         false
     }
 
+    pub(super) fn reject_coherent_echo(&mut self, spectral: bool) -> u32 {
+        self.triggered = false;
+        self.triggers = self.triggers.saturating_sub(1);
+        self.frames.clear();
+        self.recent.clear();
+        self.samples = 0;
+        self.echo_vetos = self.echo_vetos.saturating_add(1);
+        if spectral {
+            self.spectral_vetos = self.spectral_vetos.saturating_add(1);
+        }
+        self.echo_vetos
+    }
+
     pub(super) fn reset(&mut self) -> Option<EchoSummary> {
         let summary = (self.frames_seen >= 100).then(|| {
             let n = f64::from(self.frames_seen);
@@ -182,6 +201,8 @@ impl DoubleTalkDetector {
                 avg_out_rms: self.out_rms_sum / n,
                 delay_ms: self.last_delay_ms,
                 triggers: self.triggers,
+                echo_vetos: self.echo_vetos,
+                spectral_vetos: self.spectral_vetos,
             }
         });
         self.frames.clear();
@@ -190,6 +211,8 @@ impl DoubleTalkDetector {
         self.triggered = false;
         self.frames_seen = 0;
         self.triggers = 0;
+        self.echo_vetos = 0;
+        self.spectral_vetos = 0;
         self.in_rms_sum = 0.0;
         self.out_rms_sum = 0.0;
         self.erle_sum = 0.0;

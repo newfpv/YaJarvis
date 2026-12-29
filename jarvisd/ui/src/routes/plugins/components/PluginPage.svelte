@@ -4,7 +4,7 @@
   import ServiceEditor from "#components/ServiceEditor/ServiceEditor.svelte";
   import VpnPage from "#components/ServiceEditor/VpnPage.svelte";
   import { reload } from "#state/panelState.js";
-  import { removeConnectionPlugin, setConnectionPluginEnabled, updateConnectionPlugin } from "#state/connections.js";
+  import { removeConnectionPlugin, setConnectionPluginEnabled, updateConnectionPlugin, uploadConnectionPlugin } from "#state/connections.js";
   import { PL_KIND, plCatItem, plHasUpdate, plInstalled, plSize, plSourceUrl } from "#state/plugins.js";
   import PluginSettings from "../../connections/[...openKey]/components/ConnectionDialog/PluginSettings.svelte";
   import PluginName from "./PluginName.svelte";
@@ -17,6 +17,8 @@
   // От item, а не installed: каталог приходит позже, сам плагин при этом не меняется.
   let update = $derived(plCatItem(item.x.inst));
   let toggling = $state(false);
+  let uploading = $state(false);
+  let filePicker = $state();
   let meta = $derived([
     installed.version && "версия " + installed.version,
     installed.official ? "официальный" : "неофициальный",
@@ -29,6 +31,16 @@
     toggling = true;
     try { await setConnectionPluginEnabled(installed.id, next); }
     finally { toggling = false; }
+  }
+
+  async function importFile(event) {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file || uploading) return;
+    uploading = true;
+    try { await uploadConnectionPlugin(file); }
+    finally { uploading = false; }
   }
 
   async function remove(event) {
@@ -70,6 +82,14 @@
       {/if}
       <small>{meta}</small>
     </div>
+    {#if installed.kind !== "module"}
+      <div class="f">
+        <label for="plugin-upload">Обновить из файла</label>
+        <input type="file" bind:this={filePicker} accept=".zip,application/zip" hidden onchange={importFile}>
+        <button id="plugin-upload" class="btn" type="button" disabled={uploading} onclick={() => filePicker.click()}>{uploading ? "Обновляю…" : "Выбрать .zip"}</button>
+        <small>Загрузите .zip-архив новой версии — текущие настройки плагина сохранятся.</small>
+      </div>
+    {/if}
     {#if plHasUpdate(installed, update)}
       {#key installed.id + installed.version}<PluginNotes id={installed.id} {source} />{/key}
     {/if}
@@ -81,7 +101,8 @@
 {#if item.id === "training" && installed.enabled && panel.settings.wake_training}
   <!-- Обучение живёт прямо на странице своего плагина, без отдельного раздела. -->
   {#await import("../../training/components/Training.svelte") then { default: Training }}
-    <Training showRecords={Boolean(panel.settings.training_records)} />
+    <Training showRecords={Boolean(panel.settings.training_records)}
+      profileId={panel.settings.wake_profile || ""} profiles={panel.wake_profiles} />
   {:catch error}
     <p class="err">{error.message}</p>
   {/await}

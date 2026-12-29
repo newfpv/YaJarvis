@@ -12,8 +12,11 @@ use hmac::{Hmac, Mac};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::Sha256;
+use tokio::sync::Semaphore;
 use std::{
-    net::SocketAddr,
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, LazyLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -24,6 +27,47 @@ const DAY: u64 = 24 * 3600;
 pub struct Fail {
     n: u32,
     until: Option<Instant>,
+    last: Instant,
+}
+
+/// Попытка входа засчитывается до проверки пароля: иначе тысяча одновременных запросов прошла бы мимо
+/// счётчика. `Err` — сколько ещё ждать.
+fn take_attempt(fails: &mut HashMap<IpAddr, Fail>, ip: IpAddr, now: Instant) -> Result<(), Duration> {
+    fails.retain(|_, f| now.saturating_duration_since(f.last) < Duration::from_secs(3600));
+    let f = fails.entry(ip).or_insert(Fail { n: 0, until: None, last: now });
+    if let Some(until) = f.until.filter(|until| now < *until) {
+        return Err(until - now);
+    }
+    f.n += 1;
+    f.last = now;
+    if f.n >= 5 {
+        f.until = Some(now + Duration::from_secs(30 * (u64::from(f.n) - 4)).min(Duration::from_secs(15 * 60)));
+    }
+    Ok(())
+}
+
+/// bcrypt занимает поток на доли секунды, а потоков у колонки восемь, и ими же играет звук.
+/// Место занято, пока bcrypt не досчитает, даже если браузер уже оборвал запрос.
+async fn hashing<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    static TURNS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(2)));
+    let turn = TURNS.clone().acquire_owned().await;
+    tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        job()
+    }).await.ok()
+}
+
+/// Панель открыта по адресу самой колонки. Чужой сайт может указать своим именем на адрес в домашней
+/// сети (DNS rebinding) и задать первый пароль вместо хозяина.
+fn home_host(headers: &HeaderMap) -> bool {
+    let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else { return true };
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => name,
+        _ => host,
+    };
+    let name = name.trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase();
+    name.parse::<IpAddr>().is_ok() || !name.contains('.')
+        || [".local", ".localhost", ".lan", ".home", ".home.arpa", ".internal"].iter().any(|tail| name.ends_with(tail))
 }
 
 fn now_unix() -> i64 {
@@ -147,36 +191,21 @@ pub struct PasswordReq {
 }
 
 pub(crate) async fn verify(password: String, hash: String) -> bool {
-    tokio::task::spawn_blocking(move || !hash.is_empty() && bcrypt::verify(password, &hash).unwrap_or(false))
-        .await
-        .unwrap_or(false)
+    hashing(move || !hash.is_empty() && bcrypt::verify(password, &hash).unwrap_or(false)).await.unwrap_or(false)
 }
 
 async fn hash(password: String) -> String {
-    tokio::task::spawn_blocking(move || bcrypt::hash(password, 10).unwrap_or_default()).await.unwrap_or_default()
+    hashing(move || bcrypt::hash(password, 10).unwrap_or_default()).await.unwrap_or_default()
 }
 
 pub async fn login(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>, body: axum::body::Bytes) -> Response {
     let ip = peer.ip();
-    {
-        let fails = app.fails.lock().unwrap();
-        if let Some(until) = fails.get(&ip).and_then(|f| f.until).filter(|u| Instant::now() < *u) {
-            let wait = (until - Instant::now()).as_secs().max(1);
-            return reply(StatusCode::TOO_MANY_REQUESTS, json!({"error": format!("Слишком много попыток. Подождите {wait}s")}));
-        }
-    }
     let Ok(req) = serde_json::from_slice::<PasswordReq>(&body) else { return bad("пустой запрос") };
+    if let Err(wait) = take_attempt(&mut app.fails.lock().unwrap(), ip, Instant::now()) {
+        return reply(StatusCode::TOO_MANY_REQUESTS, json!({"error": format!("Слишком много попыток. Подождите {}s", wait.as_secs().max(1))}));
+    }
     let hash = app.store.with(|s| s.password_hash.clone());
     if !verify(req.password.clone(), hash).await {
-        {
-            let mut fails = app.fails.lock().unwrap();
-            let f = fails.entry(ip).or_insert(Fail { n: 0, until: None });
-            f.n += 1;
-            if f.n >= 5 {
-                let d = Duration::from_secs(30 * (f.n as u64 - 4)).min(Duration::from_secs(15 * 60));
-                f.until = Some(Instant::now() + d);
-            }
-        }
         tokio::time::sleep(Duration::from_millis(700)).await;
         return reply(StatusCode::UNAUTHORIZED, json!({"error": "Неверный пароль"}));
     }
@@ -202,7 +231,10 @@ fn check_password(p: &str) -> Result<(), &'static str> {
 
 /// Первый пароль: только пока пароля нет и только в первые 30 минут после запуска
 /// (или после сброса кнопками) — чтобы чужой в сети не успел задать свой.
-pub async fn setup(State(app): State<App>, body: axum::body::Bytes) -> Response {
+pub async fn setup(State(app): State<App>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    if !home_host(&headers) {
+        return reply(StatusCode::FORBIDDEN, json!({"error": "Первый пароль задают на странице с адресом колонки, например http://192.168.1.50:8080"}));
+    }
     if app.store.with(|s| !s.password_hash.is_empty()) {
         return reply(StatusCode::CONFLICT, json!({"error": "Пароль уже задан"}));
     }
@@ -216,15 +248,23 @@ pub async fn setup(State(app): State<App>, body: axum::body::Bytes) -> Response 
         _ => return bad("пароль — минимум 6 символов"),
     };
     let h = hash(req.password.clone()).await;
+    if !claim(&app.store, h) {
+        return reply(StatusCode::CONFLICT, json!({"error": "Пароль уже задан"}));
+    }
     adopt_home(&app, req.password);
-    let _ = app.store.update(|s| {
+    with_cookie(ok(), session_cookie(&app))
+}
+
+/// Записать первый пароль. `false` — пока считали хеш, его успел задать другой запрос.
+fn claim(store: &crate::settings::Store, hash: String) -> bool {
+    let saved = store.update(|s| {
         if !s.password_hash.is_empty() {
             return Err(std::io::Error::other("уже задан"));
         }
-        s.password_hash = h;
+        s.password_hash = hash;
         Ok(())
     });
-    with_cookie(ok(), session_cookie(&app))
+    saved.is_ok()
 }
 
 #[derive(Deserialize)]
@@ -313,6 +353,41 @@ mod tests {
 
         // Не пользовались 30 дней — вход кончился, и продлевать нечего.
         assert_eq!(session_expiry("k", &headers(&first), NOW + month + 1), None);
+    }
+
+    #[test]
+    fn parallel_guesses_run_out_before_the_lock() {
+        let (ip, now) = (IpAddr::from([192, 168, 1, 7]), Instant::now());
+        let mut fails = HashMap::new();
+        assert_eq!((0..2000).filter(|_| take_attempt(&mut fails, ip, now).is_ok()).count(), 5);
+        assert_eq!(take_attempt(&mut fails, ip, now), Err(Duration::from_secs(30)));
+        assert!(take_attempt(&mut fails, IpAddr::from([192, 168, 1, 8]), now).is_ok(), "другой человек входит");
+        assert!(take_attempt(&mut fails, ip, now + Duration::from_secs(31)).is_ok());
+        assert_eq!(take_attempt(&mut fails, ip, now + Duration::from_secs(32)), Err(Duration::from_secs(59)));
+        let _ = take_attempt(&mut fails, IpAddr::from([192, 168, 1, 9]), now + Duration::from_secs(9000));
+        assert_eq!(fails.len(), 1, "старые записи не копятся");
+    }
+
+    #[test]
+    fn first_password_is_set_only_on_the_stations_own_page() {
+        let host = |h: &str| { let mut m = HeaderMap::new(); m.insert(header::HOST, h.parse().unwrap()); home_host(&m) };
+        for own in ["192.168.1.50:8080", "192.168.1.50", "[fe80::1]:8080", "yajarvis.local:8080", "YaJarvis.local.", "localhost:9100", "stanciya", "kitchen.lan"] {
+            assert!(host(own), "{own}");
+        }
+        for foreign in ["evil.example:8080", "192.168.1.50.nip.io", "local.evil.com", "evil.com."] {
+            assert!(!host(foreign), "{foreign}");
+        }
+    }
+
+    #[test]
+    fn only_one_request_sets_the_first_password() {
+        let dir = std::env::temp_dir().join(format!("jarvis-auth-{}", rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        assert!(claim(&store, "первый".into()));
+        assert!(!claim(&store, "второй".into()), "опоздавший не получает вход");
+        assert_eq!(store.get().password_hash, "первый");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

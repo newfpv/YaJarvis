@@ -138,6 +138,12 @@
       <SettingSelect id="alarm-repeat" label="Повторять, если не выключили" value={!!settings.alarm_repeat}
         disabled={pending.has("alarm_repeat")} onchange={(next) => saveToggle("alarm_repeat", next)} />
     </div>
+    <div class="row">
+      <span class="ic-wrap">{@html icon("repeat")}</span>
+      <span class="what">Повторять напоминание<small>Второй раз через 5 секунд, если вы не остановили</small></span>
+      <SettingSelect id="reminder-repeat" label="Повторять напоминание" value={settings.reminder_repeat !== false}
+        disabled={pending.has("reminder_repeat")} onchange={(next) => saveToggle("reminder_repeat", next)} />
+    </div>
     <button type="button" class="row" aria-expanded={opened} onclick={expand}>
       <span class="ic-wrap">{@html icon("sun")}</span>
       <span class="what">Свет и шторы заранее<small>{prep.devices.length
@@ -184,7 +190,7 @@
   .rows > :is(.row,.prep) + .row:not(.sub), .rows > input + .row {border-top:1px solid var(--soft-line)}
   button.row {width:100%;border:0;border-radius:0;background:none;color:var(--fg);text-align:left;cursor:pointer}
   .rows > button.row {border-top:1px solid var(--soft-line)}
-  button.row:hover {background:#ffffff06}
+  button.row:hover {background:color-mix(in srgb,var(--fg) 3%,transparent)}
   .row.sub {min-height:0;padding-top:0;padding-left:54px;gap:8px;flex-wrap:wrap}
   .row.sub small {color:var(--fg3);font-size:12px}
   .ic-wrap {display:grid;place-items:center;flex:none;width:28px;height:28px;border-radius:9px;background:var(--acc-soft);color:var(--acc-ink)}

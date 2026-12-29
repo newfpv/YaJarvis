@@ -111,19 +111,29 @@ pub fn automatic(app: App) {
     // The supervisor keeps the old image until startup is confirmed. Afterwards,
     // its copy could still contain the machine code of a removed module.
     if std::env::var_os("JARVIS_READY_PATH").is_some() {
+        let (store, plugins) = (app.store.clone(), app.plugins.clone());
         tokio::spawn(async move {
-            for _ in 0..35 {
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                if !data.join(jarvis_station::PENDING).exists() {
-                    let _ = tokio::fs::remove_file(data.join(jarvis_station::PREVIOUS)).await;
-                    break;
-                }
+            // Сборка может упасть и позже запуска: на первом слове или на плагине. Прежнюю держим
+            // до конца испытания, чтобы jarvis-supervisor мог к ней вернуться.
+            tokio::time::sleep(jarvis_station::PROBATION).await;
+            if !data.join(jarvis_station::PENDING).exists() {
+                let _ = tokio::fs::remove_file(data.join(jarvis_station::PREVIOUS)).await;
+                // Возвращаться больше некуда, ключи на диске можно спрятать.
+                let _ = tokio::task::spawn_blocking(move || {
+                    store.resave();
+                    plugins.resave();
+                })
+                .await;
             }
         });
     }
     tokio::spawn(async move {
         use std::time::Duration;
         tokio::time::sleep(Duration::from_secs(120)).await;
+        if app.data_dir.join(jarvis_station::PREVIOUS).exists() {
+            // Прежняя сборка ещё занимает место, и обновлению плагинов его может не хватить.
+            tokio::time::sleep(jarvis_station::PROBATION).await;
+        }
         let mut plugins_checked = None;
         loop {
             let (enabled, core, plugins, now) = app

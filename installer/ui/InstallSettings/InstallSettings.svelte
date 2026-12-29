@@ -287,7 +287,7 @@
     <label for="backup-file">Восстановить из бэкапа (необязательно)</label>
     {#if backup}
       <div class={styles.backupBox}>
-        <span>Бэкап v{backup.app_version || "?"} · {backup.files} файлов</span>
+        <span>Бэкап v{backup.app_version || "?"} · {backup.files} файлов{backup.secrets_included ? " · с ключами и токенами" : " · без ключей"}</span>
         <button class="btn ghost" type="button" onclick={clearBackup} disabled={submitting}>Убрать</button>
       </div>
     {:else}

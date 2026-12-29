@@ -1,5 +1,7 @@
 // Как страница «Умный дом» раскладывает сущности Home Assistant по разделам и рисует их.
 
+import { packShape } from "#helpers/core.js";
+
 export const domain = (e) => e.entity_id.split(".")[0];
 
 /** Домены, у которых пользователь выбирает тип: основной свет, свет или не свет. */
@@ -80,6 +82,11 @@ export function isNumericSensor(e) {
   return Number.isFinite(Number(e.state));
 }
 
+export function canRoundSensor(e) {
+  // Сохранённое округление всегда можно выключить, даже если датчик недоступен.
+  return e?.round ? domain(e) === "sensor" : isNumericSensor(e) && e.display_precision !== 0;
+}
+
 export function formatNumber(raw, round = false) {
   if (!String(raw ?? "").trim()) return "—";
   const n = Number(raw);
@@ -100,11 +107,12 @@ export function stateText(e) {
     if (e.state === "off") return no;
   }
   if (d === "sensor" && !String(e.state ?? "").trim()) return "—";
+  const round = d === "sensor" && (e.round || e.display_precision === 0);
   if (a.unit_of_measurement && !["unavailable", "unknown"].includes(e.state)) {
-    const v = formatNumber(e.state, Boolean(e.round));
+    const v = formatNumber(e.state, round);
     return `${v} ${a.unit_of_measurement}`;
   }
-  if (d === "sensor" && e.round && isNumericSensor(e)) {
+  if (round && isNumericSensor(e)) {
     return formatNumber(e.state, true);
   }
   return STATES[e.state] || e.state;
@@ -161,8 +169,10 @@ export const hasColorTemp = (e) =>
     || e.attributes?.color_mode === "color_temp"
     || colorModes(e).includes("color_temp"));
 
-export const hasEffects = (e) =>
-  domain(e) === "light" && Array.isArray(e.attributes?.effect_list) && e.attributes.effect_list.length > 0;
+/** Эффекты лампы без повторов: WLED отдаёт одинаковые названия, а список на странице повторов не терпит. */
+export const effectsOf = (e) => [...new Set(Array.isArray(e?.attributes?.effect_list) ? e.attributes.effect_list.filter(Boolean) : [])];
+
+export const hasEffects = (e) => domain(e) === "light" && effectsOf(e).length > 0;
 
 export const LIGHT_PRESETS = [
   { name: "Тёплый", rgb: [255, 197, 143] },
@@ -219,7 +229,7 @@ export function lightBubbleStyle(e) {
   return `background: rgb(${r} ${g} ${b}); color: ${fg}; box-shadow: 0 0 20px rgb(${r} ${g} ${b} / .45);`;
 }
 
-const P = {
+export const SHAPES = {
   bulb: '<path d="M9 18h6M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.2 1 2V17h6v-.3c0-.8.4-1.5 1-2A7 7 0 0 0 12 2Z"/>',
   main: '<path d="M12 2v5"/><path d="M4.5 14a7.5 7.5 0 0 1 15 0Z"/><path d="M9.5 17.5a2.5 2.5 0 0 0 5 0"/>',
   thermo: '<path d="M14 4v10.54a4 4 0 1 1-4 0V4a2 2 0 0 1 4 0Z"/>',
@@ -263,7 +273,7 @@ const P = {
 };
 
 export const svg = (name, cls = "i") =>
-  `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${P[name] || P.dots}</svg>`;
+  `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${packShape(name) ?? SHAPES[name] ?? SHAPES.dots}</svg>`;
 
 export function iconOf(e) {
   const d = domain(e);

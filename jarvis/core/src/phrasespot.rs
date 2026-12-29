@@ -37,6 +37,52 @@ pub fn norm(s: &str) -> String {
     clean(s).replace('ё', "е")
 }
 
+/// Звук начинается с имени («Джарвис, включи свет»), поэтому каждая фраза есть в списке и сама по себе,
+/// и с именем впереди: иначе распознаватель подгоняет имя под другие слова.
+pub fn with_name(phrases: &[String], name: &str) -> Vec<String> {
+    let name = clean(name);
+    let mut list = phrases.to_vec();
+    if !name.is_empty() {
+        list.extend(phrases.iter().map(|p| format!("{name} {}", clean(p))));
+    }
+    list
+}
+
+/// Узнанная фраза без имени впереди. Фраза, которая есть в сценариях целиком, остаётся как есть.
+pub fn without_name(hit: &str, name: &str, phrases: &[String]) -> String {
+    if phrases.iter().any(|p| norm(p) == norm(hit)) {
+        return hit.to_owned();
+    }
+    let text = clean(hit);
+    text.strip_prefix(&clean(name)).and_then(|t| t.strip_prefix(' ')).unwrap_or(&text).to_owned()
+}
+
+/// Что ещё просят включить и выключить. Vosk выбирает только из переданного списка, поэтому без этих слов
+/// «включи блютуз» превращается в «включи пылесос», а «выключи планшет» в «выключи свет».
+const OTHER_THINGS: &[&str] = &[
+    "телевизор", "телек", "планшет", "телефон", "компьютер", "ноутбук", "музыку", "песню", "радио", "звук",
+    "микрофон", "колонку", "будильник", "таймер", "кондиционер", "вентилятор", "обогреватель", "увлажнитель",
+    "чайник", "кофеварку", "розетку", "люстру", "торшер", "ночник", "подсветку", "ленту", "гирлянду", "лампу",
+    "пылесос", "ютуб", "уют", "фильм", "мультик", "плиту", "духовку", "стиралку", "роутер", "интернет",
+    "проектор", "приставку", "камеру", "сигнализацию", "отопление", "вытяжку", "режим", "блютуз",
+];
+
+/// Весь список для распознавателя: свои фразы, они же с именем и в конце частые чужие команды.
+/// Чужие только в конце: плагин берёт начало длинного списка.
+pub fn heard_list(phrases: &[String], name: &str) -> Vec<String> {
+    let mut list = with_name(phrases, name);
+    for verb in ["включи", "выключи"] {
+        let others = OTHER_THINGS.iter().map(|thing| format!("{verb} {thing}"));
+        list.extend(others.filter(|p| !is_ours(p, phrases)));
+    }
+    list
+}
+
+/// Наша ли это фраза. Чужую разбирает ассистент.
+pub fn is_ours(hit: &str, phrases: &[String]) -> bool {
+    phrases.iter().any(|p| norm(p) == norm(hit))
+}
+
 /// Один сеанс прослушивания после слова активации.
 pub struct Spot {
     tx: mpsc::Sender<Vec<i16>>,
@@ -161,5 +207,33 @@ mod tests {
         assert_eq!(norm("Включи пылесос!"), "включи пылесос");
         assert_eq!(norm("Ёлка,  зажгись"), "елка зажгись");
         assert_eq!(pcm_b64(&[1, -1]), "AQD//w==");
+    }
+
+    #[test]
+    fn phrases_are_known_with_the_name_in_front() {
+        let own = vec!["включи свет".to_string(), "джарвис кино".to_string()];
+        let list = with_name(&own, "Джарвис");
+        assert_eq!(list, ["включи свет", "джарвис кино", "джарвис включи свет", "джарвис джарвис кино"]);
+        assert_eq!(without_name("джарвис включи свет", "Джарвис", &own), "включи свет");
+        assert_eq!(without_name("включи свет", "Джарвис", &own), "включи свет");
+        assert_eq!(without_name("джарвис кино", "Джарвис", &own), "джарвис кино", "фраза сценария сама начинается с имени");
+        assert_eq!(without_name("окей пятница включи свет", "Окей, Пятница!", &own), "включи свет");
+        assert_eq!(with_name(&own, " "), own, "имени нет");
+    }
+
+    /// Слова, которых нет в сценариях, распознаватель тоже знает: иначе берёт ближайшую чужую фразу.
+    #[test]
+    fn common_things_are_known_but_never_ours() {
+        let own = vec!["включи свет".to_string(), "Включи телевизор!".to_string()];
+        let list = heard_list(&own, "Джарвис");
+        assert_eq!(list[..4], with_name(&own, "Джарвис"), "свои фразы первыми: плагин берёт только начало длинного списка");
+        for other in ["выключи планшет", "включи музыку", "выключи будильник", "выключи телевизор"] {
+            assert!(list.iter().any(|p| p == other), "{other}");
+            assert!(!is_ours(other, &own), "{other}");
+        }
+        assert_eq!(list.iter().filter(|p| norm(p) == "включи телевизор").count(), 1, "свою фразу не повторяем");
+        assert!(is_ours("включи телевизор", &own));
+        assert!(is_ours("включи свет", &own));
+        assert!(list.len() < 150, "{}", list.len());
     }
 }

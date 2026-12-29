@@ -364,6 +364,9 @@ uninstall)
     mount -o remount,rw / 2>/dev/null
     rm -f "$INIT" /etc/init.d/S96jarvisd
     mount -o remount,ro / 2>/dev/null
+    if [ -x "$D/jarvisd" ] && "$D/jarvisd" core-info 2>/dev/null | grep -q '"dns_filter":true'; then
+        "$D/jarvisd" dns-restore-hook "$D" || true
+    fi
     rm -rf "$D" "$RUN"
     sync
     reboot

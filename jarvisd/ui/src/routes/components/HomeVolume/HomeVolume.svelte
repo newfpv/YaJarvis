@@ -31,16 +31,17 @@
 </section>
 <style>
   .inline-volume {min-width:0;width:100%}
-  .inline-volume .meter {grid-template-columns:37px minmax(0,1fr) 37px;gap:9px;color:#ffffffc9}
+  .inline-volume .meter {grid-template-columns:37px minmax(0,1fr) 37px;gap:9px;color:var(--fg2)}
+  :global(.np:has(img.ok)) .inline-volume .meter {color:#ffffffd9}
   .inline-volume :is(.meter > span,output) {font-size:12px;font-weight:550;line-height:1;font-variant-numeric:tabular-nums}
   .meter {display:grid;grid-template-columns:18px minmax(0,1fr) 4ch auto;align-items:center;gap:12px;min-width:0;color:var(--fg)}
   .meter :global(.ic) {width:18px;height:18px}
   .meter > :global(.ic) {opacity:.78}
   output {text-align:right;font-size:14px;font-weight:600;line-height:1;font-variant-numeric:tabular-nums}
-  .adjust {display:flex;align-items:center;border-left:1px solid #ffffff20;padding-left:4px}
+  .adjust {display:flex;align-items:center;border-left:1px solid var(--soft-line);padding-left:4px}
   .adjust button {background:none;border:0;cursor:pointer;width:36px;height:32px;border-radius:10px;display:grid;place-items:center;color:inherit}
   .adjust button:disabled {opacity:.4;cursor:default}
-  .adjust button:enabled:hover {background:#ffffff12}
+  .adjust button:enabled:hover {background:color-mix(in srgb,var(--fg) 8%,transparent)}
   .adjust button:active {transform:scale(.94)}
   @media(max-width:860px) {
     .meter {gap:8px}

@@ -11,6 +11,8 @@ pub async fn preview(
 ) -> Response {
     match app.engine.clone().preview(request).await {
         Ok(cached) => reply(StatusCode::OK, json!({"ok": true, "cached": cached})),
+        Err(error) if error == crate::engine::voice_preview::NO_DEMO =>
+            reply(StatusCode::OK, json!({"ok": true, "unavailable": true})),
         Err(error) if error == crate::engine::INTERRUPTED =>
             reply(StatusCode::OK, json!({"ok": true, "interrupted": true})),
         Err(error) => super::bad(error),
@@ -104,6 +106,7 @@ pub async fn volume(State(app): State<App>, body: axum::body::Bytes) -> Response
     };
     let button = input["button"] == true;
     match tokio::task::spawn_blocking(move || {
+        crate::speakervol::note_user_volume_change();
         let previous = if button { crate::speakervol::speaker_percent() } else { None };
         crate::speakervol::set_volume_percent(percent).map(|pct| (pct, pct - previous.unwrap_or(pct)))
     })

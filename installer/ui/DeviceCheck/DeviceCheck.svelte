@@ -81,7 +81,10 @@
     restoring = true;
     try {
       const info = await upload("/api/backup/inspect", file);
-      if (!confirm(`Восстановить бэкап (версия ${info.app_version || "?"}, файлов: ${info.files}) на эту колонку? Текущие настройки будут заменены.`)) {
+      const keys = info.secrets_included
+        ? "Ключи и токены из архива заменят текущие."
+        : "Текущие ключи и токены колонки сохранятся.";
+      if (!confirm(`Восстановить бэкап (версия ${info.app_version || "?"}, файлов: ${info.files}) на эту колонку? Текущие настройки будут заменены. ${keys}`)) {
         return;
       }
       await api("POST", "/api/restore", { ip: adbAddress, backup_id: info.id });

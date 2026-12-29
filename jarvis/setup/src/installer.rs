@@ -614,11 +614,31 @@ fi"#).await?;
         self.job.lock().unwrap().lines.push(text.into());
     }
     async fn push(&self, target: SocketAddrV4, path: &Path, remote_path: &str) -> Result<(), String> {
+        let size = std::fs::metadata(path).map_or(0, |m| m.len());
         let path = path.to_str().ok_or("Недопустимый путь к файлу")?;
-        self.adb(&["-s", &target.to_string(), "push", path, remote_path], 120)
+        self.adb(&["-s", &target.to_string(), "push", path, remote_path], push_seconds(size))
             .await?;
         Ok(())
     }
+
+    async fn pull(&self, target: SocketAddrV4, remote_path: &str, path: &Path) -> Result<(), String> {
+        let path = path.to_str().ok_or("Недопустимый путь к файлу")?;
+        self.adb(&["-s", &target.to_string(), "pull", remote_path, path], 60)
+            .await?;
+        Ok(())
+    }
+}
+
+/// Первая Мини принимает файл со скоростью около 50 КБ/с, и ядро копируется почти четыре минуты.
+fn push_seconds(size: u64) -> u64 {
+    (size / 20_000).max(120)
+}
+
+#[test]
+fn a_slow_station_has_time_to_receive_the_core() {
+    assert_eq!(push_seconds(1500), 120);
+    let core = 14_000_000;
+    assert!(push_seconds(core) >= 2 * core / 50_000);
 }
 
 fn adb_device_targets(devices: &str) -> (BTreeSet<Ipv4Addr>, Vec<SocketAddrV4>) {
@@ -783,6 +803,7 @@ async fn inspect_backup(State(app): State<App>, body: Bytes) -> Response {
         "model": manifest.model,
         "files": files.len(),
         "plugins": manifest.plugins.len(),
+        "secrets_included": manifest.secrets_included,
     });
     *app.staged_backup.lock().unwrap() = Some(StagedBackup {
         id,
@@ -1414,6 +1435,7 @@ async fn stage_backup_files(
         backup.manifest.app_version
     ));
     let local_root = temp.join("backup");
+    let old_root = temp.join("backup-old");
     std::fs::create_dir_all(&local_root).map_err(|e| e.to_string())?;
     let mut dirs = BTreeSet::new();
     let mut files_to_push: Vec<(String, PathBuf)> = Vec::with_capacity(backup.files.len() + 1);
@@ -1422,7 +1444,17 @@ async fn stage_backup_files(
         if let Some(parent) = local.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&local, data).map_err(|e| e.to_string())?;
+        let data = prepare_restore_bytes(
+            app,
+            target,
+            rel,
+            data,
+            backup.manifest.secrets_included,
+            &old_root,
+        )
+        .await;
+        let Some(data) = data else { continue };
+        std::fs::write(&local, &data).map_err(|e| e.to_string())?;
         if let Some((parent_rel, _)) = rel.rsplit_once('/') {
             dirs.insert(format!("{stage}/backup/{parent_rel}"));
         }
@@ -1467,6 +1499,65 @@ async fn restore_on(
     let result = stage_restore(app, target, &stage, &temp.0, &backup).await;
     let _ = app.shell(target, &format!("rm -rf {stage}")).await;
     result
+}
+
+fn is_sensitive_restore_json(rel: &str) -> bool {
+    matches!(rel, "settings.json" | "plugins.json" | "chatgpt-chat.json")
+        || (rel.starts_with("plugins-data/") && rel.ends_with(".json"))
+        || (rel.starts_with("plugins/") && rel.ends_with(".json"))
+}
+
+async fn prepare_restore_bytes(
+    app: &Setup,
+    target: SocketAddrV4,
+    rel: &str,
+    data: &[u8],
+    secrets_included: bool,
+    old_root: &Path,
+) -> Option<Vec<u8>> {
+    let manifest = rel.starts_with("plugins/") && rel.split('/').count() == 3 && rel.ends_with("/plugin.json");
+    if !rel.ends_with(".json") || manifest {
+        return Some(data.to_vec());
+    }
+    let mut incoming: Value = match serde_json::from_slice(data) {
+        Ok(value) => value,
+        Err(_) if is_sensitive_restore_json(rel) => {
+            app.log(&format!("Бэкап: {rel} пропущен: не JSON"));
+            return None;
+        }
+        Err(_) => return Some(data.to_vec()),
+    };
+    let old_local = old_root.join(rel);
+    if let Some(parent) = old_local.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let local = if app
+        .pull(target, &format!("/data/opt/jarvisd/{rel}"), &old_local)
+        .await
+        .is_ok()
+    {
+        std::fs::read(&old_local)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    if secrets_included {
+        jarvis_station::secrets::keep_local_when_secrets_empty(&local, &mut incoming);
+    } else {
+        jarvis_station::secrets::preserve_secrets(&local, &mut incoming);
+    }
+    if rel == "settings.json" {
+        jarvis_station::secrets::keep_local_backup_setting(&local, &mut incoming);
+    }
+    match serde_json::to_vec_pretty(&incoming) {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
+            app.log(&format!("Бэкап: {rel} пропущен: {error}"));
+            None
+        }
+    }
 }
 
 async fn stage_restore(
@@ -1907,6 +1998,9 @@ if [ "$manual" = 1 ]; then
     cp "$s/S98jarvisd" "$d/S98jarvisd"
     chmod 755 "$d/S98jarvisd"
 fi
+if [ -x "$d/jarvisd" ] && "$d/jarvisd" core-info 2>/dev/null | grep -q '"dns_filter":true'; then
+    "$d/jarvisd" dns-restore-hook "$d" || true
+fi
 {STOP_OLD_JARVIS_SH}
 for manifest in "$s"/module-*.json; do
     if [ -f "$manifest" ]; then
@@ -1931,6 +2025,9 @@ if [ -f "$d/vqe_tap.so.new" ]; then
     tap_changed=1
 fi
 {restore_block}
+if [ -x "$d/jarvisd" ] && "$d/jarvisd" core-info 2>/dev/null | grep -q '"secrets_open":true'; then
+    "$d/jarvisd" secrets-open "$d" || true
+fi
 cp "$s/seed.json" "$d/seed.json"
 chmod 600 "$d/seed.json"
 rm -f "$s/seed.json" "$d/disabled" "$d/update-rust.error"
@@ -2070,6 +2167,12 @@ mod mic_and_script_tests {
         assert!(plain.contains("jarvis-vqe-arm64"));
         assert!(plain.contains("jarvis-bio-arm64"));
         assert!(!plain.contains("$s/backup"));
+        let hook_cleanup = plain.find("\"$d/jarvisd\" dns-restore-hook \"$d\"").unwrap();
+        assert!(hook_cleanup < plain.find("if [ -x \"$d/jarvisd.sh\" ]").unwrap());
+        // Ключи открываем, когда старое ядро уже остановлено и копия на месте, но новое ещё не запущено.
+        let opened = plain.find("\"$d/jarvisd\" secrets-open \"$d\" || true").unwrap();
+        assert!(opened > plain.find("if [ -x \"$d/jarvisd.sh\" ]").unwrap());
+        assert!(opened < plain.find("\"$d/jarvisd.sh\" boot").unwrap());
 
         let with_backup = install_script("/tmp/s", "arm64", &hex, "0.10.16", true).unwrap();
         assert!(with_backup.contains("cp -rf \"$s/backup/.\" \"$d/\""));

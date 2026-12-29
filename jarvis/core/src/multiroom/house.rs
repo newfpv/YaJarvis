@@ -16,6 +16,8 @@ type ResultMsg<T> = Result<T, String>;
 struct Identity {
     id: String,
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,6 +46,9 @@ struct Home {
     /// Синхронизировать громкость между физическими колонками стереопары/дома.
     #[serde(default)]
     sync_volume: bool,
+    /// Пользовательский порядок колонок в меню вывода (физические и виртуальные).
+    #[serde(default)]
+    output_order: Vec<String>,
 }
 #[derive(Clone)]
 struct Peer {
@@ -239,6 +244,7 @@ pub fn start(app: &App) {
                 me: Identity {
                     id: hex::encode(id),
                     name: "Колонка".into(),
+                    model: None,
                 },
                 key: None,
                 hints: vec![],
@@ -246,6 +252,7 @@ pub fn start(app: &App) {
                 auto: false,
                 left: false,
                 sync_volume: false,
+                output_order: vec![],
             };
             if save(app, &h).is_err() {
                 return;
@@ -335,10 +342,33 @@ fn beacon_key(key: &[u8; 16]) -> aead::LessSafeKey {
         aead::UnboundKey::new(&aead::CHACHA20_POLY1305, derived.as_ref()).unwrap(),
     )
 }
+fn local_identity_with_model(me: &Identity) -> Identity {
+    let mut id = me.clone();
+    id.model = Some(crate::hardware::station_model().id.to_string());
+    id
+}
+
+fn sanitize_output_order(raw: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw {
+        let s = item.trim();
+        let valid_id = s == "station"
+            || (s.starts_with("house:") && s.len() > 6)
+            || (s.starts_with("node:") && s.len() > 5);
+        if valid_id && s.len() <= 80 && !out.iter().any(|x: &String| x == s) {
+            out.push(s.to_string());
+            if out.len() >= 64 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn beacon(h: &Home) -> io::Result<Vec<u8>> {
     let key = beacon_key(&h.key.ok_or_else(invalid)?);
     let nonce: [u8; 12] = random()?[..12].try_into().unwrap();
-    let mut body = serde_json::to_vec(&h.me)?;
+    let mut body = serde_json::to_vec(&local_identity_with_model(&h.me))?;
     key.seal_in_place_append_tag(
         aead::Nonce::assume_unique_for_key(nonce),
         aead::Aad::empty(),
@@ -439,7 +469,7 @@ impl Link {
             Cipher::new(sub.as_ref()[..16].try_into().unwrap(), &challenge)
         };
         let (mut tx, mut rx) = (derive(server), derive(!server));
-        tx.send(&mut s, serde_json::to_vec(&h.me)?).await?;
+        tx.send(&mut s, serde_json::to_vec(&local_identity_with_model(&h.me))?).await?;
         let peer: Identity = serde_json::from_slice(&rx.read(&mut s).await?)?;
         if !valid(&peer) || peer.id == h.me.id {
             return Err(invalid());
@@ -1850,24 +1880,43 @@ pub(crate) fn physical_snapshot() -> Value {
             json!({
                 "id": p.who.id,
                 "name": p.who.name,
+                "model": p.who.model,
                 "online": online,
                 "active": active,
             })
         })
         .collect();
-    let sync_volume = home().is_some_and(|h| h.sync_volume);
+    let (sync_volume, output_order) = home()
+        .map(|h| (h.sync_volume, h.output_order))
+        .unwrap_or_default();
+    let local_model = crate::hardware::station_model().id;
     json!({
         "local_name": local_name,
+        "model": local_model,
         "local_active": local_active,
         "is_follower": is_follower,
         "lead_name": lead_name,
         "stereo_side": stereo_side,
         "stereo_partner_id": stereo_partner_id,
         "sync_volume": sync_volume,
+        "output_order": output_order,
         "can_stereo": !is_follower && has_online_peer,
         "active_peers": active_ids,
         "peers": peer_rows,
     })
+}
+
+pub(crate) async fn set_output_order(raw: &[String]) -> ResultMsg<Value> {
+    let app = app().ok_or_else(|| LOST.to_string())?;
+    let order = sanitize_output_order(raw);
+    let _guard = EDIT.lock().await;
+    let mut h = home().ok_or_else(|| LOST.to_string())?;
+    h.output_order = order;
+    save(&app, &h).map_err(|_| LOST.to_string())?;
+    if let Some(n) = NET.lock().unwrap().as_mut() {
+        n.home.output_order = h.output_order;
+    }
+    Ok(physical_snapshot())
 }
 
 pub(crate) async fn disconnect_group(app: &App) -> ResultMsg<String> {
@@ -2723,7 +2772,19 @@ fn is_unpair_command(cmd: &str) -> bool {
     .any(|p| cmd.starts_with(p))
 }
 
+/// Куда играть музыке: «перенеси музыку на…», «включи … на колонке …».
+fn sound_target(cmd: &str) -> bool {
+    ["перенеси музыку ", "перенеси трек ", "перенеси песню "].iter().any(|s| cmd.starts_with(s))
+        || play_tail(cmd).and_then(speaker_first).is_some()
+        || music_target(cmd).is_some_and(|(_, target)| speaker_noun(target))
+}
+
 fn intent(text: &str) -> Option<ResultMsg<(Peer, &'static str, String)>> {
+    intent_in(text, crate::bluetooth::is_source_mode())
+}
+
+/// `bluetooth` — Станция отдаёт звук Bluetooth-колонке (режим «Передача»).
+fn intent_in(text: &str, bluetooth: bool) -> Option<ResultMsg<(Peer, &'static str, String)>> {
     let clean=voice::clean(text);
     let cmd=clean.as_str();
     let Some(h) = home() else {
@@ -2746,6 +2807,13 @@ fn intent(text: &str) -> Option<ResultMsg<(Peer, &'static str, String)>> {
     }
     if found.is_empty() && let Some(next)=voice::resume(cmd,&list) {return Some(Ok(next));}
     if found.is_empty() && let Some(next)=voice::resume(cmd,std::slice::from_ref(&me)) {return Some(Ok(next));}
+    // Станции без имени зовутся просто «Колонка», и «перенеси музыку на колонку» подходит им всем сразу.
+    // Рядом с Bluetooth-колонкой это не уточнить: кого имели в виду, решит модель.
+    if bluetooth && found.len() > 1
+        && found.iter().all(|(p, op, _)| matches!(*op, "move" | "play_there") && norm_text(&p.who.name) == "колонка")
+    {
+        return None;
+    }
     if is_unpair_command(cmd) {
         return Some(Ok((me, "unpair", String::new())));
     }
@@ -2832,15 +2900,15 @@ fn intent(text: &str) -> Option<ResultMsg<(Peer, &'static str, String)>> {
             || matches!(w.as_slice(), [.., unit, name] if recipient(name) &&
                 (unit.starts_with("минут") || unit.starts_with("секунд") || unit.starts_with("час")))
     });
+    // Незнакомая колонка для музыки может быть Bluetooth-колонкой: её подключает модель.
+    if found.is_empty() && bluetooth && sound_target(cmd) {
+        return None;
+    }
     if found.is_empty()
         && (unknown_note || unknown_timer
             || voice::explicit_schedule(cmd)
             || cmd.contains("стереопару с ")
-            || cmd.starts_with("перенеси трек ")
-            || cmd.starts_with("перенеси песню ")
-            || play_tail(cmd).and_then(speaker_first).is_some()
-            || music_target(cmd).is_some_and(|(_, target)| speaker_noun(target))
-            || cmd.starts_with("перенеси музыку ")
+            || sound_target(cmd)
             || ["позвони", "звони", "набери", "позвонить"]
                 .iter()
                 .any(|verb| cmd.starts_with(&format!("{verb} на колонку ")))
@@ -3040,6 +3108,7 @@ mod tests {
             me: Identity {
                 name: name.into(),
                 id: hex::encode([id; 16]),
+                model: None,
             },
             key: Some([key; 16]),
             hints: vec![],
@@ -3047,6 +3116,7 @@ mod tests {
             auto: false,
             left: false,
             sync_volume: false,
+            output_order: vec![],
         }
     }
     #[test]
@@ -3072,6 +3142,31 @@ mod tests {
         assert!(!is_recent_remote_volume(60));
         let old: Home = serde_json::from_str(r#"{"id":"00000000000000000000000000000000","name":"Кухня","key":null}"#).unwrap();
         assert!(!old.sync_volume);
+        assert!(old.output_order.is_empty());
+        assert_eq!(old.me.model, None);
+    }
+    #[test]
+    fn output_order_and_identity_model_are_backwards_compatible() {
+        let raw_order = vec![
+            "house:abc".to_string(),
+            "station".to_string(),
+            "house:abc".to_string(),
+            "bad".to_string(),
+            "node:pc1".to_string(),
+            "house:".to_string(),
+        ];
+        assert_eq!(
+            sanitize_output_order(&raw_order),
+            vec!["house:abc", "station", "node:pc1"]
+        );
+        let id_with_model = Identity {
+            id: hex::encode([7; 16]),
+            name: "Зал".into(),
+            model: Some("mini3pro".into()),
+        };
+        let encoded = serde_json::to_vec(&id_with_model).unwrap();
+        let decoded: Identity = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.model.as_deref(), Some("mini3pro"));
     }
     #[test]
     fn media_request_roundtrip_and_snapshot_stereo_defaults() {
@@ -3215,8 +3310,12 @@ mod tests {
         }
         assert_eq!(parse("передай миди привет", "Миди").unwrap().1, "привет");
     }
+    /// Дом у процесса один, а тесты идут параллельно.
+    static HOUSE: Mutex<()> = Mutex::new(());
+
     #[test]
     fn paired_commands_choose_one_station_or_fail_locally() {
+        let _house = HOUSE.lock().unwrap_or_else(|e| e.into_inner());
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -3436,6 +3535,60 @@ mod tests {
         );
         let (to, _, _) = intent("Передай на кухню: обед готов").unwrap().unwrap();
         assert_eq!(to.who.name, "Кухня");
+    }
+
+    #[test]
+    fn bluetooth_speaker_is_not_mistaken_for_a_station() {
+        let _house = HOUSE.lock().unwrap_or_else(|e| e.into_inner());
+        let who = |name: &str, id| Peer {
+            who: test_home(name, 1, id).me,
+            ip: Ipv4Addr::LOCALHOST,
+            seen: Instant::now(),
+            text_notes: true,
+        };
+        let check = |me: &str, other: &str, test: &dyn Fn()| {
+            struct Reset;
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    *NET.lock().unwrap() = None;
+                }
+            }
+            let peer = who(other, 2);
+            let _reset = Reset;
+            *NET.lock().unwrap() = Some(Network {
+                home: test_home(me, 1, 1),
+                app: Weak::new(),
+                peers: BTreeMap::from([(peer.who.id.clone(), peer)]),
+                last_sync: None,
+            });
+            test();
+        };
+        let error = |phrase| intent_in(phrase, false).unwrap_or_else(|| panic!("{phrase}")).err();
+        // Обе Станции без имени.
+        check("Колонка", "Колонка", &|| {
+            for phrase in ["Перенеси музыку на колонку", "Перенеси звук на колонку", "Включи музыку на колонке", "Переключи музыку на колонку"] {
+                assert_eq!(error(phrase).unwrap(), "Уточните имя колонки. Названия должны различаться.", "{phrase}");
+                assert!(intent_in(phrase, true).is_none(), "{phrase}");
+            }
+            // Разговор с другой Станцией Bluetooth не касается.
+            assert!(intent_in("Передай на колонку: обед готов", true).is_some());
+            assert!(intent_in("Включи музыку на всех колонках", true).is_some());
+            assert!(intent_in("Перенеси музыку на другую колонку", true).unwrap().is_ok());
+        });
+        check("Миди", "Кухня", &|| {
+            for phrase in ["Перенеси музыку на колонку Гинзу", "Перенеси музыку на Гинзу", "Включи на колонке Гинзу джаз", "Включи джаз на колонке Гинзу"] {
+                assert_eq!(error(phrase).unwrap(), "Не нашёл такую колонку в доме.", "{phrase}");
+                assert!(intent_in(phrase, true).is_none(), "{phrase}");
+            }
+            // Названная Станция по-прежнему получает команду, а незнакомый адресат — отказ.
+            for (phrase, op) in [("Перенеси музыку на кухню", "move"), ("Включи джаз на колонке Кухня", "play_there"), ("Позвони на кухню", "call")] {
+                let (to, got, _) = intent_in(phrase, true).unwrap_or_else(|| panic!("{phrase}")).unwrap();
+                assert_eq!((to.who.name.as_str(), got), ("Кухня", op), "{phrase}");
+            }
+            for phrase in ["Позвони на колонку Гинзу", "Передай на колонку Гинзу: обед готов", "Включи стереопару с Гинзу"] {
+                assert!(intent_in(phrase, true).unwrap_or_else(|| panic!("{phrase}")).is_err(), "{phrase}");
+            }
+        });
     }
 
     #[test]

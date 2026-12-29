@@ -2528,6 +2528,14 @@ impl St {
         self.read_clock().map_or(0.0, |time| gamma_brightness(f64::from(time.brightness) / 100.0, 100) as f64 / 100.0 * self.dim)
     }
 
+    /// Алиса рисует на тех же часах, не спрашивая: новую минуту, «думаю», «паузу». Наши анимации эти сегменты
+    /// не зажигают, а в её цифрах и значках хотя бы один из них есть всегда.
+    fn alice_drew_on_clock(&self) -> bool {
+        self.clock.iter()
+            .filter(|c| c.last == 0 && matches!(c.color.as_str(), "b1" | "b2" | "b3" | "b4" | "plus1"))
+            .any(|c| read_int(&c.path) > 0)
+    }
+
     /// Кадр анимации Алисы на часах Мини 2.
     fn draw_alice_frame(&mut self, frame: &crate::led_midi::Frame, level: f64, rewrite: bool) {
         self.frames += 1;

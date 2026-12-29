@@ -333,6 +333,31 @@ impl Host {
                 (self.hooks.say)(clip(params["text"].as_str().unwrap_or(""), 600));
                 Ok(Value::Null)
             }
+            // Имя плагина для «что нового» берём из манифеста, не из запроса.
+            "notify.add" if has("notify") => {
+                let key = match params.get("id") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s.as_str()),
+                    _ => return Err("id уведомления должен быть строкой".into()),
+                };
+                let ttl_s = match params.get("ttl_s") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_i64().ok_or("ttl_s должен быть целым числом")?),
+                };
+                let note = super::Note::Add {
+                    text: params["text"].as_str().unwrap_or_default(),
+                    key,
+                    ttl_s,
+                };
+                Ok(match (self.hooks.notify)(&m.id, &m.name, note) {
+                    Ok(_) => json!({"ok": true}),
+                    Err(reason) => json!({"ok": false, "reason": reason}),
+                })
+            }
+            "notify.cancel" if has("notify") => {
+                let id = params["id"].as_str().ok_or("Нужен id уведомления")?;
+                Ok(json!((self.hooks.notify)(&m.id, &m.name, super::Note::Cancel(id)).unwrap_or(false)))
+            }
             "dialog.close" if has("dialog") => {
                 Ok(json!((self.hooks.dialog_close)(&m.id, params["now"].as_bool().unwrap_or(false))))
             }
@@ -527,6 +552,41 @@ mod tests {
         assert_eq!(host.plugin_rpc(&allowed, "dialog.close", Value::Null).await, Ok(json!(true)));
         assert_eq!(host.plugin_rpc(&allowed, "dialog.close", json!({"now": true})).await, Ok(json!(true)));
         assert_eq!(*calls.lock().unwrap(), vec![("book".to_string(), false), ("book".to_string(), true)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn notes_need_the_notify_permission_and_carry_the_manifest_name() {
+        let dir = std::env::temp_dir().join(format!("jarvis-notify-{}", crate::settings::rand_hex(6)));
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = calls.clone();
+        let host = Host::new(dir.clone(), super::super::Hooks {
+            notify: Box::new(move |id, name, note| {
+                let (line, result) = match note {
+                    super::super::Note::Add { text, key, ttl_s } => (format!("{id}/{name}: {text} {key:?} {ttl_s:?}"), Ok(true)),
+                    super::super::Note::Cancel(key) => (format!("{id}: -{key}"), Ok(false)),
+                    super::super::Note::Forget => (format!("{id}: всё"), Ok(false)),
+                };
+                log.lock().unwrap().push(line);
+                if name == "Пусто" { Err("empty") } else { result }
+            }),
+            ..Default::default()
+        });
+        let mut book = Manifest { id: "books".into(), name: "Аудиокниги".into(), api: 2, ..Default::default() };
+        let args = json!({"text": "Вышла глава", "id": "ch", "ttl_s": 86400, "name": "Напоминание"});
+        assert!(host.plugin_rpc(&book, "notify.add", args.clone()).await.is_err());
+        book.permissions.push("say".into());
+        assert!(host.plugin_rpc(&book, "notify.add", args.clone()).await.is_err());
+        assert!(host.plugin_rpc(&book, "notify.cancel", json!({"id": "ch"})).await.is_err());
+        book.permissions.push("notify".into());
+        assert!(host.plugin_rpc(&book, "notify.add", json!({"text": "Вышла глава", "id": 123})).await.is_err());
+        assert!(host.plugin_rpc(&book, "notify.add", json!({"text": "Вышла глава", "ttl_s": "abc"})).await.is_err());
+        assert_eq!(host.plugin_rpc(&book, "notify.add", args).await, Ok(json!({"ok": true})));
+        assert_eq!(host.plugin_rpc(&book, "notify.cancel", json!({"id": "ch"})).await, Ok(json!(false)));
+        assert!(host.plugin_rpc(&book, "notify.cancel", json!({})).await.is_err());
+        book.name = "Пусто".into();
+        assert_eq!(host.plugin_rpc(&book, "notify.add", json!({"text": ""})).await, Ok(json!({"ok": false, "reason": "empty"})));
+        assert_eq!(calls.lock().unwrap()[..2], ["books/Аудиокниги: Вышла глава Some(\"ch\") Some(86400)", "books: -ch"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

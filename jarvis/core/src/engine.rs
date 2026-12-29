@@ -3520,7 +3520,8 @@ impl Engine {
             return true;
         }
         let (local,now,button_only)=self.store.with(|s|(s.native_timers||s.standalone_no_alice,s.now(),s.alarm_button_only));
-        if !alarm && let Some(reply)=self.timers.missed_reply(&cmd,&now) {
+        // «Что нового» здесь не берём: на это отвечаем в разговоре, если записи есть, а без них фраза уходит дальше.
+        if !alarm && crate::timers::asks_missed(&cmd) && let Some(reply)=self.timers.missed_reply(&cmd,&now) {
             self.journal.note("пропущенное", &text, &reply);
             self.speak_local(&reply);
             return true;
@@ -6948,7 +6949,7 @@ impl Engine {
             return HandleResult::DoneSay(answer);
         }
         let s_snap = self.store.get();
-        if crate::timers::asks_missed(&cmd) && x.dialog().claim_local_schedule()
+        if self.timers.answers(&cmd, s_snap.now().timestamp().as_second()) && x.dialog().claim_local_schedule()
             && let Some(answer) = self.timers.missed_reply(&cmd, &s_snap.now()) {
             quiet();
             note("пропущенное", &answer);

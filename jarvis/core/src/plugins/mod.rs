@@ -876,6 +876,14 @@ fn parse_command_value(value: Value) -> CommandOutcome {
     }
 }
 
+/// Отложенное уведомление плагина (`jarvis.notify`, RPC `notify.add`), доступно с 0.11.10.
+pub enum Note<'a> {
+    Add { text: &'a str, key: Option<&'a str>, ttl_s: Option<i64> },
+    Cancel(&'a str),
+    /// Плагин удалён.
+    Forget,
+}
+
 #[cfg(feature = "lua")]
 type StationDiagnostics = dyn Fn(&str, Option<&str>, Option<u32>) -> Result<Value, &'static str> + Send + Sync;
 
@@ -889,6 +897,9 @@ pub struct Hooks {
     /// Событие плагина; "exit" — процесс завершился.
     pub event: Box<dyn Fn(&Manifest, &str, Value) + Send + Sync>,
     pub say: Box<dyn Fn(String) + Send + Sync>,
+    /// Уведомления плагина до вопроса «что нового»: (id, имя из манифеста, что сделать).
+    /// Add: `true` — запись новая; Cancel и Forget: `true` — что-то убрали. Ошибка — короткая причина.
+    pub notify: Box<dyn Fn(&str, &str, Note<'_>) -> Result<bool, &'static str> + Send + Sync>,
     /// `dialog.announce` и `dialog.cancel_announcement`.
     pub announce: Box<dyn Fn(Value) -> BoxFut<Result<Value, String>> + Send + Sync>,
     /// Послушать ответ на объявление плагина (id). `false`: сейчас нельзя.
@@ -922,6 +933,7 @@ impl Default for Hooks {
             request: Box::new(|_, _, _| Box::pin(async { Err("метод ядра недоступен".to_string()) })),
             event: Box::new(|_, _, _| {}),
             say: Box::new(|_| {}),
+            notify: Box::new(|_, _, _| Err("unavailable")),
             announce: Box::new(|_| Box::pin(async { Err("Озвучка недоступна".into()) })),
             listen: Box::new(|_| Ok(false)),
             rephrase: Arc::new(|_, _| Box::pin(async { Err("Модель недоступна".into()) })),
@@ -2544,6 +2556,7 @@ impl Host {
         }
         if !on && was {
             self.stop(id).await;
+            let _ = (self.hooks.notify)(id, "", Note::Forget);
         }
         Ok(())
     }
@@ -2659,6 +2672,7 @@ impl Host {
             log::info!("плагин {id}: уборка перед удалением: {}", clip(&error, 200));
         }
         self.stop(id).await;
+        let _ = (self.hooks.notify)(id, "", Note::Forget);
         for path in [dir, self.dir().join(format!("{id}.old")), self.dir().join(format!("{id}.tmp"))] {
             std::fs::remove_dir_all(path).or_else(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }

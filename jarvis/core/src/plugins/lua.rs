@@ -187,6 +187,42 @@ impl Vm {
                 })?,
             )?;
         }
+        // Отложенное уведомление (с 0.11.10): колонка молчит и ждёт «что нового». Имя плагина — из манифеста.
+        if m.permissions.iter().any(|p| p == "notify") {
+            let cancel = (host.clone(), stopped.clone(), m.id.clone(), m.name.clone());
+            let (host, stopped, id, name) = (host.clone(), stopped.clone(), m.id.clone(), m.name.clone());
+            api.set(
+                "notify",
+                lua.create_function(move |_, (text, opts): (String, Option<Table>)| {
+                    if stopped.load(Ordering::Relaxed) {
+                        return Ok((false, Some("stopped".to_string())));
+                    }
+                    let key = opts.as_ref().map(|o| o.get::<Option<String>>("id")).transpose()?.flatten();
+                    let days = opts.as_ref().map(|o| o.get::<Option<f64>>("ttl_days")).transpose()?.flatten();
+                    let ttl_s = match days {
+                        Some(d) if !d.is_finite() => return Ok((false, Some("invalid_ttl".to_string()))),
+                        Some(d) => Some((d * 86400.0) as i64),
+                        None => None,
+                    };
+                    let note = super::Note::Add { text: &text, key: key.as_deref(), ttl_s };
+                    let result = host.upgrade().map_or(Err("unavailable"), |h| (h.hooks.notify)(&id, &name, note));
+                    Ok(match result {
+                        Ok(_) => (true, None),
+                        Err(reason) => (false, Some(reason.to_string())),
+                    })
+                })?,
+            )?;
+            let (host, stopped, id, name) = cancel;
+            api.set(
+                "notify_cancel",
+                lua.create_function(move |_, key: String| {
+                    if stopped.load(Ordering::Relaxed) {
+                        return Ok(false);
+                    }
+                    Ok(host.upgrade().is_some_and(|h| (h.hooks.notify)(&id, &name, super::Note::Cancel(&key)).unwrap_or(false)))
+                })?,
+            )?;
+        }
         let json_api = lua.create_table()?;
         json_api.set(
             "encode",
@@ -2457,6 +2493,50 @@ mod tests {
         let (host, dir) = fixture_hooks("jarvis.store.set('token','t1'); return {on_uninstall=function() jarvis.say('зря') end}", vec!["storage", "say"], hooks).await;
         host.stop("demo").await;
         assert!(said.lock().unwrap().is_empty() && dir.join("plugins-data/demo.json").exists());
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn notify_leaves_a_note_only_with_the_notify_permission() {
+        let src = r#"
+            return {
+                tools = {{
+                    name = 'new_chapter', description = 'x', parameters = {type='object', properties={}},
+                    handler = function()
+                        if not jarvis.notify then return 'нет права' end
+                        local ok = jarvis.notify('Вышла глава 7', {id = 'ch', ttl_days = 2})
+                        local bad, why = jarvis.notify('')
+                        return tostring(ok) .. tostring(bad) .. why .. tostring(jarvis.notify_cancel('ch'))
+                    end,
+                }}
+            }
+        "#;
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = calls.clone();
+        let hooks = Hooks {
+            notify: Box::new(move |id, name, note| match note {
+                super::super::Note::Add { text: "", .. } => Err("empty"),
+                super::super::Note::Add { text, key, ttl_s } => {
+                    log.lock().unwrap().push(format!("{id}/{name}: {text} {key:?} {ttl_s:?}"));
+                    Ok(true)
+                }
+                super::super::Note::Cancel(key) => Ok(key == "ch"),
+                super::super::Note::Forget => {
+                    log.lock().unwrap().push(format!("{id}: удалён"));
+                    Ok(true)
+                }
+            }),
+            ..Default::default()
+        };
+        let (host, dir) = fixture_hooks(src, vec!["tools", "notify"], hooks).await;
+        assert_eq!(host.call_tool("new_chapter", "{}").await.unwrap(), "truefalseemptytrue");
+        // Удалённый плагин забирает свои записи с собой.
+        host.uninstall("demo").await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), ["demo/Lua demo: Вышла глава 7 Some(\"ch\") Some(172800)", "demo: удалён"]);
+        let _ = std::fs::remove_dir_all(dir);
+        let (host, dir) = fixture(src, vec!["tools", "say"]).await;
+        assert_eq!(host.call_tool("new_chapter", "{}").await.unwrap(), "нет права");
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }

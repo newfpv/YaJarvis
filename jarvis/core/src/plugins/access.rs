@@ -63,6 +63,7 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "commands" => ("commands", Warn, "Ваши команды", "Видит текст каждой фразы, сказанной Джарвису, и может выполнить её сам"),
         "events" => ("events", Warn, "Ход разговора", "Узнаёт, когда вы говорите с ассистентом, и может получить текст ваших фраз"),
         "say" => ("say", Warn, "Голос колонки", "Может говорить вслух и включать свои звуки"),
+        "notify" => ("notify", Info, "Отложенные уведомления", "Может оставлять записи до вопроса «что нового». Сама колонка вслух не заговорит"),
         "network" if rust => ("network", Warn, "Интернет", "Обменивается данными с сайтами. Адреса колонка не ограничивает"),
         "network" => ("network", Warn, "Интернет", "Обменивается данными только с этими адресами"),
         "udp" => ("udp", Warn, "Устройства в домашней сети", "Отправляет им сообщения напрямую"),
@@ -240,6 +241,7 @@ fn needed(first: &str, second: Option<&str>) -> Option<&'static str> {
     Some(match (first, second) {
         ("fetch" | "fetch_async" | "online", _) => "network",
         ("say" | "sound", _) => "say",
+        ("notify" | "notify_cancel", _) => "notify",
         ("store", _) => "storage",
         ("timers", _) => "timers",
         ("ask", _) => "ask",
@@ -321,6 +323,7 @@ const CALLS: &[(&str, &str)] = &[
     ("plugins.call", "plugins"), ("profiles.list", "profiles.read"), ("dialog.start", "dialog.start"), ("dialog.listen", "dialog.listen"),
     ("dialog.announce", "say"), ("dialog.rephrase", "dialog.rephrase"), ("led.rgb.set", "led.rgb"),
     ("journal.append", "journal.write"),
+    ("notify.add", "notify"), ("notify.cancel", "notify"),
 ];
 
 /// Адреса из библиотек и документации, к работе плагина отношения не имеют.
@@ -512,6 +515,21 @@ mod tests {
             ("readme.txt", b"jarvis.ask('')"),
         ]);
         assert_eq!(ids(&report.found), ["undeclared.spectrum", "undeclared.timers", "undeclared.udp"]);
+    }
+
+    #[test]
+    fn notes_need_the_notify_permission() {
+        let lua = manifest("lua", &[]);
+        let code = "jarvis.notify('Вышла глава', {id = 'ch'})";
+        assert_eq!(ids(&scan(&lua, &[("main.lua", code.as_bytes())]).found), ["undeclared.notify"]);
+        assert_eq!(ids(&scan(&manifest("lua", &["say"]), &[("main.lua", code.as_bytes())]).found), ["undeclared.notify"]);
+        assert!(scan(&manifest("lua", &["notify"]), &[("main.lua", code.as_bytes())]).found.is_empty());
+        let rust = manifest("rust", &[]);
+        assert_eq!(ids(&scan(&rust, &[("demo", b"\0notify.cancel\0".as_slice())]).found), ["undeclared.notify"]);
+        assert_eq!(ids(&scan(&manifest("rust", &["say"]), &[("demo", b"\0notify.cancel\0".as_slice())]).found), ["undeclared.notify"]);
+        assert!(scan(&manifest("rust", &["notify"]), &[("demo", b"\0notify.cancel\0".as_slice())]).found.is_empty());
+        // Обычное слово notify в программе ни о чём не говорит.
+        assert!(scan(&rust, &[("demo", b"\0notify_one\0notify\0".as_slice())]).found.is_empty());
     }
 
     #[test]

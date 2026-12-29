@@ -33,6 +33,8 @@ use tokio::{
     task::{JoinHandle, JoinSet},
 };
 
+const NAME_MISMATCH_HINT: &str = "Сертификат сервера выписан на другое имя, чем SNI. Если провайдер обновил ссылки под новый Xray (параметры vcn или pcs), обновите подписку.";
+
 pub struct Vpn {
     apply_lock: tokio::sync::Mutex<()>,
     active: Mutex<Option<Live>>,
@@ -192,6 +194,8 @@ impl Vpn {
             .clamp(1000, 15000);
         let config = Arc::new(Config::parse(raw)?);
         let mode = config.probe_mode();
+        // Новые подписки Xray вместо совпадения с SNI присылают pcs или vcn (#413).
+        let name_hint = config.verify_names.is_empty() && config.pinned_sha256.is_empty();
         let tls = transport::tls_config(&config)?;
         let target = protocol::Target {
             address: protocol::Address::Domain(b"www.gstatic.com".to_vec()),
@@ -241,6 +245,9 @@ impl Vpn {
             }
             Ok(Ok(code)) => {
                 Ok(json!({"ok": false, "ms": ms, "code": code, "mode": mode, "error": format!("ответ HTTP {code}")}))
+            }
+            Ok(Err(error)) if name_hint && error.contains("certificate_name_mismatch") => {
+                Ok(json!({"ok": false, "ms": ms, "mode": mode, "error": format!("{error}. {NAME_MISMATCH_HINT}")}))
             }
             Ok(Err(error)) => Ok(json!({"ok": false, "ms": ms, "mode": mode, "error": error})),
             Err(_) => Ok(json!({"ok": false, "ms": ms, "mode": mode, "error": "таймаут проверки"})),

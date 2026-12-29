@@ -851,6 +851,56 @@ impl PluginOutput {
         result.map_err(|e| format!("Bluetooth: {e}"))
     }
 
+    pub(crate) fn route_info() -> Value {
+        let multiroom = Lead::connected().is_some();
+        let eq_active = crate::mp3_stream::eq_active();
+        let bt_device = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
+        let bt_mixer = bt_device
+            .as_deref()
+            .is_some_and(crate::bluetooth::mix::mixes);
+        let bypass_pcm = crate::speakervol::bypass_pcm();
+        json!({
+            "needs_core_pcm": multiroom || eq_active || bt_mixer,
+            "multiroom": multiroom,
+            "eq_active": eq_active,
+            "bt_mixer": bt_mixer,
+            "device": bt_device,
+            "bypass_pcm": bypass_pcm,
+        })
+    }
+
+    pub(crate) fn acquire_volume(slot: &mut Option<Self>, target_pct: i64) -> Value {
+        let target = target_pct.clamp(0, 100);
+        let output = slot.get_or_insert_with(|| Self {
+            lead: None,
+            eq: MusicEq::new(),
+            speaker: None,
+            volume_lease: None,
+        });
+        match output.volume_lease.as_mut() {
+            Some(lease) => lease.set_target(target),
+            None => {
+                output.volume_lease = Some(crate::speakervol::acquire_volume_override(target));
+            }
+        }
+        let applied = output
+            .volume_lease
+            .as_ref()
+            .map(crate::speakervol::VolumeLease::target_pct)
+            .unwrap_or(target);
+        json!({"volume_override": true, "volume_target": applied})
+    }
+
+    pub(crate) fn release_volume(slot: &mut Option<Self>) -> Value {
+        if let Some(output) = slot.as_mut() {
+            output.volume_lease = None;
+            if output.lead.is_none() && output.speaker.is_none() {
+                *slot = None;
+            }
+        }
+        json!({"volume_override": false})
+    }
+
     #[allow(dead_code)]
     pub(crate) async fn route(slot: &mut Option<Self>, request: Value) -> Result<Value, String> {
         Self::route_with_volume(slot, request, false).await

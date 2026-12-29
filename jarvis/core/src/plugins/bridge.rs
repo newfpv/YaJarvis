@@ -318,6 +318,20 @@ impl Host {
                 let mut stream = slot.lock().await;
                 crate::multiroom::PluginOutput::route_with_volume(&mut stream, params, has("music.volume")).await
             }
+            "music.route" if m.provides("music") && has("music.pcm") => {
+                Ok(crate::multiroom::PluginOutput::route_info())
+            }
+            "music.volume.acquire" if m.provides("music") && has("music.volume") => {
+                let slot = output_stream.ok_or("Канал music.pcm не инициализирован")?;
+                let target = params["output_volume"].as_i64().unwrap_or(100);
+                let mut stream = slot.lock().await;
+                Ok(crate::multiroom::PluginOutput::acquire_volume(&mut stream, target))
+            }
+            "music.volume.release" if m.provides("music") && has("music.volume") => {
+                let slot = output_stream.ok_or("Канал music.pcm не инициализирован")?;
+                let mut stream = slot.lock().await;
+                Ok(crate::multiroom::PluginOutput::release_volume(&mut stream))
+            }
             "music.state" | "music.play" | "music.related_end"
                 if m.provides("music") && has("music.pcm") =>
             {
@@ -573,6 +587,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(denied_vol["volume_override"], false);
+        assert!(host.plugin_rpc_with_pcm(&allowed, Some(&slot), "music.volume.acquire", json!({"output_volume": 100})).await.is_err());
+        let route = host.plugin_rpc_with_pcm(&allowed, Some(&slot), "music.route", Value::Null).await.unwrap();
+        assert!(route["needs_core_pcm"].is_boolean());
         assert!(host.plugin_rpc_with_pcm(&allowed, Some(&slot), "music.state", json!({"playing": false})).await.is_ok());
         assert_eq!(
             *events.lock().unwrap(),

@@ -494,6 +494,19 @@ pub struct VolumeLease {
     target_pct: i64,
 }
 
+fn spawn_apply_volume(pct: i64, action: &'static str) {
+    let run = move || {
+        if let Err(err) = apply_volume_percent(pct) {
+            log::warn!("music.volume: не удалось {action} громкость ({pct}%): {err}");
+        }
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(run);
+    } else {
+        std::thread::spawn(run);
+    }
+}
+
 impl VolumeLease {
     pub fn target_pct(&self) -> i64 {
         self.target_pct
@@ -503,10 +516,8 @@ impl VolumeLease {
         let target = normalize_volume_percent(target_pct);
         let apply = PLUGIN_VOLUME_OVERRIDE.lock().unwrap().update(target);
         self.target_pct = target;
-        if let Some(pct) = apply
-            && let Err(err) = apply_volume_percent(pct)
-        {
-            log::warn!("music.volume: не удалось обновить громкость до {pct}%: {err}");
+        if let Some(pct) = apply {
+            spawn_apply_volume(pct, "обновить");
         }
     }
 }
@@ -514,10 +525,8 @@ impl VolumeLease {
 impl Drop for VolumeLease {
     fn drop(&mut self) {
         let restore = PLUGIN_VOLUME_OVERRIDE.lock().unwrap().release();
-        if let Some(pct) = restore
-            && let Err(err) = apply_volume_percent(pct)
-        {
-            log::warn!("music.volume: не удалось вернуть громкость {pct}%: {err}");
+        if let Some(pct) = restore {
+            spawn_apply_volume(pct, "вернуть");
         }
     }
 }
@@ -528,10 +537,8 @@ pub fn acquire_volume_override(target_pct: i64) -> VolumeLease {
     let target = normalize_volume_percent(target_pct);
     let current = speaker_percent();
     let apply = PLUGIN_VOLUME_OVERRIDE.lock().unwrap().acquire(current, target);
-    if let Some(pct) = apply
-        && let Err(err) = apply_volume_percent(pct)
-    {
-        log::warn!("music.volume: не удалось выставить громкость {pct}%: {err}");
+    if let Some(pct) = apply {
+        spawn_apply_volume(pct, "выставить");
     }
     VolumeLease { target_pct: target }
 }

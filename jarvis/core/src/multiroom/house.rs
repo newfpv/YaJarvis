@@ -18,6 +18,10 @@ struct Identity {
     name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    /// Порт панели — для ссылки «Открыть панель» в «Доме». Заполняется только в маяке и при связи,
+    /// в speaker-home.json не пишется; старые колонки его не присылают.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    panel_port: Option<u16>,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -245,6 +249,7 @@ pub fn start(app: &App) {
                     id: hex::encode(id),
                     name: "Колонка".into(),
                     model: None,
+                    panel_port: None,
                 },
                 key: None,
                 hints: vec![],
@@ -345,7 +350,16 @@ fn beacon_key(key: &[u8; 16]) -> aead::LessSafeKey {
 fn local_identity_with_model(me: &Identity) -> Identity {
     let mut id = me.clone();
     id.model = Some(crate::hardware::station_model().id.to_string());
+    id.panel_port = app().map(|app| app.mdns.panel_port());
     id
+}
+/// Адрес панели соседней колонки. Порт не угадываем: без него (старое ядро) ссылки нет.
+fn panel_url(ip: Ipv4Addr, port: Option<u16>) -> Option<String> {
+    match port? {
+        0 => None,
+        80 => Some(format!("http://{ip}")),
+        port => Some(format!("http://{ip}:{port}")),
+    }
 }
 
 fn sanitize_output_order(raw: &[String]) -> Vec<String> {
@@ -2227,7 +2241,7 @@ fn snapshot() -> Value {
     let share = app().map(|app| library::status(&app, &h));
     let list = peers()
         .into_iter()
-        .map(|p| json!({"id":p.who.id,"name":p.who.name,"online":p.seen.elapsed().as_secs()<20}))
+        .map(|p| json!({"id":p.who.id,"name":p.who.name,"online":p.seen.elapsed().as_secs()<20,"panel":panel_url(p.ip,p.who.panel_port)}))
         .collect::<Vec<_>>();
     let call=call().map(|c|json!({"name":c.name,"phase":match c.phase.load(Acquire){RING=>"incoming",LIVE=>"live",END=>"ending",_=>"waiting"}}));
     json!({"name":h.me.name,"note_voice":h.note_voice,"sync_volume":h.sync_volume,"wake":app().as_ref().map(call_wake),"linked":h.key.is_some(),"auto":h.auto,"peers":list,"call":call,"audio":state(),"share":share,
@@ -3109,6 +3123,7 @@ mod tests {
                 name: name.into(),
                 id: hex::encode([id; 16]),
                 model: None,
+                panel_port: None,
             },
             key: Some([key; 16]),
             hints: vec![],
@@ -3163,10 +3178,25 @@ mod tests {
             id: hex::encode([7; 16]),
             name: "Зал".into(),
             model: Some("mini3pro".into()),
+            panel_port: Some(8080),
         };
         let encoded = serde_json::to_vec(&id_with_model).unwrap();
         let decoded: Identity = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded.model.as_deref(), Some("mini3pro"));
+        assert_eq!(decoded.panel_port, Some(8080));
+    }
+    #[test]
+    fn panel_link_only_when_peer_reported_its_port() {
+        let ip = Ipv4Addr::new(192, 168, 1, 15);
+        assert_eq!(panel_url(ip, Some(8080)).as_deref(), Some("http://192.168.1.15:8080"));
+        assert_eq!(panel_url(ip, Some(80)).as_deref(), Some("http://192.168.1.15"));
+        // Старое ядро порт не присылает: 8080 не угадываем, ссылки нет.
+        assert_eq!(panel_url(ip, None), None);
+        let old: Identity = serde_json::from_str(r#"{"id":"00000000000000000000000000000000","name":"Кухня"}"#).unwrap();
+        assert_eq!(old.panel_port, None);
+        // Порт живёт только в маяке: в speaker-home.json его нет.
+        let saved = serde_json::to_value(test_home("Кухня", 1, 1)).unwrap();
+        assert!(saved.get("panel_port").is_none());
     }
     #[test]
     fn media_request_roundtrip_and_snapshot_stereo_defaults() {

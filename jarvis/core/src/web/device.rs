@@ -49,7 +49,7 @@ pub async fn leds(State(app):State<App>,Json(input):Json<Preview>)->Response{
             return if app.engine.leds.preview_mini2_eyes(&settings.eye_style, Duration::from_secs(3)) {
                 ok()
             } else {
-                bad("Не удалось показать глазки на часах: подсветка выключена")
+                bad("Сейчас глазки на часах показать нельзя: выключена подсветка или микрофон, либо звенит будильник")
             };
         }
         let clip = crate::led::eye_preview(&settings.eye_style, settings.brightness.clamp(35, 100) as f64 / 100.0);

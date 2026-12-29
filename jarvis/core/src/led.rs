@@ -3273,7 +3273,8 @@ impl Leds {
     /// Проверка глазок из панели на часах Мини 2: `eye_style` — какой вид показать.
     pub fn preview_mini2_eyes(&self, eye_style: &str, duration: Duration) -> bool {
         let mut st = self.inner.st.lock().unwrap();
-        if st.off || !st.mini2_display() {
+        // Те же условия, при которых показ на часах сразу закрывается: иначе панель сообщила бы об успехе впустую.
+        if st.off || !st.mini2_display() || st.muted || matches!(st.mode, Mode::Alarm | Mode::Error) {
             return false;
         }
         st.wave = eye_style == "wave";

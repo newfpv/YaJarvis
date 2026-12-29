@@ -1027,21 +1027,22 @@ fn addressing_hint(phrase: &str, first: bool, window: Option<f64>) -> String {
 
 /// Модель зовёт not_for_me: можно ли молча закончить. `window` — режим «Слушать продолжение», `first_checked` —
 /// первую фразу модель проверяет, `gate` — окно.
-fn may_keep_quiet(window: bool, first_checked: bool, gate: crate::session::GateCell, user_turns: usize, text: &str, phrase: &str) -> bool {
+fn may_keep_quiet(window: bool, first_checked: bool, gate: crate::session::GateCell, user_turns: usize, text: &str, phrase: &str) -> crate::tools::Quiet {
+    use crate::tools::Quiet;
     // Окно ещё не открыто: первую фразу строже, чем раньше, не судим.
     if window && !first_checked && gate.from == 0 {
-        return false;
+        return Quiet::Called;
     }
     // Его попросили по имени, ответ ещё не прозвучал, а следом сказали что-то другому человеку:
     // отказ вернёт модель к ответу на просьбу.
     if window && gate.owed {
-        return false;
+        return Quiet::Owed;
     }
     // В открытом окне без новой реплики текст — прежняя, уже отвеченная фраза: по нему не судим.
     let fresh = !window || gate.from == 0 || user_turns > gate.from;
     // В окне имя первым словом — уже обращение: «Джарвис, а в субботу?».
     let called = if window { crate::addressed::hailed(text, phrase) } else { said(text, phrase) == Said::Called };
-    !(fresh && called)
+    if fresh && called { Quiet::Called } else { Quiet::Ok }
 }
 
 /// «Слушать продолжение»: после каждого ответа окно, в котором без имени отвечают только на продолжение
@@ -1201,12 +1202,11 @@ impl FollowGate {
         *self.cell.lock().unwrap() = crate::session::GateCell::default();
     }
 
-    /// Ответ на фразу в окне прозвучал.
+    /// Ответ на фразу в окне начал звучать. Долг `owed` снимается в `open()`, когда ответ доиграл,
+    /// чтобы `not_for_me` на чужую реплику не оборвал звучащий ответ на просьбу по имени.
     fn voiced(&mut self) {
         if self.until.is_some() {
             self.played = true;
-            self.owed = false;
-            self.cell.lock().unwrap().owed = false;
         }
     }
 
@@ -1365,8 +1365,8 @@ impl FollowGate {
         }
         match self.verdict {
             None => self.began.is_none_or(|at| now >= at + NameCheck::LOST),
-            // Ответ прозвучал: когда он доиграет, окно откроется заново.
-            Some(_) if self.played => dialog_idle,
+            // Ответ прозвучал: когда он доиграет (и инструмент не ждёт ответа), окно откроется заново.
+            Some(_) if self.played => dialog_idle && !busy,
             // Модель промолчала. Конца хода движок может и не отметить: тогда хватит обычной тишины
             // или NO_END без ответа. Для фразы по имени NO_END считаем от последних слов человека: имя решает
             // её на первых словах, а договорить длинную просьбу он может и позже, но не дольше LOST после
@@ -1376,7 +1376,7 @@ impl FollowGate {
                     Some(spoke) if verdict == Said::Called => spoke.min(until + NameCheck::LOST).max(at),
                     _ => at,
                 };
-                now >= at + NameCheck::LATE && (model_idle || dialog_idle || !busy && now >= base + Self::NO_END)
+                now >= at + NameCheck::LATE && (model_idle || dialog_idle && !busy || !busy && now >= base + Self::NO_END)
             }),
         }
     }
@@ -5973,16 +5973,17 @@ impl Engine {
                 let wake_phrase = wake_phrase.clone();
                 let cell = gate_cell.clone();
                 Arc::new(move || {
-                    let Some(s) = active.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade) else { return false };
+                    let Some(s) = active.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade) else { return crate::tools::Quiet::Called };
                     let turn = s.dialog().user_turn_snapshot();
                     let gate = *cell.lock().unwrap();
-                    if !may_keep_quiet(window, first_checked, gate, turn.user_turns, &turn.text, &wake_phrase) {
-                        return false;
+                    let decision = may_keep_quiet(window, first_checked, gate, turn.user_turns, &turn.text, &wake_phrase);
+                    if decision != crate::tools::Quiet::Ok {
+                        return decision;
                     }
                     s.dialog().mute();
                     flag.store(true, Ordering::SeqCst);
-                    true
-                }) as Arc<dyn Fn() -> bool + Send + Sync>
+                    crate::tools::Quiet::Ok
+                }) as Arc<dyn Fn() -> crate::tools::Quiet + Send + Sync>
             }),
             called: name.called.clone(),
             follow: window.then(|| gate_cell.clone()),
@@ -6135,7 +6136,6 @@ impl Engine {
         // Classic отвечает после расшифровки и сам пропускает чужие фразы: держать его ответ незачем.
         let mut follow = FollowGate::new(window, Duration::try_from_secs_f64(idle).unwrap_or(Duration::from_secs(8)),
             if p.is_classic() { Duration::ZERO } else { FollowGate::HOLD }, x.rate(), gate_cell.clone());
-        let reply_signalled = p.engine == "gemini" || p.is_classic();
         let out = out.unwrap();
         let mut tick = Instant::now();
         let mut output_error = false;
@@ -6311,10 +6311,10 @@ impl Engine {
                 Ok(_) if recipient.is_some() => {}
                 Ok(pcm) if name.waiting() => name.hold(pcm, Instant::now()),
                 // «Слушать продолжение»: ответ на фразу в окне ждёт решения, ответ на чужую не звучит вовсе.
-                // Gemini и Classic отмечают конец ответа, и окно открывается только после него: любой новый звук —
-                // ответ на новую фразу. Остальным движкам нужен признак речи после открытия окна.
-                Ok(pcm) if window && follow.holds(x.dialog().user_turns(), reply_signalled
-                    || follow.opened_at().is_some_and(|at| x.dialog().heard_input_since(at))) => follow.hold(pcm, Instant::now()),
+                // Придерживаем, только если после открытия окна уже была речь или новая реплика: иначе это
+                // запоздалый ответ на итог инструмента, и `follow.resume()` отложит окно до его конца.
+                Ok(pcm) if window && follow.holds(x.dialog().user_turns(),
+                    follow.opened_at().is_some_and(|at| x.dialog().heard_input_since(at))) => follow.hold(pcm, Instant::now()),
                 Ok(_) if window && follow.refused() => {}
                 Ok(pcm) => {
                     // Окно открыли, пока ответ ещё лился, а новой речи не было: это его хвост.
@@ -6396,6 +6396,8 @@ impl Engine {
                                 let mut st = self.st.lock().unwrap();
                                 st.keep_replay = false;
                                 st.replay = None;
+                                // Разговор уже ответил: повтор имени в окне продолжения не должен перезапускать его.
+                                st.misheard = false;
                             }
                             answered = true;
                             if p.single_reply {
@@ -9201,23 +9203,25 @@ mod tests {
     fn not_for_me_in_the_follow_window() {
         use super::may_keep_quiet;
         use crate::session::GateCell;
+        use crate::tools::Quiet;
         let j = "Джарвис";
         let closed = GateCell::default();
         let open = GateCell { from: 1, turn: 1, verdict: None, owed: false };
         // Просьба по имени ещё без ответа, следом «мам, ты где?»: молча закончить нельзя, пока ответ не прозвучал.
         let owed = GateCell { from: 1, turn: 3, verdict: Some(true), owed: true };
-        assert!(!may_keep_quiet(true, false, owed, 3, "мам, ты где?", "Джарвис"));
-        assert!(may_keep_quiet(true, false, GateCell { owed: false, ..owed }, 3, "мам, ты где?", "Джарвис"));
+        assert_eq!(may_keep_quiet(true, false, owed, 3, "мам, ты где?", j), Quiet::Owed);
+        assert_eq!(may_keep_quiet(true, false, GateCell { owed: false, ..owed }, 3, "мам, ты где?", j), Quiet::Ok);
         // Старые режимы — как раньше: отказ, только если позвали по имени.
-        assert!(may_keep_quiet(false, true, closed, 1, "Джарвис опять тупит", j));
-        assert!(!may_keep_quiet(false, true, closed, 1, "Джарвис, включи свет", j));
+        assert_eq!(may_keep_quiet(false, true, closed, 1, "Джарвис опять тупит", j), Quiet::Ok);
+        assert_eq!(may_keep_quiet(false, true, closed, 1, "Джарвис, включи свет", j), Quiet::Called);
         // Окно ещё не открыто: первая фраза без прежней проверки не пропускается.
-        assert!(!may_keep_quiet(true, false, closed, 1, "Джарвис опять тупит", j));
-        assert!(may_keep_quiet(true, true, closed, 1, "Джарвис опять тупит", j));
-        // В окне: чужая фраза — можно; по имени — отказ; прежний текст с именем не мешает.
-        assert!(may_keep_quiet(true, false, open, 2, "ты маме звонил?", j));
-        assert!(!may_keep_quiet(true, false, open, 2, "Джарвис, а в субботу?", j));
-        assert!(may_keep_quiet(true, false, open, 1, "Джарвис, какая погода?", j));
+        assert_eq!(may_keep_quiet(true, false, closed, 1, "Джарвис опять тупит", j), Quiet::Called);
+        assert_eq!(may_keep_quiet(true, true, closed, 1, "Джарвис опять тупит", j), Quiet::Ok);
+        // В окне: чужая фраза — можно; по имени — отказ; рассказ о нём — можно; прежний текст с именем не мешает.
+        assert_eq!(may_keep_quiet(true, false, open, 2, "ты маме звонил?", j), Quiet::Ok);
+        assert_eq!(may_keep_quiet(true, false, open, 2, "Джарвис, а в субботу?", j), Quiet::Called);
+        assert_eq!(may_keep_quiet(true, false, open, 2, "Джарвис вчера такое учудил", j), Quiet::Ok);
+        assert_eq!(may_keep_quiet(true, false, open, 1, "Джарвис, какая погода?", j), Quiet::Ok);
     }
 
     #[test]
@@ -9560,13 +9564,33 @@ mod tests {
         assert_eq!(f.look(at(4000), 3, "алло", true, false, j), Some(Said::Unclear));
         assert!(!f.refused());
 
-        // Ответ прозвучал — долг снят: следующую чужую реплику решаем как обычно.
-        let (mut f, _) = new();
+        // Ответ начал звучать — долг ещё держится, пока ответ не доиграл (open() снимает его).
+        let (mut f, cell) = new();
         f.open(start, 1, false);
         assert_eq!(f.look(at(2000), 2, "Джарвис, включи погоду", false, false, j), Some(Said::Called));
+        assert_eq!(f.look(at(3000), 3, "мам, ты где?", true, false, j), None);
+        assert_eq!(f.look(at(4000), 3, "мам, ты где?", true, false, j), Some(Said::Unclear));
         f.voiced();
-        assert!(f.open(at(4000), 2, false));
-        assert_eq!(f.look(at(5000), 3, "мам, ты где?", true, false, j), Some(Said::About));
+        assert!(cell.lock().unwrap().owed, "пока ответ ещё играет, not_for_me не должен его оборвать");
+        assert!(f.open(at(5000), 3, false));
+        assert!(!cell.lock().unwrap().owed, "ответ доиграл и открылось новое окно — долг снят");
+        assert_eq!(f.look(at(6000), 4, "мам, ты где?", true, false, j), Some(Said::About));
+
+        // Короткое окно и занятость инструментом: dialog_idle не закрывает окно, пока busy = true.
+        let (mut f, _) = new();
+        f.open(start, 1, false);
+        assert_eq!(f.look(at(2000), 2, "а завтра?", true, false, j), None);
+        assert_eq!(f.look(at(3000), 2, "а завтра?", true, false, j), Some(Said::Unclear));
+        f.voiced();
+        assert!(!f.over(at(9000), 2, false, false, true, true), "инструмент ещё ждёт ответа модели");
+        assert!(f.over(at(9000), 2, false, false, false, true), "не занят и тишина — закрываем");
+
+        // Запоздалый звук модели без речи человека после открытия окна не придерживается (resume).
+        let (mut f, _) = new();
+        f.open(start, 1, false);
+        assert!(!f.holds(1, false), "без речи и новой реплики звук — хвост/ответ на инструмент");
+        f.resume();
+        assert!(!f.active(), "окно отложено до конца этого ответа");
     }
 
     #[test]

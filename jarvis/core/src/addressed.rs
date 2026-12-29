@@ -220,18 +220,46 @@ pub fn said(text: &str, phrase: &str) -> Said {
     }
 }
 
-/// Точно ли зовут, если он только что ответил. Как `said`, но имя первым словом — уже обращение
+/// Точно ли зовут, если он только что ответил. Как `said`, но явный оклик с именем первым словом
 /// («Джарвис, а в субботу?»): `said` такую фразу оставляет модели, а сразу после ответа её иначе
-/// не прочитать. Рассказ о нём («Джарвис опять тупит») сюда не относится.
+/// не прочитать. Рассказ о нём («Джарвис опять тупит», «Джарвис вчера такое учудил») сюда не относится.
 pub fn hailed(text: &str, phrase: &str) -> bool {
     match said(text, phrase) {
         Said::Called => true,
         Said::About => false,
         Said::Unclear => {
-            let (text, name) = (norm_text(text), norm_text(phrase));
+            let (norm, name) = (norm_text(text), norm_text(phrase));
+            if name.is_empty() || name.contains(' ') {
+                return false;
+            }
             let jarvis = name == norm_text(crate::wake_profiles::DEFAULT_PHRASE);
-            !name.is_empty() && !name.contains(' ')
-                && text.split_whitespace().find(|w| !LEAD.contains(w)).is_some_and(|w| matches!(form(w, &name, jarvis), Some(Form::Plain)))
+            let words: Vec<&str> = norm.split_whitespace().collect();
+            let Some(i) = words.iter().position(|w| !LEAD.contains(w)) else { return false };
+            if !matches!(form(words[i], &name, jarvis), Some(Form::Plain)) {
+                return false;
+            }
+            let tail = &words[i + 1..];
+            if tail.iter().any(|w| NOW.contains(w) || PAST.contains(w)) {
+                return false;
+            }
+            let punctuated = text
+                .split_whitespace()
+                .find(|tok| {
+                    let t = norm_text(tok);
+                    !t.is_empty() && !LEAD.contains(&t.as_str())
+                })
+                .is_some_and(|raw| {
+                    let t = norm_text(raw);
+                    matches!(form(&t, &name, jarvis), Some(Form::Plain))
+                        && raw.trim_end_matches(['"', '\'', '«', '»', ')']).ends_with([',', '?', '!'])
+                });
+            let next = tail.first().copied().unwrap_or("");
+            tail.is_empty()
+                || punctuated
+                || matches!(next, "а" | "и" | "ну" | "еще")
+                || QUESTIONS.contains(&next)
+                || REQUESTS.contains(&next)
+                || YOU.contains(&next)
         }
     }
 }
@@ -244,17 +272,33 @@ pub fn follow_up(text: &str, phrase: &str, asked: bool) -> Said {
     if words.is_empty() {
         return Said::Unclear;
     }
+    let name = norm_text(phrase);
+    let jarvis = name == norm_text(crate::wake_profiles::DEFAULT_PHRASE);
+    // Обращение к другому человеку в начале: «мам, …», «ну пап, …», «алло».
+    // Если следом прозвучало имя («алло, Джарвис слушает?»), решаем осторожнее — отдаём модели.
+    let start = words.iter().position(|w| !LEAD.contains(w) || VOCATIVES.contains(w)).unwrap_or(0);
+    if VOCATIVES.contains(&words[start]) {
+        return match said(text, phrase) {
+            Said::About => Said::About,
+            _ if !name.is_empty() && !name.contains(' ') && words.iter().any(|w| form(w, &name, jarvis).is_some()) => Said::Unclear,
+            _ => Said::About,
+        };
+    }
+    // «Спасибо, Джарвис» / «понятно, Джарвис» после ответа — завершение разговора, а не новая просьба.
+    if !name.is_empty() && !name.contains(' ') && !asks(text) {
+        let rest: Vec<&str> = words.iter().copied().filter(|w| form(w, &name, jarvis).is_none()).collect();
+        if !rest.is_empty() && rest.len() < words.len() && rest.iter().all(|w| REACTIONS.contains(w))
+            && (!asked || rest.iter().any(|w| CLOSINGS.contains(w)))
+        {
+            return Said::About;
+        }
+    }
     if hailed(text, phrase) {
         return Said::Called;
     }
     match said(text, phrase) {
         Said::Unclear => {}
         known => return known,
-    }
-    // Обращение к другому человеку в начале: «мам, …», «ну пап, …», «алло».
-    let start = words.iter().position(|w| !LEAD.contains(w) || VOCATIVES.contains(w)).unwrap_or(0);
-    if VOCATIVES.contains(&words[start]) {
-        return Said::About;
     }
     // «Спасибо», «понятно» — не ему, даже если он спрашивал. «Да», «нет», «давай», «ладно» на его вопрос — ему.
     if words.iter().all(|w| REACTIONS.contains(w)) && (!asked || words.iter().any(|w| CLOSINGS.contains(w))) {
@@ -344,9 +388,14 @@ mod tests {
             assert!(hailed(text, j), "{text}");
         }
         // О нём, не ему; имя не первым словом без просьбы; чужое имя.
-        for text in ["Джарвис опять тупит", "спроси у Джарвиса", "мы вчера с Джарвисом говорили", "а в субботу?", "Алиса, а в субботу?"] {
+        for text in [
+            "Джарвис опять тупит", "спроси у Джарвиса", "мы вчера с Джарвисом говорили", "а в субботу?", "Алиса, а в субботу?",
+            "Джарвис вчера такое учудил", "да Джарвис вообще ничего не понимает", "Джарвис сегодня весь день молчал",
+            "Джарвис у нас теперь умеет свет включать",
+        ] {
             assert!(!hailed(text, j), "{text}");
         }
+        assert!(hailed("Джарвис а в субботу", j), "без запятой, но с «а» сразу после имени");
         assert!(!hailed("Эй друг, а в субботу?", "Эй друг"), "имя из двух слов в тексте не ищем");
     }
 
@@ -361,9 +410,11 @@ mod tests {
             assert_eq!(follow_up(text, j, false), Said::About, "{text}");
         }
         assert_eq!(follow_up("алло, да", j, true), Said::About, "трубку берут, а не отвечают ему");
-        for text in ["спасибо", "ну ладно, понятно", "Окей, класс!"] {
+        for text in ["спасибо", "ну ладно, понятно", "Окей, класс!", "спасибо, Джарвис", "понятно, Джарвис"] {
             assert_eq!(follow_up(text, j, false), Said::About, "{text}");
         }
+        assert_eq!(follow_up("алло, Джарвис слушает?", j, false), Said::Unclear, "«алло» в начале — не принудительный Called");
+        assert_eq!(follow_up("да Джарвис вообще ничего не понимает", j, false), Said::Unclear, "рассказ о нём отдаём модели");
         for text in ["давай", "нет, второй", "да, спасибо"] {
             assert_eq!(follow_up(text, j, true), Said::Called, "{text}");
         }

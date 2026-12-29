@@ -17,7 +17,7 @@ pub(crate) fn ha_starts_cleaning(name: &str, args: &str) -> bool {
 
 /// Дополнение к описанию not_for_me в режиме «Слушать продолжение»: прежнее описание из tooldefs.json
 /// остаётся, на первую фразу инструмент зовут как раньше, строже — только после ответа.
-const WINDOW_NOT_FOR_ME: &str = " После твоего ответа колонка ещё несколько секунд слушает без имени. Фразы без имени в это время строже: вызывай, если фраза не продолжает разговор с тобой — люди говорят между собой или по телефону, звучит телевизор, личный вопрос другому человеку, «спасибо», «понятно», — а также если сомневаешься, тебе ли она. На первую фразу разговора это не относится: там вызывай, только если говорят о тебе, а не с тобой.";
+const WINDOW_NOT_FOR_ME: &str = " После твоего ответа колонка ещё несколько секунд слушает без имени. Фразы без имени в это время строже: вызывай, если фраза не продолжает разговор с тобой — люди говорят между собой или по телефону, звучит телевизор, личный вопрос другому человеку, «спасибо», «понятно», — а также если сомневаешься, тебе ли она. На первую фразу разговора это не относится: там действуют правила о первой фразе из инструкции.";
 
 static DEFS: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(include_str!("tooldefs.json")).unwrap());
 
@@ -65,6 +65,17 @@ pub struct ActiveWake {
 
 pub type StopIntentVerifier = Arc<dyn Fn(String) -> crate::plugins::BoxFut<Result<bool, String>> + Send + Sync>;
 
+/// Решение по вызову `not_for_me`: можно ли замолчать или почему отказ.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quiet {
+    /// Разговор можно закрыть молча.
+    Ok,
+    /// К ассистенту обращаются напрямую.
+    Called,
+    /// Была просьба по имени без ответа, затем чужая реплика: сначала ответить на просьбу.
+    Owed,
+}
+
 #[derive(Clone)]
 pub struct VoiceSessionContext {
     pub close_after_reply: Arc<dyn Fn() + Send + Sync>,
@@ -74,8 +85,8 @@ pub struct VoiceSessionContext {
     /// Занять команду расписания за моделью; false — её уже выполняет колонка или она повторная.
     pub claim_schedule: Arc<dyn Fn(String) -> bool + Send + Sync>,
     pub verify_stop_intent: Option<StopIntentVerifier>,
-    /// Имя прозвучало, но звали не нас: закончить молча. `false` — по тексту видно, что звали.
-    pub not_called: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Имя прозвучало, но звали не нас: закончить молча. Иначе — причина отказа.
+    pub not_called: Option<Arc<dyn Fn() -> Quiet + Send + Sync>>,
     /// Имя ещё ищут в расшифровке: пока ответа нет, инструменты ждут. `None` — проверять нечего.
     pub called: Option<Arc<std::sync::OnceLock<bool>>>,
     /// Окно «Слушать продолжение»: в ходе-продолжении инструменты ждут вердикта ядра. `None` — окна нет.
@@ -1495,7 +1506,11 @@ impl Tools {
                 if !user_turn().text.is_empty() { break; }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            return if not_called() { "Разговор закрыт. Молчи." } else { "Отказ: обращаются к тебе. Ответь на эту фразу." }.into();
+            return match not_called() {
+                Quiet::Ok => "Разговор закрыт. Молчи.",
+                Quiet::Called => "Отказ: обращаются к тебе. Ответь на эту фразу.",
+                Quiet::Owed => "Отказ: тебя попросили по имени, а ответа ещё не было. Ответь на ту просьбу; на последнюю фразу не отвечай.",
+            }.into();
         }
         if name == "end_conversation" {
             let ctx = self.session_ctx.lock().unwrap().clone();
@@ -2145,9 +2160,13 @@ mod tests {
             let _guard = tools.enter_voice_session(test_voice_ctx(Arc::new(|| {}), None));
             assert!(!offered(tools.definitions().await));
         }
-        for (allowed, answer) in [(true, "Молчи"), (false, "Отказ")] {
+        for (decision, answer) in [
+            (Quiet::Ok, "Молчи"),
+            (Quiet::Called, "Ответь на эту фразу"),
+            (Quiet::Owed, "на последнюю фразу не отвечай"),
+        ] {
             let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
-            ctx.not_called = Some(Arc::new(move || allowed));
+            ctx.not_called = Some(Arc::new(move || decision));
             let _guard = tools.enter_voice_session(ctx);
             assert!(offered(tools.definitions().await));
             assert!(tools.call("not_for_me", "{}").await.contains(answer));
@@ -2216,7 +2235,7 @@ mod tests {
             // not_for_me вердикта не ждёт.
             let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
             ctx.follow = Some(Arc::new(Mutex::new(crate::session::GateCell { from: 1, turn: 2, verdict: None, owed: false })));
-            ctx.not_called = Some(Arc::new(|| true));
+            ctx.not_called = Some(Arc::new(|| Quiet::Ok));
             ctx.user_turn = turn(2);
             let _guard = tools.enter_voice_session(ctx);
             assert!(tokio::time::timeout(Duration::from_millis(500), tools.call("not_for_me", "{}")).await.unwrap().contains("Молчи"));
@@ -2233,7 +2252,7 @@ mod tests {
         let description = |defs: Vec<Value>| defs.iter().find(|d| d["name"] == "not_for_me").map(|d| d["description"].clone());
         for window in [false, true] {
             let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
-            ctx.not_called = Some(Arc::new(|| true));
+            ctx.not_called = Some(Arc::new(|| Quiet::Ok));
             ctx.window = window;
             let _guard = tools.enter_voice_session(ctx);
             let text = description(tools.definitions().await).unwrap();

@@ -741,6 +741,9 @@ pub async fn delete_prompt(
     let Some(id) = q.get("id") else {
         return bad("Нужен id");
     };
+    if app.bio.uses_character(id) {
+        return bad("Этот характер выбран у человека в разделе «Люди». Сначала уберите его там");
+    }
     match app.store.update(|s| -> Result<(), std::io::Error> {
         if s.profiles.iter().any(|p| &p.prompt == id) {
             return Err(invalid("Этот характер использует ассистент"));

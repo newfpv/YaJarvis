@@ -173,6 +173,20 @@ impl ConversationProfile {
         true
     }
 
+    /// Характер, выбранный у человека, поверх характера ассистента: только при уверенном голосе.
+    /// Ассистент, его голос и ключи остаются прежними. Удалённый характер не подставляем:
+    /// иначе вместо характера ассистента ответил бы стандартный.
+    fn use_character(&mut self, s: &Settings, matched: Option<&crate::bio::SpeakerMatch>) -> bool {
+        let Some(m) = matched else { return false };
+        if self.started || !m.confident || m.character.is_empty() || m.character == self.current.prompt
+            || !s.prompts.iter().any(|p| p.id == m.character)
+        {
+            return false;
+        }
+        self.current.prompt.clone_from(&m.character);
+        true
+    }
+
     fn start(&mut self) -> Profile {
         self.started = true;
         self.current.clone()
@@ -3178,8 +3192,8 @@ impl Engine {
                 }
             };
             let s = e.store.get();
-            // Кто говорит, важно только памяти «у каждого человека своя».
-            if !s.memory.people || !e.bio.available() || !e.bio.has_recognizable() || e.bio.resting() {
+            // Кто говорит, важно памяти «у каждого человека своя» и характеру человека.
+            if !(s.memory.people || e.bio.picks_character()) || !e.bio.available() || !e.bio.has_recognizable() || e.bio.resting() {
                 quiet_resume(&e, &live, &phrase);
                 return;
             }
@@ -3195,6 +3209,9 @@ impl Engine {
                 (Some(m), None) => m.confident,
                 _ => false,
             };
+            // Без личной памяти новый разговор нужен, только если этому человеку отвечают иначе.
+            let changed = changed && (s.memory.people
+                || found.as_ref().map(|m| m.character.as_str()) != current.as_ref().map(|c| c.character.as_str()).or(Some("")));
             if changed {
                 let m = found.unwrap();
                 log::info!("биометрия: теперь говорит «{}» (сходство {:.2}) — начинаю новый разговор", m.name, m.score);
@@ -5368,7 +5385,6 @@ impl Engine {
         if !self.should_announce_failure(&failure, Instant::now()) {
             return;
         }
-        self.leds.flash_error();
         if !self.store.with(|s| s.voice_error_alice) {
             return;
         }
@@ -5545,9 +5561,9 @@ impl Engine {
             );
             crate::bio::SpeakerSlot::ready(None)
         };
-        // Голос узнаём один раз, в начале разговора. Ждём, только когда от него зависит ассистент
-        // или личная память: остальным эта задержка ни к чему.
-        let matched = if recognize && (s.memory.people || allow_voice_switch && self.bio.picks_assistant()) {
+        // Голос узнаём один раз, в начале разговора. Ждём, только когда от него зависит ассистент,
+        // характер или личная память: остальным эта задержка ни к чему.
+        let matched = if recognize && (s.memory.people || allow_voice_switch && self.bio.picks_assistant() || self.bio.picks_character()) {
             let wait = crate::bio::NAME_WAIT;
             self.rt.block_on(speaker_slot.wait(if s.memory.people { wait.max(Duration::from_millis(800)) } else { wait }))
         } else {
@@ -5566,6 +5582,10 @@ impl Engine {
                 *self.last_profile.lock().unwrap() = Some(next.id.clone());
                 self.leds.configure(&self.store.led_for());
             }
+        }
+        // Характер человека не меняет ассистента, поэтому действует с любым словом: и с «Алиса», и с личным.
+        if recognize && opening.is_none() && profile.use_character(&s, matched.as_ref()) {
+            log::info!("биометрия: отвечает характер, выбранный у человека");
         }
         let p = profile.start();
         // Запасному движку имя не повторяют: искать его в расшифровке незачем.
@@ -8889,7 +8909,7 @@ mod tests {
         let main = s.profiles[0].clone();
         let matched = crate::bio::SpeakerMatch {
             id: "vp1".into(), name: "Иван".into(), profile_id: "p1".into(), score: 0.95, confident: true,
-            memory: true, auto_assistant: true,
+            memory: true, auto_assistant: true, character: String::new(),
         };
         // Человеку выключили выбор ассистента по голосу — профиль не меняется.
         let mut dialog = ConversationProfile::new(main.clone());
@@ -8909,6 +8929,46 @@ mod tests {
         let anna = crate::bio::SpeakerMatch { name: "Анна".into(), profile_id: "p2".into(), ..matched };
         assert!(!dialog.switch_by_voice(&s, Some(&anna)));
         assert_eq!(dialog.current.id, "p1");
+    }
+
+    #[test]
+    fn person_character_replaces_only_the_character_of_the_talk() {
+        use super::{ConversationProfile, Profile, Settings};
+        let mut s = Settings::default();
+        s.prompts.push(crate::settings::Prompt { id: "c0000kid1".into(), name: "Для детей".into(), text: "Ты добрый сказочник.".into() });
+        s.profiles = vec![
+            Profile { id: "main".into(), name: "Алиса".into(), prompt: "jarvis".into(), ..Default::default() },
+            Profile { id: "p1".into(), name: "Иван".into(), prompt: "bro".into(), ..Default::default() },
+        ];
+        let main = s.profiles[0].clone();
+        let kid = crate::bio::SpeakerMatch {
+            id: "vp1".into(), name: "Маша".into(), score: 0.95, confident: true, character: "c0000kid1".into(), ..Default::default()
+        };
+        let mut dialog = ConversationProfile::new(main.clone());
+        assert!(dialog.use_character(&s, Some(&kid)));
+        let started = dialog.start();
+        assert_eq!((started.id.as_str(), started.prompt.as_str()), ("main", "c0000kid1"));
+        assert_eq!(s.profiles[0].prompt, "jarvis", "настройки ассистента не тронуты");
+        // Неуверенный голос, гость, человек без характера, удалённый характер — отвечает характер ассистента.
+        for other in [
+            None,
+            Some(crate::bio::SpeakerMatch { confident: false, ..kid.clone() }),
+            Some(crate::bio::SpeakerMatch { character: String::new(), ..kid.clone() }),
+            Some(crate::bio::SpeakerMatch { character: "c0000gone".into(), ..kid.clone() }),
+        ] {
+            let mut dialog = ConversationProfile::new(main.clone());
+            assert!(!dialog.use_character(&s, other.as_ref()), "{other:?}");
+            assert_eq!(dialog.start().prompt, "jarvis");
+        }
+        // Сначала ассистент по голосу, потом характер человека; посреди разговора ничего не меняется.
+        let own = crate::bio::SpeakerMatch { profile_id: "p1".into(), auto_assistant: true, ..kid.clone() };
+        let mut dialog = ConversationProfile::new(main.clone());
+        assert!(dialog.switch_by_voice(&s, Some(&own)) && dialog.use_character(&s, Some(&own)));
+        let started = dialog.start();
+        assert_eq!((started.id.as_str(), started.prompt.as_str()), ("p1", "c0000kid1"));
+        let mut dialog = ConversationProfile::new(main);
+        dialog.start();
+        assert!(!dialog.use_character(&s, Some(&kid)));
     }
 
     #[test]

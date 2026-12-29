@@ -1695,6 +1695,69 @@ where
     send(Request::Note(bytes.len()), bytes).await.map(|_| ())
 }
 
+/// Объявление на все колонки дома, кроме этой. Колонки слушают его одновременно.
+/// Запись для колонок без озвучки текста делается один раз и уходит всем таким колонкам.
+async fn message_all(app: App, text: &str) -> ResultMsg<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err("Повторите команду с текстом объявления.".into());
+    }
+    if text.chars().count() > 220 {
+        return Err("Введите до 220 символов".into());
+    }
+    let h = home().ok_or(LOST)?;
+    let (targets, extra) = broadcast_targets(&h.me.id, peers());
+    if targets.is_empty() {
+        return Err(NOBODY.into());
+    }
+    let record: Arc<tokio::sync::Mutex<Option<ResultMsg<Vec<u8>>>>> = Arc::default();
+    let mut tasks = Vec::with_capacity(targets.len());
+    for p in targets {
+        let name = p.who.name.clone();
+        let (app, record, voice) = (app.clone(), record.clone(), h.note_voice);
+        let (text, phrase) = (text.to_owned(), note_phrase(&h.me.name, text));
+        let task = tokio::spawn(async move {
+            let capability = if p.text_notes { NOTE_CAPABILITY } else { "" };
+            send_note(voice, capability, &text, |req, bytes| {
+                let target = &p;
+                async move { request(target, req, &bytes).await }
+            }, move || async move {
+                let mut slot = record.lock().await;
+                if slot.is_none() {
+                    let made = tokio::task::spawn_blocking(move || app.engine.outgoing_note(&phrase))
+                        .await
+                        .map_err(|_| "Ошибка синтеза".to_string())
+                        .and_then(|r| r.map_err(|_| {
+                            "Не удалось озвучить сообщение. Проверьте голос ассистента.".to_string()
+                        }));
+                    *slot = Some(made);
+                }
+                (*slot).clone().unwrap_or_else(|| Err("Ошибка синтеза".into()))
+            }).await
+        });
+        tasks.push((name, task));
+    }
+    // Каждая колонка сама ограничена по времени; общий срок не даёт ответу зависнуть.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let mut results = Vec::with_capacity(tasks.len());
+    for (name, mut task) in tasks {
+        let result = match tokio::time::timeout_at(deadline, &mut task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(LOST.to_string()),
+            Err(_) => {
+                task.abort();
+                Err(LOST.to_string())
+            }
+        };
+        results.push((name, result));
+    }
+    results.extend(extra.into_iter().map(|name| (name, Err(TOO_MANY.to_string()))));
+    let done = results.iter().filter(|(_, r)| r.is_ok()).count();
+    log::info!("ЯДОМ: объявление для всех колонок, передано {done} из {}", results.len());
+    let answer = broadcast_summary(text, &results);
+    if done > 0 { Ok(answer) } else { Err(answer) }
+}
+
 async fn execute(app: App, p: Peer, op: &str, text: &str) -> ResultMsg<String> {
     if p.seen.elapsed() > Duration::from_secs(20) {
         return Err(LOST.into());
@@ -1755,6 +1818,7 @@ async fn execute(app: App, p: Peer, op: &str, text: &str) -> ResultMsg<String> {
             }).await?;
             Ok(delivered(text))
         }
+        "message_all" => message_all(app, text).await,
         "call" => {
             if app.timers.is_ringing() || app.engine.music_playing() || receiving() {
                 return Err("Остановите музыку или сигнал".into());
@@ -2330,6 +2394,10 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
                 "Синхронизация громкости выключена".into()
             };
         }
+        "message_all" => match message_all(app, text).await {
+            Ok(answer) => result = answer,
+            Err(err) => return bad(&err),
+        },
         "stop" => {
             match disconnect(&app).await {
                 Ok(answer)=>result=answer,
@@ -2642,6 +2710,112 @@ fn explicit_message(cmd: &str) -> bool {
                 .is_some_and(|word| !matches!(word,"мне"|"всем"|"себе") && word.ends_with(['е','у','ю']))))
 }
 
+/// Слова «для всего дома». Второе значение — названы ли колонки или дом прямо.
+/// Длинные варианты стоят раньше: «всем колонкам» не должно стать «всем» + «колонкам ...».
+const ALL_PLACES: [(&str, bool); 14] = [
+    ("на все колонки", true), ("на всех колонках", true), ("всем колонкам", true),
+    ("на все станции", true), ("на всех станциях", true), ("всем станциям", true),
+    ("во всем доме", true), ("по всему дому", true), ("всему дому", true),
+    ("всем в доме", true), ("всем дома", true), ("на весь дом", true),
+    ("везде", false), ("всем", false),
+];
+
+/// «Скажи всем, что ужин готов» → текст объявления и признак, что колонки или дом названы прямо.
+/// Музыка («включи музыку везде») сюда не попадает: у неё другие глаголы.
+fn broadcast_request(cmd: &str) -> Option<(String, bool)> {
+    if explicit_messenger(cmd) {
+        return None;
+    }
+    let lead = cmd.strip_prefix("пожалуйста ").unwrap_or(cmd);
+    let (verb, tail) = lead.split_once(' ')?;
+    if !matches!(verb, "скажи" | "передай" | "сообщи" | "объяви" | "отправь" | "пошли") {
+        return None;
+    }
+    let kind = ["сообщение ", "объявление "].iter().find_map(|k| tail.strip_prefix(k));
+    let tail = kind.unwrap_or(tail);
+    let (rest, explicit) = ALL_PLACES.iter().find_map(|(place, explicit)| {
+        tail.strip_prefix(place)
+            .filter(|r| r.is_empty() || r.starts_with(' '))
+            .map(|r| (r.trim_start(), *explicit))
+    })?;
+    // «Отправь всем деньги» — не объявление.
+    if matches!(verb, "отправь" | "пошли") && kind.is_none() && !explicit {
+        return None;
+    }
+    // «Скажи всем на кухне…» — это одна колонка, а не весь дом.
+    if !explicit && rest.split_whitespace().next()
+        .is_some_and(|w| matches!(w, "на" | "в" | "во" | "у" | "к" | "по"))
+    {
+        return None;
+    }
+    let rest = ["сообщение ", "объявление "].iter().find_map(|k| rest.strip_prefix(k)).unwrap_or(rest);
+    let body = if rest == "что" { "" } else { rest.strip_prefix("что ").unwrap_or(rest) };
+    Some((body.trim().to_owned(), explicit))
+}
+
+const MAX_BROADCAST: usize = 8;
+const NOBODY: &str = "Другие колонки дома сейчас не на связи.";
+
+/// Колонка сверх предела: объявление ей не отправлялось.
+const TOO_MANY: &str = "Слишком много колонок для одного объявления.";
+
+/// Кому уходит объявление: колонки на связи, кроме этой, не больше MAX_BROADCAST.
+/// Второе значение — имена колонок на связи сверх предела, чтобы ответ их назвал.
+fn broadcast_targets(me: &str, list: Vec<Peer>) -> (Vec<Peer>, Vec<String>) {
+    let mut targets: Vec<Peer> = list.into_iter()
+        .filter(|p| p.who.id != me && p.seen.elapsed() < Duration::from_secs(20))
+        .collect();
+    let extra = targets.split_off(targets.len().min(MAX_BROADCAST));
+    (targets, extra.into_iter().map(|p| p.who.name).collect())
+}
+
+fn quoted(names: &[&str]) -> String {
+    let all: Vec<String> = names.iter().map(|n| format!("«{n}»")).collect();
+    match all.split_last() {
+        None => String::new(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} и {last}", rest.join(", ")),
+    }
+}
+
+/// Одна фраза об итогах объявления: куда передано, где занято, куда не дошло.
+fn broadcast_summary(text: &str, results: &[(String, ResultMsg<()>)]) -> String {
+    if results.is_empty() {
+        return NOBODY.into();
+    }
+    let (mut done, mut busy, mut failed, mut skipped) = (vec![], vec![], vec![], vec![]);
+    for (name, result) in results {
+        match result {
+            Ok(()) => done.push(name.as_str()),
+            Err(e) if e == BUSY => busy.push(name.as_str()),
+            Err(e) if e == TOO_MANY => skipped.push(name.as_str()),
+            Err(_) => failed.push(name.as_str()),
+        }
+    }
+    let speakers = |n: usize| if n == 1 { "колонку" } else { "колонки" };
+    let mut parts = vec![if done.is_empty() {
+        "Сообщение не передано.".to_string()
+    } else {
+        format!("«{}» передано на {} {}.", text.trim(), speakers(done.len()), quoted(&done))
+    }];
+    if busy.len() == 1 {
+        parts.push(format!("Колонка {} занята.", quoted(&busy)));
+    } else if busy.len() > 1 {
+        parts.push(format!("Колонки {} заняты.", quoted(&busy)));
+    }
+    if !failed.is_empty() {
+        parts.push(format!("Не удалось передать на {} {}.", speakers(failed.len()), quoted(&failed)));
+    }
+    if !skipped.is_empty() {
+        parts.push(format!(
+            "За один раз объявление уходит не больше чем на {MAX_BROADCAST} колонок, поэтому {} его не {}.",
+            if skipped.len() == 1 { format!("колонка {}", quoted(&skipped)) } else { format!("колонки {}", quoted(&skipped)) },
+            if skipped.len() == 1 { "получила" } else { "получили" },
+        ));
+    }
+    parts.join(" ")
+}
+
 fn parse(cmd: &str, name: &str) -> Option<(&'static str, String)> {
     if let Some(note) = message_request(cmd, name) {
         return Some(note);
@@ -2787,11 +2961,22 @@ fn intent(text: &str) -> Option<ResultMsg<(Peer, &'static str, String)>> {
 fn intent_in(text: &str, bluetooth: bool) -> Option<ResultMsg<(Peer, &'static str, String)>> {
     let clean=voice::clean(text);
     let cmd=clean.as_str();
+    let all = broadcast_request(cmd);
     let Some(h) = home() else {
-        return explicit_message(cmd).then(|| Err("Сначала свяжите колонки в настройках дома.".into()));
+        return (explicit_message(cmd) || all.as_ref().is_some_and(|(_, explicit)| *explicit))
+            .then(|| Err("Сначала свяжите колонки в настройках дома.".into()));
     };
     let list=peers();
     let me=Peer{ who:h.me, ip:Ipv4Addr::LOCALHOST, seen:Instant::now(), text_notes:true };
+    // Объявление на весь дом. Без дома простое «скажи всем…» остаётся разговором с ассистентом.
+    if let Some((body, explicit)) = all {
+        if h.key.is_some() {
+            return Some(Ok((me, "message_all", body)));
+        }
+        if explicit {
+            return Some(Err("Сначала свяжите колонки в настройках дома.".into()));
+        }
+    }
     let mut found = vec![];
     for p in &list {
         if let Some((op, arg)) = parse(cmd, &p.who.name) {
@@ -2991,10 +3176,24 @@ async fn move_track(app: &App, target: &Peer) -> ResultMsg<String> {
     request(&lead, Request::MoveOutput { to_listener: here }, &[]).await
 }
 
+/// Фраза ещё диктуется: колонка дожидается конца сообщения, прежде чем его передать.
+/// Сюда входит и неявное «скажи всем, что…» в связанном доме.
 pub(crate) fn dictating(text: &str) -> bool {
     let cmd = voice::clean(text);
-    delivery(&cmd).is_some() && (explicit_message(&cmd)
-        || peers().iter().any(|peer| message_request(&cmd, &peer.who.name)
+    broadcast_request(&cmd).is_some_and(|(_, explicit)| explicit || linked()) || note_to_speaker(&cmd)
+}
+
+/// Просьба передать сообщение, которую нельзя принять за разговор с человеком рядом.
+/// «Скажи всем, что я задержусь» без имени ассистента часто обращено к людям в комнате,
+/// поэтому весь дом получает такое объявление, только если колонки или дом названы прямо.
+pub(crate) fn addressed_note(text: &str) -> bool {
+    let cmd = voice::clean(text);
+    broadcast_request(&cmd).is_some_and(|(_, explicit)| explicit) || note_to_speaker(&cmd)
+}
+
+fn note_to_speaker(cmd: &str) -> bool {
+    delivery(cmd).is_some() && (explicit_message(cmd)
+        || peers().iter().any(|peer| message_request(cmd, &peer.who.name)
             .is_some_and(|(op, _)| op == "message")))
 }
 
@@ -3046,7 +3245,7 @@ pub async fn command_with_transcript(text: &str, raw: &str) -> Option<String> {
         if p.seen.elapsed() > Duration::from_secs(20) { return Some(LOST.into()); }
         return Some(move_track(&app()?, &p).await.unwrap_or_else(|e| e));
     }
-    let payload = if op == "message" { original_body(raw, &t) } else { &t };
+    let payload = if matches!(op, "message" | "message_all") { original_body(raw, &t) } else { &t };
     Some(execute(app()?, p, op, payload).await.unwrap_or_else(|e| e))
 }
 
@@ -3535,6 +3734,107 @@ mod tests {
         );
         let (to, _, _) = intent("Передай на кухню: обед готов").unwrap().unwrap();
         assert_eq!(to.who.name, "Кухня");
+    }
+
+    #[test]
+    fn announcement_for_the_whole_house_is_recognized() {
+        for (phrase, body, explicit) in [
+            ("Джарвис, скажи всем, что ужин готов", "ужин готов", false),
+            ("Объяви во всём доме: выходим через пять минут", "выходим через пять минут", true),
+            ("Передай на все колонки обед готов", "обед готов", true),
+            ("Скажи на всех колонках, что пора спать", "пора спать", true),
+            ("Отправь сообщение всем: идём гулять", "идем гулять", false),
+            ("Сообщи всем колонкам что пришёл курьер", "пришел курьер", true),
+            ("Скажи всем в доме, чтобы шли ужинать", "чтобы шли ужинать", true),
+            ("Объяви на всех станциях сообщение: свет отключат в шесть", "свет отключат в шесть", true),
+            ("Скажи всем, что", "", false),
+        ] {
+            assert_eq!(broadcast_request(&voice::clean(phrase)), Some((body.to_owned(), explicit)), "{phrase}");
+        }
+        for phrase in [
+            "Включи музыку везде", "Включи музыку во всём доме", "Играй везде", "Включи звук на всех колонках",
+            "Скажи всем в телеграме привет", "Передай мне соль", "Скажи на кухне, что ужин готов",
+            "Передай на кухню: обед готов", "Скажи всем на кухне, что ужин готов", "Отправь всем деньги",
+            "Скажи, что всем пора спать", "Расскажи всем анекдот", "Скажи всемогущему привет",
+        ] {
+            assert!(broadcast_request(&voice::clean(phrase)).is_none(), "{phrase}");
+        }
+    }
+
+    #[test]
+    fn announcement_skips_this_speaker_and_reports_each_one() {
+        let peer = |name: &str, id: u8, age: u64| Peer {
+            who: test_home(name, 1, id).me,
+            ip: Ipv4Addr::LOCALHOST,
+            seen: Instant::now().checked_sub(Duration::from_secs(age)).unwrap_or_else(Instant::now),
+            text_notes: true,
+        };
+        let me = peer("Миди", 1, 0);
+        let mut list = vec![me.clone(), peer("Старая", 2, 120)];
+        list.extend((10..20).map(|id| peer("Кухня", id, 0)));
+        list.push(peer("Зал", 30, 0));
+        list.push(peer("Детская", 31, 0));
+        let (targets, extra) = broadcast_targets(&me.who.id, list);
+        assert_eq!(targets.len(), MAX_BROADCAST);
+        assert!(targets.iter().all(|p| p.who.id != me.who.id && p.who.name != "Старая"));
+        // Колонки сверх предела не пропадают молча: их имена возвращаются для ответа.
+        assert_eq!(extra.len(), 4);
+        assert_eq!(&extra[2..], ["Зал", "Детская"]);
+        let (none, none_extra) = broadcast_targets(&me.who.id, vec![me.clone()]);
+        assert!(none.is_empty() && none_extra.is_empty());
+
+        let ok = |n: &str| -> (String, ResultMsg<()>) { (n.to_owned(), Ok(())) };
+        let busy = |n: &str| -> (String, ResultMsg<()>) { (n.to_owned(), Err(BUSY.to_owned())) };
+        let lost = |n: &str| -> (String, ResultMsg<()>) { (n.to_owned(), Err(LOST.to_owned())) };
+        assert_eq!(broadcast_summary("ужин готов", &[ok("Кухня"), ok("Спальня"), ok("Зал")]),
+            "«ужин готов» передано на колонки «Кухня», «Спальня» и «Зал».");
+        assert_eq!(broadcast_summary(" ужин готов ", &[ok("Кухня"), busy("Спальня")]),
+            "«ужин готов» передано на колонку «Кухня». Колонка «Спальня» занята.");
+        assert_eq!(broadcast_summary("ужин", &[busy("Кухня"), busy("Зал"), lost("Детская"), lost("Спальня")]),
+            "Сообщение не передано. Колонки «Кухня» и «Зал» заняты. Не удалось передать на колонки «Детская» и «Спальня».");
+        assert_eq!(broadcast_summary("ужин", &[]), NOBODY);
+        let many = |n: &str| -> (String, ResultMsg<()>) { (n.to_owned(), Err(TOO_MANY.to_owned())) };
+        assert_eq!(broadcast_summary("ужин", &[ok("Кухня"), many("Зал")]),
+            format!("«ужин» передано на колонку «Кухня». За один раз объявление уходит не больше чем на {MAX_BROADCAST} колонок, поэтому колонка «Зал» его не получила."));
+        assert_eq!(broadcast_summary("ужин", &[ok("Кухня"), many("Зал"), many("Детская")]),
+            format!("«ужин» передано на колонку «Кухня». За один раз объявление уходит не больше чем на {MAX_BROADCAST} колонок, поэтому колонки «Зал» и «Детская» его не получили."));
+    }
+
+    #[test]
+    fn announcement_goes_from_this_speaker_to_the_whole_house() {
+        let _house = HOUSE.lock().unwrap_or_else(|e| e.into_inner());
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                *NET.lock().unwrap() = None;
+            }
+        }
+        voice::clear_prompt();
+        let network = Network {
+            home: test_home("Миди", 1, 1),
+            app: Weak::new(),
+            peers: BTreeMap::new(),
+            last_sync: None,
+        };
+        assert!(NET.lock().unwrap().replace(network).is_none());
+        let _reset = Reset;
+        let (to, op, body) = intent("Джарвис, скажи всем, что ужин готов").unwrap().unwrap();
+        assert_eq!((to.who.name.as_str(), op, body.as_str()), ("Миди", "message_all", "ужин готов"));
+        assert!(matches("Объяви во всём доме: выходим"));
+        assert!(dictating("Скажи всем, что"));
+        // Неявное «скажи всем…» удерживает диктовку, но не отменяет заглушение
+        // побочного разговора: без имени ассистента это может быть реплика людям рядом.
+        assert!(dictating("Скажи всем, что я задержусь"));
+        assert!(!addressed_note("Скажи всем, что я задержусь"));
+        assert!(addressed_note("Объяви во всём доме: я задержусь"));
+        assert!(addressed_note("Передай на все колонки, что ужин готов"));
+        // Музыка везде — не объявление: без других колонок это прежний ответ о связи.
+        assert_eq!(intent("Включи музыку везде").unwrap().err().as_deref(), Some(LOST));
+        // Колонка без дома: простое «скажи всем» остаётся разговором с ассистентом.
+        NET.lock().unwrap().as_mut().unwrap().home.key = None;
+        assert!(intent("Скажи всем, что ужин готов").is_none());
+        assert!(!dictating("Скажи всем, что"));
+        assert!(intent("Объяви на всех колонках: ужин готов").unwrap().is_err());
     }
 
     #[test]

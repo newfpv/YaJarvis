@@ -8,6 +8,8 @@
   let peer=$derived(speakers.find(p=>p.id===target)||speakers[0]);
   let share=$derived($household?.share);
   let partner=$derived(share?.peer?(speakers.find(p=>p.id===share.peer.id)||share.peer):peer);
+  let note=$derived(mode==="message"||mode==="message_all");
+  let ready=$derived(mode==="message_all"?speakers.some(p=>p.online):!!peer?.online);
   let audio=$derived($household?.audio);
   let audioMode=$derived(!audio||audio.mode==="off"?"":$household.moved?"move":audio.side||"both");
   let audioStatus=$derived(!audio||audio.mode==="off"?"":!audio.peers?"Ожидание связи":audio.local_only?"Играет только здесь. Выберите «Вместе» или канал стереопары, чтобы снова слушать на двух колонках.":audio.streaming?(audio.mode==="follow"?"Получаю звук.":"Передаю звук."):"Соединение установлено, жду музыку из плеера.");
@@ -24,7 +26,7 @@
       if(op==="note_voice")toast("Озвучка сообщений сохранена");
       if(op==="sync_volume")toast(body==="on"?"Синхронизация громкости включена":"Синхронизация громкости выключена");
       if(op==="sync_facts"||op==="sync_characters")toast(body==="on"?"Обмен разрешён на этой колонке":"Обмен отключён. Полученные записи сохранены");
-      if(op==="message"||op==="schedule")text="";
+      if(op==="message"||op==="message_all"||op==="schedule")text="";
       if(data.answer||op==="name")toast(data.answer||"Имя сохранено");
     }catch(e){toast(e.message,true)}
     finally{busy=""}
@@ -37,7 +39,7 @@
   }
   function submit(e){
     e.preventDefault();
-    if(mode==="message")return run("message",text);
+    if(note)return run(mode,text);
     return run("schedule",mode==="timer"?"поставь таймер на "+minutes+" минут":"напомни через "+minutes+" минут "+text);
   }
 </script>
@@ -86,19 +88,20 @@
           </div>
           <div class="f">
             <label for="house-action">Отправить</label>
-            <SettingSelect id="house-action" label="Действие" value={mode} options={[["message","Сообщение"],["timer","Таймер"],["note","Напоминание"]]}
+            <SettingSelect id="house-action" label="Действие" value={mode} options={[["message","Сообщение"],["message_all","Сообщение всем"],["timer","Таймер"],["note","Напоминание"]]}
               disabled={!!busy} onchange={(next) => mode = next} />
           </div>
           <div class="f">
-            <label for="house-text">{mode==="message"?"Текст сообщения":mode==="timer"?"Таймер":"Напоминание"}</label>
+            <label for="house-text">{note?"Текст сообщения":mode==="timer"?"Таймер":"Напоминание"}</label>
             <form class="ctl" onsubmit={submit}>
               {#if mode!=="timer"}
-                <input id="house-text" type="text" aria-label="Текст" required maxlength="220" bind:value={text} placeholder={mode==="message"?"Что передать?":"О чём напомнить?"}/>
+                <input id="house-text" type="text" aria-label="Текст" required maxlength="220" bind:value={text} placeholder={note?"Что передать?":"О чём напомнить?"}/>
               {/if}
-              {#if mode!=="message"}<input id={mode==="timer"?"house-text":undefined} class="num" aria-label="Минуты" type="number" min="1" max="1440" required bind:value={minutes}/><span>мин</span>{/if}
-              <button class="btn primary" disabled={!peer.online||!!busy||(mode!=="timer"&&!text.trim())}>{busy==="message"?"Озвучиваю…":mode==="message"?"Передать":mode==="timer"?"Запустить":"Напомнить"}</button>
+              {#if !note}<input id={mode==="timer"?"house-text":undefined} class="num" aria-label="Минуты" type="number" min="1" max="1440" required bind:value={minutes}/><span>мин</span>{/if}
+              <button class="btn primary" disabled={!ready||!!busy||(mode!=="timer"&&!text.trim())}>{busy==="message"||busy==="message_all"?"Озвучиваю…":mode==="message_all"?"Передать всем":mode==="message"?"Передать":mode==="timer"?"Запустить":"Напомнить"}</button>
             </form>
             {#if mode==="message"}<small>До 220 символов и 20 секунд звучания.</small>{/if}
+            {#if mode==="message_all"}<small>Прозвучит на колонках дома, которые на связи, кроме этой, но не больше чем на восьми за раз. Занятая колонка сообщение не произнесёт.</small>{/if}
           </div>
         {:else}<p class="muted">Ищу колонки… На второй колонке должен быть тот же пароль панели.</p>{/if}
       </div>

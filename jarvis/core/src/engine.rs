@@ -6216,7 +6216,7 @@ impl Engine {
             }
             let acting = speaking || whispering || working || x.dialog().awaiting_tool_reply();
             if s.ignore_mentions && answered && aside.over(Instant::now(), (id, text.len()), acting)
-                && said(&text, &wake_phrase) != Said::Called && !crate::multiroom::house::dictating(&text)
+                && said(&text, &wake_phrase) != Said::Called && !crate::multiroom::house::addressed_note(&text)
             {
                 x.dialog().mute();
                 not_called_flag.store(true, Ordering::SeqCst);

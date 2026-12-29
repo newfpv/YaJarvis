@@ -1,7 +1,27 @@
 //! Разрешение плагину первым начать разговор. Хранится отдельно от настроек самого плагина.
 use super::{Host, Manifest};
 use serde::Deserialize;
+use serde_json::Value;
 use std::sync::{Arc, Weak};
+
+/// Дополнительные возможности одного разговора с инструкциями плагина.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PromptOptions {
+    pub memory: bool,
+    pub tools: bool,
+}
+
+impl PromptOptions {
+    /// Отсутствие или nil сохраняет прежний изолированный режим.
+    pub fn parse(value: Option<&Value>) -> Result<Self, ()> {
+        match value {
+            None | Some(Value::Null) => Ok(Self::default()),
+            Some(value @ Value::Object(_)) => serde_json::from_value(value.clone()).map_err(|_| ()),
+            _ => Err(()),
+        }
+    }
+}
 
 /// Голосовая сессия может подключаться дольше, чем обновляется плагин.
 /// Разрешения проверяем и перед отправкой уже накопленного звука.
@@ -9,15 +29,19 @@ use std::sync::{Arc, Weak};
 pub(crate) struct PromptAccess {
     host: Weak<Host>,
     plugin: String,
+    options: PromptOptions,
 }
 
 impl PromptAccess {
-    pub(crate) fn new(host: &Arc<Host>, plugin: &str) -> Self {
-        Self { host: Arc::downgrade(host), plugin: plugin.into() }
+    pub(crate) fn new(host: &Arc<Host>, plugin: &str, options: PromptOptions) -> Self {
+        Self { host: Arc::downgrade(host), plugin: plugin.into(), options }
     }
 
+    pub(crate) fn options(&self) -> PromptOptions { self.options }
+    pub(crate) fn plugin(&self) -> &str { &self.plugin }
+
     pub(crate) fn revoked(&self) -> bool {
-        !self.host.upgrade().is_some_and(|host| host.dialog_prompt_allowed(&self.plugin))
+        !self.host.upgrade().is_some_and(|host| host.dialog_prompt_options_allowed(&self.plugin, self.options))
     }
 }
 
@@ -76,14 +100,50 @@ impl Host {
             return Err("Включите плагин с разрешением dialog.start или dialog.listen".into());
         }
         state.dialog_start_allowed = allowed;
+        if !allowed {
+            state.dialog_prompt_allowed = false;
+            state.dialog_memory_allowed = false;
+            state.dialog_tools_allowed = false;
+        }
         self.save_voice_access(&mut g, id, state)
     }
 
     /// Отдельное согласие на инструкции для голосового разговора.
     pub fn dialog_prompt_allowed(&self, id: &str) -> bool {
+        self.dialog_prompt_options_allowed(id, PromptOptions::default())
+    }
+
+    /// Проверяем все запрошенные возможности вместе с родительскими правами.
+    pub fn dialog_prompt_options_allowed(&self, id: &str, options: PromptOptions) -> bool {
         let g = self.inner.lock().unwrap();
-        g.plugins.get(id).is_some_and(|p| prompt_declared(&p.manifest))
-            && g.state.get(id).is_some_and(|s| s.enabled && !s.removed && s.dialog_start_allowed && s.dialog_prompt_allowed)
+        let Some(plugin) = g.plugins.get(id) else { return false };
+        let Some(state) = g.state.get(id) else { return false };
+        prompt_declared(&plugin.manifest) && state.enabled && !state.removed
+            && state.dialog_start_allowed && state.dialog_prompt_allowed
+            && (!options.memory || (has(&plugin.manifest, "dialog.memory") && state.dialog_memory_allowed))
+            && (!options.tools || (has(&plugin.manifest, "dialog.tools") && state.dialog_tools_allowed))
+    }
+
+    pub fn set_dialog_memory_allowed(&self, id: &str, allowed: bool) -> Result<(), String> {
+        self.set_dialog_extra_allowed(id, allowed, true)
+    }
+
+    pub fn set_dialog_tools_allowed(&self, id: &str, allowed: bool) -> Result<(), String> {
+        self.set_dialog_extra_allowed(id, allowed, false)
+    }
+
+    fn set_dialog_extra_allowed(&self, id: &str, allowed: bool, memory: bool) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap();
+        let plugin = g.plugins.get(id).ok_or("Плагин удалён")?;
+        let mut state = g.state.get(id).cloned().ok_or("Нет состояния плагина")?;
+        let right = if memory { "dialog.memory" } else { "dialog.tools" };
+        if allowed && (!prompt_declared(&plugin.manifest) || !has(&plugin.manifest, right)
+            || !state.enabled || state.removed || !state.dialog_start_allowed || !state.dialog_prompt_allowed)
+        {
+            return Err("Разрешите плагину начать разговор и задать его стиль".into());
+        }
+        if memory { state.dialog_memory_allowed = allowed; } else { state.dialog_tools_allowed = allowed; }
+        self.save_voice_access(&mut g, id, state)
     }
 
     pub fn set_dialog_prompt_allowed(&self, id: &str, allowed: bool) -> Result<(), String> {
@@ -94,6 +154,10 @@ impl Host {
             return Err("Включите плагин с разрешениями dialog.start и dialog.prompt".into());
         }
         state.dialog_prompt_allowed = allowed;
+        if !allowed {
+            state.dialog_memory_allowed = false;
+            state.dialog_tools_allowed = false;
+        }
         self.save_voice_access(&mut g, id, state)
     }
 }
@@ -131,7 +195,7 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(path.join("plugin.json"), json!({
             "id": "talker", "name": "talker", "kind": "lua", "category": "fun",
-            "main": "main.lua", "permissions": ["dialog.start", "dialog.prompt"]
+            "main": "main.lua", "permissions": ["dialog.start", "dialog.prompt", "dialog.memory", "dialog.tools"]
         }).to_string()).unwrap();
         std::fs::write(path.join("main.lua"), "return {}").unwrap();
         let plain = dir.join("plugins").join("plain");
@@ -142,7 +206,7 @@ mod tests {
         std::fs::write(plain.join("main.lua"), "return {}").unwrap();
         let host = Host::new(dir.clone(), Hooks::default());
         host.load().await;
-        let access = PromptAccess::new(&host, "talker");
+        let access = PromptAccess::new(&host, "talker", PromptOptions::default());
         assert!(access.revoked());
         assert!(!host.dialog_start_allowed("talker"));
         assert!(!host.dialog_prompt_allowed("talker"));
@@ -150,12 +214,32 @@ mod tests {
         assert!(!host.dialog_start_allowed("plain"));
         assert!(host.set_dialog_start_allowed("plain", true).is_err());
         assert!(host.set_dialog_prompt_allowed("plain", true).is_err());
+        assert!(host.set_dialog_memory_allowed("plain", true).is_err());
+        assert!(host.set_dialog_tools_allowed("plain", true).is_err());
+        assert!(host.set_dialog_memory_allowed("talker", true).is_err());
+        assert!(host.set_dialog_tools_allowed("talker", true).is_err());
         assert!(host.set_dialog_start_allowed("missing", true).is_err());
         host.set_dialog_start_allowed("talker", true).unwrap();
         host.set_dialog_prompt_allowed("talker", true).unwrap();
         assert!(!access.revoked());
         assert!(host.dialog_start_allowed("talker"));
         assert!(host.dialog_prompt_allowed("talker"));
+        let memory = PromptOptions { memory: true, tools: false };
+        let tools = PromptOptions { memory: false, tools: true };
+        let both = PromptOptions { memory: true, tools: true };
+        let memory_access = PromptAccess::new(&host, "talker", memory);
+        let tools_access = PromptAccess::new(&host, "talker", tools);
+        assert!(memory_access.revoked() && tools_access.revoked());
+        host.set_dialog_memory_allowed("talker", true).unwrap();
+        assert!(!memory_access.revoked() && tools_access.revoked());
+        assert!(!host.dialog_prompt_options_allowed("talker", both));
+        host.set_dialog_tools_allowed("talker", true).unwrap();
+        assert!(!tools_access.revoked() && host.dialog_prompt_options_allowed("talker", both));
+        assert_eq!(memory_access.options(), memory);
+        assert_eq!(memory_access.plugin(), "talker");
+        host.set_dialog_memory_allowed("talker", false).unwrap();
+        assert!(memory_access.revoked() && !tools_access.revoked());
+        host.set_dialog_memory_allowed("talker", true).unwrap();
         host.set_enabled("talker", false).await.unwrap();
         assert!(access.revoked());
         assert!(!host.dialog_start_allowed("talker"));
@@ -171,9 +255,15 @@ mod tests {
         host.load().await;
         assert!(host.dialog_start_allowed("talker"));
         assert!(host.dialog_prompt_allowed("talker"));
+        assert!(host.dialog_prompt_options_allowed("talker", both));
         host.set_dialog_start_allowed("talker", false).unwrap();
         assert!(!host.dialog_prompt_allowed("talker"));
         host.set_dialog_prompt_allowed("talker", false).unwrap();
+        host.set_dialog_start_allowed("talker", true).unwrap();
+        host.set_dialog_prompt_allowed("talker", true).unwrap();
+        assert!(!host.dialog_prompt_options_allowed("talker", memory));
+        assert!(!host.dialog_prompt_options_allowed("talker", tools));
+        host.set_dialog_start_allowed("talker", false).unwrap();
         assert!(!host.dialog_start_allowed("talker"));
         assert!(!host.dialog_prompt_allowed("talker"));
         host.stop("talker").await;

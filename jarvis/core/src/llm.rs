@@ -199,18 +199,29 @@ pub async fn ask_with_history_detail_pool(host:&Host,s:&Settings,p:&Profile,inst
     ask_inner(host, s, p, instructions, history, text, Some(tools), defs, gemini_pool, None, None).await
 }
 
-/// Текстовый ответ без инструментов и поиска. Настройки профиля остаются неизменными.
+/// Ответ для разговора с промптом. Инструменты передаются только с отдельного разрешения.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn ask_text_only_with_history_detail_pool(
+pub(crate) async fn ask_with_prompt_history_detail_pool(
     host: &Host, s: &Settings, p: &Profile, instructions: &str, history: &[Turn],
-    text: &str, gemini_pool: Option<&crate::gemini_pool::GeminiPool>,
+    text: &str, tools: Option<&Tools>, defs: Vec<Value>, gemini_pool: Option<&crate::gemini_pool::GeminiPool>,
     access: &crate::plugins::dialog_access::PromptAccess,
 ) -> Result<AskReply, String> {
+    check_prompt_access(Some(access))?;
+    if text.trim().is_empty() || tools.is_some() != access.options().tools
+        || tools.is_some_and(|tools| tools.prompt_access().is_none_or(|scope| {
+            scope.plugin() != access.plugin() || scope.options() != access.options() || scope.revoked()
+        }))
+    {
+        return Err("Нет распознанного ответа или разрешения на инструменты".into());
+    }
     let mut profile = p.clone();
-    profile.web_search = false;
+    profile.web_search &= access.options().tools;
+    // Управляемый Google Agent имеет собственные инструменты вне списка ядра.
     profile.gemini_agent_id.clear();
-    ask_inner(host, s, &profile, instructions, history, text, None, vec![], gemini_pool, Some(access), None)
-        .await.map_err(|error| prompt_error(error, true))
+    let result = ask_inner(host, s, &profile, instructions, history, text, tools, defs, gemini_pool, Some(access), None)
+        .await.map_err(|error| prompt_error(error, true));
+    check_prompt_access(Some(access))?;
+    result
 }
 
 /// Ошибка провайдера может содержать текст запроса.
@@ -282,7 +293,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
         // В классическом профиле модель выбирает панель (пусто — модель из настроек плагина).
         // В живом режиме llm_model — это модель OpenAI для разговора, плагину её не передаём.
         let model = if p.is_classic() { p.llm_model.as_str() } else { "" };
-        return ask_plugin(host, explicit, model, instructions, history, text, tools, &defs).await;
+        return ask_plugin_inner(host, explicit, model, instructions, history, text, tools, &defs, access).await;
     }
     let id = if !explicit.is_empty() {
         let id = if explicit == "live" { "openai" } else { explicit };
@@ -353,6 +364,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
     messages.push(json!({"role":"user","content":text}));
     let mut music_turn = crate::music::MusicTurnTracker::default();
     for _ in 0..5 {
+        check_prompt_access(access)?;
         let mut body=match id {
             "gemini" => crate::gemini::text_body(&contents, instructions, &defs, p.web_search),
             "grok"=>{let tools:Vec<_>=defs.iter().filter(|d|d["type"]=="function").map(|d|json!({"type":"function","function":{"name":d["name"],"description":d["description"],"parameters":d["parameters"]}})).collect();let mut body=json!({"model":model,"messages":messages,"stream":false});if !tools.is_empty(){body["tools"]=tools.into();}body},
@@ -436,6 +448,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
         } else {
             send_llm_request(&provider, id, json!({"op":"text","key":key,"model":model,"timeout":answer_limit().as_secs(),"body":body}), answer_limit(), on_delta.as_ref()).await.0?
         };
+        check_prompt_access(access)?;
         let (answer,calls)=decode(id,&response)?;
         if !calls.is_empty() && !answer.is_empty()
             && let Some(tx) = on_delta.as_ref()
@@ -465,7 +478,9 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
         }
         let mut gemini_results=vec![];
         for call in calls {
-            let result = run_tool(tools, &defs, &call).await?;
+            check_prompt_access(access)?;
+            let result = run_tool(tools, &defs, &call, access).await?;
+            check_prompt_access(access)?;
             if call.name == "end_conversation" && tools.is_stop_requested() {
                 return Ok(AskReply { text: String::new(), close_dialog: false });
             }
@@ -486,12 +501,16 @@ pub(crate) fn no_such_tool(name: &str) -> String {
     format!("Инструмента «{name}» нет. Ответь без него или возьми другой из списка.")
 }
 
-async fn run_tool(tools: &Tools, defs: &[Value], call: &Call) -> Result<String, String> {
+async fn run_tool(
+    tools: &Tools, defs: &[Value], call: &Call,
+    access: Option<&crate::plugins::dialog_access::PromptAccess>,
+) -> Result<String, String> {
+    check_prompt_access(access)?;
     if call.name.is_empty() || call.name.len() > 100 || call.arguments.len() > 256 * 1024 {
         return Err("Неверный вызов инструмента".into());
     }
     if !defs.iter().any(|def| def["name"] == call.name) {
-        return Ok(no_such_tool(&call.name));
+        return Ok(if access.is_some() { "Инструмент недоступен. Ответь без него.".into() } else { no_such_tool(&call.name) });
     }
     let limit = if call.name == "play_music" { 35 } else { 15 };
     crate::lat::mark(&format!("инструмент {}: старт", call.name));
@@ -530,6 +549,15 @@ async fn gemini_text_without_pool(provider: &crate::plugins::Runtime, key: &str,
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn ask_plugin(host: &Host, id: &str, model: &str, instructions: &str, history: &[Turn], text: &str, tools: Option<&Tools>, defs: &[Value]) -> Result<AskReply, String> {
+    ask_plugin_inner(host, id, model, instructions, history, text, tools, defs, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ask_plugin_inner(
+    host: &Host, id: &str, model: &str, instructions: &str, history: &[Turn], text: &str,
+    tools: Option<&Tools>, defs: &[Value], access: Option<&crate::plugins::dialog_access::PromptAccess>,
+) -> Result<AskReply, String> {
+    check_prompt_access(access)?;
     let mut messages = Vec::with_capacity(history.len() + 2);
     messages.push(json!({"role":"system","content":instructions}));
     for turn in history {
@@ -541,11 +569,13 @@ pub(crate) async fn ask_plugin(host: &Host, id: &str, model: &str, instructions:
     }).collect();
     let mut music_turn = crate::music::MusicTurnTracker::default();
     for _ in 0..5 {
+        check_prompt_access(access)?;
         let mut payload = json!({"messages":messages,"tools":schemas});
         if !model.is_empty() {
             payload["model"] = json!(model);
         }
         let response = host.plugin_chat(id, payload).await?;
+        check_prompt_access(access)?;
         let answer = response.as_str().or_else(|| response["text"].as_str()).unwrap_or_default().trim();
         let Some(calls) = response.get("tool_calls").and_then(Value::as_array).filter(|calls| !calls.is_empty()) else {
             if answer.is_empty() || answer.len() > 32 * 1024 {
@@ -577,7 +607,8 @@ pub(crate) async fn ask_plugin(host: &Host, id: &str, model: &str, instructions:
         let tool_calls: Vec<_> = parsed.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect();
         messages.push(json!({"role":"assistant","content":answer,"tool_calls":tool_calls}));
         for call in parsed {
-            let output = run_tool(tools, defs, &call).await?;
+            let output = run_tool(tools, defs, &call, access).await?;
+            check_prompt_access(access)?;
             if call.name == "end_conversation" && tools.is_stop_requested() {
                 return Ok(AskReply { text: String::new(), close_dialog: false });
             }

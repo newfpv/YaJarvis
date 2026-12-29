@@ -1869,6 +1869,28 @@ impl Memory {
         profile_lines(&self.st.lock().unwrap().d.profile)
     }
 
+    /// Только досье для голосовой модели. До ответа на вопрос плагина голос
+    /// ещё не узнан, поэтому при памяти по людям общей подстановки нет.
+    pub(crate) fn dialog_facts(self: &Arc<Self>, s: &crate::settings::Settings, profile_id: &str) -> String {
+        if !s.context.include_profile || s.memory.off || s.memory.people || !self.enabled()
+            || (s.memory.separate && profile_id.is_empty())
+        {
+            return String::new();
+        }
+        let m = self.scoped(s.memory.separate.then_some(profile_id));
+        let limit = if s.context.memory_chars == 0 { KEEP_CHARS } else { s.context.memory_chars as usize };
+        let mut out = String::new();
+        let mut left = limit;
+        for fact in m.facts().lines().filter(|line| !looks_like_secret(line)) {
+            let n = fact.chars().count() + usize::from(!out.is_empty());
+            if n > left { break; }
+            if !out.is_empty() { out.push('\n'); }
+            out.push_str(fact);
+            left -= n;
+        }
+        out
+    }
+
     /// Editing a stale copy would silently undo a change received from another speaker.
     pub(crate) fn set_profile_if_current(&self, expected: Option<&str>, text: &str) -> Result<(), String> {
         if adds_secret(&self.st.lock().unwrap().d.profile, text) {

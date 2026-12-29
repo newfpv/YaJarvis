@@ -2627,7 +2627,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let log = calls.clone();
         let hooks = super::super::Hooks {
-            dialog_start: Box::new(move |id, text, prompt| {
+            dialog_start: Box::new(move |id, text, prompt, _| {
                 assert!(prompt.is_none());
                 log.lock().unwrap().push((id.into(), text.into()));
                 Ok(())
@@ -2663,7 +2663,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let log = calls.clone();
         let hooks = super::super::Hooks {
-            dialog_start: Box::new(move |_, text, prompt| {
+            dialog_start: Box::new(move |_, text, prompt, _| {
                 log.lock().unwrap().push((text.into(), prompt.unwrap().into()));
                 Ok(())
             }),
@@ -2675,6 +2675,50 @@ mod tests {
         host.set_dialog_prompt_allowed("demo", true).unwrap();
         assert_eq!(host.call_tool("prompt_test", "{}").await.unwrap(), "true:");
         assert_eq!(*calls.lock().unwrap(), vec![("Как дела?".into(), "Говори с юмором.".into())]);
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn plugin_dialog_options_are_strict_and_require_independent_grants() {
+        let src = r#"
+            return {tools = {{
+                name = 'options_test', description = 'x', parameters = {type='object', properties={}},
+                handler = function()
+                    local function reason(text, prompt, options)
+                        local r = jarvis.dialog.start(text, prompt, options)
+                        return r.ok and 'ok' or r.reason
+                    end
+                    return table.concat({
+                        reason('hello', 'style', 7),
+                        reason('hello', 'style', {memory='true'}),
+                        reason('hello', 'style', {unknown=false}),
+                        reason('hello', 'style', {[1]=true}),
+                        reason('hello', nil, {}),
+                        reason('hello', 'style', {memory=true, tools=true})
+                    }, ',')
+                end,
+            }}}
+        "#;
+        let calls = Arc::new(Mutex::new(Vec::<super::super::dialog_access::PromptOptions>::new()));
+        let log = calls.clone();
+        let hooks = super::super::Hooks {
+            dialog_start: Box::new(move |_, _, _, options| {
+                log.lock().unwrap().push(options);
+                Ok(())
+            }),
+            ..Default::default()
+        };
+        let (host, dir) = fixture_hooks(src, vec!["tools", "dialog.start", "dialog.prompt", "dialog.memory", "dialog.tools"], hooks).await;
+        host.set_dialog_start_allowed("demo", true).unwrap();
+        host.set_dialog_prompt_allowed("demo", true).unwrap();
+        let invalid = "invalid_options,invalid_options,invalid_options,invalid_options,invalid_options,";
+        assert_eq!(host.call_tool("options_test", "{}").await.unwrap(), format!("{invalid}permission_denied"));
+        host.set_dialog_memory_allowed("demo", true).unwrap();
+        assert_eq!(host.call_tool("options_test", "{}").await.unwrap(), format!("{invalid}permission_denied"));
+        host.set_dialog_tools_allowed("demo", true).unwrap();
+        assert_eq!(host.call_tool("options_test", "{}").await.unwrap(), format!("{invalid}ok"));
+        assert_eq!(*calls.lock().unwrap(), vec![super::super::dialog_access::PromptOptions {memory:true, tools:true}]);
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }

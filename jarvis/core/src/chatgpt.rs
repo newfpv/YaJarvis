@@ -173,15 +173,16 @@ impl ChatGptSession {
         Self::open_inner(rt, o, None)
     }
 
-    /// Инструкции плагина действуют только в новом разговоре без истории и инструментов.
+    /// Разговор плагина всегда получает отдельную историю. Делегирование
+    /// доступно только с явным разрешением на инструменты в этой сессии.
     pub fn open_with_prompt(
-        rt: &tokio::runtime::Handle, host: Arc<Host>, plugin: &str, voice: String,
-        instructions: String, proxy: Arc<crate::vpn::Proxy>,
+        rt: &tokio::runtime::Handle, host: Arc<Host>, access: PromptAccess, voice: String,
+        instructions: String, brain: Option<Brain>, proxy: Arc<crate::vpn::Proxy>,
     ) -> Arc<ChatGptSession> {
-        let access = PromptAccess::new(&host, plugin);
+        let brain = brain.filter(|_| access.options().tools);
         Self::open_inner(rt, Open {
             plugin_started: true, dot_id: String::new(), speaker: None, host, voice,
-            thread: Value::Null, instructions, brain: None, timers: None, journal: Arc::new(Journal::default()),
+            thread: Value::Null, instructions, brain, timers: None, journal: Arc::new(Journal::default()),
             memory: None, proxy: Some(proxy),
         }, Some(access))
     }
@@ -592,17 +593,17 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     if !s.dialog.can_delegate() && !s.dialog.wait_for_plugin_reply(s.dialog.user_turn_snapshot().has_recent_input).await {
         return Ok(Value::String("Человек ещё не ответил. Ничего не выполняй до его ответа.".into()));
     }
-    if s.cancelled.load(Ordering::SeqCst) { return Err("session closed".into()); }
+    if s.cancelled.load(Ordering::SeqCst) || s.prompt_revoked() { return Err("session closed".into()); }
     let brain = s.brain.as_ref().ok_or("brain unavailable")?;
     if task.trim().is_empty() || s.dialog.stop_requested() {
         return Ok(Value::String(String::new()));
     }
     let user_text = s.dialog.utterance().1;
     let command = if user_text.trim().is_empty() { task } else { &user_text };
-    if crate::stopwatch::parse(command, s.timers.as_ref().map(|tm| &tm.stopwatch)).is_some() {
+    if s.prompt_access.is_none() && crate::stopwatch::parse(command, s.timers.as_ref().map(|tm| &tm.stopwatch)).is_some() {
         return Ok(Value::String("Секундомер обрабатывает колонка. Не ставь таймер и не повторяй подтверждение.".into()));
     }
-    if crate::multiroom::house::matches(command) {
+    if s.prompt_access.is_none() && crate::multiroom::house::matches(command) {
         return Ok(Value::String("Команда для домашней колонки уже обрабатывается локально. Не вызывай сервисы и не подтверждай отправку.".into()));
     }
     let t0 = Instant::now();
@@ -610,7 +611,7 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     let answer = s.dialog.deferred.backend(task, brain.answer(task, |t| s.with_history(t)));
     let r = match tokio::time::timeout(Duration::from_secs(55), answer).await {
         Ok(Ok(reply)) => {
-            if s.dialog.stop_requested() || s.cancelled.load(Ordering::Acquire) {
+            if s.dialog.stop_requested() || s.cancelled.load(Ordering::Acquire) || s.prompt_revoked() {
                 return Ok(Value::String(String::new()));
             }
             let mut reply_text = reply.text;
@@ -626,7 +627,7 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
             }
             Ok(Value::String(reply_text))
         }
-        Ok(Err(e)) => Err(e),
+        Ok(Err(e)) => Err(crate::llm::prompt_error(e, s.prompt_access.is_some())),
         Err(_) => Err("бэкенд не ответил за 55 с".into()),
     };
     match &r {
@@ -791,7 +792,9 @@ pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &
     let started = Instant::now();
     let mut executed: Vec<String> = Vec::new();
     let mut music_turn = crate::music::MusicTurnTracker::default();
+    let access = tools.and_then(Tools::prompt_access);
     for _ in 0..5 {
+        crate::llm::check_prompt_access(access)?;
         let step_timeout = if executed.is_empty() {
             crate::llm::answer_limit()
         } else {
@@ -824,11 +827,12 @@ pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &
             Some(tx) => n.request_stream("codex.request", req_params, step_timeout, tx.clone()).await,
             None => n.request("codex.request", req_params, step_timeout).await,
         };
+        crate::llm::check_prompt_access(access)?;
         let r = match req_res {
             Ok(r) => r,
             Err(e) => {
                 if let Some(reply) = recover_after_tools(&executed, &music_turn) {
-                    log::warn!("подписка: ошибка ответа после выполнения инструмента ({e}) — возвращаю итог инструмента");
+                    log::warn!("подписка: ошибка ответа после выполнения инструмента ({}) — возвращаю итог инструмента", crate::llm::prompt_error(e, access.is_some()));
                     return Ok(reply);
                 }
                 return Err(e);
@@ -863,6 +867,7 @@ pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &
         let mut direct: Vec<String> = Vec::new();
         let mut direct_ok = true;
         for c in calls {
+            crate::llm::check_prompt_access(access)?;
             let name = c.get("name").and_then(Value::as_str).unwrap_or("");
             let args = c.get("arguments").and_then(Value::as_str).unwrap_or("");
             if !defs.iter().any(|d| d["name"] == name) {
@@ -887,6 +892,7 @@ pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &
                     }
                 },
             };
+            crate::llm::check_prompt_access(access)?;
             if !by_speaker {
                 executed.push(result.clone());
             }
@@ -1024,9 +1030,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
         let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let access = PromptAccess::new(&host, "removed", Default::default());
         let s = ChatGptSession::open_with_prompt(
-            &tokio::runtime::Handle::current(), host, "removed", "cove".into(),
-            "Говори коротко".into(), crate::vpn::Proxy::new(store),
+            &tokio::runtime::Handle::current(), host, access, "cove".into(),
+            "Говори коротко".into(), None, crate::vpn::Proxy::new(store),
         );
         assert!(s.brain.is_none() && s.memory.is_none());
         s.feed(&[1234; 320]);

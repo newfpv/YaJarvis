@@ -1,7 +1,7 @@
 //! Инструменты для модели: умный дом (Яндекс, Home Assistant, Xiaomi, Smart Life — всё живёт в плагине
 //! «Умный дом»), команды Алисе, инструменты плагинов. Простые команды колонка делает без модели (fastcmd).
 
-use crate::{fastcmd, plugins::Host, settings::Store};
+use crate::{fastcmd, plugins::{Host, dialog_access::PromptAccess}, settings::Store};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use serde_json::{Value, json};
 use std::{
@@ -90,6 +90,7 @@ impl Drop for VoiceSessionGuard {
     }
 }
 
+#[derive(Clone)]
 pub struct Tools {
     pub host: Arc<Host>,
     pub store: Store,
@@ -106,6 +107,8 @@ pub struct Tools {
     pub on_profile_switch: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Общая память: «вспомни», «забудь/запомни».
     pub memory: Option<Arc<crate::memory::Memory>>,
+    /// Ограничения одного разговора с инструкциями плагина.
+    prompt_access: Option<PromptAccess>,
     /// Локальные таймеры, будильники и напоминания.
     pub timers: Option<Arc<crate::timers::Timers>>,
     /// Поставить текущую играющую песню стандартной мелодией будильника.
@@ -397,12 +400,27 @@ impl Tools {
             music_cancel: None,
             on_profile_switch: None,
             memory: None,
+            prompt_access: None,
             timers: None,
             set_default_alarm_music: None,
             gemini_pool: Arc::default(),
             session_ctx: Arc::default(),
             last_stop_denied: Arc::default(),
         }
+    }
+
+    /// Память в таких разговорах — только факты в инструкциях модели.
+    /// Ни запрос контекста, ни инструменты не должны открывать журнал или менять досье.
+    pub(crate) fn for_prompt(&self, access: PromptAccess) -> Arc<Self> {
+        Arc::new(Self { memory: None, prompt_access: Some(access), ..self.clone() })
+    }
+
+    pub(crate) fn prompt_access(&self) -> Option<&PromptAccess> {
+        self.prompt_access.as_ref()
+    }
+
+    fn prompt_denied(&self) -> bool {
+        self.prompt_access().is_some_and(|a| !a.options().tools || a.revoked())
     }
 
     pub fn enter_voice_session(&self, ctx: VoiceSessionContext) -> VoiceSessionGuard {
@@ -497,6 +515,7 @@ impl Tools {
     }
 
     pub async fn prepare_except(&self, skip_plugin: Option<&str>) -> (String, Vec<Value>) {
+        if self.prompt_denied() { return (String::new(), vec![]); }
         let context = self.context().await;
         let definitions = self.definitions_except(skip_plugin).await;
         (context, definitions)
@@ -886,6 +905,7 @@ impl Tools {
     }
 
     pub async fn definitions_except(&self, skip_plugin: Option<&str>) -> Vec<Value> {
+        if self.prompt_denied() { return vec![]; }
         let mut defs = vec![def("set_speaker_volume"), def("get_speaker_volume")];
         if crate::hardware::has_battery() {
             defs.push(def("get_battery_status"));
@@ -1043,7 +1063,12 @@ impl Tools {
             defs.push(def("edit_memory"));
         }
         if self.store.with(|s| s.context.dynamic_via_tool) {
-            defs.push(def("get_context"));
+            let mut context = def("get_context");
+            if self.prompt_access.is_some() {
+                context["description"] = json!("Получить время (time), данные умного дома (home) или оба раздела (all).");
+                context["parameters"]["properties"]["section"]["enum"] = json!(["time", "home", "all"]);
+            }
+            defs.push(context);
         }
         if self.has_active_wake_review() {
             defs.push(def("review_current_wake"));
@@ -1058,7 +1083,12 @@ impl Tools {
             defs.push(def("show_mood"));
         }
         defs.extend(lamp_def(crate::led::lamps()));
-        defs.extend(self.host.tools_except(skip_plugin));
+        if let Some(access) = self.prompt_access() {
+            defs.extend(self.host.tools_excluding(skip_plugin, Some(access.plugin())));
+            defs.retain(|d| !matches!(d["name"].as_str(), Some("recall_conversation" | "edit_memory")));
+        } else {
+            defs.extend(self.host.tools_except(skip_plugin));
+        }
         if self.has_token() && self.use_ch("yandex") && self.has_catalog().await {
             defs.push(def("smart_home"));
         }
@@ -1068,6 +1098,8 @@ impl Tools {
     /// Realtime models can call a tool before the destination at the end of
     /// the transcript arrives. Only the local command loop owns these actions.
     pub(crate) fn speaker_handles(&self, text: &str) -> bool {
+        // В режиме с инструкциями локально обрабатывается только остановка.
+        if self.prompt_access.is_some() { return false; }
         crate::stopwatch::parse(text, self.timers.as_ref().map(|tm| &tm.stopwatch)).is_some()
             || crate::multiroom::house::matches(text)
             || self.local_vacuum_room(text)
@@ -1119,10 +1151,17 @@ impl Tools {
     }
 
     pub async fn call(&self, name: &str, args: &str) -> String {
+        self.call_except(name, args, None).await
+    }
+
+    pub(crate) async fn call_except(&self, name: &str, args: &str, skip_plugin: Option<&str>) -> String {
         if !self.called().await {
             return "Имя послышалось: обращались не к тебе. Ничего не делай и молчи.".into();
         }
-        if self.session_ctx.lock().unwrap().as_ref().is_some_and(|c| crate::multiroom::house::matches(&(c.user_turn)().text)){
+        if self.prompt_denied() || (self.prompt_access.is_some() && matches!(name, "recall_conversation" | "edit_memory")) {
+            return "Инструмент недоступен в этом разговоре.".into();
+        }
+        if self.prompt_access.is_none() && self.session_ctx.lock().unwrap().as_ref().is_some_and(|c| crate::multiroom::house::matches(&(c.user_turn)().text)){
             return "Команду для другой колонки обрабатывает Джарвис. Ничего не выполняй повторно.".into()
         }
         if name.ends_with("telegram_send") && crate::multiroom::house::linked() {
@@ -1209,7 +1248,9 @@ impl Tools {
             return match section.as_str() {
                 "time" => time,
                 "home" => home_out.await,
+                "memory" if self.prompt_access.is_some() => "Этот раздел недоступен в разговоре плагина.".into(),
                 "memory" => mem_out(),
+                _ if self.prompt_access.is_some() => format!("{time}\n\n{}", home_out.await),
                 _ => {
                     let h = home_out.await;
                     let m = mem_out();
@@ -1261,7 +1302,7 @@ impl Tools {
                 return "Не понял, что спросить у агента Gemini.".into();
             }
             let dialog_id = self.store.dialog_profile_id();
-            let (s, p) = self.store.with(|s| {
+            let (s, mut p) = self.store.with(|s| {
                 let p = dialog_id
                     .as_deref()
                     .and_then(|id| s.profiles.iter().find(|p| p.id == id))
@@ -1271,6 +1312,11 @@ impl Tools {
             });
             if p.gemini_agent_id.trim().is_empty() {
                 return "Агент Gemini не настроен в этом профиле.".into();
+            }
+            if self.prompt_access.is_some() {
+                // Без предыдущей беседы агента и без личных инструкций профиля.
+                p.id.clear();
+                p.prompt.clear();
             }
             let instr = if p.prompt.trim().is_empty() {
                 "Отвечай кратко и по-русски."
@@ -1764,8 +1810,16 @@ impl Tools {
             // Живой голос зовёт инструмент и раньше `dialog.thinking`, и без него: реплику берём из разговора.
             let turn = self.session_ctx.lock().unwrap().as_ref().map(|ctx| (ctx.user_turn)())
                 .filter(|turn| turn.turn_id != 0 && !turn.text.is_empty());
-            if let Some(res) = self.host.call_tool_by(name, &args, speaker.as_ref(), turn.as_ref()).await {
-                log::info!("инструмент плагина {name} → {}", crate::plugins::clip(&res, 200));
+            if self.prompt_denied() { return "Разрешение на разговор отозвано.".into(); }
+            let result = if let Some(access) = self.prompt_access() {
+                self.host.call_tool_excluding(name, &args, speaker.as_ref(), turn.as_ref(), skip_plugin, Some(access.plugin())).await
+            } else {
+                self.host.call_tool_by(name, &args, speaker.as_ref(), turn.as_ref()).await
+            };
+            if let Some(res) = result {
+                if self.prompt_access.is_none() {
+                    log::info!("инструмент плагина {name} → {}", crate::plugins::clip(&res, 200));
+                }
                 if name == "get_weather" {
                     crate::led::show_weather_text(&res);
                 }

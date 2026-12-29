@@ -307,12 +307,10 @@ async fn ask_via_generate_content(
     text: &str,
     skip_models: &HashSet<String>,
 ) -> Result<String, String> {
-    let history = FALLBACK_HISTORY
-        .lock()
-        .unwrap()
-        .get(&p.id)
-        .cloned()
-        .unwrap_or_default();
+    // Без идентификатора профиля этот вызов не продолжает и не сохраняет диалог.
+    let history = if p.id.is_empty() { Vec::new() } else {
+        FALLBACK_HISTORY.lock().unwrap().get(&p.id).cloned().unwrap_or_default()
+    };
     let mut contents = history;
     contents.push(json!({"role": "user", "parts": [{"text": text}]}));
 
@@ -383,6 +381,7 @@ async fn ask_via_generate_content(
                     if answer.trim().is_empty() {
                         return Err("Агент Gemini ничего не ответил".into());
                     }
+                    if p.id.is_empty() { return Ok(answer); }
                     let mut hist = FALLBACK_HISTORY.lock().unwrap();
                     let entry = hist.entry(p.id.clone()).or_default();
                     entry.push(json!({"role": "user", "parts": [{"text": text}]}));

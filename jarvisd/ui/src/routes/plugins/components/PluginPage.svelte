@@ -163,8 +163,26 @@
           <SettingSelect id="plugin-dialog-prompt" label="Разрешить плагину задавать стиль разговора"
             value={!!installed.dialog_prompt_allowed} onchange={(next) => setDialogAccess("prompt", next)}
             disabled={changingDialogAccess || ((!installed.enabled || !installed.dialog_start_allowed) && !installed.dialog_prompt_allowed)} />
-          <small>Плагин сможет задать роль и манеру речи на один разговор. Джарвис не передаст модели историю прошлых разговоров, память и инструменты.</small>
+          <small>Плагин сможет задать роль и манеру речи на один разговор. Доступ к памяти и инструментам разрешается отдельно.</small>
         </div>
+        {#if has("dialog.start") && has("dialog.memory")}
+          <div class="f">
+            <label for="plugin-dialog-memory">Использовать память Джарвиса</label>
+            <SettingSelect id="plugin-dialog-memory" label="Разрешить использование памяти"
+              value={!!installed.dialog_memory_allowed} onchange={(next) => setDialogAccess("memory", next)}
+              disabled={changingDialogAccess || ((!installed.enabled || !installed.dialog_start_allowed || !installed.dialog_prompt_allowed) && !installed.dialog_memory_allowed)} />
+            <small>Модель сможет использовать сохранённые факты из памяти. История разговоров и изменение памяти недоступны. Плагин не получает записи памяти.</small>
+          </div>
+        {/if}
+        {#if has("dialog.start") && has("dialog.tools")}
+          <div class="f">
+            <label for="plugin-dialog-tools">Использовать инструменты Джарвиса</label>
+            <SettingSelect id="plugin-dialog-tools" label="Разрешить использование инструментов"
+              value={!!installed.dialog_tools_allowed} onchange={(next) => setDialogAccess("tools", next)}
+              disabled={changingDialogAccess || ((!installed.enabled || !installed.dialog_start_allowed || !installed.dialog_prompt_allowed) && !installed.dialog_tools_allowed)} />
+            <small>После голосового ответа модель сможет вызывать доступные ассистенту инструменты, включая сторонние сервисы и отправку сообщений. Архив, изменение памяти и инструменты самого плагина недоступны.</small>
+          </div>
+        {/if}
       {/if}
     {/if}
     {#if plHasUpdate(installed, update)}

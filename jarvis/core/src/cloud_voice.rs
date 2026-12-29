@@ -264,20 +264,22 @@ impl Voice {
         Self::open_mode(rt, host, tools, journal, settings, profile, instructions, opts, None)
     }
 
-    /// Отдельный разговор плагина без инструментов, памяти и переключения движка.
-    pub fn open_isolated(
+    /// У разговора плагина свой журнал и один движок. Инструменты
+    /// передаются отдельно, только с разрешением на этот разговор.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_with_prompt(
         rt: &tokio::runtime::Handle,
         host: Arc<Host>,
         settings: Settings,
         profile: Profile,
         instructions: String,
-        plugin: &str,
+        access: PromptAccess,
+        tools: Option<Arc<Tools>>,
         proxy: Arc<Proxy>,
         gemini_pool: Arc<GeminiPool>,
     ) -> Arc<Self> {
-        let access = PromptAccess::new(&host, plugin);
         let opts = VoiceOptions { plugin_started: true, allow_failover: false, proxy: Some(proxy), gemini_pool: Some(gemini_pool), ..Default::default() };
-        Self::open_mode(rt, host, None, Arc::new(Journal::default()), settings, profile, instructions, opts, Some(access))
+        Self::open_mode(rt, host, tools, Arc::new(Journal::default()), settings, profile, instructions, opts, Some(access))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -460,7 +462,7 @@ impl Voice {
         };
         let start = match self.id.as_str() {
             "grok" => grok_session(&format!("{instructions}\n{context}"), voice, &defs),
-            "openai" if isolated => isolated_openai_start(&p, model, voice, &instructions),
+            "openai" if isolated && tools.is_none() => isolated_openai_start(&p, model, voice, &instructions),
             _ => {
                 let mut backend = defs.clone();
                 if p.web_search {
@@ -687,7 +689,7 @@ impl Voice {
                 .is_none_or(|pool| pool.available(&candidate.key, &candidate.model, now_unix()));
             if !available(cand) { continue; }
             let next_cand = || candidates[attempt_idx + 1..].iter().find(|c| available(c));
-            let mut search = !isolated && tools.is_some() && p.web_search && !crate::gemini::search_blocked(&cand.model);
+            let mut search = tools.is_some() && p.web_search && !crate::gemini::search_blocked(&cand.model);
             loop {
             self.check_prompt_access()?;
             let socket = match Link::open(provider.clone(), &cand.key, Value::Null).await {
@@ -919,6 +921,7 @@ impl Voice {
                         }
                         Err(e) => return Err(e.to_string()),
                     };
+                    self.check_prompt_access()?;
                     let id = if gemini { value.get("id") } else { value.pointer("/item/call_id") };
                     let id = id.and_then(Value::as_str).unwrap_or_default();
                     // abort() can race completion. Ignore an already finished result
@@ -1244,7 +1247,7 @@ impl Voice {
                     if kind == "session.delegation.created" {
                         self.dialog.note_tool_call();
                     }
-                    if self.prompt_access.is_none() && let Some(delta) = backend.step(&event) {
+                    if (self.prompt_access.is_none() || tools.is_some()) && let Some(delta) = backend.step(&event) {
                         self.dialog.working(delta);
                     }
                     let mut calls = vec![];
@@ -1315,7 +1318,9 @@ impl Voice {
                             if !can_delegate && mark_call { dialog.note_tool_call(); }
                             let arguments = call["arguments"].as_str().map(str::to_string).unwrap_or_else(|| call["args"].to_string());
                             let vacuum = crate::tools::ha_starts_cleaning(&name, &arguments);
-                            log::info!("{id}: модель вызвала инструмент {name} {}", arguments.chars().take(160).collect::<String>());
+                            if tools.prompt_access().is_none() {
+                                log::info!("{id}: модель вызвала инструмент {name} {}", arguments.chars().take(160).collect::<String>());
+                            }
                             let limit = match name.as_str() { "play_music" => 35, "ask_gemini_agent" => 100, _ => 15 };
                             let music = declared && name == "play_music";
                             if music {
@@ -1370,7 +1375,9 @@ impl Voice {
                             if music {
                                 music_loading.fetch_sub(1, Ordering::SeqCst);
                             }
-                            log::info!("{id}: инструмент {name} → {}", result.chars().take(160).collect::<String>());
+                            if tools.prompt_access().is_none() {
+                                log::info!("{id}: инструмент {name} → {}", result.chars().take(160).collect::<String>());
+                            }
                             let payload = match id.as_str() {
                                 "gemini" => json!({"id":call["id"],"name":name,"response":{"result":result}}),
                                 _ => tool_output(&id, &call["call_id"], &result),
@@ -1918,7 +1925,7 @@ mod tests {
     #[tokio::test]
     async fn revoked_prompt_discards_pending_microphone_audio() {
         let host = Host::new(std::env::temp_dir(), crate::plugins::Hooks::default());
-        let access = PromptAccess::new(&host, "missing");
+        let access = PromptAccess::new(&host, "missing", Default::default());
         let voice = Voice {
             id: "openai".into(),
             dialog: Arc::new(Dialog::new(Arc::new(Journal::default()), "openai", "test")),

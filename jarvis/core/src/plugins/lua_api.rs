@@ -810,7 +810,7 @@ pub fn install(
             let (h, id) = (host.clone(), m.id.clone());
             table.set(
                 "start",
-                lua.create_function(move |lua, (text, prompt): (mlua::Value, mlua::Value)| {
+                lua.create_function(move |lua, (text, prompt, options): (mlua::Value, mlua::Value, mlua::Value)| {
                     let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
                     let text = match &text {
                         mlua::Value::String(s) => s.to_str().ok(),
@@ -824,7 +824,25 @@ pub fn install(
                         },
                         _ => return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_prompt"})),
                     };
-                    lua.to_value(&host.dialog_start(&id, text.as_deref(), prompt.as_deref()))
+                    let options = match options {
+                        mlua::Value::Nil => None,
+                        mlua::Value::Table(table) => {
+                            let mut fields = serde_json::Map::new();
+                            for pair in table.pairs::<mlua::Value, mlua::Value>() {
+                                let (key, value) = pair?;
+                                let (mlua::Value::String(key), mlua::Value::Boolean(value)) = (key, value) else {
+                                    return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_options"}));
+                                };
+                                let Ok(key) = key.to_str() else {
+                                    return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_options"}));
+                                };
+                                fields.insert(key.to_string(), serde_json::Value::Bool(value));
+                            }
+                            Some(serde_json::Value::Object(fields))
+                        }
+                        _ => return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_options"})),
+                    };
+                    lua.to_value(&host.dialog_start(&id, text.as_deref(), prompt.as_deref(), options.as_ref()))
                 })?,
             )?;
         }

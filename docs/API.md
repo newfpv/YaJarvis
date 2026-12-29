@@ -157,3 +157,5 @@ curl -b jarvis.cookie -X PUT -H 'X-Jarvis: 1' -H 'Content-Type: application/json
 Методы `/api/ha/*` рассчитаны на внешние программы, их формат мы не меняем без причины. Остальные сделаны для панели, поэтому между версиями в них могут появляться и меняться поля. Проверяйте версию в `/healthz` и не падайте на незнакомых полях.
 
 Полный список методов: [`jarvis/core/src/web/mod.rs`](../jarvis/core/src/web/mod.rs), функция `router`.
+
+Запросы для тем, шрифтов и иконок описаны в [THEMES.md](THEMES.md#api), для раскладки главной и виджетов — в [WIDGETS.md](WIDGETS.md#api).

@@ -125,8 +125,8 @@
   .tile.on[data-cat="light"] .bubble { background: #ffc46b; color: #3a2400; box-shadow: 0 0 18px #ffc46b55; }
   .tile.on[data-cat="climate"] .bubble { background: #6bc3ff; color: #062236; }
   .tile.on[data-cat="vacuum"] .bubble, .tile.on[data-cat="media"] .bubble { background: #a78bfa; color: #1b1033; }
-  .gangs { position: relative; z-index: 1; display: grid; gap: 6px; margin-top: 2px; }
-  .gang-row { display: flex; align-items: center; gap: 6px; min-height: 34px; padding: 3px 6px 3px 4px; border-radius: 10px;
+  .gangs { position: relative; z-index: 1; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin-top: 2px; }
+  .gang-row { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 34px; padding: 3px 6px 3px 4px; border-radius: 10px;
     border: 1px solid var(--line2); background: var(--raise); transition: border-color .14s var(--ease), background-color .14s var(--ease); }
   .gang-row.on { background: color-mix(in srgb, var(--raise) 82%, var(--acc)); border-color: color-mix(in srgb, var(--line2) 45%, var(--acc)); }
   .gang-row.off { opacity: .55; }
@@ -134,7 +134,7 @@
   .gang-open { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 4px 6px; border: 0; border-radius: 7px;
     background: none; color: var(--fg); font: inherit; font-size: 12.5px; font-weight: 500; text-align: left; cursor: pointer;
     transition: background-color .14s var(--ease), color .14s var(--ease); }
-  .gang-open:hover { background: rgb(255 255 255 / .06); }
+  .gang-open:hover { background: color-mix(in srgb,var(--fg) 7%,transparent); }
   .gang-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .gang-ic { display: inline-grid; place-items: center; flex: none; color: var(--fg3); opacity: .55;
     transition: opacity .14s var(--ease), color .14s var(--ease); }

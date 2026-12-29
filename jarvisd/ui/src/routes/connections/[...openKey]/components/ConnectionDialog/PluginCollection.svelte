@@ -2,6 +2,7 @@
   import SettingRange from "#components/SettingRange.svelte";
   import SettingSelect from "#components/SettingSelect.svelte";
   import { icon, toast } from "#helpers/core.js";
+  import { optionList } from "#helpers/pluginOptions.js";
   import PluginCollection from "./PluginCollection.svelte";
   import styles from "./PluginCollection.module.css";
 
@@ -77,7 +78,7 @@
     if (sub.type === "bool") return false;
     if (isRangeField(sub)) return Number.isFinite(Number(sub.min)) ? Number(sub.min) : 0;
     if (sub.type === "number") return null;
-    if (sub.type === "select") return sub.options?.[0] ?? "";
+    if (sub.type === "select") return optionList(sub)[0]?.value ?? "";
     if (isCollection(sub)) return [];
     return "";
   }
@@ -273,8 +274,8 @@
       onchange={(next) => onSet(next)}
     />
   {:else if sub.type === "select"}
-    <select {id} value={val ?? sub.options?.[0] ?? ""} onchange={(e) => onSet(e.currentTarget.value)}>
-      {#each sub.options || [] as option}<option value={option}>{option}</option>{/each}
+    <select {id} value={val ?? optionList(sub)[0]?.value ?? ""} onchange={(e) => onSet(e.currentTarget.value)}>
+      {#each optionList(sub, val) as option (option.value)}<option value={option.value}>{option.label}</option>{/each}
     </select>
   {:else if sub.type === "bool"}
     <SettingSelect {id} label={sub.label || sub.key} value={Boolean(val)} onchange={(next) => onSet(next)} />

@@ -12,14 +12,29 @@
   import { closeWizard, wizardRequest } from "#state/wizard.js";
   import { profilePath } from "#helpers/paths.js";
   import Gate from "#components/Shell/Gate/Gate.svelte";
+  import MenuEditor from "./MenuEditor.svelte";
 
   let { access, login, logout, sidebar, orb, navigation, children } = $props();
   let active = $derived(access.status === "active");
   let profiles = $derived(sidebar?.profiles || []);
   let page = $derived(navigation?.nav || "home");
+  let people = $state([]);
+  // Не на каждой колонке есть чем узнавать голос.
+  let knowsVoices = $state(false);
+  async function loadPeople() {
+    try {
+      const data = await api("GET", "/api/people");
+      people = data.voiceprints || [];
+      knowsVoices = !!data.available;
+    } catch {}
+  }
+  $effect(() => {
+    if (page === "people" || page.startsWith("people:")) void loadPeople();
+  });
   import { destinations as staticDestinations, matches, pluginNav, settingFor } from "#helpers/preferences.js";
   import { reveal } from "#helpers/reveal.js";
   import { findSettings } from "#helpers/settingsIndex.js";
+  import { arrangeMenu } from "#helpers/settingsMenu.js";
   import { plCatalog, plLoad, pluginUpdates } from "#state/plugins.js";
   // каталог плагинов, затем вкладки установленных — сразу после него
   let destinations = $derived.by(() => {
@@ -57,8 +72,14 @@
   let pinnedView=$derived(desktop && route.url.searchParams.has("pin"));
   let pinnedHere=$derived(pinnedView ? current?.[2] : "");
   let modal=$derived(active && desktop && !!current && !pinnedView);
-  let links=$derived(destinations.filter(([group,label,url,,keys]) =>
-    (sidebar?.training || url!=="/training") && matches(filter,group,label,keys)));
+  // Скрытые в меню пункты остаются в поиске: иначе настройку было бы не найти.
+  let editingMenu=$state(false);
+  let menuEntries=$derived(destinations.filter(d=>sidebar?.training||d[2]!=="/training"));
+  let menu=$derived(arrangeMenu(menuEntries,sidebar?.menu));
+  let groups=$derived(menu.map(({key,title,items})=>({key,title,
+    links:items.filter(({entry:[group,label,,,keys],hidden})=>filter.trim()?matches(filter,group,title,label,keys):!hidden).map(item=>item.entry)}))
+    .filter(group=>group.links.length));
+  let hiddenCount=$derived(menu.reduce((sum,group)=>sum+group.items.filter(item=>item.hidden).length,0));
   let lastEdited=$state("");
   $effect(()=>{if(page.startsWith("p:")&&page!=="p:new")lastEdited=page.slice(2)});
   let assistant=$derived(profiles.find(p=>p.id===lastEdited)||profiles.find(p=>p.active)||profiles[0]);
@@ -71,7 +92,10 @@
     const mq=matchMedia("(min-width:861px)");
     const refresh=()=>desktop=mq.matches;
     refresh();mq.addEventListener("change",refresh);
-    return ()=>mq.removeEventListener("change",refresh);
+    void loadPeople();
+    const onPeople=()=>void loadPeople();
+    window.addEventListener("jarvis-people-changed",onPeople);
+    return ()=>{mq.removeEventListener("change",refresh);window.removeEventListener("jarvis-people-changed",onPeople);};
   });
   beforeNavigate(({from,to})=>{
     if(!desktop||!to||!from||settingFor(from.url)&&!from.url.searchParams.has("pin")||!settingFor(to.url)||to.url.searchParams.has("pin"))return;
@@ -93,7 +117,7 @@
   $effect(()=>{
     const nextSelected = selected || "";
     if(!modal) backdrop?.replaceChildren();
-    if(!current) filter="";
+    if(!current) {filter="";editingMenu=false}
     if(nextSelected && nextSelected !== prevSelected){
       if((modal || pinnedView) && panel) panel.scrollTop=0;
       if(modal && panel){
@@ -103,7 +127,7 @@
     }
     prevSelected = nextSelected;
   });
-  function closeSettings(){void goto(previous,{replaceState:true,keepFocus:false})}
+  function closeSettings(){void goto(previous,{replace:true})}
   function keydown(event){
     if(event.key!=="Escape"||document.querySelector("dialog[open]")||event.defaultPrevented)return;
     if($wizardRequest){event.preventDefault();closeWizard();return;}
@@ -214,9 +238,9 @@
   <aside inert={modal} class="side" id="side">
     <a class="brand" href="/"><span class="orb" id="orb" data-s={orb.state} role="img" aria-label={orb.text} title={orb.text}><i></i></span><span class="brand-t"><b>YaJarvis</b><small id="ver">v{sidebar?.version ?? "…"}</small></span></a>
     <nav class="nav" id="nav">
-      <a href="/" data-page="home" class:on={page === "home"}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM14 14h7v7h-7zM3 14h7v7H3z"/></svg>Главная</a>
-      <a href="/player" data-page="player" class:on={page === "player"}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>Плеер<span class="nav-eq" class:hidden={!playing} id="nav-eq"><i></i><i></i><i></i></span></a>
-      <a href="/home-assistant" data-page="home-assistant" class:on={page === "home-assistant"}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>Умный дом</a>
+      <a href="/" data-page="home" class:on={page === "home"}>{@html icon("grid")}Главная</a>
+      <a href="/player" data-page="player" class:on={page === "player"}>{@html icon("music")}Плеер<span class="nav-eq" class:hidden={!playing} id="nav-eq"><i></i><i></i><i></i></span></a>
+      <a href="/home-assistant" data-page="home-assistant" class:on={page === "home-assistant"}>{@html icon("home")}Умный дом</a>
       {#if desktop}
         {#each pins as url (url)}
           {@const entry=destinations.find(d=>d[2]===url)}
@@ -237,13 +261,26 @@
           </a>
         {/each}
       </div>
-      <a href={profilePath("new")} class="navbtn" id="add-profile"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>Новый ассистент</a>
+      <a href={profilePath("new")} class="navbtn" id="add-profile">{@html icon("plus")}Новый ассистент</a>
+      {#if knowsVoices || people.length}
+      <div class="nav-group">Люди {@html tip("Кто говорит с колонкой: голос, личная память и ассистент. Гости, которых не записали, не запоминаются.")}</div>
+      <div id="people" class="profiles">
+        {#each people as person (person.id)}
+          {@const color = (person.name.length % 6) + 1}
+          <a href={"/people/" + encodeURIComponent(person.id)} class="prof" class:on={page === "people:" + person.id}>
+            <span class={"av c" + color}>{person.name.slice(0, 1).toUpperCase()}</span>
+            <div class="meta"><div class="n">{person.name}</div><div class="s">{person.samples} обр. · {person.memory ? "помнит" : "гость"}</div></div>
+          </a>
+        {/each}
+      </div>
+      <a href="/people/new" class="navbtn" id="add-person" class:on={page === "people:new"}>{@html icon("plus")}Новый человек</a>
+      {/if}
       <div class="nav-sep"></div>
       <a class="open-preferences" href="/speaker#audio" class:on={modal} data-page="settings">{@html icon("tune")}Настройки{#if sidebar?.updateAvailable || hasPluginUpdates}<span class="dot"></span>{/if}</a>
 
     </nav>
     <div class="spacer"></div>
-    <button class="navbtn" id="logout" type="button" onclick={logout}><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/></svg>Выйти</button>
+    <button class="navbtn" id="logout" type="button" onclick={logout}>{@html icon("logout")}Выйти</button>
   </aside>
   {#if active}<QuickFind {profiles} training={sidebar?.training}/>{/if}
   <nav class={["phone-dock", { "dock-hidden": dockHidden }]} aria-label="Быстрый доступ">
@@ -275,25 +312,34 @@
   {/if}
   {#snippet preferences()}
       <nav class="preferences" aria-label="Разделы настроек">
+        {#if editingMenu}
+          <MenuEditor entries={menuEntries} menu={sidebar?.menu} onDone={()=>editingMenu=false}/>
+        {:else}
         <label class="pref-search">{@html icon("search")}<input type="search" placeholder="Найти настройку" aria-label="Поиск раздела" bind:value={filter}/></label>
-        {#each links as [group,title,url,glyph,,hasUpdate],i}
-          {#if !i || group!==links[i-1][0]}<h3>{group}</h3>{/if}
+        {#each groups as group (group.key)}
+          <h3>{group.title}</h3>
+          {#each group.links as [,title,url,glyph,,hasUpdate] (url)}
           <div class="pref-row" class:chosen={selected===url}>
             <a href={url} class:on={selected===url} aria-current={selected===url?"page":undefined} title={title}>{@html icon(glyph)}<span class="pref-t">{title}</span>{#if (url === "/plugins" && hasPluginUpdates) || (url === "/security#updates" && sidebar?.updateAvailable) || hasUpdate}<span class="dot"></span>{/if}</a>
             {#if desktop}
             <button type="button" class="pin-section" aria-pressed={pins.includes(url)}
               aria-label={(pins.includes(url)?"Убрать из меню — ":"Добавить в меню — ")+title}
               title={pins.includes(url)?"Убрать из левого меню":"Добавить в левое меню"} onclick={()=>togglePin(url)}>
-              <svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="m16 3 5 5-3 1-4 5-.5 4-8-8 4-.5 5-4Z M9.5 14.5 3 21"/></svg>
+              {@html icon("pin")}
             </button>
             {:else}{@html icon("right")}{/if}
           </div>
+          {/each}
         {:else}{#if !found.length}<p>Ничего не найдено</p>{/if}{/each}
         {#if found.length}
           <h3>Отдельные настройки</h3>
           {#each found as item (item.url + item.label)}
             <div class="pref-row"><a href={item.url} title={item.label+" — "+item.section} onclick={()=>reveal(item.url,item.label,item.tab)}>{@html icon("tune")}<span class="pref-t">{item.label}</span></a></div>
           {/each}
+        {/if}
+        {#if !filter.trim()}
+          <button type="button" class="menu-edit" onclick={()=>editingMenu=true}>{@html icon("edit")}Настроить меню{#if hiddenCount}<small>скрыто {hiddenCount}</small>{/if}</button>
+        {/if}
         {/if}
       </nav>
   {/snippet}
@@ -304,7 +350,7 @@
         <button type="button" class="ib" aria-label="Закрыть" onclick={closeSettings}>{@html icon("x")}</button>
       </header>
     {/if}
-    <main class:settings-list={!!current || page.startsWith("p:")} class:pinned-page={pinnedView && !!current} data-route={page} id="view" tabindex="-1" class="view"
+    <main class:settings-list={!!current || page.startsWith("p:") || page.startsWith("people:")} class:pinned-page={pinnedView && !!current} data-route={page.startsWith("people:") ? "p:" + page : page} id="view" tabindex="-1" class="view"
       aria-label={pinnedHere ? current[1] : undefined}
       use:scrollThumb={pinnedHere}
       use:observePills bind:this={panel}>
@@ -331,17 +377,17 @@
   .phone-foot .btn {min-height:44px;margin-left:-12px}
   :global(.preferences .pref-row .dot) {width:7px;height:7px;border-radius:50%;background:var(--acc);margin-left:auto;box-shadow:0 0 0 3px var(--acc-soft);flex:none}
   @media(max-width:860px) {
-    .phone-dock {position:fixed;z-index:45;bottom:max(10px,env(safe-area-inset-bottom));left:max(10px,env(safe-area-inset-left));right:max(10px,env(safe-area-inset-right));max-width:510px;margin:auto;border-radius:21px;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);background:rgb(37 37 44 / .64);-webkit-backdrop-filter:blur(22px) saturate(165%);backdrop-filter:blur(22px) saturate(165%);border:1px solid #ffffff20;box-shadow:0 8px 26px #0004,inset 0 1px #ffffff0a;padding:4px;transition:transform .22s ease,opacity .2s ease}
+    .phone-dock {position:fixed;z-index:45;bottom:max(10px,env(safe-area-inset-bottom));left:max(10px,env(safe-area-inset-left));right:max(10px,env(safe-area-inset-right));max-width:510px;margin:auto;border-radius:21px;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);background:color-mix(in srgb,var(--card) 82%,transparent);-webkit-backdrop-filter:blur(22px) saturate(165%);backdrop-filter:blur(22px) saturate(165%);border:1px solid var(--soft-line);box-shadow:0 8px 26px #0003;padding:4px;transition:transform .22s ease,opacity .2s ease}
     .phone-dock.dock-hidden {transform:translateY(calc(100% + 28px));opacity:0;pointer-events:none}
     .phone-dock a,.phone-dock button {min-width:0;display:flex;flex-direction:column;gap:4px;justify-content:center;align-items:center;border-radius:16px;min-height:54px;background:transparent;border:none;text-decoration:none;color:var(--fg2);font:650 clamp(9px,2.7vw,12px)/1.3 var(--sans);padding:0}
     .phone-dock :global(.ic) {width:22px;height:22px}
     .phone-dock a {position:relative}
     .phone-dock .dot {position:absolute;top:7px;left:calc(50% + 9px);width:7px;height:7px;border-radius:50%;background:var(--acc)}
-    .phone-dock .on {color:var(--acc-ink);background:#ff99441f}
+    .phone-dock .on {color:var(--acc-ink);background:var(--acc-soft)}
     .phone-dock :is(a,button):active {background:var(--raise);border-radius:14px}
   }
   @supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {
-    .phone-dock {background:#212128f5}
+    .phone-dock {background:var(--card)}
   }
   .assistant-sheet {width:min(460px,calc(100% - 20px));max-width:none;max-height:80dvh;margin:auto auto max(10px,env(safe-area-inset-bottom));padding:12px 16px;border:1px solid var(--soft-line);border-radius:26px;background:var(--card);color:var(--fg);box-shadow:0 12px 80px #0006}
   .assistant-sheet::backdrop {background:#08080b99;backdrop-filter:blur(6px)}

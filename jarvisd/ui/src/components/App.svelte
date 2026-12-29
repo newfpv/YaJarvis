@@ -8,15 +8,24 @@
   import { QUESTION, hasDrafts } from "#helpers/drafts.js";
   import { legacyHashPath } from "#helpers/paths.js";
   import { setPanel } from "#state/panelContext.js";
-  import { S, access, readJournal, readOrb, readSidebar, reload, routeRequests, showGate, speaker } from "#state/panelState.js";
+  import { applyIconPack } from "#state/iconPack.js";
+  import { applyThemeCss } from "#state/panelTheme.js";
+  import { S, access, coreUpdated, readJournal, readOrb, readSidebar, reload, routeRequests, showGate, speaker } from "#state/panelState.js";
   import { musicData, refreshVolume } from "#state/player.js";
   import { closeWizard, wizardRequest, wizOpen } from "#state/wizard.js";
 
   let { children } = $props();
   const lifetime = new AbortController();
   let sidebar = $derived($speaker ? readSidebar($speaker) : null);
+  $effect(() => {
+    const rev = $speaker?.panel?.theme?.revision;
+    if (typeof rev === "number") applyThemeCss(rev);
+  });
+  $effect(() => { if ($speaker) void applyIconPack($speaker.panel); });
   let navigation = $derived({
-    nav: page.params.id !== undefined ? "p:" + page.params.id : page.url.pathname.split("/")[1] || "home",
+    nav: page.url.pathname.startsWith("/people/")
+      ? "people:" + page.url.pathname.split("/")[2]
+      : page.params.id !== undefined ? "p:" + page.params.id : page.url.pathname.split("/")[1] || "home",
     path: page.url.pathname + page.url.search,
     revision: $routeRequests,
   });
@@ -52,7 +61,7 @@
       session = new AbortController();
       orb = readOrb();
       if (!S.settings.onboarded) wizOpen(0);
-      interval = setInterval(poll, 2000);
+      interval = setInterval(() => { if (!document.hidden) void poll(); }, 2000);
       void poll();
     });
 
@@ -79,6 +88,8 @@
 
   async function start() {
     await reload(lifetime.signal);
+    // Набор ждём до первого показа, чтобы значки не менялись на глазах; без него панель всё равно откроется.
+    await Promise.race([applyIconPack(S.panel), new Promise((resolve) => setTimeout(resolve, 1500))]);
     access.set({ status: "active" });
   }
 
@@ -117,7 +128,7 @@
   // Колонку обновили, а вкладка открыта со старой панелью (номер версии мог не измениться): перечитываем
   // страницу. Несохранённые правки не теряем: ждём, пока их сохранят или бросят.
   function reloadOutdated() {
-    if (!updated.current || dirty || hasDrafts()) return;
+    if (!(updated.current || coreUpdated) || dirty || hasDrafts()) return;
     const key = "yajarvis.reloaded";
     try {
       if (Date.now() - Number(sessionStorage.getItem(key)) < 60_000) return;
@@ -133,17 +144,39 @@
     };
   }
 
-  async function poll() {
+  // Колонка бывает занята дольше двух секунд. Новый опрос не начинаем, пока не ответили на прошлый:
+  // запросы копились бы, а опоздавший ответ вернул бы на экран старое.
+  let polling = null;
+  function poll() {
+    return polling ??= pollOnce().finally(() => { polling = null; });
+  }
+
+  // Колонка пропала посреди ответа: без предела браузер ждал бы его минутами, и опрос стоял бы.
+  async function within(ms, signal, work) {
+    const limit = new AbortController();
+    const stop = () => limit.abort(signal.reason);
+    const timer = setTimeout(() => limit.abort(new DOMException("Колонка не отвечает", "TimeoutError")), ms);
+    signal.addEventListener("abort", stop);
+    try {
+      return await work(limit.signal);
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", stop);
+    }
+  }
+
+  async function pollOnce() {
     if (!session) return;
     const { signal } = session;
     const view = navigation;
     try {
-      if (!await readJournal(signal) || signal.aborted) return;
+      await within(8000, signal, readJournal);
+      if (signal.aborted) return;
     } catch (error) {
       if (signal.aborted) return;
       lost = true;
       // Один сорвавшийся опрос — ещё не повод пугать: показываем после двух подряд.
-      if (error.offline && ++misses >= 2) offline = true;
+      if ((error.offline || error.name === "TimeoutError") && ++misses >= 2) offline = true;
       return;
     }
     misses = 0;
@@ -160,10 +193,11 @@
     if (view === navigation) void pageRefresh?.();
     void musicData();
     clearTimeout(fastPoll);
-    if (S.speaker.talking && navigation.nav === "home") fastPoll = setTimeout(poll, 500);
+    if (S.speaker.talking && navigation.nav === "home" && !document.hidden) fastPoll = setTimeout(poll, 500);
   }
 </script>
 
+<svelte:document onvisibilitychange={() => { if (!document.hidden) void poll(); }} />
 <svelte:window onbeforeunload={(event) => { if (dirty || hasDrafts()) event.preventDefault(); }} />
 
 <SelectMenu />

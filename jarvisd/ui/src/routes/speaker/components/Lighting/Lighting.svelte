@@ -24,20 +24,22 @@
     ["bars", "Столбики"],
     ["eyes", "Глаза в такт музыке"],
     ["title", "Название трека"],
-    ["elapsed", "Прошло (глава / трек)"],
-    ["remaining", "Осталось (глава / трек)"],
-    ["total_elapsed", "Прошло (вся книга)"],
-    ["total_remaining", "Осталось (вся книга)"],
+    ["elapsed", "От начала трека"],
+    ["remaining", "До конца трека"],
     ["off", "Часы"],
+  ];
+  const orionStyles = [
+    ["orion_spectrum", "Спектр · 21 столбик"],
+    ["orion_columns", "Столбики · 11 с зазорами"],
+    ["orion_mirror", "Зеркало · бас в центре"],
+    ["orion_pulse", "Пульс · от середины"],
+    ["orion_wave", "Волна · с отражением"],
   ];
   const clockDisplayStyles = [
     ["off", "Часы"],
-    ["elapsed", "Прошло (глава / трек)"],
-    ["remaining", "Осталось (глава / трек)"],
-    ["total_elapsed", "Прошло (вся книга)"],
-    ["total_remaining", "Осталось (вся книга)"],
+    ["elapsed", "От начала трека"],
+    ["remaining", "До конца трека"],
   ];
-  const progressStyles = new Set(["elapsed", "remaining", "total_elapsed", "total_remaining"]);
   const eyeStyles = [
     ["small", "Человечек с ручками"],
     ["big", "Большие глаза"],
@@ -71,9 +73,10 @@
   let musicColor = $state(led.music_color || "#8d5cff");
   let musicBrightness = $state(led.music_brightness || 100);
   let ringBrightness = $state(led.brightness || 45);
-  let musicDisplay = $state(displayStyles.some(([id]) => id === led.music_display) ? led.music_display : "bars");
-  let musicDisplayChapter = $state(led.music_display_chapter !== false);
-  let clockMusicDisplay = $derived(progressStyles.has(musicDisplay) ? musicDisplay : "off");
+  let clockOptions = $derived(S.speaker.model_id === "station3"
+    ? [clockDisplayStyles[0], ...orionStyles, ...clockDisplayStyles.slice(1)] : clockDisplayStyles);
+  let musicDisplay = $state([...displayStyles, ...orionStyles].some(([id]) => id === led.music_display) ? led.music_display : "bars");
+  let clockMusicDisplay = $derived(clockOptions.some(([id]) => id === musicDisplay) ? musicDisplay : "off");
   let alicePreset = $state(led.alice_preset || "ball");
   let eyes = $state(led.eyes !== false);
   let eyeStyle = $state(eyeStyles.some(([id]) => id === led.eye_style) ? led.eye_style : "small");
@@ -179,20 +182,24 @@
         {@render clockFields(!autoBrightness || lightSensor === false)}
         {@render autoBrightnessField()}
         {#if supportsClockDisplay && !supportsDisplay}
-          <div class="f">
-            <label for="led-clock-music-display">Во время воспроизведения</label>
-            <SettingSelect id="led-clock-music-display" label="Во время воспроизведения" options={clockDisplayStyles} value={clockMusicDisplay} disabled={!!saving}
-              onchange={(id) => change("music_display", { music_display: id }, () => musicDisplay = id)} />
-            <small>Показывает прошедшее или оставшееся время трека, главы или всей книги вместо часов.</small>
-          </div>
-          {#if progressStyles.has(clockMusicDisplay)}
+          {#if S.speaker.model_id === "station3"}
             <div class="f">
-              <label for="led-clock-display-chapter">Показывать номер главы</label>
-              <SettingSelect id="led-clock-display-chapter" label="Показывать номер главы" value={musicDisplayChapter} disabled={!!saving}
-                onchange={(next) => toggle(next, "music_display_chapter", (v) => musicDisplayChapter = v)} />
-              <small>Чередует время с номером главы (например 2-16 или 2/16), если источник передаёт главы.</small>
+              <label for="orion-eyes">Мимика Джарвиса во время разговора</label>
+              <SettingSelect id="orion-eyes" label="Мимика Джарвиса во время разговора" value={eyes} disabled={!!saving}
+                onchange={(next) => toggle(next, "eyes", (v) => eyes = v)} />
+              <small>Глаза появляются вместо часов, когда экраном управляет Джарвис. Громкость и таймер остаются поверх мимики.</small>
             </div>
           {/if}
+          <div class="f">
+            <label for="led-clock-music-display">Во время воспроизведения</label>
+            <SettingSelect id="led-clock-music-display" label="Во время воспроизведения" options={clockOptions} value={clockMusicDisplay} disabled={!!saving}
+              onchange={(id) => change("music_display", { music_display: id }, () => musicDisplay = id)} />
+            {#if S.speaker.model_id === "station3"}
+              <small>Эквалайзер реагирует на звук колонки. При паузе возвращаются часы. Громкость, таймер и мимика имеют приоритет.</small>
+            {:else}
+              <small>Показывает время от начала или до конца трека вместо часов. Плагины (например, аудиокниги) могут задавать свой режим.</small>
+            {/if}
+          </div>
         {/if}
       </div>
     </section>
@@ -200,7 +207,7 @@
   {#if !available && (station2 || S.speaker.model_id === "mini3pro")}
     <p class="note">Прошивка не предоставила доступ к подсветке. Для проверки откройте «Логи» и скачайте отчёт об оборудовании.</p>
   {/if}
-  {#if S.speaker.model_id === "station3" && !supportsMusic && !supportsDisplay}
+  {#if S.speaker.model_id === "station3" && !supportsMusic && !supportsClockDisplay}
     <p class="note">Для Станции 3 передняя матрица и фоновая подсветка зависят от драйверов прошивки. Откройте «Логи» и скачайте отчёт об оборудовании — в нём сохранится список устройств подсветки для добавления поддержки.</p>
   {/if}
   {#if available}
@@ -255,8 +262,8 @@
             {@render autoBrightnessField()}
           {:else}
             <div class="f">
-              <label for="led-moods">Цвет по настроению ответа</label>
-              <SettingSelect id="led-moods" label="Цвет по настроению ответа" value={moodsOn} disabled={!!saving}
+              <label for="led-moods">{S.speaker.model_id === "station3" ? "Эмоции на экране" : "Цвет по настроению ответа"}</label>
+              <SettingSelect id="led-moods" label={S.speaker.model_id === "station3" ? "Эмоции на экране" : "Цвет по настроению ответа"} value={moodsOn} disabled={!!saving}
                 onchange={(next) => toggle(next, "moods", (v) => moodsOn = v)} />
             </div>
           {/if}
@@ -322,18 +329,7 @@
               <label for="led-music-display">Дисплей во время музыки</label>
               <SettingSelect id="led-music-display" label="Дисплей во время музыки" options={displayStyles} value={musicDisplay} disabled={!!saving}
                 onchange={(id) => change("music_display", { music_display: id }, () => musicDisplay = id)} />
-              {#if progressStyles.has(musicDisplay)}
-                <small>Для обычной музыки режимы «вся книга» автоматически показывают время текущего трека.</small>
-              {/if}
             </div>
-            {#if progressStyles.has(musicDisplay)}
-              <div class="f">
-                <label for="led-music-display-chapter">Показывать номер главы</label>
-                <SettingSelect id="led-music-display-chapter" label="Показывать номер главы" value={musicDisplayChapter} disabled={!!saving}
-                  onchange={(next) => toggle(next, "music_display_chapter", (v) => musicDisplayChapter = v)} />
-                <small>Чередует время с номером главы (например 2-16 или 2/16), если источник передаёт главы.</small>
-              </div>
-            {/if}
           {/if}
           <div class="f">
             <label for="led-lamp">Ночник</label>

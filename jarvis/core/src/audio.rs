@@ -1,7 +1,10 @@
 //! Звук колонки: микрофон — обработанный канал vqe_0 (эхо- и шумоподавление Яндекса) через наш
 //! vqe_tap.so в maind; динамик — aplay в тот же ALSA-микшер, что и у Алисы.
 
-use jarvis_dsp::audio::{Limiter, OUT_RATE, Upsampler, gain_pcm};
+use jarvis_dsp::{
+    audio::{Limiter, OUT_RATE, Upsampler, gain_pcm},
+    render::RenderResampler,
+};
 use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
@@ -17,7 +20,18 @@ use std::{
 
 pub const MIC_RATE: u32 = 16000;
 
-pub type Frame = Arc<[i16]>;
+/// Время приёма до постановки в очередь. Медленный подписчик может
+/// получить кадр уже после смены режима микрофона.
+#[derive(Clone)]
+pub struct Frame {
+    pub received_at: Instant,
+    pcm: Arc<[i16]>,
+}
+
+impl std::ops::Deref for Frame {
+    type Target = [i16];
+    fn deref(&self) -> &[i16] { &self.pcm }
+}
 
 fn now_ms() -> u64 {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -202,12 +216,13 @@ impl Mic {
     }
 
     fn publish_inner(&self, mut pcm: Vec<i16>) {
+        let received_at = Instant::now();
         if self.muted.load(Ordering::Acquire) {
             pcm.fill(0);
         } else {
             gain_pcm(&mut pcm, (self.gain_db)());
         }
-        let f: Frame = pcm.into();
+        let f = Frame { received_at, pcm: pcm.into() };
         self.seen.store(now_ms(), Ordering::Relaxed);
         self.frames.fetch_add(1, Ordering::Relaxed);
         let mut subs = self.subs.lock().unwrap();
@@ -258,7 +273,7 @@ impl Mic {
     }
 }
 
-/// Три канала для детекторов слова, как у штатной Алисы (их шлёт jarvis-vqe в режиме без Алисы):
+/// Три канала для детекторов слова, как у штатной Алисы (их шлёт jarvis-vqe, а рядом с Алисой — vqe_tap):
 /// основной, BNR (при прямом захвате ALSA — с усилением тихой речи) и сырой микрофон — кадрами `[i16; 3]`.
 pub struct MultiMic {
     fifo: Mutex<MultiQueue>,
@@ -271,10 +286,11 @@ struct MultiQueue {
     raw_alsa: bool,
 }
 
-/// VQE Миди отдаёт сразу три пакета по 10 мс. Два соседних блока
-/// могут попасть в очередь до пробуждения основного потока.
-const MULTI_LAG_MAX: usize = 6 * 160;
-const MULTI_LAG_KEEP: usize = 3 * 160;
+/// VQE отдаёт звук блоками: Миди по 480 отсчётов, Мини 2 по 512. Пока поток движка занят
+/// распознаванием, в очереди успевают собраться два-три блока, и терять их нельзя.
+const MULTI_BLOCK: usize = 512;
+const MULTI_LAG_MAX: usize = 3 * MULTI_BLOCK;
+const MULTI_LAG_KEEP: usize = MULTI_BLOCK;
 
 pub fn multi() -> &'static MultiMic {
     static MULTI: OnceLock<MultiMic> = OnceLock::new();
@@ -380,8 +396,60 @@ pub(crate) const PLAY_GAIN: f64 = 4.5;
 
 static APLAY_LOW_LATENCY_OK: AtomicBool = AtomicBool::new(true);
 
+/// Куда играет плеер: свой процесс вывода или общий микшер Bluetooth-колонки.
+enum Sink {
+    Process(Child),
+    Mixer(crate::bluetooth::mix::Input),
+}
+
+impl Sink {
+    fn running(&mut self) -> bool {
+        match self {
+            Sink::Process(child) => matches!(child.try_wait(), Ok(None)),
+            Sink::Mixer(input) => input.ended().is_none(),
+        }
+    }
+
+    fn interrupt(&self) {
+        match self {
+            Sink::Process(child) => interrupt(child),
+            Sink::Mixer(input) => input.cancel(),
+        }
+    }
+
+    fn reap(&mut self) {
+        if let Sink::Process(child) = self { reap_interrupted(child); }
+    }
+
+    /// Дождаться конца. Код завершения есть только у процесса.
+    fn wait(&mut self, timeout: Duration, cancelled: impl Fn() -> bool) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let input = match self {
+            Sink::Process(child) => return wait_child(child, timeout, cancelled).map(Some),
+            Sink::Mixer(input) => input,
+        };
+        // Колонка доигрывает дольше динамика Станции.
+        let timeout = timeout.max(crate::bluetooth::mix::DELAY * 2);
+        let start = Instant::now();
+        loop {
+            if let Some(result) = input.ended() { return result.map(|()| None); }
+            let error = if cancelled() {
+                std::io::ErrorKind::Interrupted
+            } else if start.elapsed() > timeout {
+                std::io::ErrorKind::TimedOut
+            } else {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            };
+            input.cancel();
+            return Err(error.into());
+        }
+    }
+}
+
 struct Playing {
-    child: Child,
+    sink: Sink,
+    /// Bluetooth-выход, на котором открыт плеер. None — динамик Станции.
+    bt_pcm: Option<String>,
     queue: Option<SyncSender<Vec<u8>>>,
     pump: Option<thread::JoinHandle<std::io::Result<()>>>,
     exited: Arc<AtomicBool>,
@@ -415,9 +483,9 @@ impl Drop for Playing {
     fn drop(&mut self) {
         self.exited.store(true, Ordering::Release);
         self.queue.take();
-        if matches!(self.child.try_wait(), Ok(None)) {
-            interrupt(&self.child);
-            let _ = wait_child_after_interrupt(&mut self.child);
+        if self.sink.running() {
+            self.sink.interrupt();
+            self.sink.reap();
         }
     }
 }
@@ -476,6 +544,20 @@ impl Player {
             .is_some_and(|p| !p.exited.load(Ordering::Acquire))
     }
 
+    /// На сколько звук слышен позже, чем отдан плееру. Динамик Станции — почти сразу.
+    pub fn delay(&self) -> Duration {
+        match self.cur.lock().unwrap().as_ref().map(|p| &p.sink) {
+            Some(Sink::Mixer(_)) => crate::bluetooth::mix::DELAY,
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// Bluetooth-колонку подключили или отключили уже после того, как плеер открылся.
+    pub fn moved(&self) -> bool {
+        let Some(pcm) = self.cur.lock().unwrap().as_ref().map(|p| p.bt_pcm.clone()) else { return false };
+        crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Voice) != pcm
+    }
+
     /// Последовательный поток референса (16 кГц моно), отданного в вывод с прошлого вызова.
     pub fn take_render(&self, out: &mut Vec<i16>) -> (u64, bool) {
         out.clear();
@@ -526,6 +608,7 @@ impl Player {
         let generation = self.generation.load(Ordering::Acquire);
         let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
         let bt_pcm = crate::bluetooth::output_pcm_for(role);
+        if bt_pcm.is_none() { crate::dmix::free_abandoned(); }
         let bypass = if bt_pcm.is_none() && self.mini1_pcm.is_none() {
             if role != crate::bluetooth::AudioRole::Cue { crate::speakervol::duck_before_voice(); }
             crate::speakervol::duck_gain().zip(crate::speakervol::bypass_pcm())
@@ -568,9 +651,18 @@ impl Player {
                 Ok(())
             });
         }
-        let mut child = cmd.spawn()?;
-        let stdin = child.stdin.take().unwrap();
-        shrink_pipe(&stdin);
+        let (mut sink, stdin): (Sink, Box<dyn std::io::Write + Send>) = match &bt_pcm {
+            Some(pcm) if out == OUT_RATE && crate::bluetooth::mix::mixes(pcm) => {
+                let (pipe, input) = crate::bluetooth::mix::open(pcm, 1, 8192)?;
+                (Sink::Mixer(input), Box::new(pipe))
+            }
+            _ => {
+                let mut child = cmd.spawn()?;
+                let stdin = child.stdin.take().unwrap();
+                shrink_pipe(&stdin);
+                (Sink::Process(child), Box::new(stdin))
+            }
+        };
         let (tx, rx) = sync_channel::<Vec<u8>>(PLAY_QUEUE_CHUNKS);
         let queued = Arc::new(AtomicUsize::new(0));
         let exited = Arc::new(AtomicBool::new(false));
@@ -590,16 +682,17 @@ impl Player {
                 let (lock, _) = &*self.closing;
                 *lock.lock().unwrap() += 1;
             }
-            interrupt(&child);
+            sink.interrupt();
             let closing = self.closing.clone();
             thread::spawn(move || {
                 let _g = ClosingGuard(closing);
-                reap_interrupted(&mut child);
+                sink.reap();
             });
             return Err(std::io::ErrorKind::Interrupted.into());
         }
         *current = Some(Playing {
-            child,
+            sink,
+            bt_pcm,
             queue: Some(tx),
             pump: Some(pump),
             exited,
@@ -762,8 +855,8 @@ impl Player {
         while !cancelled() && !pump.is_finished() && start.elapsed() < timeout {
             thread::sleep(Duration::from_millis(10));
         }
-        let status = wait_child(&mut p.child, timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(200)), cancelled)?;
-        if !status.success() {
+        let status = p.sink.wait(timeout.saturating_sub(start.elapsed()).max(Duration::from_millis(200)), cancelled)?;
+        if let Some(status) = status.filter(|s| !s.success()) {
             if status.code().is_some() && p.low_latency && APLAY_LOW_LATENCY_OK.swap(false, Ordering::Relaxed) {
                 log::warn!("динамик (aplay): параметры -B/-F не приняты, возвращаюсь к стандартному буферу");
             }
@@ -789,12 +882,23 @@ impl Player {
             }
             p.exited.store(true, Ordering::Release);
             p.queue.take();
-            interrupt(&p.child);
+            p.sink.interrupt();
             let closing = self.closing.clone();
             thread::spawn(move || {
                 let _g = ClosingGuard(closing);
-                reap_interrupted(&mut p.child);
+                p.sink.reap();
             });
+        }
+    }
+
+    /// Включается музыка, а модель ещё договаривает «Сейчас поставлю». Динамик Станции смешивает звук сам,
+    /// и голос звучит поверх. Место освобождаем только там, где выход достаётся одному.
+    pub fn make_way_for_music(&self) {
+        let alone = self.mini1_pcm.is_some() || crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Voice).is_some();
+        if alone {
+            self.finish(Duration::from_millis(800));
+            self.stop(true);
+            self.wait_released(Duration::from_millis(1200));
         }
     }
 
@@ -814,11 +918,11 @@ impl Player {
                 *lock.lock().unwrap() += 1;
             }
             let _g = ClosingGuard(self.closing.clone());
-            interrupt(&p.child);
-            reap_interrupted(&mut p.child);
+            p.sink.interrupt();
+            p.sink.reap();
             return;
         }
-        let _ = wait_child(&mut p.child, Duration::from_secs(2), || false);
+        let _ = p.sink.wait(Duration::from_secs(2), || false);
     }
 }
 
@@ -903,7 +1007,7 @@ struct PlaybackReference {
     generation: u64,
     last_write: Option<Instant>,
     stream: VecDeque<i16>,
-    phase: usize,
+    resampler: RenderResampler,
 }
 
 impl PlaybackReference {
@@ -911,30 +1015,33 @@ impl PlaybackReference {
 
     fn append(&mut self, generation: u64, data: &[u8], rate: usize) {
         if generation != self.generation || rate == 0 { return; }
+        self.expire();
         self.last_write = Some(Instant::now());
-        for sample in data.chunks_exact(2) {
-            self.phase += MIC_RATE as usize;
-            if self.phase >= rate {
-                self.phase %= rate;
-                let s = i16::from_le_bytes([sample[0], sample[1]]);
-                if self.stream.len() == Self::KEEP {
-                    self.stream.pop_front();
-                }
-                self.stream.push_back(s);
+        let stream = &mut self.stream;
+        self.resampler.append(data, rate, |sample| {
+            if stream.len() == Self::KEEP {
+                stream.pop_front();
             }
+            stream.push_back(sample);
+        });
+    }
+
+    fn expire(&mut self) {
+        if self.last_write.is_some_and(|t| t.elapsed() > Duration::from_millis(640)) {
+            self.stream.clear();
+            self.resampler.reset();
+            self.last_write = None;
         }
     }
 
     fn take_stream(&mut self, out: &mut Vec<i16>) {
-        if self.last_write.take().is_some_and(|t| t.elapsed() > Duration::from_millis(640)) {
-            self.stream.clear();
-        }
+        self.expire();
         out.extend(self.stream.drain(..));
     }
 }
 
 fn pump(
-    mut stdin: ChildStdin,
+    mut stdin: impl std::io::Write,
     rx: Receiver<Vec<u8>>,
     queued: Arc<AtomicUsize>,
     exited: Arc<AtomicBool>,
@@ -950,7 +1057,6 @@ fn pump(
         }
     }
     let _exit_guard = ExitFlag(exited);
-    use std::io::Write;
     let mut chunks_written = 0usize;
     // Limit the distance between the VQE reference and the AEC3 reference
     // even when an engine sends an entire sentence in a single write.
@@ -991,12 +1097,17 @@ fn quiet_chunk(pcm: &[i16]) -> bool {
 /// догоняется. Ужимаем до одной страницы (обычно 4 КБ), остальное ждёт в нашей очереди, где мы его видим.
 fn shrink_pipe(stdin: &ChildStdin) {
     #[cfg(target_os = "linux")]
-    unsafe {
-        use std::os::unix::io::AsRawFd;
-        libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, 4096);
-    }
+    pipe_size(std::os::unix::io::AsRawFd::as_raw_fd(stdin), 4096);
     #[cfg(not(target_os = "linux"))]
     let _ = stdin;
+}
+
+#[cfg(unix)]
+pub(crate) fn pipe_size(fd: i32, bytes: i32) {
+    #[cfg(target_os = "linux")]
+    unsafe { libc::fcntl(fd, libc::F_SETPIPE_SZ, bytes); }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (fd, bytes);
 }
 
 fn log_aplay_exit(child: &mut Child, status: std::process::ExitStatus) {
@@ -1018,7 +1129,7 @@ fn log_aplay_exit(child: &mut Child, status: std::process::ExitStatus) {
     }
 }
 
-fn interrupt(child: &Child) {
+pub(crate) fn interrupt(child: &Child) {
     #[cfg(unix)]
     unsafe {
         libc::kill(child.id() as i32, libc::SIGINT);
@@ -1045,8 +1156,7 @@ fn wait_child(child: &mut Child, timeout: Duration, cancelled: impl Fn() -> bool
             if let Some(status) = child.try_wait()? {
                 log_aplay_exit(child, status);
             } else {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_player(child);
             }
             // #214: звук ушёл в общий вывод, а тот стоит. По состоянию видно, кто его держит.
             let status = std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status").unwrap_or_default();
@@ -1071,13 +1181,19 @@ fn output_state(status: &str) -> String {
 
 /// Дождаться aplay после нашего же SIGINT. Его «write error: Interrupted system call» и underrun
 /// в этот момент ожидаемы, поэтому в журнал их не пишем.
-fn reap_interrupted(child: &mut Child) {
+pub(crate) fn reap_interrupted(child: &mut Child) {
     for _ in 0..40 {
         if !matches!(child.try_wait(), Ok(None)) { return; }
         thread::sleep(Duration::from_millis(10));
     }
+    kill_player(child);
+}
+
+/// Убить зависший плеер и убрать за ним: иначе следующий звук зависнет (#312).
+fn kill_player(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
+    crate::dmix::free_abandoned();
 }
 
 fn wait_child_after_interrupt(child: &mut Child) -> std::io::Result<()> {
@@ -1085,8 +1201,8 @@ fn wait_child_after_interrupt(child: &mut Child) -> std::io::Result<()> {
         if child.try_wait()?.is_some() { return Ok(()); }
         thread::sleep(Duration::from_millis(10));
     }
-    let _ = child.kill();
-    child.wait().map(|_| ())
+    kill_player(child);
+    Ok(())
 }
 
 /// Отправить WAV (16 кГц моно) в сокет микрофона кусками по 10 мс в реальном времени — для проверки на колонке.
@@ -1175,14 +1291,26 @@ mod tests {
         for k in 2..=7 {
             m.push(&packet(k), false);
         }
-        // Два блока Миди подряд сохраняются полностью, при переполнении остаётся один.
-        assert_eq!(m.take(160).unwrap(), (packet(2), false));
-        m.push(&packet(8), false);
-        m.push(&packet(9), false);
-        assert_eq!(m.take(160).unwrap(), (packet(7), false));
-        assert_eq!(m.take(160).unwrap(), (packet(8), false));
-        assert_eq!(m.take(160).unwrap(), (packet(9), false));
+        // Два блока Миди подряд сохраняются полностью.
+        for k in 2..=7 {
+            assert_eq!(m.take(160).unwrap(), (packet(k), false));
+        }
         assert!(m.take(160).is_none());
+        // Мини 2: движок отстал на три блока по 512 (160+160+160+32) и получает их целиком.
+        let block = |k: i16| [160usize, 160, 160, 32].map(|n| vec![[k, k, k]; n]);
+        for k in 1..=3 {
+            block(k).iter().for_each(|part| m.push(part, false));
+        }
+        for k in 1..=3 {
+            for part in block(k) {
+                assert_eq!(m.take(part.len()).unwrap(), (part, false));
+            }
+        }
+        // Отстал сильнее — остаётся последний блок.
+        for k in 1..=4 {
+            block(k).iter().for_each(|part| m.push(part, false));
+        }
+        assert!(m.take(160).unwrap().0.iter().all(|f| f[0] >= 3), "старое отброшено");
     }
 
     #[test]
@@ -1213,13 +1341,37 @@ mod tests {
         let mut drained = Vec::new();
         history.take_stream(&mut drained);
         assert_eq!(drained.len(), super::PlaybackReference::KEEP);
-        assert!(drained.into_iter().eq(5760..16000));
+        // Verify the exact filtered stream is independent of PCM write sizes,
+        // without which the reference delay would vary with pump packetization.
+        let mut same_history = super::PlaybackReference::default();
+        let same_pcm: Vec<u8> = (0..16000i16)
+            .flat_map(|x| [x; 3].into_iter().flat_map(i16::to_le_bytes))
+            .collect();
+        same_history.append(0, &same_pcm, 48000);
+        let mut same = Vec::new();
+        same_history.take_stream(&mut same);
+        assert_eq!(drained, same);
         let mut second = Vec::new();
         history.take_stream(&mut second);
         assert!(second.is_empty());
         history.append(0, &[42i16.to_le_bytes(), 42i16.to_le_bytes(), 42i16.to_le_bytes()].concat(), 48000);
         history.take_stream(&mut second);
-        assert_eq!(second, vec![42]);
+        assert_eq!(second.len(), 1);
+    }
+
+    #[test]
+    fn reference_gap_resets_resampler_history_even_after_stream_was_drained() {
+        let mut reference = super::PlaybackReference::default();
+        let warm = [12000i16.to_le_bytes(); 481].concat();
+        reference.append(0, &warm, 48000);
+        let mut out = vec![];
+        reference.take_stream(&mut out);
+        assert_eq!(out.len(), 160);
+        reference.last_write = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        reference.append(0, &[0; 960], 48000);
+        out.clear();
+        reference.take_stream(&mut out);
+        assert_eq!(out, vec![0; 160]);
     }
 
     #[test]
@@ -1338,6 +1490,29 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Модель говорит «Сейчас поставлю музыку», а музыка включается уже через 0,1 с.
+    #[cfg(unix)]
+    #[test]
+    fn music_does_not_cut_the_phrase_that_announces_it() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("jarvis-pcm-way-{}", crate::settings::rand_hex(6)));
+        fs::create_dir(&dir).unwrap();
+        let helper = dir.join("mini1-pcm");
+        fs::write(&helper, "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut player = std::sync::Arc::into_inner(super::Player::new(&dir, Box::new(|| 50), Box::new(|| 1.0))).unwrap();
+        player.start(24000).unwrap();
+        player.write(&[1000; 480]).unwrap();
+        let own = player.mini1_pcm.take(); // как на Станции с общим динамиком
+        player.make_way_for_music();
+        assert!(player.playing());
+        player.write(&[1000; 480]).unwrap();
+        player.mini1_pcm = own; // выход на одного: место музыке нужно освободить
+        player.make_way_for_music();
+        assert!(!player.playing());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn detects_vqe_tap_state_in_proc_maps() {
         assert_eq!(
@@ -1433,10 +1608,12 @@ mod tests {
 }
 
 /// Кольцевой буфер сырого микрофона (ch0 из raw_mic.sock) для контрактивации.
+/// Используется и как вход AEC3: там линейное эхо, а канал vqe_0 уже нелинейно очищен VQE.
 pub struct RawMicBuf {
     count: AtomicU64,
     samples: Mutex<VecDeque<i16>>,
     cap: usize,
+    last_ms: AtomicU64,
 }
 
 impl RawMicBuf {
@@ -1445,6 +1622,7 @@ impl RawMicBuf {
             count: AtomicU64::new(0),
             samples: Mutex::new(VecDeque::with_capacity(cap)),
             cap,
+            last_ms: AtomicU64::new(0),
         })
     }
 
@@ -1456,10 +1634,35 @@ impl RawMicBuf {
             }
             g.push_back(s);
         }
+        drop(g);
+        self.last_ms.store(now_ms(), Ordering::Relaxed);
         self.count.fetch_add(pcm.len() as u64,Ordering::Release);
     }
 
     pub fn count(&self)->u64 { self.count.load(Ordering::Acquire) }
+
+    /// Сырой микрофон идёт прямо сейчас (датаграмма была меньше 500 мс назад).
+    pub fn online(&self) -> bool {
+        let last = self.last_ms.load(Ordering::Relaxed);
+        last != 0 && now_ms().saturating_sub(last) < 500
+    }
+
+    /// Отдать все отсчёты, пришедшие после позиции `cursor` (абсолютный счётчик с запуска).
+    /// Если курсор отстал больше кольца, старые отсчёты пропускаются.
+    pub fn take_since(&self, cursor: &mut u64, out: &mut Vec<i16>) {
+        let total = self.count.load(Ordering::Acquire);
+        if total <= *cursor {
+            return;
+        }
+        let g = self.samples.lock().unwrap();
+        let avail = g.len() as u64;
+        let ring_start = total.saturating_sub(avail);
+        let skip = cursor.saturating_sub(ring_start) as usize;
+        if skip < g.len() {
+            out.extend(g.iter().skip(skip));
+        }
+        *cursor = total;
+    }
 
     pub fn recent(&self, n: usize) -> Vec<i16> {
         let g = self.samples.lock().unwrap();

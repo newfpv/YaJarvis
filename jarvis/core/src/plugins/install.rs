@@ -57,6 +57,29 @@ struct ArchPlan {
     total_hint: u64,
 }
 
+/// Открыть архив плагина. Из файлов с одним именем `zip` молча оставляет последний, поэтому записи оглавления
+/// считаем сами: другая программа, проверяя такой архив, увидела бы не то, что встанет на колонку.
+fn open_archive<R: Read + std::io::Seek>(mut rd: R) -> Result<zip::ZipArchive<R>, String> {
+    let bad = |_| "это не zip-архив плагина".to_string();
+    let (start, unique) = {
+        let zr = zip::ZipArchive::new(&mut rd).map_err(|_| "это не zip-архив плагина".to_string())?;
+        (zr.central_directory_start(), zr.len())
+    };
+    rd.seek(std::io::SeekFrom::Start(start)).map_err(bad)?;
+    let (mut records, mut dir) = (0, std::io::BufReader::new(&mut rd));
+    let mut head = [0u8; 46];
+    while dir.read_exact(&mut head).is_ok() && head.starts_with(b"PK\x01\x02") {
+        records += 1;
+        let len = |at: usize| u64::from(u16::from_le_bytes([head[at], head[at + 1]]));
+        std::io::copy(&mut dir.by_ref().take(len(28) + len(30) + len(32)), &mut std::io::sink()).map_err(bad)?;
+    }
+    drop(dir);
+    if records != unique {
+        return Err("в архиве дважды записан один и тот же файл".into());
+    }
+    zip::ZipArchive::new(rd).map_err(|_| "это не zip-архив плагина".to_string())
+}
+
 fn inspect_archive<R: Read + std::io::Seek>(zr: &mut zip::ZipArchive<R>) -> Result<ArchPlan, String> {
     let mut raw_names: Vec<(usize, String, u64)> = Vec::new();
     let mut root_manifest: Option<usize> = None;
@@ -118,6 +141,10 @@ fn inspect_archive<R: Read + std::io::Seek>(zr: &mut zip::ZipArchive<R>) -> Resu
             has_main = true;
         }
         total_hint = total_hint.saturating_add(sz);
+        // Проверяли бы первый файл, а на диск попал бы второй.
+        if entries.iter().any(|(_, seen)| seen == rel) {
+            return Err(format!("в архиве дважды записан файл {rel}"));
+        }
         entries.push((idx, rel.to_string()));
     }
     if matches!(m.kind.as_str(), "lua" | "rust") && !has_main {
@@ -192,7 +219,7 @@ pub fn unpack(raw: &[u8]) -> Result<(BTreeMap<String, Vec<u8>>, Manifest), Strin
     if raw.len() > ZIP_MAX {
         return Err(format!("архив плагина больше {} МБ", ZIP_MAX >> 20));
     }
-    let mut zr = zip::ZipArchive::new(std::io::Cursor::new(raw)).map_err(|_| "это не zip-архив плагина".to_string())?;
+    let mut zr = open_archive(std::io::Cursor::new(raw))?;
     let plan = inspect_archive(&mut zr)?;
     let _ = &plan.prefix;
     let mut files = BTreeMap::new();
@@ -290,12 +317,12 @@ impl Host {
         {
             let request = InstallRequest {
                 id: id.into(),
-                repo: crate::DEFAULT_REPO.into(),
+                repo: crate::PLUGINS_REPO.into(),
                 expected_version: String::new(),
                 update: false,
             };
             return self
-                .install_reader(std::io::Cursor::new(raw), crate::DEFAULT_REPO, true, Some(&request), || true)
+                .install_reader(std::io::Cursor::new(raw), crate::PLUGINS_REPO, true, Some(&request), || true)
                 .await;
         }
         // An offline maintenance build can pin one trusted training ZIP.
@@ -305,14 +332,14 @@ impl Host {
         }) {
             let request = InstallRequest {
                 id: "training".into(),
-                repo: crate::DEFAULT_REPO.into(),
+                repo: crate::PLUGINS_REPO.into(),
                 expected_version: String::new(),
                 update: false,
             };
-            return self.install_reader(std::io::Cursor::new(raw), crate::DEFAULT_REPO, true, Some(&request), || true).await;
+            return self.install_reader(std::io::Cursor::new(raw), crate::PLUGINS_REPO, true, Some(&request), || true).await;
         }
         if source == "file" && !official {
-            if let Ok(mut zr) = zip::ZipArchive::new(std::io::Cursor::new(raw))
+            if let Ok(mut zr) = open_archive(std::io::Cursor::new(raw))
                 && let Ok(plan) = inspect_archive(&mut zr)
                 && plan.manifest.kind != "module"
                 && !super::modules::is_embedded(&plan.manifest.id)
@@ -333,22 +360,15 @@ impl Host {
                 let bundled = id == "youtube" && ver == "1.1.16"
                     && plan.manifest.kind == "rust"
                     && option_env!("JARVIS_OFFLINE_YOUTUBE_SHA256") == Some(actual.as_str());
-                let verified = bundled || match crate::net::download(&format!("{base}/SHA256SUMS"), 64 << 10).await {
-                    Ok(sums) => std::str::from_utf8(&sums)
-                        .ok()
-                        .and_then(|s| jarvis_station::checksum(s, &asset))
-                        .is_some_and(|expected| expected == actual),
-                    Err(_) => false,
-                };
-                if verified {
+                if bundled || is_original(&plan.manifest, &asset, &actual, KNOWN_SUMS, &base).await? {
                     let request = InstallRequest {
                         id,
-                        repo: crate::DEFAULT_REPO.into(),
+                        repo: crate::PLUGINS_REPO.into(),
                         expected_version: ver,
                         update: false,
                     };
                     return self
-                        .install_reader(std::io::Cursor::new(raw), crate::DEFAULT_REPO, true, Some(&request), || true)
+                        .install_reader(std::io::Cursor::new(raw), crate::PLUGINS_REPO, true, Some(&request), || true)
                         .await;
                 }
                 return Err(format!(
@@ -372,7 +392,7 @@ impl Host {
         if !can_apply() {
             return Err(INSTALL_DEFERRED.into());
         }
-        let mut zr = zip::ZipArchive::new(rd).map_err(|_| "это не zip-архив плагина".to_string())?;
+        let mut zr = open_archive(rd)?;
         let plan = inspect_archive(&mut zr)?;
         let m = plan.manifest.clone();
         if plan.total_hint > UNPACK_MAX as u64 {
@@ -393,7 +413,7 @@ impl Host {
             return Err(format!("«{}» уже встроен в ядро Джарвиса", m.id));
         }
         let official_pkg = official
-            && source == crate::DEFAULT_REPO
+            && source == crate::PLUGINS_REPO
             && m.provides == [m.id.clone()]
             && ((m.kind == "rust" && (super::modules::official_rust(&m.id) || super::modules::official_lua_service(&m.id)))
                 || (m.kind == "lua" && super::modules::official_lua_service(&m.id)));
@@ -477,6 +497,20 @@ impl Host {
                 },
             );
             let st = g.state.entry(m.id.clone()).or_insert_with(PluginState::default);
+            // У двух разных ZIP источник одинаковый («file»). При загрузке из файла
+            // и при смене репозитория разрешение нужно дать заново.
+            if !had || source == "file" || !st.source.eq_ignore_ascii_case(source)
+                || !previous.as_ref().is_some_and(|(prior, _)| prior.permissions.iter().any(|p| p == "dialog.start"))
+                || !m.permissions.iter().any(|p| p == "dialog.start")
+            {
+                st.dialog_start_allowed = false;
+                st.dialog_prompt_allowed = false;
+            }
+            if !previous.as_ref().is_some_and(|(prior, _)| prior.permissions.iter().any(|p| p == "dialog.prompt"))
+                || !m.permissions.iter().any(|p| p == "dialog.prompt")
+            {
+                st.dialog_prompt_allowed = false;
+            }
             st.source = source.into();
             st.official = official;
             st.installed_at = super::now_rfc3339();
@@ -534,12 +568,12 @@ impl Host {
     /// Ищется jarvis-plugin-<arch>.zip, иначе jarvis-plugin.zip. Официальные плагины живут каждый
     /// в своём репозитории (`newfpv/yajarvis-plugin-<id>`), версия — из каталога ядра.
     pub async fn install_repo(self: &Arc<Self>, request: &InstallRequest, can_apply: impl Fn() -> bool + Send) -> Result<Installation, String> {
-        let repo = if request.repo.is_empty() { crate::DEFAULT_REPO } else { &request.repo };
+        let repo = if request.repo.is_empty() { crate::PLUGINS_REPO } else { &request.repo };
         let id = request.id.as_str();
         if !super::catalog::valid_repo(repo) {
             return Err("репозиторий — вида owner/name".into());
         }
-        let official = repo.eq_ignore_ascii_case(crate::DEFAULT_REPO);
+        let official = repo.eq_ignore_ascii_case(crate::PLUGINS_REPO);
         if official {
             if !valid_id(id) {
                 return Err("не указан плагин".into());
@@ -553,7 +587,7 @@ impl Host {
             let _guard = TempFile(tmp_path.clone());
             download_official(id, item, &tmp_path).await?;
             let file = std::fs::File::open(&tmp_path).map_err(|e| e.to_string())?;
-            return self.install_reader(std::io::BufReader::new(file), crate::DEFAULT_REPO, true, Some(request), can_apply).await;
+            return self.install_reader(std::io::BufReader::new(file), crate::PLUGINS_REPO, true, Some(request), can_apply).await;
         }
         let names: Vec<String> = vec![format!("jarvis-plugin-{}.zip", super::arch()), "jarvis-plugin.zip".into()];
         let api = super::catalog::github_api();
@@ -602,12 +636,38 @@ async fn download_official(id: &str, item: Option<&serde_json::Value>, tmp_path:
         return Err("Контрольная сумма официального пакета не совпала".into());
     }
     let file = std::fs::File::open(tmp_path).map_err(|e| e.to_string())?;
-    let mut zr = zip::ZipArchive::new(std::io::BufReader::new(file)).map_err(|_| "это не zip-архив плагина".to_string())?;
+    let mut zr = open_archive(std::io::BufReader::new(file))?;
     let plan = inspect_archive(&mut zr)?;
     if plan.manifest.id != id || (plan.manifest.kind == "rust") != rust {
         return Err("В архиве другой плагин".into());
     }
     Ok(())
+}
+
+/// Суммы выпущенных официальных плагинов (scripts/plugin-checksums.py).
+const KNOWN_SUMS: &str = include_str!("../../../../plugins/checksums.txt");
+
+/// Оригинальный ли это архив официального плагина. Знакомую версию узнаём без сети: VPN ставят из файла
+/// как раз тогда, когда колонка не достаёт до GitHub.
+async fn is_original(m: &Manifest, asset: &str, actual: &str, known: &str, base: &str) -> Result<bool, String> {
+    if let Some(expected) = jarvis_station::checksum(known, &format!("{}/{}/{asset}", m.id, m.version)) {
+        return Ok(expected == actual);
+    }
+    match crate::net::download(&format!("{base}/SHA256SUMS"), 64 << 10).await {
+        Ok(sums) => Ok(std::str::from_utf8(&sums)
+            .ok()
+            .and_then(|s| jarvis_station::checksum(s, asset))
+            .is_some_and(|expected| expected == actual)),
+        Err(error) => {
+            let ready = known
+                .lines()
+                .filter_map(|line| line.split_whitespace().nth(1)?.strip_prefix(&format!("{}/", m.id))?.strip_suffix(&format!("/{asset}")))
+                .next_back()
+                .map(|version| format!(" Без интернета ставится версия {version}."))
+                .unwrap_or_default();
+            Err(format!("Не удалось сверить архив «{}» {} с GitHub: {error}.{ready}", m.name, m.version))
+        }
+    }
 }
 
 /// Где лежит релиз официального плагина. JARVIS_PLUGIN_ASSETS — локальный сервер для проверок.
@@ -669,6 +729,50 @@ pub(super) mod tests {
             w.write_all(b.as_bytes()).unwrap();
         }
         w.finish().unwrap().into_inner()
+    }
+
+    #[tokio::test]
+    async fn original_archive_is_recognised_without_github() {
+        let vpn = |version: &str| Manifest { id: "vpn".into(), name: "VPN".into(), version: version.into(), kind: "rust".into(), ..Default::default() };
+        let (ours, other) = ("a".repeat(64), "b".repeat(64));
+        let known = format!("{ours}  vpn/0.4.0/jarvis-plugin-arm64.zip\n{other}  vpn/0.4.0/jarvis-plugin-armv7.zip\n");
+        let nowhere = "http://127.0.0.1:9";
+        assert_eq!(is_original(&vpn("0.4.0"), "jarvis-plugin-arm64.zip", &ours, &known, nowhere).await, Ok(true));
+        assert_eq!(is_original(&vpn("0.4.0"), "jarvis-plugin-arm64.zip", &other, &known, nowhere).await, Ok(false));
+        // Незнакомую версию без GitHub не проверить: говорим об этом прямо и называем ту, что поставится.
+        let error = is_original(&vpn("0.5.0"), "jarvis-plugin-arm64.zip", &ours, &known, nowhere).await.unwrap_err();
+        assert!(error.contains("GitHub") && error.contains("0.4.0"), "{error}");
+    }
+
+    #[test]
+    fn checksums_cover_every_catalog_plugin() {
+        let index: serde_json::Value = serde_json::from_str(include_str!("../../../../plugins/index.json")).unwrap();
+        for item in index["plugins"].as_array().unwrap() {
+            let (id, version) = (item["id"].as_str().unwrap(), item["version"].as_str().unwrap());
+            let assets: &[&str] = if item["kind"] == "rust" { &["jarvis-plugin-arm64.zip", "jarvis-plugin-armv7.zip"] } else { &["jarvis-plugin.zip"] };
+            for asset in assets {
+                let name = format!("{id}/{version}/{asset}");
+                assert!(jarvis_station::checksum(KNOWN_SUMS, &name).is_some(), "нет суммы {name}: python scripts/plugin-checksums.py");
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_file_twice_is_rejected() {
+        let manifest = r#"{"id":"dice","name":"Кубик","kind":"lua","category":"fun","main":"src/main.lua"}"#;
+        let twice = make_zip(&[("plugin.json", manifest), ("src/main.lua", "--"), ("src\\main.lua", "os.exit()")]);
+        assert!(unpack(&twice).unwrap_err().contains("дважды"));
+        // Два файла с одним и тем же именем: библиотека молча показывает только последний.
+        let mut same = make_zip(&[("plugin.json", manifest), ("src/main.lua", "--"), ("src/main.luX", "os.exit()")]);
+        let name = b"src/main.luX";
+        for at in 0..same.len() - name.len() {
+            if same[at..].starts_with(name) {
+                same[at + name.len() - 1] = b'a';
+            }
+        }
+        assert!(unpack(&same).unwrap_err().contains("дважды"));
+        assert!(open_archive(std::io::Cursor::new(&same)).is_err());
+        assert!(unpack(&make_zip(&[("plugin.json", manifest), ("src/main.lua", "--")])).is_ok());
     }
 
     #[test]

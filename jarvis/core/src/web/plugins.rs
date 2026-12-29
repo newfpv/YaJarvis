@@ -24,7 +24,7 @@ pub async fn list(State(app): State<App>) -> Json<Value> {
         "installed": app.plugins.list(), "composition_pending": app.data_dir.join(jarvis_station::PENDING).exists(),
         "modules": crate::plugins::compiled_modules(), "arch": arch(), "api": PLUGIN_API,
         "free_mb": free_mb(&app.data_dir), "categories": categories_json(), "warned": app.store.with(|s| s.plugins_warned),
-        "topic": TOPIC, "repo": crate::DEFAULT_REPO, "boot_id": boot_id(),
+        "topic": TOPIC, "repo": crate::PLUGINS_REPO, "boot_id": boot_id(),
     }))
 }
 
@@ -54,8 +54,8 @@ fn field<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
 pub async fn install(State(app): State<App>, body: Bytes) -> Response {
     let Ok(operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     let Ok(req) = serde_json::from_slice::<InstallRequest>(&body) else { return bad("Не указан плагин") };
-    let repo = if req.repo.is_empty() { crate::DEFAULT_REPO } else { &req.repo };
-    if repo.eq_ignore_ascii_case(crate::DEFAULT_REPO) {
+    let repo = if req.repo.is_empty() { crate::PLUGINS_REPO } else { &req.repo };
+    if repo.eq_ignore_ascii_case(crate::PLUGINS_REPO) {
         if crate::plugins::compiled_modules().iter().any(|module| module == &req.id) && !req.update {
             return match app.plugins.install_module(&req.id).await {Ok(m)=>reply(StatusCode::OK,json!({"ok":true,"plugin":m})),Err(e)=>bad(e)};
         }
@@ -75,6 +75,9 @@ pub async fn upload(State(app): State<App>, body: Bytes) -> Response {
 }
 
 fn installed(app: App, result: Installation, operation: MutexGuard<'static, ()>) -> Response {
+    if result.changed {
+        app.engine.cancel_revoked_plugin_dialog(&result.manifest.id);
+    }
     if result.reboot_from.is_some() {
         schedule_reboot(app, vec![result.manifest.id.clone()], operation, false);
     }
@@ -119,6 +122,7 @@ async fn install_batch(app: &App, requests: &mut [InstallRequest], automatic: bo
         request.update = true;
         match app.plugins.install_repo(request, can_apply).await {
             Ok(result) if result.changed => {
+                app.engine.cancel_revoked_plugin_dialog(&result.manifest.id);
                 if let Some(boot_id) = result.reboot_from {
                     batch.reboot_from = Some(boot_id);
                     batch.reboot_ids.push(result.manifest.id.clone());
@@ -145,7 +149,7 @@ fn automatic_requests(installed: &[Value], catalog: &[Value], official: bool, co
             return None;
         }
         let repo = if is_official {
-            crate::DEFAULT_REPO
+            crate::PLUGINS_REPO
         } else {
             plugin["source"].as_str()?
         };
@@ -228,12 +232,37 @@ pub async fn wake_access(State(app): State<App>, Path(id): Path<String>,
     }
 }
 
+pub async fn dialog_start_access(State(app): State<App>, Path(id): Path<String>,
+    Json(req): Json<crate::plugins::dialog_access::Request>) -> Response {
+    let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
+    match app.plugins.set_dialog_start_allowed(&id, req.allowed) {
+        Ok(()) => {
+            if !req.allowed { app.engine.cancel_revoked_plugin_dialog(&id); }
+            ok()
+        },
+        Err(reason) => bad(reason),
+    }
+}
+
+pub async fn dialog_prompt_access(State(app): State<App>, Path(id): Path<String>,
+    Json(req): Json<crate::plugins::dialog_access::Request>) -> Response {
+    let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
+    match app.plugins.set_dialog_prompt_allowed(&id, req.allowed) {
+        Ok(()) => {
+            if !req.allowed { app.engine.cancel_revoked_plugin_dialog(&id); }
+            ok()
+        },
+        Err(reason) => bad(reason),
+    }
+}
+
 pub async fn enable(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
     let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let on = field(&req, "on").and_then(Value::as_bool).unwrap_or(false);
     match app.plugins.set_enabled(&id, on).await {
         Ok(()) => {
+            if !on { app.engine.cancel_plugin_dialog(&id); }
             if id == "training" && !on { app.engine.set_background_training(None); }
             ok()
         },
@@ -247,6 +276,14 @@ pub async fn card_action(
 ) -> Response {
     match app.plugins.card_action(&id, &action, input).await {
         Ok(result) => reply(StatusCode::OK, result),
+        Err(error) => bad(error),
+    }
+}
+
+/// Живая страница плагина: что подставить в поля настроек.
+pub async fn page(State(app): State<App>, Path(id): Path<String>, Json(request): Json<crate::plugins::page::Request>) -> Response {
+    match app.plugins.plugin_page(&id, request).await {
+        Ok(page) => reply(StatusCode::OK, page),
         Err(error) => bad(error),
     }
 }
@@ -289,6 +326,7 @@ pub async fn remove(State(app): State<App>, Path(id): Path<String>) -> Response 
     let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     match app.plugins.uninstall(&id).await {
         Ok(()) => {
+            app.engine.cancel_plugin_dialog(&id);
             if id == "training" { app.engine.set_background_training(None); }
             if id == "vpn" { app.proxy.refresh(&app.plugins).await; }
             app.updater.invalidate();
@@ -322,7 +360,7 @@ mod tests {
 
     #[test]
     fn nightly_updates_select_only_installed_plugins_with_tracked_packages() {
-        let repo = crate::DEFAULT_REPO;
+        let repo = crate::PLUGINS_REPO;
         let installed = [
             json!({"id":"chatgpt","official":true,"source":repo,"kind":"rust","version":"0.2.4"}),
             json!({"id":"gemini","official":true,"source":repo,"kind":"rust","version":"1.1.0"}),
@@ -365,8 +403,8 @@ mod tests {
         assert_eq!(
             mapped,
             [
-                ("yandexhome", crate::DEFAULT_REPO, "0.2.3"),
-                ("weather", crate::DEFAULT_REPO, "1.0.1"),
+                ("yandexhome", crate::PLUGINS_REPO, "0.2.3"),
+                ("weather", crate::PLUGINS_REPO, "1.0.1"),
             ]
         );
     }

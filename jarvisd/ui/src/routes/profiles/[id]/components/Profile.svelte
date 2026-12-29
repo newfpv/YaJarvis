@@ -36,7 +36,8 @@
     const engine = profile.engine;
     const provider = ttsProvider;
     const ready = engineReady;
-    if (section) untrack(() => section.configure(engine, provider, ready, engines.length > 0));
+    const model = profile.live_model;
+    if (section) untrack(() => section.configure(engine, provider, ready, engines.length > 0, model));
   });
 
   $effect(() => {
@@ -159,7 +160,7 @@
   onedit={edit} onchange={mark} onrefreshvoices={() => voice?.refreshEleven()} />
 </div>
 <div hidden={tab!=="voice"}>
-<ProfileVoice bind:this={voice} initial={{
+<ProfileVoice {profile} bind:this={voice} initial={{
   voice: initial.voice, ttsVoice: initial.tts_voice, voiceFallback: initial.voice_fallback || "",
   ttsProvider: initial.engine === "eleven_realtime" ? "elevenlabs" : initial.tts_engine,
   volume: initial.volume,

@@ -130,8 +130,8 @@ impl AliceMusic {
                 .next()
                 .and_then(|n| n.parse::<u64>().ok())
             {
+                self.pause();
                 self.pos = ms as f64 / 1000.0;
-                self.playback = Some(Playback::Paused(Instant::now()));
             }
         } else if let Some((_, status)) = line.split_once("Notification: ") {
             match status.split(|c: char| !c.is_ascii_alphabetic()).next() {
@@ -146,20 +146,29 @@ impl AliceMusic {
         false
     }
 
+    /// О паузе журнал сообщает не один раз: временем паузы остаётся первое сообщение.
     fn pause(&mut self) {
-        if self.playing() {
-            self.pos = self.position();
+        if matches!(self.playback, Some(Playback::Paused(_))) {
+            return;
         }
+        self.pos = self.position();
         self.playback = Some(Playback::Paused(Instant::now()));
     }
 
-    fn position(&self) -> f64 {
-        let pos = if let Some(Playback::Playing(at)) = self.playback {
+    fn played(&self) -> f64 {
+        if let Some(Playback::Playing(at)) = self.playback {
             self.pos + at.elapsed().as_secs_f64()
         } else {
             self.pos
-        };
-        let dur = self.track.duration_ms as f64 / 1000.0;
+        }
+    }
+
+    fn duration(&self) -> f64 {
+        self.track.duration_ms as f64 / 1000.0
+    }
+
+    fn position(&self) -> f64 {
+        let (pos, dur) = (self.played(), self.duration());
         if dur > 0.0 { pos.min(dur) } else { pos }
     }
 
@@ -182,8 +191,11 @@ impl AliceMusic {
         &self.track.title
     }
 
-    pub(crate) fn progress(&self) -> (f64, f64) {
-        (self.position(), self.track.duration_ms as f64 / 1000.0)
+    /// Время трека для часов. None — конец трека давно прошёл, а строки об остановке в журнале не было.
+    pub(crate) fn progress(&self) -> Option<(f64, f64)> {
+        const MISSED_END: f64 = 20.0;
+        let dur = self.duration();
+        (dur <= 0.0 || self.played() <= dur + MISSED_END).then(|| (self.position(), dur))
     }
 
     pub(crate) fn cover(&self) -> String {
@@ -204,7 +216,7 @@ impl AliceMusic {
         };
         json!({"source":"yandex", "playing":self.playing(), "paused":!self.playing(),
             "track":{"ID":self.id,"Title":title,"Author":self.track.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")},
-            "pos":self.position(), "dur":self.track.duration_ms as f64 / 1000.0, "cover":cover,
+            "pos":self.position(), "dur":self.duration(), "cover":cover,
             "album":self.track.albums.first().map(|a| a.title.as_str()).unwrap_or(""),
             "link":format!("https://music.yandex.ru/track/{}",self.id.split(':').next().unwrap_or(""))})
     }
@@ -218,7 +230,9 @@ impl AliceMusic {
         if self.track.title.is_empty() {
             format!("{action} Яндекс Музыка.")
         } else {
-            format!("{action} «{}».", self.track.title)
+            let artists = self.track.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+            let album = self.track.albums.first().map(|a| a.title.as_str()).unwrap_or("");
+            crate::music::with_artist(&format!("{action} «{}»", self.track.title), &artists, album)
         }
     }
 
@@ -330,6 +344,32 @@ pub async fn lookup(id: &str) -> Option<Track> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn now_playing_names_the_artist() {
+        let track = |title: &str, artist: &str| Track::from_meta(title.into(), artist.into(), String::new(), 0);
+        let mut alice = AliceMusic { track: track("Кукла", "Кино"), ..Default::default() };
+        assert_eq!(alice.description(), "На паузе «Кукла», исполнитель Кино.");
+        alice.track.albums = vec![Album { title: "Звезда по имени Солнце".into() }];
+        assert_eq!(alice.description(), "На паузе «Кукла», исполнитель Кино, альбом «Звезда по имени Солнце».");
+        alice.track = track("Шум дождя", "");
+        assert_eq!(alice.description(), "На паузе «Шум дождя».");
+    }
+
+    #[test]
+    fn track_time_disappears_when_the_end_of_the_track_was_missed() {
+        let mut music = AliceMusic::default();
+        music.main_log(r#"[maind] event=track_start, payload={"id":"42"}"#);
+        music.track.duration_ms = 23_000;
+        let mut played = |secs| {
+            music.playback = Some(Playback::Playing(Instant::now().checked_sub(Duration::from_secs(secs)).unwrap()));
+            music.progress()
+        };
+        assert!(played(20).is_some());
+        assert_eq!(played(30).unwrap().0, 23.0);
+        // Строки об остановке не было: 0:23 не висит на часах вечно.
+        assert_eq!(played(44), None);
+    }
 
     #[test]
     fn like_goes_to_alice_as_voice_command() {

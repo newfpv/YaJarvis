@@ -482,7 +482,171 @@ def check_wake_keyboard(page, fixture):
     page.remove_listener("request", record)
 
 
+def long_home():
+    """Умный дом с длинными именами и лампой, у которой Home Assistant повторяет эффекты."""
+    long_name = "Выключатель коридорный двухклавишный у входной двери " * 2
+    lamp = dict(entity_id="light.lamp", name="Лампа", auto_kind="light", state="on", area="Зал", device_id="d1",
+                attributes=dict(effect="Rainbow", effect_list=["Rainbow", "Rainbow", "Solid", "Solid", ""],
+                                supported_color_modes=["rgb"], brightness=120))
+    keys = [dict(entity_id=f"switch.key_{i}", name=f"{long_name}клавиша{'длинноеслово' * 5}{i}", state="on", area="Коридор",
+                 device_id="d2", attributes={}) for i in range(1, 3)]
+    rule = dict(id="r1", entity_id="automation.r1", name="Цвет лампы", state="on", editable=True, editable_visual=True,
+                triggers=[dict(kind="phrases", phrases=["включи радугу"])], conditions=[],
+                steps=[dict(kind="service", service="light.turn_on", entity_id="light.lamp", data=dict(effect="Rainbow"))])
+    return dict(entities=[lamp, *keys], areas=["Зал", "Коридор"], split_devices=[], live=True,
+                devices=dict(d1=dict(name="Лампа"), d2=dict(name=long_name))), dict(editable=True, automations=[rule], rooms=[])
+
+
+def check_reports_0118(browser, width):
+    """Ошибки из чата и GitHub после 0.11.7."""
+    fixture = Fixture()
+    state = fixture.routes["/api/state"]
+    catalog = Path(__file__).resolve().parents[1] / "jarvis/core/src/catalog.json"
+    state.update(json.loads(catalog.read_text(encoding="utf-8")))
+    mobile = width <= 860
+    page = browser.new_page(viewport=dict(width=width, height=840), has_touch=mobile, is_mobile=mobile, service_workers="block")
+    page.set_default_timeout(6000)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.route("**/*", fixture.intercept)
+    failed = []
+
+    def part(name):
+        def run(body):
+            try:
+                body()
+                assert not errors, errors
+            except Exception as error:
+                failed.append(f"{name}: {str(error).strip()[:400]}")
+            errors.clear()
+        return run
+
+    @part("текстовая модель Gemini")
+    def gemini_text_model():
+        page.goto(ORIGIN + "/profiles/demo")
+        page.locator(".profile-tabs").get_by_text("Модель", exact=True).click()
+        select = page.locator("#p-gemini-text")
+        expect(select.locator("option")).to_have_text(
+            ["Автоматически", "Gemini 3.8 Flash", "Gemini 3.5 Flash-Lite", "Gemini 3.1 Flash-Lite", "Gemini 2.5 Flash"])
+        expect(select).to_have_value("")
+        select.select_option("gemini-3.5-flash-lite")
+        with page.expect_request("**/api/profile") as save:
+            page.locator("#p-save").click()
+        assert save.value.post_data_json["llm_model"] == "gemini-3.5-flash-lite", save.value.post_data_json
+        # Чужая модель от прежнего движка в Gemini не уходит (#81).
+        state["profiles"][0].update(llm_model="gpt-6-luna", backend_model="gpt-6-luna")
+        page.goto(ORIGIN + "/profiles/demo")
+        page.locator(".profile-tabs").get_by_text("Модель", exact=True).click()
+        expect(select).to_have_value("")
+        select.select_option("gemini-3.8-flash")
+        select.select_option("")
+        page.locator("#p-single-reply").press("Space")
+        with page.expect_request("**/api/profile") as save:
+            page.locator("#p-save").click()
+        assert save.value.post_data_json["llm_model"] == "", save.value.post_data_json
+        state["profiles"][0].update(llm_model="", backend_model="")
+
+    @part("повтор напоминания")
+    def reminder_repeat():
+        fixture.settings["reminder_repeat"] = True
+        page.goto(ORIGIN + "/#reminders")
+        sheet = page.locator("dialog.schedule-sheet[open]")
+        sheet.locator('.tabs button:has-text("Напоминания")').click()
+        repeat = sheet.locator("#reminder-repeat")
+        expect(sheet).to_contain_text("Говорить дважды")
+        with page.expect_request(lambda r: r.method == "PUT" and r.url.endswith("/api/settings")) as save:
+            repeat.press("Space")
+        assert save.value.post_data_json == dict(reminder_repeat=False)
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+    @part("проверка связи на странице VPN")
+    def vpn_net():
+        fixture.routes["/api/plugins"]["installed"].append(dict(id="vpn", name="VPN", kind="rust", version="0.4.1",
+            enabled=True, official=True, running=True, description="VPN", icon="shield", settings=[], values={}))
+        fixture.routes["/api/test/net"] = {}
+        page.goto(ORIGIN + "/plugins/vpn")
+        page.locator("#vpn-net-test").click()
+        row = page.locator("#net-res .nr").first
+        row.locator("b").wait_for()
+        gap = row.evaluate("""row => {
+            const box = row.getBoundingClientRect(), text = row.querySelector('b').getBoundingClientRect();
+            const css = getComputedStyle(row);
+            const plate = css.backgroundColor !== 'rgba(0, 0, 0, 0)' || parseFloat(css.borderLeftWidth) > 0;
+            return { plate, left: text.left - box.left };
+        }""")
+        assert not gap["plate"] or gap["left"] >= 8, gap
+
+    @part("кнопка выбора колонок в плеере")
+    def output_button():
+        fixture.routes["/api/audio-bridge/outputs"] = dict(available=True, online_count=2, active_label="Паша и Маша в большой гостиной",
+            local_name="Паша", outputs=[dict(id="station", kind="station", label="Паша", online=True, active=True),
+                                        dict(id="house:1", house_id="1", kind="house", label="Маша", online=True, active=True)])
+        page.goto(ORIGIN + "/player")
+        button = page.get_by_role("button", name="Выбрать колонки для вывода музыки")
+        button.wait_for()
+        same = page.evaluate("""() => {
+            const mine = document.querySelector('[aria-label="Выбрать колонки для вывода музыки"]');
+            const other = [...mine.parentElement.querySelectorAll('.cbtn')].find(b => b !== mine && b.querySelector('svg'));
+            const box = el => { const r = el.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; };
+            return { icon: box(mine.querySelector('svg')), otherIcon: box(other.querySelector('svg')),
+                     height: box(mine)[1], otherHeight: box(other)[1], over: mine.getBoundingClientRect().right - innerWidth,
+                     wide: document.querySelector('#plh').scrollWidth - document.querySelector('#plh').clientWidth };
+        }""")
+        assert same["icon"] == same["otherIcon"], same
+        assert abs(same["height"] - same["otherHeight"]) <= 1, same
+        assert same["over"] <= 0 and same["wide"] <= 1, same
+
+    @part("подсказка про голоса")
+    def voices_hint():
+        state["yandex_music"] = dict(configured=True, accounts=[dict(id="1", name="Паша")], active_id="1", set=True)
+        page.goto(ORIGIN + "/plugins/yandex-music")
+        link = page.locator("p.note", has_text="Записать и проверить слепки").locator("a")
+        expect(link).to_have_text("Настройки, Микрофоны, Голоса")
+        expect(link).to_have_attribute("href", "/speaker#wake")
+        assert "Узнавание по голосу" not in page.locator("main").inner_text()
+
+    home, rules = long_home()
+    state["home_assistant"] = dict(configured=True, url="http://ha.test:8123")
+    fixture.routes["/api/home-assistant/panel"] = home
+    fixture.routes["/api/home-assistant/automations"] = rules
+    fixture.routes["/api/home"] = dict(devices=[], scenarios=[], zigbee={})
+
+    @part("карточка Home Assistant с длинными именами")
+    def long_tiles():
+        page.goto(ORIGIN + "/home-assistant")
+        tile = page.locator(".tile:has(.gangs)")
+        tile.wait_for()
+        over = tile.evaluate("""tile => [...tile.querySelectorAll('.gang-row, .gang-sw, .name')].map(el =>
+            el.getBoundingClientRect().right - tile.getBoundingClientRect().right).filter(d => d > 0)""")
+        assert over == [], over
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+    @part("повторы эффектов в карточке лампы")
+    def lamp_effects():
+        page.goto(ORIGIN + "/home-assistant")
+        page.get_by_role("button", name="Настроить: Лампа").first.click()
+        expect(page.locator("#dev-effect option")).to_have_text(["Rainbow", "Solid"])
+
+    @part("повторы эффектов в редакторе правил")
+    def rule_effects():
+        page.goto(ORIGIN + "/home-assistant")
+        edit = page.locator(".ha-scen button:has-text('Изменить')")
+        if not edit.is_visible():
+            page.locator(".scen summary, .scen button").first.click()
+        edit.click()
+        choice = page.get_by_label("Эффект лампы")
+        expect(choice.locator("option")).to_have_text(["Rainbow", "Solid"])
+        # Правка шага не роняет страницу и попадает в сохранение.
+        choice.select_option("Solid")
+        expect(choice).to_have_value("Solid")
+        assert "Internal Error" not in page.locator("main").inner_text()
+
+    page.close()
+    assert not failed, (width, failed)
+
+
 def check(browser, width):
+    check_reports_0118(browser, width)
     check_profile_voices(browser, width)
     check_system_sounds(browser, width)
     check_wake_training(browser, width)

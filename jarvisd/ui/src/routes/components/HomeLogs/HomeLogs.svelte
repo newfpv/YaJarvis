@@ -15,8 +15,12 @@
   let request;
   let lastRequest = 0;
 
+  let lastLoadedHeight = 0;
+
   $effect(() => {
     if (!visible || !logbox) return;
+    if (Math.abs(height - lastLoadedHeight) < 36 && entries.length) return;
+    lastLoadedHeight = height;
     void loadLogs();
     return () => {
       request?.abort();
@@ -71,3 +75,12 @@
     {/each}
   </div>
 </section>
+
+<style>
+  .logbox {
+    padding-top: 6px;
+    padding-bottom: 10px;
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 calc(100% - 10px), transparent 100%);
+    mask-image: linear-gradient(to bottom, transparent 0, #000 10px, #000 calc(100% - 10px), transparent 100%);
+  }
+</style>

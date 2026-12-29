@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod media;
 mod adapter;
+pub(crate) mod mix;
 pub(crate) use adapter::{asks_status, status_reply};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -745,6 +746,14 @@ fn norm(s: &str) -> String {
         .join(" ")
 }
 
+/// Слово означает «не сейчас» или «не надо»: такую фразу разбирает модель.
+fn not_now(word: &str) -> bool {
+    matches!(word, "не" | "если" | "когда" | "после" | "потом" | "позже" | "завтра" | "час" | "часа" | "часов" | "часик" | "полчаса"
+        | "утра" | "утром" | "вечера" | "вечером" | "ночи" | "ночью")
+        || word.starts_with("минут")
+        || word.starts_with("секунд")
+}
+
 /// Быстрое распознавание голосовой команды для Bluetooth без LLM.
 /// `Some(true)` -> включить видимость/сопряжение, `Some(false)` -> выключить Bluetooth/видимость.
 pub fn parse_bt_command(text: &str) -> Option<bool> {
@@ -766,6 +775,7 @@ pub fn parse_bt_command(text: &str) -> Option<bool> {
     if clean.is_empty()
         || ["как ", "почему ", "зачем ", "что ", "расскажи ", "есть ли ", "где "].iter().any(|q| clean.starts_with(q))
         || words.contains(&"ли")
+        || words.iter().any(|w| not_now(w))
     {
         return None;
     }
@@ -1852,6 +1862,19 @@ mod tests {
         assert_eq!(parse_bt_command("включен ли блютуз"), None);
         assert_eq!(parse_bt_command("что такое блютуз"), None);
         assert_eq!(parse_bt_command("подключи телефон к свету"), None);
+    }
+
+    #[test]
+    fn bt_command_leaves_negation_and_delay_to_the_model() {
+        for text in ["не выключай блютуз", "Джарвис, не отключай bluetooth, я слушаю", "не включай блютуз",
+            "сделай так, чтобы минут через сорок блютуз на колонке сам выключился",
+            "когда песня закончится, выключи блютуз", "выключишь потом блютуз", "если телефон отключится, выключи блютуз",
+            "выключи блютуз в десять вечера", "через полчаса пусть блютуз выключится"] {
+            assert_eq!(parse_bt_command(text), None, "{text}");
+        }
+        // «Через» в значении «по» отсрочкой не считается.
+        assert_eq!(parse_bt_command("подключи телефон через блютуз"), Some(true));
+        assert_eq!(parse_bt_command("выключи блютуз сейчас"), Some(false));
     }
 
     #[test]

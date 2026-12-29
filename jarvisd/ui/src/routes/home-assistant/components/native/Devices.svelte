@@ -1,5 +1,5 @@
 <script>
-  import { api, toast } from "#helpers/core.js";
+  import { api, tip, toast } from "#helpers/core.js";
   import { svg } from "../model.js";
   import { KINDS, brief, iconFor, isPowered, ago } from "./home.js";
 
@@ -8,17 +8,33 @@
   let room = $state("all");
   let openedId = $state("");
   let busy = $state("");
+  let removingId = $state("");
   let permitBusy = $state(false);
+  let zigbeeBusy = $state(false);
   let showLog = $state(false);
   let draftName = $state("");
   let draftRoom = $state("");
 
   let zigbee = $derived(data.zigbee || {});
+  let ezsp = $derived(zigbee.driver === "ezsp");
   let devices = $derived([...(data.devices || [])].sort((a, b) => (a.room || "яя").localeCompare(b.room || "яя", "ru") || a.name.localeCompare(b.name, "ru")));
   let rooms = $derived([...new Set(devices.map((d) => d.room).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ru")));
   let shown = $derived(room === "all" ? devices : devices.filter((d) => (d.room || "") === (room === "__none__" ? "" : room)));
   let opened = $derived(devices.find((d) => d.id === openedId) || null);
+  let canForget = $derived(ezsp && opened && opened.key == null && zigbee.can_forget?.includes(opened.id));
   let searching = $derived((zigbee.permit_left || 0) > 0);
+
+  function deviceStatus(d) {
+    if (d.interviewed) return brief(d) || KINDS[d.kind] || "Устройство";
+    if (!ezsp) return "Подключается…";
+    if (!zigbee.running) return "Zigbee не запущен";
+    const reading = brief(d);
+    if (reading) return reading;
+    const poll = zigbee.polls?.[d.id];
+    if (poll === "active") return "Идёт опрос…";
+    if (poll === "queued") return "Опрос запланирован";
+    return "Ждём сообщения устройства";
+  }
 
   function open(d) {
     openedId = d.id;
@@ -27,6 +43,7 @@
   }
 
   async function permit(seconds) {
+    if (ezsp && seconds && !confirm(`Открыть сеть Zigbee на ${seconds} секунд? Для сопряжения используется стандартный ключ. Могут подключиться соседние устройства.`)) return;
     permitBusy = true;
     try {
       await api("POST", "/api/home/zigbee/permit", { seconds });
@@ -35,6 +52,21 @@
       toast(e.message, true);
     } finally {
       permitBusy = false;
+    }
+  }
+
+  async function toggleZigbee(ev) {
+    const input = ev.currentTarget;
+    const on = input.checked;
+    zigbeeBusy = true;
+    try {
+      await api("PUT", "/api/settings", { zigbee_enabled: on });
+      await reload();
+    } catch (e) {
+      input.checked = !on;
+      toast(e.message, true);
+    } finally {
+      zigbeeBusy = false;
     }
   }
 
@@ -72,13 +104,39 @@
   }
 
   async function remove() {
-    if (!opened || !confirm(`Удалить «${opened.name}» из сети? Чтобы вернуть, его придётся подключить заново.`)) return;
+    if (!opened || removingId) return;
+    const { id, name, kind } = opened;
+    const hint = ezsp && kind === "sensor" ? "\n\nЕсли датчик спит, коротко нажмите его кнопку перед подтверждением." : "";
+    if (!confirm(`Удалить «${name}» из сети? Чтобы вернуть, его придётся подключить заново.${hint}`)) return;
+    if (ezsp) removingId = id;
     try {
-      await api("DELETE", `/api/home/devices/${encodeURIComponent(opened.id)}`);
-      openedId = "";
+      await api("DELETE", `/api/home/devices/${encodeURIComponent(id)}`);
+      if (!ezsp || openedId === id) openedId = "";
       await reload();
     } catch (e) {
       toast(e.message, true);
+      if (ezsp && !e.offline && openedId === id) await reload();
+    } finally {
+      removingId = "";
+    }
+  }
+
+  async function forget() {
+    if (!canForget || removingId) return;
+    const { id, name, nwk, last_seen } = opened;
+    const keys = devices.some((d) => d.ieee === opened.ieee && d.key != null);
+    const target = keys ? `«${name}» и все его клавиши` : `«${name}»`;
+    if (!confirm(`Забыть ${target} в YaJarvis?\n\nУстройство не получит команду выхода из сети. Если оно выйдет на связь, карточка может появиться снова. Сценарии останутся без изменений.`)) return;
+    removingId = id;
+    try {
+      await api("POST", `/api/home/devices/${encodeURIComponent(id)}/forget`, { confirm: true, nwk, last_seen });
+      if (openedId === id) openedId = "";
+      toast("Карточка удалена из YaJarvis");
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      removingId = "";
+      await reload();
     }
   }
 
@@ -90,7 +148,8 @@
   <div class="zb-b">
     {#if zigbee.running}
       <b>Zigbee на колонке</b>
-      <p>Канал {zigbee.channel || "—"} · сеть {zigbee.pan}. Устройства работают без Алисы, облака и Home Assistant.</p>
+      <p>Канал {zigbee.channel || "—"}{zigbee.pan ? ` · сеть ${zigbee.pan}` : ""}. Устройства работают без Алисы, облака и Home Assistant.</p>
+      {#if zigbee.trial}<p>Zigbee на Станции 2 появился недавно и ещё проверяется. Если устройство не подключается, расскажите об этом на GitHub.</p>{/if}
     {:else if zigbee.available}
       <b>Zigbee не запущен</b>
       <p>{zigbee.note || "Запускается…"}</p>
@@ -101,13 +160,24 @@
     {#if searching}
       <p class="pair"><span class="dot"></span>Ищу новые устройства — ещё {zigbee.permit_left} с. Переведите устройство в режим сопряжения: обычно это долгое нажатие кнопки до мигания, у ламп — 5–6 раз включить и выключить.</p>
     {/if}
+    <div class="zb-ctl">
+      <label class="sw">
+        <input type="checkbox" checked={zigbee.enabled !== false} disabled={zigbeeBusy} onchange={toggleZigbee}>
+        <span class="tr"></span>
+        <span>Встроенный Zigbee</span>
+      </label>
+      {@html tip("Настройка применяется после перезагрузки Джарвиса.")}
+    </div>
+    {#if zigbee.restart_required}
+      <p class="zb-restart">Изменение применится после перезапуска Джарвиса.</p>
+    {/if}
   </div>
   {#if zigbee.running}
     <div class="zb-acts">
       {#if searching}
         <button type="button" class="btn sm" disabled={permitBusy} onclick={() => permit(0)}>Остановить поиск</button>
       {:else}
-        <button type="button" class="btn primary sm" disabled={permitBusy} onclick={() => permit(180)}>{@html svg("plus", "ti")} Добавить устройство</button>
+        <button type="button" class="btn primary sm" disabled={permitBusy} onclick={() => permit(ezsp ? 90 : 180)}>{@html svg("plus", "ti")} Добавить устройство</button>
       {/if}
     </div>
   {/if}
@@ -146,7 +216,7 @@
           {/if}
         </div>
         <b class="name">{d.name}</b>
-        <span class="st-line">{d.interviewed ? (brief(d) || KINDS[d.kind] || "Устройство") : "Подключается…"}{room === "all" && d.room ? " · " + d.room : ""}</span>
+        <span class="st-line">{deviceStatus(d)}{room === "all" && d.room ? " · " + d.room : ""}</span>
         {#if d.kind === "light" && on && d.endpoints?.some((e) => e.inputs.includes(8))}
           <input class="rng" type="range" min="1" max="100" value={d.state?.brightness ?? 100} aria-label={"Яркость: " + d.name}
             onchange={(ev) => control(d, { brightness: Number(ev.currentTarget.value) })}>
@@ -222,9 +292,15 @@
     </label>
 
     <div class="row end">
-      <button type="button" class="btn ghost sm danger" onclick={remove}>{@html svg("trash", "ti")} Удалить</button>
+      <button type="button" class="btn ghost sm danger" disabled={!!removingId} onclick={remove}>{@html svg("trash", "ti")} {removingId === opened.id ? "Удаление…" : "Удалить"}</button>
       <button type="button" class="btn primary sm" onclick={save}>Сохранить</button>
     </div>
+    {#if canForget}
+      <div class="forget">
+        <p>Выход из сети не подтверждён. Можно удалить карточку только из YaJarvis.</p>
+        <button type="button" class="btn ghost sm danger" disabled={!!removingId} onclick={forget}>Забыть в YaJarvis</button>
+      </div>
+    {/if}
     <p class="tech">IEEE {opened.ieee} · адрес {opened.nwk?.toString(16).padStart(4, "0")}{opened.lqi != null ? " · сигнал " + opened.lqi : ""}{opened.last_seen ? " · на связи " + ago(opened.last_seen) : ""}</p>
   </div>
 {/if}
@@ -241,6 +317,9 @@
   .zb-acts :global(.ti) { width: 14px; height: 14px; }
   .pair { display: flex; gap: 8px; align-items: baseline; color: var(--fg) !important; }
   .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--acc); animation: pulse 1.2s ease-in-out infinite; }
+  .zb-ctl { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+  .zb-ctl .sw { font-size: 13px; }
+  .zb-b .zb-restart { color: var(--warn); }
   @keyframes pulse { 50% { opacity: .3; } }
 
   .fchips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
@@ -282,6 +361,8 @@
   .x:hover { background: var(--raise); color: var(--fg); }
   .x :global(.i) { width: 16px; height: 16px; }
   .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .forget { border-top: 1px solid var(--line2); padding-top: 12px; }
+  .forget p { margin: 0 0 8px; color: var(--fg2); font-size: 13px; }
   .row.end { justify-content: space-between; }
   .row :global(.ti) { width: 14px; height: 14px; }
   .fld { display: grid; gap: 6px; font-size: 13px; color: var(--fg2); }

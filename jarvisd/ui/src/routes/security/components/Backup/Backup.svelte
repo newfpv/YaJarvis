@@ -1,11 +1,27 @@
 <script>
-  import { toast, upload, waitRestart } from "#helpers/core.js";
-  import { showGate } from "#state/panelState.js";
+  import SettingSelect from "#components/SettingSelect.svelte";
+  import { api, toast, upload, waitRestart } from "#helpers/core.js";
+  import { reload, showGate, speaker } from "#state/panelState.js";
 
   const controller = new AbortController();
   const { signal } = controller;
   let busy = $state("");
   let picker = $state();
+  let includeSecrets = $derived(!!$speaker?.settings?.backup_include_sensitive);
+  let savingInclude = $state(false);
+
+  async function toggleInclude(next) {
+    if (savingInclude) return;
+    savingInclude = true;
+    try {
+      await api("PUT", "/api/settings", { backup_include_sensitive: next }, { signal });
+      await reload(signal);
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      savingInclude = false;
+    }
+  }
 
   function filenameFrom(response) {
     const header = response.headers.get("Content-Disposition") || "";
@@ -50,7 +66,7 @@
     const file = input.files?.[0];
     input.value = "";
     if (!file || busy) return;
-    if (!confirm("Восстановить настройки, память и данные плагинов из бэкапа? Версия ядра при этом не меняется (для отката версии загрузите файл в «Обновления → Файлом…»). Текущие настройки будут заменены, а Джарвис перезапустится.")) {
+    if (!confirm("Восстановить настройки, память и данные плагинов из бэкапа? Версия ядра при этом не меняется (для отката версии загрузите файл в «Обновления → Файлом…»). Текущие настройки будут заменены; если в архиве есть ключи и токены, они будут восстановлены, иначе останутся те, что уже есть на колонке. Джарвис перезапустится.")) {
       return;
     }
     busy = "restore";
@@ -76,10 +92,19 @@
 
 <div class="f">
   <label for="backup-download">Скачать резервную копию</label>
-  <button id="backup-download" class="btn" type="button" disabled={!!busy} onclick={downloadBackup}>
+  <button id="backup-download" class="btn" type="button" disabled={!!busy || savingInclude} onclick={downloadBackup}>
     {busy === "download" ? "Собираю…" : "Скачать"}
   </button>
-  <small>Настройки, ключи, ассистенты, память и данные плагинов в одном .zip. Храните его в надёжном месте.</small>
+  <small>Настройки, ассистенты, память, обученные слова и данные плагинов в одном .zip.</small>
+</div>
+<div class="f">
+  <label for="backup-include-keys">Положить в копию ключи и пароли</label>
+  <SettingSelect id="backup-include-keys" label="Положить в копию ключи и пароли" value={includeSecrets} disabled={!!busy || savingInclude} onchange={toggleInclude} />
+  {#if includeSecrets}
+    <small>Копию можно восстановить на любой колонке, и входить заново не придётся. Никому не пересылайте файл: по нему можно войти в ваши аккаунты.</small>
+  {:else}
+    <small>Ключи и входы останутся только на этой колонке. Включите, если переносите Джарвиса на другую.</small>
+  {/if}
 </div>
 <div class="f">
   <label for="backup-restore">Восстановить из файла</label>
@@ -87,5 +112,5 @@
     {busy === "restore" ? "Восстанавливаю…" : "Выбрать .zip"}
   </button>
   <input bind:this={picker} type="file" accept=".zip,application/zip" hidden disabled={!!busy} onchange={restoreBackup}>
-  <small>Текущие настройки заменятся, Джарвис перезапустится. Бэкап не меняет версию ядра — для отката загрузите нужный файл в «Обновления → Файлом…».</small>
+  <small>Текущие настройки заменятся, Джарвис перезапустится. Ключи вернутся из копии, если они в ней есть, иначе останутся нынешние. Версия ядра не меняется: для отката загрузите нужный файл в «Обновления → Файлом…».</small>
 </div>

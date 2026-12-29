@@ -16,6 +16,8 @@ pub(super) struct EchoSummary {
     pub peak_out_rms: f64,
     pub delay_ms: i32,
     pub triggers: u32,
+    pub echo_vetos: u32,
+    pub spectral_vetos: u32,
 }
 
 pub(super) fn rms(pcm: &[i16]) -> f64 {
@@ -53,15 +55,8 @@ pub(super) fn voiced(pcm: &[i16]) -> bool {
 }
 
 /// Усиление звука для детектора поверх «Усиления микрофона для ИИ» (`mic_gain` — во сколько раз голос хозяина тише нужного).
-/// Приглушённая музыка не входит в опорный сигнал AEC, поэтому с ней порог привязан к громкости
-/// самого хозяина, около трети: рядом с колонкой музыка намного тише его голоса.
-pub(super) fn detector_gain(mic_gain: Option<f32>, music: bool) -> f32 {
-    const MAX: f32 = crate::cloud_voice::GEMINI_GAIN_OVER_REPLY;
-    match mic_gain {
-        Some(gain) if music => (gain * 0.085).clamp(0.25, MAX),
-        Some(gain) => gain.clamp(1.0, MAX),
-        None => 1.0,
-    }
+pub(super) fn detector_gain(mic_gain: Option<f32>) -> f32 {
+    mic_gain.map_or(1.0, |gain| gain.clamp(1.0, crate::cloud_voice::GEMINI_GAIN_OVER_REPLY))
 }
 
 /// Детектор встречной речи (double-talk) на очищенном после AEC3+NS сигнале.
@@ -74,6 +69,8 @@ pub(super) struct DoubleTalkDetector {
     triggered: bool,
     frames_seen: u32,
     triggers: u32,
+    echo_vetos: u32,
+    spectral_vetos: u32,
     in_rms_sum: f64,
     out_rms_sum: f64,
     out_rms_peak: f64,
@@ -91,6 +88,8 @@ impl Default for DoubleTalkDetector {
             triggered: false,
             frames_seen: 0,
             triggers: 0,
+            echo_vetos: 0,
+            spectral_vetos: 0,
             in_rms_sum: 0.0,
             out_rms_sum: 0.0,
             out_rms_peak: 0.0,
@@ -190,6 +189,19 @@ impl DoubleTalkDetector {
         false
     }
 
+    pub(super) fn reject_coherent_echo(&mut self, spectral: bool) -> u32 {
+        self.triggered = false;
+        self.triggers = self.triggers.saturating_sub(1);
+        self.frames.clear();
+        self.recent.clear();
+        self.samples = 0;
+        self.echo_vetos = self.echo_vetos.saturating_add(1);
+        if spectral {
+            self.spectral_vetos = self.spectral_vetos.saturating_add(1);
+        }
+        self.echo_vetos
+    }
+
     pub(super) fn reset(&mut self) -> Option<EchoSummary> {
         let summary = (self.frames_seen >= 100).then(|| {
             let n = f64::from(self.frames_seen);
@@ -200,6 +212,8 @@ impl DoubleTalkDetector {
                 peak_out_rms: self.out_rms_peak,
                 delay_ms: self.last_delay_ms,
                 triggers: self.triggers,
+                echo_vetos: self.echo_vetos,
+                spectral_vetos: self.spectral_vetos,
             }
         });
         self.frames.clear();
@@ -208,6 +222,8 @@ impl DoubleTalkDetector {
         self.triggered = false;
         self.frames_seen = 0;
         self.triggers = 0;
+        self.echo_vetos = 0;
+        self.spectral_vetos = 0;
         self.in_rms_sum = 0.0;
         self.out_rms_sum = 0.0;
         self.out_rms_peak = 0.0;
@@ -298,25 +314,10 @@ mod tests {
     }
 
     #[test]
-    fn ducked_music_does_not_interrupt_a_near_voice_but_a_distant_voice_still_does() {
-        // Живая Станция Лайт 2: (нужное усиление голоса, RMS очищенного звука при срабатывании).
-        let triggers = |gain: f32, level: f32, music: bool| {
-            let mut det = DoubleTalkDetector::default();
-            (0..60).any(|i| {
-                let frame: Vec<_> = (i * 160..(i + 1) * 160).map(|n| speech(n, level / 0.457)).collect();
-                let near = super::super::boost(&frame, 12);
-                let pcm = crate::cloud_voice::louder(&near, detector_gain(Some(gain), music));
-                det.observe(&pcm, true, converged_stats(90., level))
-            })
-        };
-        for (gain, level) in [(4.4, 20.), (4.1, 37.), (4.1, 26.), (4.1, 17.), (4.1, 35.)] {
-            assert!(!triggers(gain, level, true), "music near x{gain} {level}");
-        }
-        for (gain, level) in [(20.0, 17.), (20.0, 28.), (16.1, 25.), (11.9, 46.), (4.4, 143.), (3.3, 190.), (1.0, 625.)] {
-            assert!(triggers(gain, level, true), "voice x{gain} {level}");
-        }
-        assert!(triggers(4.1, 37., false), "без музыки порог прежний");
-        assert_eq!(detector_gain(None, true), 1.0);
+    fn detector_gain_is_capped_and_absent_without_a_measure() {
+        assert_eq!(detector_gain(None), 1.0);
+        assert_eq!(detector_gain(Some(0.5)), 1.0);
+        assert_eq!(detector_gain(Some(20.0)), crate::cloud_voice::GEMINI_GAIN_OVER_REPLY);
     }
 
     #[test]

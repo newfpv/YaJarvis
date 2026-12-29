@@ -1,9 +1,9 @@
 name: Install counter
-# Раз в 3 часа собирает счётчик установок (скачивания файлов релиза «stats») в картинку для README.
+# Каждые 15 минут (GitHub пропускает большую часть запусков по расписанию) собирает счётчик установок (скачивания файлов релиза «stats») в картинку для README.
 # Результат лежит в ветке stats-data: stats.svg, badge.json, stats.json.
 on:
   schedule:
-    - cron: '17 */3 * * *'
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
 permissions:
   contents: write

@@ -37,7 +37,8 @@
       loaded = true;
       void fetchLibrary(false);
     }
-    return subscribeMusic(snapshot => musicState = snapshot);
+    const off = subscribeMusic(snapshot => musicState = snapshot);
+    return () => { playlistSeq++; off(); };
   });
   let likeChanges = $state.raw({});
   let tab = $derived(externalTab || picked || (yandex ? "wave" : "playlists"));
@@ -47,6 +48,8 @@
   let filterText = $state("");
   let selectedPlaylist = $state.raw(null);
   let playlistTracks = $state.raw([]);
+  // сколько треков будет всего, пока плагин догружает большой список
+  let playlistTotal = $state(0);
   let playlistLoading = $state(false);
   let playlistError = $state("");
   let busy = $state(false);
@@ -117,6 +120,7 @@
     playlistSeq++;
     selectedPlaylist = null;
     playlistTracks = [];
+    playlistTotal = 0;
     playlistError = "";
     playlistLoading = false;
   }
@@ -210,6 +214,7 @@
     const seq = ++playlistSeq;
     selectedPlaylist = pl;
     playlistTracks = [];
+    playlistTotal = 0;
     playlistError = "";
     if (pl.query && (pl.kind === "wave" || pl.kind === "mix")) {
       playlistLoading = false;
@@ -217,11 +222,24 @@
     }
     playlistLoading = true;
     try {
-      const data = await musicPlaylistItems(source, pl.ID, refresh);
+      let data = await musicPlaylistItems(source, pl.ID, refresh);
       if (seq !== playlistSeq) return;
       playlistTracks = data?.tracks || data?.items || [];
+      playlistLoading = false;
+      // Большой список приходит частями: дочитываем, пока он открыт и растёт.
+      for (let still = 0; data?.partial && still < 5;) {
+        playlistTotal = data.total || 0;
+        await new Promise((done) => setTimeout(done, 1500));
+        if (seq !== playlistSeq) return;
+        data = await musicPlaylistItems(source, pl.ID);
+        if (seq !== playlistSeq) return;
+        const tracks = data?.tracks || [];
+        still = tracks.length > playlistTracks.length ? 0 : still + 1;
+        playlistTracks = tracks;
+      }
+      playlistTotal = 0;
     } catch (error) {
-      if (seq === playlistSeq) playlistError = error?.message || "Не удалось загрузить плейлист";
+      if (seq === playlistSeq && !playlistTracks.length) playlistError = error?.message || "Не удалось загрузить плейлист";
     } finally {
       if (seq === playlistSeq) playlistLoading = false;
     }
@@ -395,7 +413,7 @@
           </button>
         {/if}
         <span class={styles.playlistTitle} title={selectedPlaylist.Title}>
-          {selectedPlaylist.Title}{#if playlistTracks.length}<small> · {playlistTracks.length}</small>{/if}
+          {selectedPlaylist.Title}{#if playlistTracks.length}<small data-playlist-count> · {playlistTracks.length}{playlistTotal > playlistTracks.length ? ` из ${playlistTotal}` : ""}</small>{/if}
         </span>
         <button class={[styles.actionBtn, styles.actionPrimary]} type="button" disabled={busy} onclick={() => playAction({ action: "playlist", id: selectedPlaylist.ID })}>
           {@html icon("play", "solid")}<span>Слушать всё</span>

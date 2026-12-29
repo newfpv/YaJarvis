@@ -20,7 +20,7 @@
     ["UTC", "UTC"],
   ];
 
-  const languages = [["ru", "Русский"], ["en", "English"], ["uk", "Українська"], ["", "Определять самому"]];
+  const languages = [["ru", "Русский"], ["en", "English"], ["uk", "Українська"], ["kk", "Қазақша"], ["", "Определять самому"]];
   const services = [
     ["alice", "Алиса", "Команды умного дома Яндекса выполняет Алиса", () => true],
     ["yandexmusic", "Яндекс Музыка", "Музыку включает Алиса. Выключено — YouTube", () => true],
@@ -81,7 +81,7 @@
   import { goto } from "$app/navigation";
   import { settingFor } from "#helpers/preferences.js";
   import House from "./House.svelte";
-  import VoiceId from "./VoiceId.svelte";
+  import VoiceGlobal from "./VoiceGlobal.svelte";
   import Rooms from "./Rooms.svelte";
   import SystemSounds from "./SystemSounds.svelte";
   import BluetoothCard from "./BluetoothCard/BluetoothCard.svelte";
@@ -104,6 +104,9 @@
   let current = $derived(settingFor(page.url));
   let section = $derived(current?.[2].split("#")[1] || "audio");
   let supportsBattery = $derived(state.speaker?.model_id === "mini3pro");
+  let dnsBackend = $derived(state.dns?.backend || "none");
+  let dnsDot = $derived(!!state.dns?.dot);
+  let dnsMode = $derived(settings.dns_mode || "auto");
   let battery = $state.raw(null);
   let readingBattery = $state(false);
   async function readBattery() {
@@ -132,7 +135,8 @@
   let modes = $derived(settings.modes || {});
   let vqe = $state.raw(null);
   function patchMode(key,value) {
-    return save("modes",()=>({modes:{...state.settings.modes,[key]:value}}),"Настройки сохранены");
+    // Только изменённое: остальное с тех пор могли поменять голосом.
+    return save("modes."+key,()=>({modes:{[key]:value}}),"Настройки сохранены");
   }
   async function checkMics() {
     try { vqe = await api("GET","/api/hw/vqe",undefined,{signal}); }
@@ -156,10 +160,12 @@
   }
 
   function enqueue(key, write) {
-    if (pending.has(key)) return writes;
     pending.add(key);
     const operation = writes.then(write).catch((error) => {
-      if (!signal.aborted) toast(error.message, true);
+      if (!signal.aborted) {
+        toast(error.message, true);
+        void refresh().catch(() => {});
+      }
     }).finally(() => pending.delete(key));
     writes = operation;
     return operation;
@@ -170,7 +176,9 @@
       const changes = getChanges();
       await api("PUT", "/api/settings", changes);
       const next = { ...settings, ...changes };
-      if (changes.home_use) next.home_use = { ...settings.home_use, ...changes.home_use };
+      for (const part of ["home_use", "modes", "night"]) {
+        if (changes[part]) next[part] = { ...settings[part], ...changes[part] };
+      }
       state = { ...state, settings: next };
       await refresh();
       if (!signal.aborted) toast(typeof message === "function" ? message(changes) : message);
@@ -262,8 +270,29 @@
       ? "Город сохранён"
       : key === "local_domain"
         ? (value ? `Локальный домен сохранён: http://${value.replace(/\.local\.?$/i, "").toLowerCase()}.local` : "Локальный домен по умолчанию: http://yajarvis.local")
-        : value ? `Колонка стоит: ${value}` : "Комната колонки не задана";
+        : key === "dns_servers"
+          ? (value ? `DNS сохранён: ${value}` : "DNS снова берётся из системы")
+          : value ? `Колонка стоит: ${value}` : "Комната колонки не задана";
+    if (key === "dns_servers") {
+      void save("dns_servers", () => ({ dns_servers: value, dns_mode: value ? "custom" : "auto" }), message);
+      return;
+    }
     void save(key, () => ({ [key]: value }), message);
+  }
+
+  function saveDnsMode(event) {
+    const mode = event.currentTarget.value;
+    if (mode === "custom" && !(settings.dns_servers || "").trim()) {
+      toast("Сначала укажите DNS-серверы в поле ниже", true);
+      event.currentTarget.value = dnsMode;
+      return;
+    }
+    const message = mode === "dhcp"
+      ? "DNS берётся только из DHCP"
+      : mode === "custom"
+        ? "Применяются свои DNS-серверы"
+        : "DNS как настроено сетью";
+    void save("dns_mode", () => ({ dns_mode: mode }), message);
   }
 
   function saveTimezone(event) {
@@ -283,7 +312,7 @@
   }
 
   function saveNight(key, value) {
-    return save("night." + key, () => ({ night: { ...night, [key]: value } }), ({ night }) =>
+    return save("night." + key, () => ({ night: { [key]: value } }), () =>
       night.enabled ? `Ночной режим: ${night.from}–${night.to}` : "Ночной режим выключен");
   }
 </script>
@@ -406,6 +435,35 @@
     <small>Адрес панели: http://{state.speaker?.local_domain || "yajarvis.local"}{state.speaker?.panel_port && state.speaker.panel_port !== 80 ? `:${state.speaker.panel_port}` : ""}</small>
   </div>
   <div class="f">
+    <label for="s-dns-mode">DNS</label>
+    <select id="s-dns-mode" value={dnsMode} disabled={pending.has("dns_mode") || dnsBackend === "none"} onchange={saveDnsMode}>
+      <option value="auto">Автоматически (как в системе)</option>
+      {#if dnsBackend === "unbound"}
+        <option value="dhcp">Только DNS из DHCP (без серверов Яндекса)</option>
+      {/if}
+      <option value="custom">Свои серверы</option>
+    </select>
+    {#if dnsBackend === "none"}
+      <small>Штатный Unbound на этой модели не найден — настройка DNS недоступна.</small>
+    {:else if dnsBackend === "android"}
+      <small>Системный DNS Android. Пусто — автоматически от сети; пустое поле и режим «Автоматически» возвращают DNS от Wi-Fi. Только IP-адреса.</small>
+    {:else if dnsMode === "dhcp"}
+      <small>Используется только DNS из DHCP/роутера, облачные серверы Яндекса убираются. Подходит для AdGuard Home по DHCP.</small>
+    {:else if dnsMode === "custom"}
+      <small>Через запятую или пробел, до трёх адресов: 1.1.1.1, 8.8.8.8. {#if dnsDot}DoT: tls://1.1.1.1#cloudflare-dns.com.{/if} Локальные домены из DHCP идут через DNS из DHCP.</small>
+    {:else}
+      <small>Штатный DNS колонки: серверы из облака и DHCP, локальные домены работают как настроено сетью.</small>
+    {/if}
+    {#if state.dns?.error}
+      <p class="err" role="alert">{state.dns.error}</p>
+    {/if}
+  </div>
+  <div class="f">
+    <label for="s-dns-servers">Свои DNS-серверы</label>
+    <input id="s-dns-servers" type="text" value={settings.dns_servers || ""} disabled={pending.has("dns_servers") || dnsBackend === "none"}
+      placeholder={dnsDot ? "1.1.1.1 или tls://1.1.1.1#cloudflare-dns.com" : "1.1.1.1, 8.8.8.8"} autocomplete="off" spellcheck="false" onchange={(event) => saveText(event, "dns_servers")}>
+  </div>
+  <div class="f">
     <label for="wifi-ap">Другая сеть Wi-Fi</label>
     <button id="wifi-ap" type="button" class="btn" disabled={wifiApStarting} onclick={startWifiAp}>
       {wifiApStarting ? "Включаю…" : "Включить точку доступа"}
@@ -451,6 +509,12 @@
   {@render toggle("Перебивать голосом", "voice_barge_in", settings.voice_barge_in !== false,
     (value) => saveToggle("voice_barge_in", value, "Джарвиса можно перебить голосом", "Перебивание голосом выключено"),
     "Начните говорить во время ответа — Джарвис замолчит и выслушает. Выключите, если Gemini обрывает сам себя.")}
+  {@render toggle("Не отвечать, когда говорят о нём", "ignore_mentions", settings.ignore_mentions !== false,
+    (value) => saveToggle("ignore_mentions", value, "Джарвис не вмешивается, когда говорят о нём", "Джарвис отвечает на любое упоминание"),
+    "Имя прозвучало в чужом разговоре («Джарвис вчера не понял») — колонка промолчит.")}
+  {@render toggle("Отвечать шёпотом на шёпот", "whisper_reply", settings.whisper_reply !== false,
+    (value) => saveToggle("whisper_reply", value, "На шёпот Джарвис ответит шёпотом", "Джарвис всегда отвечает в голос"),
+    "Позовите и спросите шёпотом. Шепчет голос Gemini, у остальных — свой голос, но совсем тихо.")}
   {@render toggle("Звук окончания", "end_chime", settings.end_chime === true,
     (value) => saveToggle("end_chime", value, "Звук окончания включён", "Звук окончания выключен"),
     "Короткий нисходящий сигнал, когда Джарвис перестал слушать после ответа.")}
@@ -466,7 +530,7 @@
     </div>
     {@render toggle("Мгновенный отклик", "wake_reply_instant", !!settings.wake_reply_instant,
       (value) => saveToggle("wake_reply_instant", value, "Отклик сразу вместе с кольцом", "Отклик после короткой паузы"),
-      "Звук сразу, вместе с кольцом. Выключено — ждёт 0,15 с и не перебивает слитную фразу.")}
+      "Звук сразу, вместе с кольцом. Выключено — ждёт четверть секунды и не перебивает слитную фразу.")}
   {/if}
   {@render toggle("Озвучивать ошибки Алисой", "voice_error_alice", settings.voice_error_alice !== false,
     (value) => saveToggle("voice_error_alice", value, "Алиса сообщит, если голосовой ИИ не ответит", "Голосовые уведомления об ошибках выключены"),
@@ -485,11 +549,8 @@
   {/each}
 {/snippet}
 
-{#snippet voiceIdFields()}
-  {@render toggle("Узнавать по голосу", "bio_enabled", !!settings.bio_enabled,
-    (value) => saveToggle("bio_enabled", value, "Колонка узнаёт голоса", "Голоса не определяются"),
-    "Имя узнанного человека уходит выбранному ИИ в начале разговора. Dot имя не получает. Это не защита: доступ к ассистенту голос не ограничивает.")}
-  <VoiceId {settings} assistants={state.profiles || []} active={state.active || ""} {pending} {save} />
+{#snippet voiceGlobalFields()}
+  <VoiceGlobal {settings} assistants={state.profiles || []} active={state.active || ""} {pending} {save} />
 {/snippet}
 
 {#snippet batteryFields()}
@@ -603,7 +664,7 @@
 {/snippet}
 
 {#snippet modeSwitch(key,title,help)}
-  {@render toggle(title,"modes",!!modes[key],v=>patchMode(key,v),help)}
+  {@render toggle(title,"modes."+key,!!modes[key],v=>patchMode(key,v),help)}
 {/snippet}
 
 {#snippet modeFields()}
@@ -663,7 +724,7 @@
 {:else if section==="wake"}
 {@render settingSection("Активация", "Общие настройки для всех ассистентов", wakeFields)}
 {#if state.standalone?.bio_available}
-  {@render settingSection("Голоса", "Колонка узнаёт, кто говорит, и ассистент обращается по имени", voiceIdFields)}
+  {@render settingSection("Голоса", "Колонка узнаёт, кто говорит, и может выбрать его ассистента", voiceGlobalFields)}
 {/if}
 {@render settingSection("Диагностика", "Состояние микрофонов и защита от ложных срабатываний", diagnosticsFields)}
 

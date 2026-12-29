@@ -4,7 +4,7 @@ use super::{App, bad, ok, reply};
 use crate::timers::{
     DEFAULT_ALARM_FADE_IN_S, DEFAULT_ALARM_VOLUME, DismissMode, Item, Kind, MAX_ALARM_FADE_IN_S,
     MAX_ALARM_VOLUME, MIN_ALARM_VOLUME, item_clock_hm, next_clock_fire, next_repeat_fire,
-    parse_hhmm,
+    next_reminder_repeat, parse_hhmm, parse_repeat_days, reminder_schedule,
 };
 use axum::{
     Json,
@@ -13,24 +13,7 @@ use axum::{
     response::Response,
 };
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
-
-fn parse_repeat_days(v: &Value) -> Result<Vec<u8>, String> {
-    let Some(arr) = v.as_array() else {
-        return Err("Дни повтора должны быть массивом чисел 0..6".into());
-    };
-    let mut days = Vec::with_capacity(arr.len());
-    for entry in arr {
-        let Some(d) = entry.as_u64().and_then(|x| u8::try_from(x).ok()).filter(|x| *x < 7) else {
-            return Err("Некорректный день недели (ожидается 0..6)".into());
-        };
-        if !days.contains(&d) {
-            days.push(d);
-        }
-    }
-    days.sort_unstable();
-    Ok(days)
-}
+use std::time::Duration;
 
 fn parse_alarm_volume(v: &Value) -> Result<u8, &'static str> {
     let Some(n) = v.as_i64() else {
@@ -124,6 +107,10 @@ fn timer_item_json(app: &App, now_z: &jiff::Zoned, item: &Item) -> Value {
         "duration_s": item.duration_s,
         "label": item.label,
         "repeat_days": item.repeat_days,
+        "repeat_seconds": item.reminder_interval.as_ref().map(|r| r.seconds),
+        "repeat_until": item.reminder_interval.as_ref().and_then(|r| r.until_at)
+            .and_then(|at| item_clock_hm(at, now_z.time_zone()))
+            .map(|(h, m)| format!("{h:02}:{m:02}")),
         "enabled": item.enabled,
         "dismiss_mode": item.dismiss_mode,
         "fade_in_s": item.fade_in_s,
@@ -162,6 +149,11 @@ fn delayed_json(now_z: &jiff::Zoned) -> Vec<Value> {
     }).collect()
 }
 
+pub async fn stopwatch(State(app): State<App>, Json(action): Json<crate::stopwatch::Action>) -> Response {
+    app.timers.stopwatch.apply(action);
+    ok()
+}
+
 pub async fn timers_list(State(app): State<App>) -> Json<Value> {
     let now_z = app.store.with(|s| s.now());
     let now_u = now_z.timestamp().as_second();
@@ -170,6 +162,7 @@ pub async fn timers_list(State(app): State<App>) -> Json<Value> {
         .ringing_item()
         .map(|item| timer_item_json(&app, &now_z, &item));
     Json(json!({
+        "stopwatch": app.timers.stopwatch.snapshot(),
         "ringing": ringing,
         "items": all_items_json(&app, &now_z),
         "delayed": delayed_json(&now_z),
@@ -258,11 +251,11 @@ pub async fn timers_add(State(app): State<App>, Json(v): Json<Value>) -> Respons
 
     if kind_str == "reminder" {
         if label.is_empty() { return bad("О чём напомнить?"); }
-        let fire_at = match crate::timers::reminder_fire(&now_z, &v) {
-            Ok(ts) => ts,
+        let schedule = match reminder_schedule(&now_z, &v) {
+            Ok(schedule) => schedule,
             Err(e) => return bad(e),
         };
-        let item = match app.timers.try_add(Kind::Reminder, fire_at, 0, label, vec![]) {
+        let item = match app.timers.try_add_reminder(schedule, label) {
             Ok(item) => item,
             Err(e) => return bad(e),
         };
@@ -375,18 +368,17 @@ pub async fn timers_update(
         }
         if it.kind == Kind::Reminder {
             if it.label.is_empty() { return Err("О чём напомнить?".into()); }
-            if new_time.is_some() || ["date", "in_minutes", "minutes", "seconds", "hours"]
-                .iter().any(|key| !v[*key].is_null()) {
-                it.fire_at = crate::timers::reminder_fire(&now_z, &v).map_err(str::to_string)?;
-                // Однократное напоминание после срабатывания хранится выключенным.
-                // При переносе на новое время оно снова должно прозвучать.
+            if ["time", "date", "in_minutes", "minutes", "seconds", "hours", "repeat_days",
+                "repeat_seconds", "repeat_until"].iter().any(|key| !v[*key].is_null()) {
+                reminder_schedule(&now_z, &v)?.apply(it);
                 it.enabled = new_enabled.unwrap_or(true);
                 it.snooze_at = None;
                 return Ok(());
             }
             if let Some(enabled) = new_enabled {
                 if enabled && it.fire_at <= now_u && shift_mins.is_none() {
-                    return Err("Укажите новое время напоминания.".into());
+                    it.fire_at = next_reminder_repeat(it, &now_z)
+                        .ok_or("Укажите новое время напоминания.")?;
                 }
                 it.enabled = enabled;
             }
@@ -418,6 +410,9 @@ pub async fn timers_update(
             let shifted = base + shift * 60;
             if shifted <= now_u {
                 return Err("Нельзя перенести будильник в прошлое.".into());
+            }
+            if it.reminder_interval.as_ref().and_then(|r| r.until_at).is_some_and(|end| shifted > end) {
+                return Err("Новое время позже окончания повторов.".into());
             }
             it.fire_at = shifted;
             if shift > 0 && new_enabled.is_none() {
@@ -1081,7 +1076,7 @@ pub async fn bio_enroll(State(app): State<App>, Json(v): Json<Value>) -> Respons
     }
     let res = tokio::task::spawn_blocking(move || {
         let analysis = app.engine.capture_voice()?;
-        app.bio.enroll(&name, &profile_id, analysis.emb, replace.as_deref())
+        app.bio.enroll(&name, &profile_id, analysis, replace.as_deref())
     })
     .await;
     match res {
@@ -1099,13 +1094,37 @@ pub async fn bio_check(State(app): State<App>, Json(v): Json<Value>) -> Response
     }
     let res = tokio::task::spawn_blocking(move || {
         let analysis = app.engine.capture_voice()?;
-        app.bio.check(&analysis.emb, threshold)
+        app.bio.check(&analysis, threshold)
     })
     .await;
     match res {
         Ok(Ok(view)) => reply(StatusCode::OK, json!({"ok": true, "result": view})),
         Ok(Err(e)) => bad(e),
         Err(e) => bad(e.to_string()),
+    }
+}
+
+/// Привязать голос к ассистенту или отвязать его, не записывая новые образцы.
+pub async fn bio_set_profile(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Json(v): Json<Value>,
+) -> Response {
+    let profile_id = v["profile_id"].as_str().unwrap_or("").trim().to_string();
+    if !profile_id.is_empty() && !app.store.with(|s| s.profiles.iter().any(|p| p.id == profile_id)) {
+        return bad("Ассистент не найден");
+    }
+    match app.bio.set_profile(&id, &profile_id) {
+        Ok(()) => ok(),
+        Err(e) => bad(e),
+    }
+}
+
+pub async fn bio_rename(State(app): State<App>, Path(id): Path<String>, Json(v): Json<Value>) -> Response {
+    let name = v["name"].as_str().unwrap_or("");
+    match app.bio.rename(&id, name) {
+        Ok(()) => ok(),
+        Err(e) => bad(e),
     }
 }
 
@@ -1221,6 +1240,9 @@ pub(crate) async fn set_no_alice(app: &App, enabled: bool) -> Result<(bool, bool
                 log::warn!("no-alice: требуется перезагрузка колонки (/system/vendor/quasar/run.sh не найден)");
                 return Ok((false, true));
             } else {
+                if !enabled {
+                    crate::home::stop_station2().await;
+                }
                 // Режим меняется сразу: скрипт в отдельном сеансе перезапускает Алису и Джарвиса.
                 let launched = detached_script(&app.data_dir, &["no-alice", "apply"]);
                 return Ok((launched, !launched));

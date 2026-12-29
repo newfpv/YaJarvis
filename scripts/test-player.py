@@ -15,6 +15,7 @@ class Player(panel.Fixture):
         super().__init__()
         self.commands = []
         self.replacements = {}
+        self.replacement_options = {}
         self.music.update(track=None, playing=False, paused=False)
         installed = self.routes["/api/plugins"]["installed"]
         installed.append(dict(id="youtube", name="YouTube", enabled=True, official=True,
@@ -74,6 +75,12 @@ class Player(panel.Fixture):
                 self.music.update(repeat_mode=body["mode"], repeat=body["mode"] == "one")
             elif op == "mark_censored":
                 self.music.update(censored=body["marked"], uncensored_replacement=body["replacement"])
+                self.music.pop("uncensored_suggestions", None)
+                if body["marked"] and body["id"] in self.replacement_options:
+                    if body["replacement"]:
+                        self.music["track"]["ID"] = body["replacement"]
+                    else:
+                        self.music["uncensored_suggestions"] = self.replacement_options[body["id"]]
         return super().intercept(route)
 
 
@@ -138,6 +145,36 @@ def check(browser, width):
     fixture.music["track"]["ID"] = "Y3SKjM_2M5k"
     page.reload()
     expect(badge).to_have_count(0)
+    for original, possible in [("WOBqcF6PW_8", "apWlgn-nrEE"), ("y6lDQfLIioU", "Vzy7u7I6Z0U")]:
+        fixture.music.update(
+            uncensored_enabled=True, censor_target=original, censored=False,
+            uncensored_replacement=None, track=dict(ID=original, Title="Исходный трек", Author="Исполнитель"),
+        )
+        fixture.replacement_options[original] = [
+            dict(id=possible, title="Найденное видео", author="Канал"),
+            dict(id="alternative", title="Ещё один вариант", author="Другой канал"),
+        ]
+        page.reload()
+        results = page.get_by_text("Возможные замены", exact=True)
+        expect(results).to_have_count(0)
+        page.get_by_role("button", name="Пометить как зацензурированный").click()
+        page.get_by_role("button", name="Сохранить отметку").click()
+        expect(results).to_be_visible()
+        expect(page.get_by_role("link", name="Найденное видео · Канал")).to_have_attribute("href", f"https://youtu.be/{possible}")
+        expect(page.get_by_role("link", name="Ещё один вариант · Другой канал")).to_be_visible()
+        expect(page.locator("#plh")).to_have_attribute("data-state", "playing")
+        expect(badge).to_have_count(0)
+        assert fixture.commands[-1] == dict(
+            action="mark_censored", id=original, marked=True, replacement="",
+        )
+        page.get_by_role("button", name="Сохранить замену").first.click()
+        expect(results).to_have_count(0)
+        expect(badge).to_have_attribute("href", f"https://youtu.be/{possible}")
+        expect(page.locator("#plh")).to_have_attribute("data-state", "playing")
+        assert fixture.commands[-1] == dict(
+            action="mark_censored", id=original, marked=True, replacement=possible,
+        )
+    fixture.music.update(uncensored_enabled=False, censor_target=fixture.music["track"]["ID"])
     page.goto(panel.ORIGIN + "/plugins/youtube")
     summary = page.get_by_text("Замены YouTube", exact=True)
     enabled = page.get_by_role("switch", name="Искать версии без цензуры")
@@ -468,6 +505,41 @@ def check_main_source(browser, width):
     print(f"Main source {width}px OK", flush=True)
 
 
+def check_big_liked(browser, width):
+    """«Мне нравится» на тысячи треков: плагин отдаёт начало, панель сама дочитывает остальное."""
+    fixture = Player()
+    fixture.music.update(sources=[dict(id="yandex-music", name="Яндекс Музыка")])
+    track = lambda n: dict(ID=str(n), Title=f"Трек {n}", Author="Исполнитель")
+    sizes = [3, 5, 8]
+    asked = []
+
+    def liked(route):
+        size = sizes[min(len(asked), len(sizes) - 1)]
+        asked.append(route.request.url)
+        value = dict(tracks=[track(n) for n in range(1, size + 1)], total=8)
+        if size < 8:
+            value["partial"] = True
+        route.fulfill(json=value)
+
+    page = browser.new_page(viewport=dict(width=width, height=800), service_workers="block")
+    page.route("**/*", fixture.intercept)
+    page.route("**/api/music/playlist/liked*", liked)
+    page.set_default_timeout(8000)
+    page.goto(panel.ORIGIN + "/player")
+    if width <= 860:
+        page.locator(".dj-mtabs button").nth(2).click()
+    page.locator('[data-tree-item="liked"]').first.click()
+    count = page.locator("[data-playlist-count]")
+    expect(count).to_have_text("· 3 из 8")
+    expect(page.get_by_text("Трек 3", exact=True)).to_be_visible()
+    expect(count).to_have_text("· 8")
+    expect(page.get_by_text("Трек 8", exact=True)).to_be_attached()
+    page.wait_for_timeout(2500)
+    assert len(asked) == 3, asked
+    page.close()
+    print(f"Big liked list {width}px OK", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--channel")
@@ -481,4 +553,5 @@ if __name__ == "__main__":
         for width in (390, 1440):
             check_library(browser, width)
             check_main_source(browser, width)
+            check_big_liked(browser, width)
         browser.close()

@@ -526,18 +526,6 @@ export async function serviceAction(t, root, redraw) {
       await redraw();
     }, quality === "normal" ? "Качество: 192 кбит/с" : "Качество: до 320 кбит/с");
   }
-  if (t.id === "ym-bio-enabled") {
-    const enabled = t.value === "true";
-    try {
-      await api("PUT", "/api/settings", { bio_enabled: enabled });
-      await redraw();
-      toast(enabled ? "Узнавание по голосу включено" : "Узнавание по голосу выключено");
-    } catch (error) {
-      t.value = String(!enabled);
-      toast(error.message, true);
-    }
-    return;
-  }
   const ymBtn = t.closest("[data-ym-select], [data-ym-update], [data-ym-remove], [data-ym-check], [data-ym-wave]");
   if (ymBtn) {
     if (ymBtn.dataset.ymSelect !== undefined) {

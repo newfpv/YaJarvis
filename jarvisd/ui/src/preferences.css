@@ -2,26 +2,35 @@
 .preferences {min-width:0}
 .preferences :is(a,label),.pref-row,.preferences-head,.pref-back {display:flex;align-items:center;gap:10px}
 .preferences .ic,.pref-back .ic {flex:none;width:17px;height:17px}
-.preferences .pref-search {padding:0 10px;border:1px solid var(--soft-line);border-radius:8px;color:var(--fg2);background:var(--raise)}
-.preferences input[type=search] {height:36px;font-size:14px;min-width:0;flex:1;padding:0;background:none;box-shadow:none;border:0}
+.preferences .pref-search {padding:0 9px;gap:7px;border:1px solid var(--soft-line);border-radius:8px;color:var(--fg2);background:var(--raise)}
+.preferences input[type=search] {height:36px;font-size:13.5px;min-width:0;flex:1;padding:0;background:none;box-shadow:none;border:0}
 .preferences input[type=search]:focus-visible {outline:none}
 .preferences .pref-search:focus-within {border-color:var(--acc)}
 .preferences h3 {margin:16px 10px 5px;font:600 12px/1.4 var(--sans);color:var(--fg2)}
 .pref-row {gap:0;border-radius:7px;scroll-margin-block:54px 12px}
-.pref-row:is(:hover,:focus-within) {background:#ffffff08}
-.pref-row.chosen {background:#ffffff10}
-.preferences a {flex:1;min-width:0;min-height:33px;padding:4px 2px 4px 10px;overflow-wrap:anywhere;color:#c3c3cc;font:500 14px/1.35 var(--sans);text-decoration:none}
+.pref-row:is(:hover,:focus-within) {background:color-mix(in srgb,var(--fg) 5%,transparent)}
+.pref-row.chosen {background:color-mix(in srgb,var(--fg) 9%,transparent)}
+.preferences a {flex:1;min-width:0;min-height:33px;padding:4px 2px 4px 10px;overflow-wrap:break-word;color:var(--fg2);font:500 14px/1.35 var(--sans);text-decoration:none}
 .preferences a.on {color:var(--fg);font-weight:620}
 .preferences a .pref-t {min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .preferences a.on .ic,.pin-section[aria-pressed=true] {color:var(--acc-ink)}
+/* Кнопки справа в соседних строках одной ширины: края стоят ровно друг под другом. */
+@media (min-width:561px) {
+  :is(#view.settings-list) .sec-b .btn.even.even {min-width:152px}
+  /* Список по длине выбранного названия, без пустого места справа от текста. */
+  :is(#view.settings-list) .sec-b>.f>select.fit.fit {width:auto;min-width:152px;max-width:280px;field-sizing:content}
+}
+.menu-edit {display:flex;align-items:center;gap:10px;width:100%;min-height:36px;margin-top:14px;padding:4px 10px;border:0;border-radius:7px;background:none;color:var(--fg2);font:500 13px/1.35 var(--sans);text-align:left;cursor:pointer}
+.menu-edit:hover {color:var(--fg);background:color-mix(in srgb,var(--fg) 5%,transparent)}
+.menu-edit small {margin-left:auto;font-size:12px;white-space:nowrap}
 .pin-section {display:grid;place-items:center;flex:none;width:30px;height:30px;margin-right:2px;border:0;border-radius:6px;background:none;color:var(--fg2);cursor:pointer}
-.pin-section:hover {color:var(--fg);background:#ffffff0c}
+.pin-section:hover {color:var(--fg);background:color-mix(in srgb,var(--fg) 8%,transparent)}
 .pin-section[aria-pressed=true] svg {fill:currentColor}
 @media (hover:hover) {
   .pref-row:not(:hover,:focus-within,.chosen) .pin-section[aria-pressed=false] {opacity:0}
 }
-.overlay .preferences {grid-row:1/-1;overflow:auto;overscroll-behavior:contain;scrollbar-width:none;padding:0 10px 18px;background:#131316;border-right:1px solid var(--soft-line)}
-.overlay .pref-search {position:sticky;z-index:2;top:12px;margin:12px 0 0;background:#202024;box-shadow:0 0 0 11px #131316,0 -6px 0 10px #131316}
+.overlay .preferences {grid-row:1/-1;overflow:auto;overscroll-behavior:contain;scrollbar-width:none;padding:0 10px 18px;background:var(--side-bg,var(--bg0));border-right:1px solid var(--soft-line)}
+.overlay .pref-search {position:sticky;z-index:2;top:12px;margin:12px 0 0;background:var(--card);box-shadow:0 0 0 11px var(--side-bg,var(--bg0)),0 -6px 0 10px var(--side-bg,var(--bg0))}
 .preferences-head {padding:0 16px 0 clamp(24px,3vw,44px);color:var(--fg2);font-size:14px;border-bottom:1px solid var(--soft-line)}
 .preferences-head>.ic {width:14px;opacity:.65}
 .preferences-head b {color:var(--fg);font-weight:550}
@@ -36,10 +45,11 @@
   .preferences .pref-row>.ic {color:var(--fg3);width:14px;pointer-events:none}
   .preferences .pref-row {border-bottom:1px solid var(--soft-line);border-radius:0}
   .preferences input[type=search] {height:42px;font-size:16px}
+  .menu-edit {min-height:48px;padding-inline:0;gap:14px;font-size:15px}
 }
 
 /* Each destination owns one heading, followed by open, flat groups of rows. */
-:is(#view.settings-list) {--pref-space:22px;--pref-ctl:280px;--pref-h:34px;--pref-r:8px;--pref-line:1px solid var(--soft-line);overflow-wrap:anywhere}
+:is(#view.settings-list) {--pref-space:22px;--pref-ctl:280px;--pref-h:34px;--pref-r:8px;--pref-line:1px solid var(--soft-line);overflow-wrap:break-word}
 :is(#view.settings-list)>.ph {margin:0 0 var(--pref-space);align-items:center;gap:12px}
 :is(#view.settings-list) h1 {font-size:24px;font-weight:680;letter-spacing:-.03em;line-height:1.24}
 :is(#view.settings-list) .ph .sub {font-size:13.5px;line-height:1.5;margin:5px 0 0;color:var(--fg2)}
@@ -61,8 +71,8 @@
 :is(#view.settings-list) .f>label:not(.sw) {font-size:14px;font-weight:520;color:var(--fg);line-height:1.45;margin:0}
 :is(#view.settings-list) .f .val {font-size:13px;font-weight:550;color:var(--fg2);font-variant-numeric:tabular-nums}
 :is(#view.settings-list) :is(.f,input,select,textarea,.sec-b,.row,.grid,.seg) {min-width:0;max-width:100%}
-:is(#view.settings-list) input[type=range] {width:100%;margin:0;accent-color:var(--acc);cursor:pointer}
-:is(#view.settings-list) .btn {display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:0 13px;border-radius:var(--pref-r);min-height:var(--pref-h);height:auto;font-size:13.5px;font-weight:600;white-space:normal;overflow-wrap:anywhere}
+:is(#view.settings-list) input[type=range] {width:100%;margin:0;accent-color:var(--acc-ink);cursor:pointer}
+:is(#view.settings-list) .btn {display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:0 13px;border-radius:var(--pref-r);min-height:var(--pref-h);height:auto;font-size:13.5px;font-weight:600;white-space:normal;overflow-wrap:break-word}
 :is(#view.settings-list) :is(select,input:not([type=checkbox],[type=radio],[type=range],[type=color],[type=file],[type=search]),textarea) {border-radius:var(--pref-r);box-shadow:none}
 :is(#view.settings-list) :is(select,input[type=text],input[type=password],input[type=url]) {height:var(--pref-h);min-height:var(--pref-h);font-size:13.5px}
 :is(#view.settings-list) .sec-b>.seg {max-width:100%;width:fit-content;flex-wrap:wrap;margin:6px 0 14px}
@@ -84,7 +94,7 @@
 /* Единая строка поиска во всех разделах настроек. */
 :is(#view.settings-list) :is(.cat-search,.service-search,.cx-search) {
   display:flex;align-items:center;gap:8px;height:var(--pref-h);min-height:var(--pref-h);padding:0 11px;margin:0;
-  border:1px solid var(--line2);border-radius:var(--pref-r);background:color-mix(in srgb,var(--fg) 3.5%,transparent);color:var(--fg2)
+  border:1px solid var(--line2);border-radius:var(--pref-r);background:var(--field-bg,color-mix(in srgb,var(--fg) 3.5%,transparent));color:var(--fg2)
 }
 :is(#view.settings-list) :is(.cat-search,.service-search,.cx-search):focus-within {border-color:var(--acc)}
 :is(#view.settings-list) :is(.cat-search,.service-search,.cx-search) .ic {position:static;flex:none;width:15px;height:15px;color:var(--fg2)}
@@ -95,7 +105,7 @@
 :is(#view.settings-list) .sec-b>:not(.hidden,.seg):first-child {border-top:0}
 /* Группы как в T3 Code: заголовок снаружи, строки на мягкой скруглённой подложке. */
 :is(#view.settings-list) .sec>.sec-b:not(:has(.sec)):not(dialog *) {
-  background:color-mix(in srgb,var(--fg) 2.8%,transparent);border:1px solid color-mix(in srgb,var(--fg) 5%,transparent);
+  background:var(--group-bg,color-mix(in srgb,var(--fg) 2.8%,transparent));border:1px solid color-mix(in srgb,var(--fg) 5%,transparent);
   border-radius:12px;padding:0 18px
 }
 :is(#view.settings-list) .sec>.sec-b:not(:has(>*)) {display:none}
@@ -122,19 +132,19 @@
   .app .view:is(.pinned-page,[data-route^="p:"]) h1 {font-size:clamp(26px,2.3vw,34px);font-weight:800;letter-spacing:-.035em;line-height:1.18}
   .app .view:is(.pinned-page,[data-route^="p:"]) .sec-h h2,.app .view:is(.pinned-page,[data-route^="p:"]) .pref-title {font-size:17px;font-weight:750;letter-spacing:-.02em}
   .app .view:is(.pinned-page,[data-route^="p:"]) .sec>.sec-b:not(:has(.sec)):not(dialog *) {
-    background:#1b1b22;border:1px solid #ffffff12;border-radius:16px;box-shadow:0 1px 3px #0001;padding:2px 22px
+    background:var(--card);border:1px solid var(--soft-line);border-radius:16px;box-shadow:0 1px 3px #0001;padding:2px 22px
   }
   .app .view:is(.pinned-page,[data-route^="p:"]) .sec>.sec-b.svc-inline {padding:18px 22px}
   .app .view:is(.pinned-page,[data-route^="p:"]) .sec-b>:is(.f,.muted,.note,.err,p) {padding-block:13px}
   .app .view:is(.pinned-page,[data-route^="p:"]) .section-pills {
     display:inline-flex;gap:4px;padding:4px;margin:0 0 20px;width:fit-content;max-width:100%;
-    background:#ffffff08;border:1px solid var(--soft-line);border-radius:14px
+    background:color-mix(in srgb,var(--fg) 5%,transparent);border:1px solid var(--soft-line);border-radius:14px
   }
   .app .view:is(.pinned-page,[data-route^="p:"]) .section-pills button {
     padding:8px 14px;border-radius:10px;border:1px solid transparent;background:transparent;color:var(--fg2);font-weight:650
   }
   .app .view:is(.pinned-page,[data-route^="p:"]) .section-pills button.on {
-    background:#ffffff12;border-color:#ffffff0a;color:var(--fg);box-shadow:0 2px 6px #0002
+    background:var(--card);border-color:var(--soft-line);color:var(--fg);box-shadow:0 2px 6px rgb(0 0 0 / .08)
   }
 }
 :is(#view.settings-list) .sec-b>.f>:is(small,.muted,.note,.err) {font-size:12.5px;line-height:1.45;color:var(--fg2);margin:0}
@@ -192,7 +202,8 @@
 }
 @media (max-width:860px) {
   :is(#view.settings-list) {--pref-space:20px}
-  :is(#view.settings-list) :is(select,input[type=text],input[type=password]) {font-size:16px;min-height:42px}
+  :is(#view.settings-list) :is(select,input[type=text],input[type=password],:is(.cat-search,.service-search,.cx-search) input) {font-size:16px}
+  :is(#view.settings-list) :is(select,input[type=text],input[type=password],.cat-search,.service-search,.cx-search) {min-height:42px}
   :is(#view.settings-list) .btn {min-height:40px}
   :is(#view.settings-list) .sec-b>.f {gap:9px}
 }

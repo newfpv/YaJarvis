@@ -57,13 +57,24 @@ impl StandbyPeer{
     }
     pub async fn build(services:&Callback,network:Value)->Result<Self,String>{
         let runtime=Arc::new(RoutedRuntime::new_standby(&network)?);
-        let tcp_only=runtime.proxied() && !runtime.udp();
+        use rtc::ice::network_type::NetworkType::{Tcp4, Udp4};
+
+        let udp_only = network["voice_transport"] == "udp";
+        if udp_only && !runtime.udp() {
+            return Err("VPN не поддерживает UDP для звонка ChatGPT".into());
+        }
+        let tcp_only = network["voice_transport"] == "tcp" || !runtime.udp();
+        let networks = match (tcp_only, udp_only) {
+            (true, _) => vec![Tcp4],
+            (_, true) => vec![Udp4],
+            _ => vec![Udp4, Tcp4],
+        };
         let mut media=MediaEngine::default();
         let codec=RTCRtpCodec{mime_type:"audio/opus".into(),clock_rate:48000,channels:2,sdp_fmtp_line:"minptime=10;useinbandfec=1;maxplaybackrate=48000;maxaveragebitrate=128000".into(),rtcp_feedback:vec![]};
         media.register_codec(RTCRtpCodecParameters{rtp_codec:codec.clone(),payload_type:AUDIO_PAYLOAD,..Default::default()},RtpCodecKind::Audio).map_err(|e|e.to_string())?;
         let registry=register_default_interceptors(rtc::interceptor::Registry::new(),&mut media).map_err(|e|e.to_string())?;
         let mut setting=SettingEngineBuilder::new()
-            .with_network_types(if tcp_only{vec![rtc::ice::network_type::NetworkType::Tcp4]}else{vec![rtc::ice::network_type::NetworkType::Udp4,rtc::ice::network_type::NetworkType::Tcp4]})
+            .with_network_types(networks)
             .with_ice_connection_attempts(Some(Duration::from_millis(25)),Some(80))
             .with_host_acceptance_min_wait(Some(Duration::ZERO))
             .with_srflx_acceptance_min_wait(Some(Duration::ZERO))
@@ -80,7 +91,7 @@ impl StandbyPeer{
         let handler=Arc::new(Handler{gathered:gathered.clone(),services:services.clone(),id:Mutex::new(None),meter:Mutex::new(None),stop:stop_rx.clone(),conn_tx,track:AtomicBool::new(false),broken:AtomicBool::new(false)});
         // The proxied TCP stream's local endpoint is loopback. Advertise the same
         // IP for ICE active candidates; NoAccept still prevents incoming direct traffic.
-        let pc:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_configuration(RTCConfigurationBuilder::new().build()).with_setting_engine(setting).with_media_engine(media).with_interceptor_registry(registry).with_runtime(runtime.clone()).with_handler(handler.clone()).with_udp_addrs(if tcp_only{vec![]}else{vec!["0.0.0.0:0".to_string()]}).with_tcp_addrs(vec![if runtime.proxied() { "127.0.0.1:0".to_string() } else { "0.0.0.0:0".to_string() }]).build().await.map_err(|e|e.to_string())?);
+        let pc:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_configuration(RTCConfigurationBuilder::new().build()).with_setting_engine(setting).with_media_engine(media).with_interceptor_registry(registry).with_runtime(runtime.clone()).with_handler(handler.clone()).with_udp_addrs(if tcp_only{vec![]}else{vec!["0.0.0.0:0".to_string()]}).with_tcp_addrs(if udp_only { vec![] } else { vec![if runtime.proxied() { "127.0.0.1:0".to_string() } else { "0.0.0.0:0".to_string() }] }).build().await.map_err(|e|e.to_string())?);
         let mut guard=Guard(Some(pc.clone()));
         let ssrc = AUDIO_SSRC;
         let track=Arc::new(TrackLocalStaticSample::new(Instant::now(),MediaStreamTrack::new("jarvis".into(),"audio".into(),"jarvis".into(),RtpCodecKind::Audio,vec![RTCRtpEncodingParameters{rtp_coding_parameters:RTCRtpCodingParameters{ssrc:Some(ssrc),..Default::default()},codec,..Default::default()}])).map_err(|e|e.to_string())?);
@@ -473,6 +484,29 @@ impl PeerConnectionEventHandler for Handler {
         });
     }
 }
+async fn log_receive_stats(pc: &dyn PeerConnection) {
+    use rtc::statistics::{StatsSelector, report::RTCStatsReportEntry as Entry};
+
+    let protocol = if let Some(sctp) = pc.sctp().await {
+        sctp.transport().ice_transport().get_selected_candidate_pair().await
+            .ok().flatten().map(|pair| pair.remote().protocol)
+    } else {
+        None
+    }.unwrap_or_default();
+    let report = pc.get_stats(Instant::now(), StatsSelector::None).await;
+    for entry in report.iter() {
+        let Entry::InboundRtp(stats) = entry else { continue };
+        let rtp = &stats.received_rtp_stream_stats;
+        if rtp.rtp_stream_stats.kind != RtpCodecKind::Audio || rtp.packets_received == 0 {
+            continue;
+        }
+        eprintln!(
+            "ChatGPT: WebRTC audio transport={protocol} received={} lost={} discarded={}",
+            rtp.packets_received, rtp.packets_lost, stats.packets_discarded
+        );
+    }
+}
+
 struct ConnectedRtc {
     dot: Option<dot::Call>,
     requested_model: &'static str,
@@ -548,7 +582,7 @@ fn passive_tcp_candidates_ignore_active_udp_and_duplicate_endpoints() {
 fn tcp_checks(answer: &str, tcp_only: bool) -> Result<Vec<rtc::peer_connection::transport::RTCIceCandidateInit>, String> {
     let checks = passive_tcp_candidates(answer);
     if tcp_only && checks.is_empty() {
-        return Err("VPN не поддерживает UDP, а ChatGPT не предложил подходящий пассивный TCP ICE".into());
+        return Err("Для звонка нужен TCP, но ChatGPT не предложил подходящее TCP-подключение".into());
     }
     Ok(checks)
 }
@@ -708,7 +742,14 @@ async fn connect_rtc_call(
     let t_http = t0.elapsed();
     let (tcp_candidates, udp_candidates) = candidate_counts(&answer);
     eprintln!("chatgpt_voice_connect stage=signaling outcome=ok proxy={} tcp_only={tcp_only} tcp_candidates={tcp_candidates} udp_candidates={udp_candidates}", runtime.proxied());
-    let passive_candidates = tcp_checks(&answer, tcp_only)?;
+    let passive_candidates = if network["voice_transport"] == "udp" {
+        if udp_candidates == 0 {
+            return Err("[rtc_ice_dtls] ChatGPT не предложил UDP-подключение".into());
+        }
+        Vec::new()
+    } else {
+        tcp_checks(&answer, tcp_only)?
+    };
     let bitrate = audio_bitrate(&answer);
     if claim_call_id.is_some() {
         eprintln!(
@@ -1255,6 +1296,7 @@ impl RtcVoice {
     pub async fn close(&self){
         let dropped = self.overflow_samples.swap(0, Ordering::Relaxed);
         if dropped > 0 { eprintln!("ChatGPT: переполнение очереди RTP, пропущено {dropped} отсчётов микрофона"); }
+        log_receive_stats(self.pc.as_ref()).await;
         self.meter.finish();self.meter.flush().await;self.stop.send_replace(true);
         let dot = self.dot.lock().unwrap().take();
         if let Some(mut call) = dot { call.close().await; }

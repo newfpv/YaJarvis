@@ -157,6 +157,8 @@ pub fn start(data_dir: &Path) {
     let _ = std::thread::Builder::new().name("logkeep".into()).spawn(|| {
         loop {
             std::thread::sleep(Duration::from_secs(20));
+            #[cfg(unix)]
+            trim_live_log(Path::new("/tmp/jarvisd/jarvisd.log"), 2 << 20);
             let due = JOURNAL.get().is_some_and(|j| {
                 j.keeper.lock().is_ok_and(|k| k.due(j.started.elapsed().as_secs()))
             });
@@ -165,6 +167,28 @@ pub fn start(data_dir: &Path) {
             }
         }
     });
+}
+
+/// Живой журнал лежит в оперативной памяти, а прежде начинался заново только с перезапуском ядра.
+/// Пишут в него в режиме дополнения, поэтому обрезать можно на месте: остаётся последняя половина.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn trim_live_log(path: &Path, limit: u64) {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    if !std::fs::metadata(path).is_ok_and(|m| m.len() > limit) {
+        return;
+    }
+    let trimmed = (|| {
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+        file.seek(SeekFrom::End(-((limit / 2) as i64)))?;
+        let mut tail = Vec::new();
+        file.read_to_end(&mut tail)?;
+        let start = tail.iter().position(|b| *b == b'\n').map_or(0, |i| i + 1);
+        file.set_len(0)?;
+        std::fs::OpenOptions::new().append(true).open(path)?.write_all(&tail[start..])
+    })();
+    if let Err(error) = trimmed {
+        log::warn!("журнал: не удалось обрезать ({error})");
+    }
 }
 
 /// Значения настроек плагинов, которые нельзя выносить с колонки.
@@ -184,17 +208,22 @@ fn private_values(value: &Value, secret: bool, out: &mut Vec<String>) {
 }
 
 /// Секреты и личные слова из настроек. Настройки только читаются.
-fn known_secrets(data_dir: &Path) -> (Vec<String>, Vec<String>) {
-    let json = |path: PathBuf| std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    let settings: crate::settings::Settings = json(data_dir.join("settings.json"))
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
+pub(crate) fn known_secrets(data_dir: &Path) -> (Vec<String>, Vec<String>) {
+    let settings: crate::settings::Settings =
+        crate::secrets::read_decrypted(data_dir, &data_dir.join("settings.json"))
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
     let mut secrets = collect_secrets(&settings);
-    if let Some(state) = json(data_dir.join("plugins.json")) {
+    if let Some(state) = crate::secrets::read_decrypted(data_dir, &data_dir.join("plugins.json")) {
         private_values(&state, false, &mut secrets);
     }
     for entry in std::fs::read_dir(data_dir.join("plugins")).into_iter().flatten().flatten() {
-        if let Some(data) = json(entry.path().join("data.json")) {
+        if let Some(data) = crate::secrets::read_decrypted(data_dir, &entry.path().join("data.json")) {
+            private_values(&data, false, &mut secrets);
+        }
+    }
+    for entry in std::fs::read_dir(data_dir.join("plugins-data")).into_iter().flatten().flatten() {
+        if let Some(data) = crate::secrets::read_decrypted(data_dir, &entry.path()) {
             private_values(&data, false, &mut secrets);
         }
     }
@@ -238,6 +267,23 @@ pub fn export(data_dir: &Path, runtime_log: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_log_keeps_only_its_tail() {
+        let dir = std::env::temp_dir().join(format!("jarvis-trim-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("jarvisd.log");
+        // Пишет чужой процесс и о нашей обрезке не знает.
+        let mut writer = std::fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+        for i in 0..100 { writeln!(writer, "строка {i}").unwrap(); }
+        trim_live_log(&log, 1 << 20);
+        assert!(std::fs::metadata(&log).unwrap().len() > 1000, "ещё маленький");
+        trim_live_log(&log, 1000);
+        writeln!(writer, "дальше").unwrap();
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.starts_with("строка ") && text.ends_with("строка 99\nдальше\n") && text.len() <= 520, "{text}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn folder(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("jarvis-logkeep-{tag}-{}", std::process::id()));

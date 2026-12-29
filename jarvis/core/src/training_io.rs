@@ -11,16 +11,40 @@ use std::{
 pub const SAMPLES: usize = 16_000 * 16 / 5;
 pub const BODY_BYTES: usize = 13 * SAMPLES * 2;
 
+// Preserve the legacy protocol for the built-in model. A plugin that predates
+// named datasets must reject these requests rather than mix up recordings.
+fn scoped(method: &str, mut params: Value) -> (&str, Value) {
+    if params["profile_id"].as_str().is_some_and(|id| !id.is_empty()) {
+        params["operation"] = json!(method);
+        ("training.profile", params)
+    } else {
+        (method, params)
+    }
+}
+
+pub struct WakeEvent {
+    pub id: String,
+    pub profile_id: String,
+}
+
 pub async fn call(
     host: &Host,
     method: &str,
     params: Value,
     timeout: Duration,
 ) -> Result<Value, String> {
+    let (method, params) = scoped(method, params);
     host.provider("training")
         .map_err(|_| "Включите плагин «Обучение слова»")?
         .request(method, params, timeout)
         .await
+        .map_err(|error| {
+            if method == "training.profile" && error.contains("не поддерживает метод training.profile") {
+                "Для обучения выбранной фразы обновите плагин «Обучение слова»".into()
+            } else {
+                error
+            }
+        })
 }
 
 pub struct Transfer(PathBuf);
@@ -109,6 +133,7 @@ impl AudioBatch {
         wake_id: Option<&str>,
         discard: bool,
         prob: f32,
+        profile_id: &str,
         collect: bool,
         limit: i64,
     ) -> Option<Value> {
@@ -143,6 +168,7 @@ impl AudioBatch {
             "discard": self.discard,
             "prob": self.prob,
             "trigger_tail": self.peak_tail,
+            "profile_id": profile_id,
             "collect": collect,
             "limit": limit,
         });
@@ -161,5 +187,23 @@ impl AudioBatch {
             }
         });
         tx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_events_cannot_reach_a_legacy_dataset() {
+        let mut batch = AudioBatch::default();
+        let profile = "ab".repeat(16);
+        let frame = batch.push(&[1; 160], true, Some("w1"), false, 0.9, &profile, true, 10).unwrap();
+        let (method, params) = scoped("training.observe", frame);
+        assert_eq!(method, "training.profile");
+        assert_eq!(params["operation"], "training.observe");
+        assert_eq!(params["profile_id"], profile);
+        assert_eq!(params["wake_id"], "w1");
+        assert_eq!(scoped("training.clear", json!({"profile_id": ""})).0, "training.clear");
     }
 }

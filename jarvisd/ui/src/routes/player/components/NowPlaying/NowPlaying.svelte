@@ -34,6 +34,8 @@
   let likedSet = $state.raw(new Set());
   let videoOpen = $state(readVideoOpen());
   let markTrackId = $state("");
+  let markPending = $state(false);
+  let lookupTarget = $state("");
   let replacement = $state("");
 
   let track = $derived(state?.track || {});
@@ -60,6 +62,8 @@
   let canVideo = $derived(active && isYoutube && /^[\w-]{11}$/.test(track?.ID || ""));
   let canMark = $derived(canVideo && state?.uncensored_enabled === true && !state?.loading);
   let replacementActive = $derived(canVideo && state?.censor_target && state.censor_target !== track.ID);
+  let suggestions = $derived(canMark && state?.censored && !state?.uncensored_replacement
+    ? state?.uncensored_suggestions : undefined);
   let markTarget = $derived(state?.censor_target || track.ID);
   let markLabel = $derived(state?.censored ? "Изменить отметку о цензуре" : "Пометить как зацензурированный");
   let isLiked = $derived(
@@ -95,16 +99,19 @@
     replacement = state?.uncensored_replacement || "";
   }
 
-  async function saveMark(marked) {
-    if (pending || !canMark || markTrackId !== markTarget) return;
-    pending = true;
+  async function saveMark(marked, id = markTrackId, url = replacement) {
+    if (markPending || !canMark || id !== markTarget) return;
+    markPending = true;
+    lookupTarget = marked && !url.trim() ? id : "";
     try {
-      if (await music({ action: "mark_censored", id: markTrackId, marked, replacement })) {
-        markTrackId = "";
-        toast(marked ? "Отметка сохранена. Замена проверится при следующем запуске." : "Отметка снята");
+      if (await music({ action: "mark_censored", id, marked, replacement: url })) {
+        if (markTrackId === id) markTrackId = "";
+        toast(!marked ? "Отметка снята" : url.trim()
+          ? "Замена сохранена" : "Отметка сохранена");
       }
     } finally {
-      pending = false;
+      markPending = false;
+      lookupTarget = "";
     }
   }
 
@@ -163,6 +170,23 @@
         <a class={styles.replacement} href={`https://youtu.be/${encodeURIComponent(track.ID)}`}
           target="_blank" rel="noopener noreferrer">Заменено на версию без цензуры</a>
       {/if}
+      {#if lookupTarget && lookupTarget === markTarget}
+        <span class={styles.replacementStatus} role="status">Ищу варианты замены…</span>
+      {:else if suggestions}
+        {#if suggestions.length}
+          <div class={styles.replacementStatus}>Возможные замены</div>
+          {#each suggestions as { id, title, author } (id)}
+            <div class={styles.suggestion}>
+              <a class={styles.replacement} href={`https://youtu.be/${encodeURIComponent(id)}`}
+                target="_blank" rel="noopener noreferrer">{title}{author ? ` · ${author}` : ""}</a>
+              <button class="btn sm" type="button" disabled={markPending}
+                onclick={() => saveMark(true, markTarget, id)}>Сохранить замену</button>
+            </div>
+          {/each}
+        {:else}
+          <span class={styles.replacementStatus} role="status">Варианты замены не найдены</span>
+        {/if}
+      {/if}
     </div>
   </div>
 
@@ -178,11 +202,11 @@
     <form class={styles.markForm} onsubmit={(event) => { event.preventDefault(); void saveMark(true); }}>
       <label>
         Ссылка на версию без цензуры
-        <input bind:value={replacement} placeholder="Пусто для автопоиска" disabled={pending}>
+        <input bind:value={replacement} placeholder="Пусто для автопоиска" disabled={markPending}>
       </label>
-      <button class="btn sm" type="submit" disabled={pending}>Сохранить отметку</button>
+      <button class="btn sm" type="submit" disabled={markPending}>Сохранить отметку</button>
       {#if state?.censored}
-        <button class="btn sm" type="button" disabled={pending} onclick={() => saveMark(false)}>Снять отметку</button>
+        <button class="btn sm" type="button" disabled={markPending} onclick={() => saveMark(false)}>Снять отметку</button>
       {/if}
     </form>
   {/if}
@@ -211,7 +235,7 @@
             aria-label="Видео" aria-pressed={videoOpen} onclick={toggleVideo}>{@html icon("video")}<span>Клип</span></button>
         {/if}
         {#if canMark}
-          <button class="cbtn" class:on={state?.censored} type="button" disabled={pending}
+          <button class="cbtn" class:on={state?.censored} type="button" disabled={markPending}
             aria-label={markLabel} aria-expanded={markTrackId === markTarget}
             data-tip={markLabel} onclick={openMark}>{@html icon("edit")}<span>Цензура</span></button>
         {/if}
@@ -224,13 +248,13 @@
       <div class={styles.controls}>
         <button class="cbtn" id="pl-stop" type="button" disabled={!active || pending} data-tip="Выключить" aria-label="Выключить"
           onclick={(event) => control(event, "stop")}>{@html icon("stop", "solid")}</button>
-        <button class="cbtn" id="pl-prev" type="button" disabled={!active || pending || (!yandex && isYoutube && (state?.history?.length || 0) < 2)}
+        <button class="cbtn" id="pl-prev" type="button" disabled={!active || pending || state?.can_prev === false}
           aria-label="Предыдущий" onclick={(event) => control(event, "prev")}>{@html icon("prev", "solid")}</button>
         <button class="cbtn big" id="pl-toggle" type="button" disabled={playback === "loading" || pending}
           aria-busy={playback === "loading"}
           aria-label={playback === "playing" ? "Пауза" : state?.paused ? "Продолжить" : "Включить музыку"}
           onclick={(event) => control(event, "toggle")}>{@html icon(playback === "playing" ? "pause" : "play", "solid")}</button>
-        <button class="cbtn" id="pl-next" type="button" disabled={!active || pending || (!yandex && isYoutube ? !state?.next?.length && repeatMode !== "all" : state?.can_next === false)}
+        <button class="cbtn" id="pl-next" type="button" disabled={!active || pending || state?.can_next === false}
           aria-label="Следующий" onclick={(event) => control(event, "next")}>{@html icon("skip", "solid")}</button>
         {#if !yandex && typeof state?.repeat==="boolean"}
         <button class="cbtn" class:on={repeatMode !== "off"} data-repeat={repeatMode} id="pl-repeat" type="button"

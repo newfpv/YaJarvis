@@ -1,8 +1,8 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
-  import { formatNumber, isNumericSensor } from "./model.js";
+  import { canRoundSensor, formatNumber, isNumericSensor } from "./model.js";
   import {
-    KINDS, KIND_LABEL, LIGHT_PRESETS, POWER, TYPED, catOf, details, domain,
+    KINDS, KIND_LABEL, LIGHT_PRESETS, POWER, TYPED, catOf, details, domain, effectsOf,
     hasBrightness, hasColor, hasColorTemp, hasEffects, hexToRgb, iconOf, isOn,
     kindOf, lightBubbleStyle, rgbToHex, shortName, stateText, svg,
   } from "./model.js";
@@ -41,12 +41,12 @@
   let on = $derived(e ? isOn(e) : false);
   let typed = $derived(TYPED.includes(d));
   let numericSensor = $derived(isNumericSensor(e));
-  let canRound = $derived(d === "sensor" && (numericSensor || Boolean(e?.round)));
+  let canRound = $derived(canRoundSensor(e));
   let unitSuffix = $derived(e?.attributes?.unit_of_measurement ? ` ${e.attributes.unit_of_measurement}` : "");
   let roundPreview = $derived.by(() => {
     if (!numericSensor) return "";
     const rounded = formatNumber(e.state, true);
-    const exact = formatNumber(e.state, false);
+    const exact = formatNumber(e.state, e.display_precision === 0);
     return rounded !== exact ? `В панели и голосом: ${rounded}${unitSuffix} вместо ${exact}${unitSuffix}` : "";
   });
   let bright = $state(0);
@@ -210,7 +210,7 @@
                   if (val) { effect = val; onpress("turn_on", { effect: val }); }
                 }}>
                 {#if !effect}<option value="">Выбери эффект…</option>{/if}
-                {#each e.attributes.effect_list as eff (eff)}
+                {#each effectsOf(e) as eff (eff)}
                   <option value={eff}>{eff}</option>
                 {/each}
               </select>
@@ -385,10 +385,10 @@
     border-radius: 999px; border: 1px solid var(--line2); background: var(--raise); cursor: pointer; }
   .color-pick.disabled { opacity: .6; pointer-events: none; }
   .color-pick input[type="color"] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
-  .swatch-cur { width: 18px; height: 18px; border-radius: 50%; border: 1px solid rgb(255 255 255 / .22); flex: none; }
+  .swatch-cur { width: 18px; height: 18px; border-radius: 50%; border: 1px solid color-mix(in srgb,var(--fg) 24%,transparent); flex: none; }
   .color-pick code { font-size: 11px; color: var(--fg2); }
   .swatches { display: flex; flex-wrap: wrap; gap: 8px; }
-  .swatch { width: 26px; height: 26px; padding: 0; border-radius: 50%; background: var(--sw); border: 2px solid rgb(255 255 255 / .16);
+  .swatch { width: 26px; height: 26px; padding: 0; border-radius: 50%; background: var(--sw); border: 2px solid color-mix(in srgb,var(--fg) 18%,transparent);
     cursor: pointer; transition: transform .12s var(--ease), border-color .12s var(--ease); }
   .swatch:hover { transform: scale(1.1); border-color: var(--fg); }
   .swatch.on { border-color: var(--fg); box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--fg); }

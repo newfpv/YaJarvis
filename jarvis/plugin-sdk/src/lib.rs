@@ -2,6 +2,8 @@
 pub use serde_json::{Map, Value, json};
 #[cfg(feature = "process")]
 pub mod process;
+#[cfg(feature = "process")]
+pub mod streaming_stt;
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 
 pub type Response<'a> = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>>;
@@ -29,3 +31,5 @@ pub struct Registration {
     pub chat: bool,
     pub start: fn(Context) -> Result<Box<dyn Plugin>, String>,
 }
+
+pub mod feedback;

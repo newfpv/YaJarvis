@@ -232,6 +232,14 @@ impl Panel {
         }
     }
 
+    pub(super) fn stopwatch(&mut self, color: [u8; 3], now: Instant) {
+        self.exit = None;
+        let mut frame = BLACK;
+        let [r, g, b] = color;
+        frame[PANEL..].fill([r, g, b, 0]);
+        self.present(frame, now);
+    }
+
     fn present(&mut self, next: Frame, now: Instant) {
         // Пока Алиса меняет кадры, только наблюдаем. Смена режима Джарвиса
         // не сбрасывает паузу, после неё показываем актуальный кадр.

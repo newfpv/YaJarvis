@@ -468,6 +468,17 @@ fn parse_music_response_state(out: &Value) -> Result<Option<Remote>, String> {
         .map_err(|e| format!("состояние музыки: {e}"))
 }
 
+fn confirms_playback(out: &Value, state: Option<&Remote>) -> bool {
+    if let Some(state) = state {
+        return state.playing && !state.paused;
+    }
+    // Старые плееры возвращают запущенный трек без конверта state.
+    // Пустой ответ или только заголовок без ID не подтверждают воспроизведение.
+    let value = out.get("value").unwrap_or(&Value::Null);
+    let track = value.get("track").unwrap_or(value);
+    !track_id(track).is_empty() && !track_title(track).is_empty()
+}
+
 fn voice_pause_ack(reply: &Value, track: &str) -> Option<Remote> {
     let state = reply.get("state").filter(|v| v.is_object()).unwrap_or(reply);
     if state["pcm_released"] == false || reply["pcm_released"] == false || reply["value"]["pcm_released"] == false {
@@ -1546,7 +1557,17 @@ impl Music {
             .and_then(Value::as_str)
             .filter(|e| !e.is_empty())
             .map(str::to_owned);
-        if let Some(st) = parse_music_response_state(&out)? {
+        let state = parse_music_response_state(&out)?;
+        let require_start_ack = switch_active
+            && !enqueue
+            && matches!(
+                op,
+                "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "account_wave" | "queue_play"
+            );
+        if require_start_ack && err.is_none() && !confirms_playback(&out, state.as_ref()) {
+            return Err("Плеер не подтвердил запуск".into());
+        }
+        if let Some(st) = state {
             let mut active = self.active_provider.lock().unwrap();
             // Ответ неактивного источника на library/search: его покой не затирает играющий плагин (#65).
             if !self.idle_report(active.as_deref(), &target.id, &st) {
@@ -5232,5 +5253,17 @@ mod tests {
         assert_eq!(b.style_override, Some(PluginDisplayMode::TotalRemaining));
         assert_eq!(b.show_chapter, Some(false));
         assert_eq!(m.playing_display().and_then(|d| d.mode), Some(PluginDisplayMode::TotalRemaining));
+    }
+
+    #[test]
+    fn strict_playback_ack_requires_active_output_or_a_complete_legacy_track() {
+        let confirmed = |out: Value| confirms_playback(&out, parse_music_response_state(&out).unwrap().as_ref());
+        assert!(confirmed(json!({"value":{"track":{"ID":"fixture-1","Title":"Fixture track"}}})));
+        assert!(confirmed(json!({"state":{"playing":true}})));
+        assert!(!confirmed(json!({"value":null})));
+        assert!(!confirmed(json!({"value":{"title":"Only search metadata"}})));
+        assert!(!confirmed(json!({"value":{"id":"only-metadata"}})));
+        assert!(!confirmed(json!({"state":{"playing":false,"paused":true},"value":{"id":"fixture-2","title":"Track"}})));
+        assert!(!confirmed(json!({"state":{"playing":true,"paused":true}})));
     }
 }

@@ -81,6 +81,16 @@
     name: "После ответа разговор закроется. Для следующего вопроса снова позовите ассистента.",
   };
   let afterReply = $derived(!profile.single_reply ? "listen" : profile.listen_if_asked ? "asked" : "name");
+  // Что значат секунды «Конец разговора после ответа» при каждом выборе: раньше подсказка была одна на все случаи.
+  const idleTips = {
+    listen: "Если вы оба молчите столько секунд, разговор закрывается и колонка снова ждёт имя. Пока разговор открыт, звать по имени не нужно.",
+    asked: "Столько секунд ассистент ждёт ваш ответ на свой вопрос. После обычного ответа разговор закрывается сразу, эти секунды на него не действуют.",
+    name: "Не действует: после ответа разговор закрывается сразу.",
+  };
+  const idleNotes = {
+    asked: "Действует только после вопроса ассистента: столько он ждёт ваш ответ без имени.",
+    name: "Не действует: после ответа разговор закрывается сразу.",
+  };
   let modelEfforts = $derived(S.model_efforts?.[draft.backend] || S.efforts || []);
   let efforts = $derived(subscription ? modelEfforts.filter(key => key !== "none") : modelEfforts);
   let effort = $derived(efforts.includes(requestedEffort) ? requestedEffort : efforts.includes("low") ? "low" : efforts[0] || "low");
@@ -477,13 +487,15 @@
         <input type="number" id="p-stt-silence" min="0.4" max="5" step="0.1" bind:value={sttSilence} oninput={onchange}>
       </div>
       <div class="f">
-        <label for="p-idle">Конец разговора после ответа, с {@html tip("Если вы оба молчите столько секунд, разговор закрывается и колонка снова ждёт «Джарвис». Пока разговор открыт, звать по имени не нужно.")}</label>
+        <label for="p-idle">Конец разговора после ответа, с {@html tip(idleTips[afterReply])}</label>
         <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange} disabled={afterReply === "name"}>
+        {#if idleNotes[afterReply]}<small>{idleNotes[afterReply]}</small>{/if}
       </div>
     {:else}
       <div class="f">
-        <label for="p-idle">Конец разговора после ответа, с {@html tip("Если вы оба молчите столько секунд, разговор закрывается и колонка снова ждёт «Джарвис». Пока разговор открыт, звать по имени не нужно.")}</label>
+        <label for="p-idle">Конец разговора после ответа, с {@html tip(idleTips[afterReply])}</label>
         <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange} disabled={afterReply === "name"}>
+        {#if idleNotes[afterReply]}<small>{idleNotes[afterReply]}</small>{/if}
       </div>
     {/if}
   </div>

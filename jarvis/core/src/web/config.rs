@@ -77,6 +77,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "music_volume",
         "alice_duck",
         "alice_duck_db",
+        "stop_pauses_music",
         "lan_only",
         "home_via",
         "home_use",

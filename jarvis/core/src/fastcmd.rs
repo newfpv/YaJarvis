@@ -398,6 +398,25 @@ pub fn is_stop_all(text: &str) -> bool {
     is_stop(text) && STOP_ALL.is_match(&n)
 }
 
+re!(STOP_FAREWELL, concat!(
+    r"(?:^|\s)(?:пока|можешь идти|свободен|свободна|на этом все|",
+    r"(?:закрой|закончи|заверши|выключи|останови|прекрати)\s+(?:чат|разговор|диалог|сессию|беседу))(?:\s|$)"
+));
+
+/// Ставить ли музыку на паузу вместе с концом разговора. «Стоп», «остановись» и «прекрати» — всегда.
+/// С настройкой `any_stop_word` — и любое слово, которым просят замолчать («хватит», «заткнись», «тихо»).
+/// Прощание («пока», «закончи разговор») музыку не трогает.
+pub fn stop_pauses_music(text: &str, any_stop_word: bool) -> bool {
+    is_stop_all(text) || any_stop_word && is_stop(text) && !STOP_FAREWELL.is_match(&norm_text(text))
+}
+
+/// Короткая просьба только о музыке: «останови музыку», «поставь на паузу». После неё разговор закрывают.
+pub fn only_music_stop(text: &str) -> bool {
+    let n = norm_text(text);
+    (1..=5).contains(&n.split_whitespace().count())
+        && ["пауз", "останов", "выключ", "выруб", "стоп"].iter().any(|w| n.contains(w))
+}
+
 /// Чистая команда умного дома («выключи свет», «сделай лампу синей»).
 pub fn home_like(n: &str) -> bool {
     FAST_CMD.is_match(n) || COLOR.is_match(n)
@@ -701,6 +720,22 @@ mod tests {
         assert!(is_stop("Сервис, стоп, стоп!"));
         assert!(is_stop_all("стоп"));
         assert!(is_stop("хватит") && !is_stop_all("хватит"));
+        // Музыку вместе с разговором останавливают «стоп» и «остановись»; остальные — только с настройкой.
+        for text in ["стоп", "Джарвис, остановись", "стоп стоп", "прекрати"] {
+            assert!(stop_pauses_music(text, false) && stop_pauses_music(text, true), "{text}");
+        }
+        for text in ["хватит", "заткнись", "Джарвис, замолчи", "тихо", "отбой"] {
+            assert!(!stop_pauses_music(text, false) && stop_pauses_music(text, true), "{text}");
+        }
+        for text in ["пока", "спасибо, пока", "закончи разговор", "на этом всё", "не останавливайся", "стоп?", "включи свет"] {
+            assert!(!stop_pauses_music(text, true), "{text}");
+        }
+        for text in ["останови музыку", "Джарвис, поставь на паузу", "выключи музыку пожалуйста", "пауза"] {
+            assert!(only_music_stop(text), "{text}");
+        }
+        for text in ["останови музыку и расскажи анекдот про кота", "какая погода", ""] {
+            assert!(!only_music_stop(text), "{text}");
+        }
         assert!(is_stop("закрой чат"));
         assert!(is_stop("Выключи меня."));
         assert!(!is_stop("Выключи меня из списка."));

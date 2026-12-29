@@ -3527,6 +3527,11 @@ impl Engine {
             SpotAction::DismissTimer => {
                 self.dismiss_timer(phrase);
             }
+            SpotAction::EndChat if fastcmd::stop_pauses_music(phrase, self.store.with(|s| s.stop_pauses_music)) => {
+                log::info!("Джарвис: «{phrase}» — стоп и музыке: так выбрано в настройках (встроенный распознаватель)");
+                self.stop_voice(&format!("сказали «{phrase}»"));
+                self.journal.note("стоп", phrase, "");
+            }
             SpotAction::EndChat => {
                 log::info!("Джарвис: «{phrase}» — разговор закрыт, музыка не тронута (встроенный распознаватель)");
                 self.end_chat(&format!("сказали «{phrase}»"));
@@ -6061,6 +6066,11 @@ impl Engine {
             }
             if x.dialog().close_requested() || stop_session_flag.load(Ordering::SeqCst) {
                 let is_stop = x.dialog().stop_requested() || stop_session_flag.load(Ordering::SeqCst);
+                // Модель закрыла разговор инструментом раньше, чем колонка разобрала «стоп»:
+                // музыку ставим на паузу здесь, иначе голос замолчит, а она продолжит играть.
+                if is_stop && fastcmd::stop_pauses_music(&x.dialog().user_turn_snapshot().text, self.store.with(|s| s.stop_pauses_music)) {
+                    self.pause_music_with_stop();
+                }
                 self.player.stop(true);
                 self.player.wait_released(Duration::from_millis(1500));
                 if is_stop {
@@ -6641,7 +6651,7 @@ impl Engine {
                 note("секундомер", &reply);
                 return HandleResult::DoneSay(reply);
             }
-            if fastcmd::is_stop_all(&cmd) {
+            if fastcmd::stop_pauses_music(&cmd, self.store.with(|s| s.stop_pauses_music)) {
                 self.stop_voice("голосовая команда «стоп»");
             } else {
                 quiet();
@@ -7789,6 +7799,15 @@ impl Engine {
     }
 
     /// Прервать разговор и поставить активную музыку на паузу (голосовая команда «стоп»).
+    /// Музыка на паузу вслед за «стоп», когда разговор закрывает тот, кто вызвал.
+    fn pause_music_with_stop(&self) {
+        if self.alarm_blocks_voice() { return; }
+        log::info!("музыка: пауза вместе с концом разговора");
+        self.music.cancel_voice_resume();
+        let (music, host) = (self.music.clone(), self.host.clone());
+        self.rt.spawn(async move { music.pause_all(&host).await; });
+    }
+
     pub fn stop_voice(&self, reason: &str) {
         if self.alarm_blocks_voice() { return; }
         self.music.cancel_voice_resume();

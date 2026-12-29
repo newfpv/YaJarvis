@@ -999,6 +999,9 @@ pub struct Settings {
     /// Насколько приглушать, дБ (ALICE_DUCK_DB).
     #[serde(default = "default_alice_duck_db")]
     pub alice_duck_db: i64,
+    /// «Хватит», «замолчи», «тихо» в разговоре ставят музыку на паузу, как «стоп». Без этого они только закрывают разговор.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stop_pauses_music: bool,
     pub vol_scale: i64,
     pub lan_only: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1214,6 +1217,7 @@ impl Default for Settings {
             volume: 40,
             music_volume: DEFAULT_MUSIC_VOLUME,
             alice_duck: true,
+            stop_pauses_music: false,
             alice_duck_db: DEFAULT_ALICE_DUCK_DB,
             vol_scale: 0,
             lan_only: true,

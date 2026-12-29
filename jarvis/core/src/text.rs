@@ -31,7 +31,7 @@ impl Engine {
         }
         if !crate::multiroom::house::matches(command) && fastcmd::is_stop(command) {
             let e = self.clone();
-            let all = fastcmd::is_stop_all(command);
+            let all = fastcmd::stop_pauses_music(command, self.store.with(|s| s.stop_pauses_music));
             let _ = tokio::task::spawn_blocking(move || {
                 if all {
                     e.stop_voice("написали стоп")

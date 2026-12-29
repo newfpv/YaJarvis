@@ -1404,7 +1404,12 @@ impl Tools {
                     crate::plugins::clip(u, 80)
                 );
             }
-            return m(normalized).await;
+            let reply = m(normalized).await;
+            // Короткая просьба «останови музыку» — это и конец разговора: возвращаться к прежней теме незачем.
+            if matches!(reply.as_str(), "Пауза." | "Выключил.") && user_text.as_deref().is_some_and(crate::fastcmd::only_music_stop) {
+                self.request_close_after_reply();
+            }
+            return reply;
         }
         if matches!(name, "recall_conversation" | "edit_memory")
             && let Some(m) = self.memory.as_ref().filter(|m| m.enabled()) {
@@ -2041,6 +2046,37 @@ mod tests {
         for command in ["выключи свет", "Джарвис, сделай потеплее", "приглуши торшер", "какая температура в спальне", "подними шторы"] {
             assert!(unless_talking(command, slow(5500)).await.is_some(), "{command}");
         }
+    }
+
+    /// «Останови музыку» посреди разговора: модель ставит паузу, и разговор закрывается.
+    #[tokio::test]
+    async fn a_short_music_stop_closes_the_talk_after_the_reply() {
+        let dir = std::env::temp_dir().join(format!("jarvis-tools-mstop-{}", crate::settings::rand_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let mut tools = Tools::new(Host::new(dir.clone(), crate::plugins::Hooks::default()), store);
+        tools.music_ctl = Some(Arc::new(|command: String| {
+            Box::pin(async move { if command.contains("пауз") || command.contains("останов") { "Пауза.".to_string() } else { "Следующий трек.".to_string() } })
+        }));
+        for (said, command, closes) in [
+            ("Джарвис, останови музыку", "останови музыку", true),
+            ("поставь на паузу", "пауза", true),
+            ("останови музыку и расскажи анекдот про кота", "останови музыку", false),
+            ("следующий трек", "следующий трек", false),
+        ] {
+            let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut ctx = test_voice_ctx({ let f = closed.clone(); Arc::new(move || f.store(true, std::sync::atomic::Ordering::SeqCst)) }, None);
+            let text = said.to_string();
+            ctx.user_turn = Arc::new(move || crate::session::UserTurnSnapshot {
+                recent: Vec::new(), turn_id: 1, text: text.clone(), user_turns: 2, turn_complete: true, user_finalized: true,
+                since_last_user_chunk: Duration::from_millis(400), has_recent_input: false,
+            });
+            let _guard = tools.enter_voice_session(ctx);
+            let reply = tools.call("music_control", &json!({"command": command}).to_string()).await;
+            assert!(!reply.is_empty());
+            assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), closes, "{said}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn test_voice_ctx(

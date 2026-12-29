@@ -12,6 +12,7 @@
 
 <script>
   import { onMount } from "svelte";
+  import { ask } from "#helpers/ask.js";
   import { api, icon, toast } from "#helpers/core.js";
   import styles from "./BackgroundRecording.module.css";
 
@@ -122,8 +123,8 @@
     void change("PUT", cloudUrl, {});
   }
 
-  function disconnect() {
-    if (result?.connected && !confirm("Отключить Яндекс Диск? Уже загруженные записи на Диске останутся.")) return;
+  async function disconnect() {
+    if (result?.connected && !await ask("Отключить Яндекс Диск? Уже загруженные записи на Диске останутся.")) return;
     void change("DELETE", cloudUrl);
   }
 

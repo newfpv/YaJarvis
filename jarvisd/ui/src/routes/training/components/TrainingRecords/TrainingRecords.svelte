@@ -6,6 +6,7 @@
 
 <script>
   import { onMount } from "svelte";
+  import { ask } from "#helpers/ask.js";
   import { api, icon, toast } from "#helpers/core.js";
   import BackgroundRecording from "../BackgroundRecording/BackgroundRecording.svelte";
   import RecordReview from "../RecordReview/RecordReview.svelte";
@@ -38,6 +39,10 @@
   } from "./records.js";
   import styles from "./TrainingRecords.module.css";
 
+  let { phrase, profileId, onrefined } = $props();
+  let scope = $derived("?profile_id=" + encodeURIComponent(profileId));
+  let refining = $state(false);
+
   const MAX_HISTORY = 30;
   const MAX_PENDING_DELETES = 10;
 
@@ -64,7 +69,7 @@
   let feedbackTimer = null;
   const moveQueue = [];
   const pendingDeletes = [];
-  let drainingMoves = false;
+  let drainingMoves = null;
   let moveEpoch = 0;
   let syncTimer = null;
 
@@ -87,8 +92,8 @@
   }));
   let filters = $derived([
     ["all", "Все", clips.length],
-    ["pos", "Джарвис", counts.pos || 0],
-    ["false", "Не Джарвис", counts.false || 0],
+    ["pos", phrase, counts.pos || 0],
+    ["false", "Не " + phrase, counts.false || 0],
     ["bg", "Фон", counts.bg || 0],
     ["todo", "Не проверено", clips.filter(needsReview).length],
   ]);
@@ -157,7 +162,7 @@
     }
     const epoch = moveEpoch;
     try {
-      const url = force ? recordsUrl + "?refresh=1" : recordsUrl;
+      const url = recordsUrl + scope + (force ? "&refresh=1" : "");
       const rawFresh = await api("GET", url, undefined, { signal });
       if (!force && (epoch !== moveEpoch || drainingMoves || moveQueue.length)) return;
       const fresh = applyPendingDeletesMask(rawFresh);
@@ -233,34 +238,33 @@
     });
   }
 
-  async function drainMoves() {
-    if (drainingMoves) return;
-    drainingMoves = true;
+  function drainMoves() {
+    // Training and downloads must wait for the last optimistic answer.
+    return drainingMoves ??= sendMoves().finally(() => { drainingMoves = null; });
+  }
+
+  async function sendMoves() {
     clearTimeout(syncTimer);
     syncTimer = null;
     let failed = false;
-    try {
-      while (moveQueue.length && !signal.aborted) {
-        const { clip, to } = moveQueue.shift();
-        try {
-          await api("POST", recordsUrl + "/move", { kind: clip.kind, name: clip.name, to, reviewed: true }, { signal });
-        } catch (failure) {
-          const msg = failure?.message || "";
-          const missing = /не найдена|not found|404/i.test(msg);
-          if (missing) {
-            if (!signal.aborted) toast("Одна запись уже была перемещена — пропускаю");
-            continue;
-          }
-          failed = true;
-          moveQueue.length = 0;
-          if (!signal.aborted) toast(msg, true);
-          break;
+    while (moveQueue.length && !signal.aborted) {
+      const { clip, to } = moveQueue.shift();
+      try {
+        await api("POST", recordsUrl + "/move", { kind: clip.kind, name: clip.name, to, reviewed: true }, { signal });
+      } catch (failure) {
+        const msg = failure?.message || "";
+        const missing = /не найдена|not found|404/i.test(msg);
+        if (missing) {
+          if (!signal.aborted) toast("Одна запись уже была перемещена — пропускаю");
+          continue;
         }
+        failed = true;
+        moveQueue.length = 0;
+        if (!signal.aborted) toast(msg, true);
+        break;
       }
-    } finally {
-      drainingMoves = false;
     }
-    if (signal.aborted) return;
+    if (signal.aborted) return false;
     if (failed) {
       pendingDeletes.length = 0;
       reviewHistory = [];
@@ -274,6 +278,7 @@
         }
       }, 2500);
     }
+    return !failed;
   }
 
   function stopIfSelected(clip) {
@@ -294,8 +299,8 @@
 
   function previousAnswerLabel(entry) {
     switch (entry?.action) {
-      case "pos": return "Предыдущий выбор: «Джарвис»";
-      case "false": return "Предыдущий выбор: «Не Джарвис»";
+      case "pos": return `Предыдущий выбор: «${phrase}»`;
+      case "false": return `Предыдущий выбор: «Не ${phrase}»`;
       case "skip": return "Было пропущено";
       case "delete": return "Удаление отменено";
       default: return "";
@@ -382,8 +387,9 @@
       moveQueue.push({ clip: item.clip, to: "delete" });
     }
     if (moveQueue.length || drainingMoves) {
-      await drainMoves();
+      return await drainMoves();
     }
+    return true;
   }
 
   function flushPendingDeletesKeepalive() {
@@ -590,7 +596,7 @@
     event.preventDefault();
     const href = event.currentTarget.getAttribute("href");
     void run(async () => {
-      await flushPendingDeletesToQueue();
+      if (!await flushPendingDeletesToQueue()) return;
       if (!signal.aborted && href) {
         const link = document.createElement("a");
         link.href = href;
@@ -600,11 +606,11 @@
     });
   }
 
-  function clearRecords() {
+  async function clearRecords() {
     const prompt = hasCloud
-      ? "Удалить все записи с колонки и из папки YaJarvis на Яндекс Диске? Сначала лучше скачать архив."
-      : "Удалить все записи для обучения? Сначала лучше скачать архив.";
-    if (busy || !confirm(prompt)) return;
+      ? `Удалить записи «${phrase}» с колонки и из папки YaJarvis на Яндекс Диске? Сначала лучше скачать архив.`
+      : `Удалить записи для «${phrase}»? Сначала лучше скачать архив.`;
+    if (busy || !await ask(prompt)) return;
     void run(async () => {
       clearTimeout(syncTimer);
       syncTimer = null;
@@ -614,9 +620,24 @@
       revisit = null;
       moveEpoch++;
       clearClipCache();
-      await api("DELETE", recordsUrl, undefined, { signal });
+      await api("DELETE", recordsUrl + scope, undefined, { signal });
       toast("Записи удалены");
       await refresh(true, false);
+    });
+  }
+
+  function refine() {
+    void run(async () => {
+      refining = true;
+      try {
+        if (!await flushPendingDeletesToQueue()) return;
+        const result = await api("POST", "/api/train/wake/refine", { id: profileId }, { signal });
+        if (signal.aborted) return;
+        await onrefined(result.profile.id);
+        toast(`Сохранена модель «${phrase}» · ${result.profile.id.slice(0, 6)}. Проверьте её в списке фраз.`);
+      } finally {
+        refining = false;
+      }
     });
   }
 
@@ -641,7 +662,7 @@
   <section class="sec">
     <div class="sec-h">
       <h2>Короткие записи</h2>
-      <p>Колонка сохраняет примеры «Джарвиса» для разметки.</p>
+      <p>Колонка сохраняет срабатывания «{phrase}» и фон. У каждой модели свои записи.</p>
     </div>
     <div class="sec-b">
       <label class="sw">
@@ -655,7 +676,7 @@
         <span class="tr"></span>Разметка голосом («тебе послышалось» / «правильно услышал»)
       </label>
       <div class="f">
-        <label for="train-limit">Лимит на колонке</label>
+        <label for="train-limit">Общий лимит на колонке</label>
         <select id="train-limit" value={data.limit_mb} disabled={busy}
           onchange={(event) => changeSettings(event, "limit_mb", Number(event.currentTarget.value))}>
           {#each limitOptions as megabytes (megabytes)}
@@ -682,12 +703,13 @@
 
   <section class="sec">
     <div class="sec-h">
-      <h2>Проверка записей «Джарвис»</h2>
+      <h2>Проверка записей «{phrase}»</h2>
       <p>Клавиши 1 и 2 выбирают отметку, R включает запись с начала, пробел ставит на паузу, Backspace возвращает к предыдущей записи.</p>
     </div>
     <div class="sec-b">
       {#if activeClip}
         <RecordReview
+          {phrase}
           clip={activeClip}
           {visitToken}
           remaining={remainingCount}
@@ -738,29 +760,47 @@
     </div>
   </section>
 
+  {#if data.can_refine}
+    <section class="sec">
+      <div class="sec-h">
+        <h2>Дообучить «{phrase}» на колонке</h2>
+        <p>Нужно 5 подтверждённых обращений и 3 ложных срабатывания или записи фона.
+          Колонка сохранит новую модель отдельно. Проверьте её в списке фраз перед включением.</p>
+      </div>
+      <div class="sec-b">
+        <button class="btn primary" type="button" disabled={busy} onclick={refine}>
+          {refining ? "Дообучаю…" : "Дообучить на колонке"}
+        </button>
+      </div>
+    </section>
+  {/if}
+
   <section class="sec">
     <div class="sec-h">
       <h2>Дообучить на компьютере</h2>
-      <p>В архив входят размеченные записи, модель и скрипт дообучения.</p>
+      <p>В архив входят все записи выбранной модели. Для обучения используются проверенные обращения, ложные срабатывания и фон.</p>
     </div>
     <div class="sec-b {styles.finetune}">
       <div class="row">
         <div class="chips">
-          <span class="chip k-pos">Джарвис <b>{counts.pos || 0}</b></span>
-          <span class="chip k-false">Не Джарвис <b>{counts.false || 0}</b></span>
+          <span class="chip k-pos">{phrase} <b>{counts.pos || 0}</b></span>
+          <span class="chip k-false">Не {phrase} <b>{counts.false || 0}</b></span>
           <span class="chip">Фон <b>{counts.bg || 0}</b></span>
         </div>
         <span class="spacer"></span>
         {#if clips.length}
-          <a class="btn primary" href={recordsUrl + "/download"} download onclick={downloadArchive}>Скачать записи</a>
+          <a class="btn primary" href={recordsUrl + "/download" + scope} download onclick={downloadArchive}>Скачать записи</a>
         {:else}
           <button class="btn" type="button" disabled>Скачать записи</button>
         {/if}
       </div>
+      {#if !clips.length}
+        <p class="note">Здесь срабатывания из обычной жизни: включите «Собирать примеры», и колонка начнёт их складывать. Десять записей из «Новой фразы» сюда не попадают, они нужны только для обучения на колонке.</p>
+      {/if}
       <ol class="steps">
         <li><b>Скачайте и распакуйте архив.</b> Записи уже разложены по вашим ответам.</li>
         <li><b>Дообучите модель.</b> В распакованной папке установите зависимости командой <code>pip install torch numpy</code> и запустите <code>python finetune.py</code>.</li>
-        <li><b>Загрузите</b> <code>wake_new.bin</code> в разделе «Обучить фразу» с именем «Джарвис». Проверьте и выберите модель в списке.</li>
+        <li><b>Загрузите</b> <code>wake_new.bin</code> в разделе «Новая фраза» с именем «{phrase}». Проверьте и выберите модель в списке.</li>
       </ol>
       {#if data.prev_model}
         <div><button class="btn ghost {styles.restore}" type="button" disabled={busy} onclick={restoreModel}>Вернуть прежнюю модель «Джарвис»</button></div>
@@ -815,10 +855,10 @@
               {#if clip.kind === "bg"}
                 <button type="button" class="on" disabled>Фон</button>
               {:else}
-                <button type="button" class:on={clip.kind === "pos"} aria-pressed={clip.kind === "pos"} disabled={busy}
-                  onclick={() => clip.kind !== "pos" && moveClipOptimistic(clip, "pos")}>Джарвис</button>
-                <button type="button" class:on={clip.kind === "false"} aria-pressed={clip.kind === "false"} disabled={busy}
-                  onclick={() => clip.kind !== "false" && moveClipOptimistic(clip, "false")}>Не Джарвис</button>
+                <button type="button" class:on={clip.reviewed && clip.kind === "pos"} aria-pressed={clip.reviewed && clip.kind === "pos"} disabled={busy}
+                  onclick={() => (!clip.reviewed || clip.kind !== "pos") && moveClipOptimistic(clip, "pos")}>{phrase}</button>
+                <button type="button" class:on={clip.reviewed && clip.kind === "false"} aria-pressed={clip.reviewed && clip.kind === "false"} disabled={busy}
+                  onclick={() => (!clip.reviewed || clip.kind !== "false") && moveClipOptimistic(clip, "false")}>Не {phrase}</button>
               {/if}
             </div>
             <div class={styles.clipActions}>

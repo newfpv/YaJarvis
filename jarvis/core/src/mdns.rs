@@ -134,18 +134,20 @@ impl MdnsResponder {
         let mut last_host_mcast = Instant::now() - Duration::from_secs(10);
         let mut last_svc_mcast = Instant::now() - Duration::from_secs(10);
         let mut last_reannounce = Instant::now();
+        // Адрес узнаём у программы `ip`. Пакетов mDNS в сети десятки в секунду, запускать её на каждый нельзя.
+        let mut lan_ip: Option<Ipv4Addr> = None;
+        let mut lan_checked: Option<Instant> = None;
+        let mut bind_failed = false;
 
         loop {
             let ap = self.ap_active.load(Ordering::Acquire);
             let want_base = self.configured_base();
-            let lan_ip = if ap {
-                None
-            } else {
-                tokio::task::spawn_blocking(current_lan_ipv4)
-                    .await
-                    .ok()
-                    .flatten()
-            };
+            if ap {
+                (lan_ip, lan_checked) = (None, None);
+            } else if lan_checked.is_none_or(|at| at.elapsed() >= if lan_ip.is_some() { Duration::from_secs(15) } else { Duration::from_secs(2) }) {
+                lan_ip = tokio::task::spawn_blocking(current_lan_ipv4).await.ok().flatten();
+                lan_checked = Some(Instant::now());
+            }
             let port = self.panel_port();
 
             // Управляем лёгким редиректом с <lan_ip>:80 на :<panel_port>.
@@ -199,9 +201,13 @@ impl MdnsResponder {
                                 "mdns: активен http://{host}:{port} (и http://{host} при свободном 80-м порте, IP {ip})"
                             );
                             sock = Some(s);
+                            bind_failed = false;
                         }
                         Err(e) => {
-                            log::warn!("mdns: не удалось открыть сокет UDP 5353 для {ip}: {e}");
+                            if !std::mem::replace(&mut bind_failed, true) {
+                                log::warn!("mdns: не удалось открыть сокет UDP 5353 для {ip}: {e}");
+                            }
+                            active_ip = None; // пробуем снова, а не ждём, пока у колонки сменится адрес
                         }
                     }
                 } else {
@@ -211,7 +217,7 @@ impl MdnsResponder {
 
             let Some(ref active_sock) = sock else {
                 tokio::select! {
-                    _ = self.notify.notified() => {}
+                    _ = self.notify.notified() => lan_checked = None,
                     _ = tokio::time::sleep(Duration::from_secs(3)) => {}
                 }
                 continue;
@@ -222,7 +228,7 @@ impl MdnsResponder {
             let inst_fqdn = instance_fqdn(&claimed_label);
 
             tokio::select! {
-                _ = self.notify.notified() => {}
+                _ = self.notify.notified() => lan_checked = None,
                 _ = tokio::time::sleep(Duration::from_secs(4)) => {
                     if last_reannounce.elapsed() >= Duration::from_secs(60) {
                         let pkt = build_announcement(&host_fqdn, &inst_fqdn, ip, port, TTL_DEFAULT, &model_id, &version);
@@ -234,6 +240,7 @@ impl MdnsResponder {
                 res = active_sock.recv_from(&mut buf) => {
                     let Ok((n, peer)) = res else {
                         sock = None;
+                        active_ip = None;
                         continue;
                     };
                     let pkt = &buf[..n];
@@ -401,7 +408,7 @@ async fn announce_twice(
     let _ = sock.send_to(&pkt, mcast).await;
 }
 
-fn current_lan_ipv4() -> Option<Ipv4Addr> {
+pub(crate) fn current_lan_ipv4() -> Option<Ipv4Addr> {
     #[cfg(target_os = "linux")]
     {
         if let Some(s) = crate::wifi::has_ipv4_on_wlan0()
@@ -534,11 +541,21 @@ async fn handle_port80_conn(mut stream: TcpStream, peer: SocketAddr, panel_port:
         _ => return,
     };
     let domain = mdns.active_domain();
-    let resp = build_redirect_response(&buf[..n], &domain, panel_port);
+    let scheme = if mdns.store.with(|s| s.https_only) { "https" } else { "http" };
+    let resp = build_redirect_response_with_scheme(&buf[..n], &domain, panel_port, scheme);
     let _ = stream.write_all(resp.as_bytes()).await;
 }
 
 pub fn build_redirect_response(req_bytes: &[u8], fallback_host: &str, panel_port: u16) -> String {
+    build_redirect_response_with_scheme(req_bytes, fallback_host, panel_port, "http")
+}
+
+pub fn build_redirect_response_with_scheme(
+    req_bytes: &[u8],
+    fallback_host: &str,
+    panel_port: u16,
+    scheme: &str,
+) -> String {
     let text = String::from_utf8_lossy(req_bytes);
     let mut lines = text.lines();
     let req_line = lines.next().unwrap_or("");
@@ -578,7 +595,7 @@ pub fn build_redirect_response(req_bytes: &[u8], fallback_host: &str, panel_port
     }
 
     format!(
-        "HTTP/1.1 302 Found\r\nLocation: http://{host}:{panel_port}{path}\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        "HTTP/1.1 302 Found\r\nLocation: {scheme}://{host}:{panel_port}{path}\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
     )
 }
 

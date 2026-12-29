@@ -612,7 +612,8 @@ int main(int argc, char **argv) {
     if (!conf) return 3;
     err = NULL;
     int rate = conf_rate(conf, &err);
-    failed("частота", err);
+    if (rate > 0) warn_err("частота", err);
+    else failed("частота", err);
 
     /* Моно: обработанным микрофоном заполняем все каналы модели. Три канала: каждому типу — свой. */
     const char *ch3_env = getenv("JARVIS_SPOT_CH3");
@@ -622,7 +623,11 @@ int main(int argc, char **argv) {
     for (int t = 0; t < TYPES; t++) {
         err = NULL;
         long c = conf_chans(conf, t, &err);
-        if (failed("каналы", err)) continue;
+        if (c < 0) {
+            failed("каналы", err);
+            continue;
+        }
+        warn_err("каналы", err);
         for (long i = 0; i < c && c < 8 && n < MAXCH; i++) {
             src[n] = !ch3 ? 0 : t == 3 ? 1 : t == 4 ? 2 : 0;
             types[n++] = t;
@@ -681,8 +686,11 @@ int main(int argc, char **argv) {
             if (sp_meta) {
                 err = NULL;
                 const char *meta = sp_meta(sp, &err);
-                if (err && err_free) err_free(err);
-                else if (meta) conf = parse_max_conf(meta);
+                if (err) {
+                    release_err(err);
+                } else if (meta) {
+                    conf = parse_max_conf(meta);
+                }
             }
             long long t = now_ms();
             const char *name = ph ? ph : "";

@@ -1,28 +1,41 @@
 <script>
   import SettingRange from "#components/SettingRange.svelte";
   import SettingSelect from "#components/SettingSelect.svelte";
+  import { ask } from "#helpers/ask.js";
+  import { shownFor, neededFor } from "#helpers/conditions.js";
   import YouTubeReplacements from "../../../../plugins/components/YouTubeReplacements.svelte";
   import CardActions from "./CardActions.svelte";
   import PluginCollection from "./PluginCollection.svelte";
   import PluginNotes from "#components/PluginNotes.svelte";
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
+  import { livePage, optionList } from "#state/pluginPage.svelte.js";
   import {
     installConnectionPlugin, openRelatedService, removeConnectionPlugin, saveConnectionPlugin,
     setConnectionPluginEnabled, updateConnectionPlugin,
   } from "#state/connections.js";
-  import { icon } from "#helpers/core.js";
+  import { api, icon, toast } from "#helpers/core.js";
+  import { reload, speaker, profileWakeWords } from "#state/panelState.js";
   import { PL_KIND, plCatItem, plHasUpdate, plSize, plSourceUrl } from "#state/plugins.js";
 
   let { plugin, services, training, inline = false } = $props();
   let installed = $derived(plugin.inst);
   let item = $derived(installed || plugin);
   let guidedYandex = $derived(installed?.id === "yandex-music" && services.some((service) => service.id === "yandex-music"));
-  let fields = $derived(guidedYandex ? [] : installed?.settings || []);
-  let topFields = $derived(fields.filter((field) => !field.section));
+  const live = livePage(() => installed, () => draft);
+  onDestroy(() => live.stop());
+  let fields = $derived(guidedYandex ? [] : live.fields(installed?.settings || []));
+  const COLLECTION_TYPES = new Set(["table", "repeater", "sequence"]);
+  const isCollection = (type) => COLLECTION_TYPES.has(type);
+  const cloneJson = (v) => (v == null ? [] : JSON.parse(JSON.stringify(v)));
+
+  let draft = $state(untrack(() => Object.fromEntries(fields.map((field) => [field.key, initialValue(field)]))));
+  // Filtering controls presentation and submission only. The draft spans every section.
+  let visible = $derived(fields.filter((field) => shownFor(field, draft)));
+  let topFields = $derived(visible.filter((field) => !field.section));
   let sectionGroups = $derived.by(() => {
     const groups = [];
     const byName = new Map();
-    for (const field of fields) {
+    for (const field of visible) {
       if (!field.section) continue;
       let group = byName.get(field.section);
       if (!group) {
@@ -40,11 +53,35 @@
     item.version && `v${item.version}`, PL_KIND[item.kind] || item.kind, item.size && plSize(item.size), item.author,
     !installed && plugin.stars ? `★ ${plugin.stars}` : "",
   ].filter(Boolean));
-  const COLLECTION_TYPES = new Set(["table", "repeater", "sequence"]);
-  const isCollection = (type) => COLLECTION_TYPES.has(type);
-  const cloneJson = (v) => (v == null ? [] : JSON.parse(JSON.stringify(v)));
+  let wakeWords = $derived.by(() => {
+    if (!fields.some((f) => f.options_source === "wake_profiles")) return [];
+    const settings = $speaker.settings;
+    const words = new Map();
+    for (const { id, phrase } of $speaker.wake_profiles || []) {
+      if (!id) continue;
+      const owner = $speaker.profiles.find(p => profileWakeWords(p).includes("profile:" + id));
+      const enabled = settings.wake_profile === id || !!owner;
+      if (owner || !words.get(phrase)?.enabled) words.set(phrase, { id, owner, enabled });
+    }
+    return [...words];
+  });
+  let assistant = $derived($speaker?.profiles?.find(p => p.id === $speaker.active));
+  let binding = $state(false);
 
-  let draft = $state(untrack(() => Object.fromEntries(fields.map((field) => [field.key, initialValue(field)]))));
+  async function bindWord(word, phrase) {
+    const profile = assistant;
+    if (!await ask(`Добавить «${phrase}» ассистенту «${profile.name}»? Остальные слова активации сохранятся.`)) return;
+    binding = true;
+    try {
+      await api("PUT", "/api/profile/wake-word", { profile: profile.id, word: word.id });
+      await reload();
+      toast(`«${phrase}» добавлено`);
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      binding = false;
+    }
+  }
   let shown = $state({});
   let toggling = $state(false);
   let installing = $state(false);
@@ -82,7 +119,11 @@
     if (field.type === "password") return "";
     if (field.type === "bool") return Boolean(value);
     if (isRangeField(field)) return rangeValue(field, value);
-    if (field.type === "select") return field.options?.includes(value) ? value : field.options?.[0] ?? "";
+    if (field.type === "select") {
+      // Варианты приходят от плагина позже: сохранённое значение до этого не теряем.
+      if (installed?.live_page) return value ?? "";
+      return field.options?.includes(value) ? value : field.options?.[0] ?? "";
+    }
     if (isCollection(field.type)) return Array.isArray(value) ? cloneJson(value) : [];
     return value ?? "";
   }
@@ -91,6 +132,15 @@
     for (const field of fields) {
       if (!Object.hasOwn(draft, field.key)) draft[field.key] = initialValue(field);
     }
+  });
+
+  // Плагин подставил значение в поле: показываем его, сохранит человек сам.
+  $effect(() => {
+    for (const [key, value] of Object.entries(live.values)) untrack(() => { draft[key] = cloneValue(value); });
+  });
+  const cloneValue = (v) => (v && typeof v === "object" ? JSON.parse(JSON.stringify(v)) : v);
+  $effect(() => {
+    if (installed?.live_page && installed.running) live.watch(JSON.stringify(draft), installed.values);
   });
 
   async function toggle(next) {
@@ -106,7 +156,7 @@
     return value;
   }
 
-  let changes = $derived(Object.fromEntries(fields.flatMap((field) => {
+  let changes = $derived(Object.fromEntries(visible.flatMap((field) => {
     const { key, type } = field;
     if (!Object.hasOwn(draft, key)) return [];
     const value = settingValue(type, draft[key]);
@@ -160,9 +210,56 @@
 
 {#snippet fieldControl(field, id)}
   {@const value = installed.values?.[field.key]}
-  {#if field.type === "select"}
+  {#if field.type === "text" && field.options_source === "time"}
+    <input {id} type="time" required data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+  {:else if field.type === "text" && field.options_source === "assistant_profiles"}
+    {@const profiles = $speaker?.profiles || []}
+    {@const current = draft[field.key]}
     <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
-      {#each field.options || [] as option}<option>{option}</option>{/each}
+      <option value="">Активный ассистент</option>
+      {#if current && !profiles.some(p => p.id === current)}
+        {@const named = profiles.find(p => p.name.toLowerCase() === current.trim().toLowerCase())}
+        <option value={current} disabled={!named}>{named ? `${named.name} — по имени` : `${current} — не найден`}</option>
+      {/if}
+      {#each profiles as profile (profile.id)}
+        <option value={profile.id}>{profile.name}</option>
+      {/each}
+    </select>
+  {:else if field.type === "text" && field.options_source === "wake_profiles"}
+    {@const current = draft[field.key]}
+    <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+      <option value="">Выключено</option>
+      {#if current && !wakeWords.some(([phrase]) => phrase === current)}
+        <option value={current} disabled>{current} — не найдено</option>
+      {/if}
+      {#each wakeWords as [phrase, word] (phrase)}
+        <option value={phrase}>{phrase}</option>
+      {/each}
+    </select>
+    {#if current}
+      {@const word = wakeWords.find(([phrase]) => phrase === current)?.[1]}
+      {#if !word}
+        <small role="status">Слово удалено. Выберите другое или выключите активацию.</small>
+      {:else if !$speaker.settings.wake_training}
+        <small role="status">Включите плагин «Обучение слова».</small>
+      {:else if !$speaker.settings.wake_enabled || !$speaker.speaker.wake_model}
+        <small role="status">Распознавание недоступно. Проверьте активацию голосом в настройках колонки.</small>
+      {:else}
+        {#if word.enabled}
+          <small role="status" style="color:var(--green, #26965a)">● Активно · {word.owner?.name || "для всей колонки"}</small>
+        {:else}
+          <small role="status">Слово не активно. Включите его для ассистента.</small>
+        {/if}
+        {#if !word.owner && assistant}
+          <button type="button" class="btn sm" disabled={binding || saving} onclick={() => bindWord(word, current)}>
+            {word.enabled ? "Закрепить за ассистентом" : "Включить для ассистента"} «{assistant.name}»
+          </button>
+        {/if}
+      {/if}
+    {:else if !wakeWords.length}<small>Добавьте слово в плагине «Обучение слова».</small>{/if}
+  {:else if field.type === "select"}
+    <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+      {#each optionList(field, draft[field.key]) as option (option.value)}<option value={option.value}>{option.label}</option>{/each}
     </select>
   {:else if field.type === "textarea"}
     <textarea {id} rows="4" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}></textarea>
@@ -186,7 +283,7 @@
 {#snippet inlineField(field)}
   {@const id = "pl-setting-" + field.key}
   <div class="f" class:wide={field.type === "textarea" || isCollection(field.type)}>
-    <label for={id}>{field.label || field.key}</label>
+    <label for={id}>{field.label || field.key}{neededFor(field, draft) ? " *" : ""}</label>
     {#if field.type === "bool"}
       <SettingSelect {id} label={field.label || field.key} value={!!draft[field.key]}
         onchange={(next) => { draft[field.key] = next; }} />
@@ -204,7 +301,7 @@
   {@const value = installed.values?.[field.key]}
   {@const id = "pl-setting-" + field.key}
   {#snippet label()}
-    {field.label || field.key}
+    {field.label || field.key}{neededFor(field, draft) ? " *" : ""}
   {/snippet}
   {#if field.type === "bool"}
     <div class="f">
@@ -221,13 +318,7 @@
   {:else}
     <div class="f">
       <label for={id}>{@render label()}</label>
-      {#if field.type === "select"}
-        <select {id} data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
-          {#each field.options || [] as option}<option>{option}</option>{/each}
-        </select>
-      {:else if field.type === "textarea"}
-        <textarea {id} rows="4" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}></textarea>
-      {:else if field.type === "password"}
+      {#if field.type === "password"}
         <div class="row">
           <input {id} type={shown[field.key] ? "text" : "password"} autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
             data-k={field.key} data-type={field.type}
@@ -236,16 +327,8 @@
             {shown[field.key] ? "Скрыть" : "Показать"}
           </button>
         </div>
-      {:else if isRangeField(field)}
-        {@const bounds = rangeBounds(field)}
-        <SettingRange {id} label={field.label || field.key} min={bounds.min} max={bounds.max} step={bounds.step}
-          value={rangeValue(field, draft[field.key])}
-          format={(v) => `${v}${field.unit || ""}`}
-          onchange={(next) => { draft[field.key] = next; }} />
-      {:else if field.type === "number"}
-        <input {id} type="number" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
       {:else}
-        <input {id} type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-k={field.key} data-type={field.type} bind:value={draft[field.key]}>
+        {@render fieldControl(field, id)}
       {/if}
       {#if field.hint}<small class="muted">{field.hint}</small>{/if}
     </div>
@@ -253,10 +336,11 @@
 {/snippet}
 
 {#if inline}
-  {#if fields.length}
+  {#if visible.length}
     <section class="sec">
       <div class="sec-h"><h2>Настройки</h2></div>
       <div class="sec-b">
+        {#if live.error}<p class="note bad" role="status">{live.error}</p>{/if}
         {#each topFields as field (field.key)}
           {@render inlineField(field)}
           {#if installed?.id === "youtube" && installed.enabled && field.key === "uncensored_enabled" && draft[field.key]}
@@ -295,7 +379,7 @@
       <div class="sec-h"><h2>Действия</h2></div>
       <div class="sec-b svc-inline">
         {#key installed.id + ":" + installed.version}
-          <CardActions id={installed.id} actions={installed.actions} />
+          <CardActions id={installed.id} actions={installed.actions} dynamic={installed.provides?.includes("panel_state")} settings={installed.values} />
         {/key}
       </div>
     </section>
@@ -311,7 +395,7 @@
   </div>
 {:else}
   <p class="cn-about">{training !== undefined ? "Меняет фразу активации или дообучает «Джарвис» по вашим записям." : plugin.description || ""}</p>
-  {#if fields.length}
+  {#if visible.length}
     <div class="cn-body plg-form">
       {#each topFields as field (field.key)}
         {@render dialogField(field)}
@@ -330,6 +414,7 @@
     <div class="row"><span class="spacer"></span><button class="btn primary save" type="button"
       data-pl-save={installed.id} disabled={saving || !Object.keys(changes).length} onclick={save}>Сохранить</button></div>
   {/if}
+  {#if live.error}<p class="note bad" role="status">{live.error}</p>{/if}
   {#if services.length}
     <div class="cx-links">
       <b>{services.length > 1 ? "Входы и ключи этого плагина" : "Вход и настройки"}</b>
@@ -347,7 +432,7 @@
   {/if}
   {#if !guidedYandex && installed.running && installed.actions?.length}
     {#key installed.id + ":" + installed.version}
-      <CardActions id={installed.id} actions={installed.actions} />
+      <CardActions id={installed.id} actions={installed.actions} dynamic={installed.provides?.includes("panel_state")} settings={installed.values} />
     {/key}
   {/if}
   <div class="cx-plug">

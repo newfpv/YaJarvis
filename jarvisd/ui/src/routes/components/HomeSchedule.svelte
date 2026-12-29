@@ -6,8 +6,10 @@
   import ScheduleSheet from "./ScheduleSheet.svelte";
   import { page } from "$app/state";
   import { goto } from "$app/navigation";
+  import { fitRows } from "#helpers/fitRows.js";
 
   const labels = { alarm: "Будильник", timer: "Таймер", reminder: "Напоминание" };
+  const shortLabels = { alarm: "Будил.", timer: "Таймер", reminder: "Напомн." };
   const controller = new AbortController();
   const { signal } = controller;
 
@@ -94,6 +96,9 @@
     if (item.kind === "timer") return item.label ? labels.timer : "";
     if (item.repeat_days?.length) {
       if (item.repeat_days.length === 7) return "Каждый день";
+      const days = [...item.repeat_days].sort((a, b) => a - b).join(",");
+      if (days === "0,1,2,3,4") return "Будни";
+      if (days === "5,6") return "Выходные";
       return item.repeat_days.map(n => ["Пн","Вт","Ср","Чт","Пт","Сб","Вс"][n]).join(", ");
     }
     if (!item.date) return "";
@@ -119,7 +124,11 @@
 <section class="card agenda" aria-label="Расписание">
   <div class="agenda-top">
     <h2 class="agenda-h">Расписание</h2>
-    <a class="meta agenda-all" href="/#alarms">Будильники и настройки {@html icon("right")}</a>
+    <a class="meta agenda-all" href="/#alarms">
+      <span class="agenda-all-full">Будильники и настройки</span>
+      <span class="agenda-all-short">Все</span>
+      {@html icon("right")}
+    </a>
   </div>
   {#if error}
     <p class="err" role="alert">Расписание не обновилось <button type="button" disabled={busy} onclick={load}>Повторить</button></p>
@@ -127,7 +136,7 @@
   {#if !populated}
     <p class="none">{loaded || error ? "Сейчас ничего нет" : ""}</p>
   {:else}
-    <div class="events">
+    <div class="events" use:fitRows>
       {#if ringing}
         <div class="ringing" role="alert">
           <strong>{ringing.label || (ringing.kind === "timer" ? "Время вышло" : labels[ringing.kind])} {ringing.kind === "alarm" ? ringing.time : ""}</strong>
@@ -176,15 +185,15 @@
   {/if}
   <div class="create">
     {#each Object.entries(labels) as [kind, label]}
-      <button type="button" class={"add-" + kind} disabled={busy} aria-haspopup="dialog"
+      <button type="button" class={"add-" + kind} disabled={busy} aria-haspopup="dialog" aria-label={"Добавить: " + label.toLowerCase()}
         onclick={() => editor = {kind}}>
-        {@html icon("plus")}{label}
+        {@html icon("plus")}<span class="add-full">{label}</span><span class="add-short">{shortLabels[kind]}</span><span class="add-icon">{@render symbol(kind)}</span>
       </button>
     {/each}
   </div>
 </section>
 {#if sheet}
-  {#key sheet}<ScheduleSheet tab={sheet} onClose={() => { void goto("/", { replaceState: true, noScroll: true }); void load(); }} />{/key}
+  {#key sheet}<ScheduleSheet tab={sheet} onClose={() => { void goto("/", { replace: true, reset: false }); void load(); }} />{/key}
 {/if}
 {#if editor?.kind === "alarm"}
   <AlarmDialog item={editor} {change} {busy} {providers} {defaultSound} onClose={() => { editor = null; void load(); }} />
@@ -204,39 +213,46 @@
   }
   .agenda button:disabled {opacity:.55;cursor:default}
   .agenda button:focus-visible {outline-offset:-2px}
-  .agenda button:enabled:hover {color:var(--acc-ink);background:#ffffff08}
+  .agenda button:enabled:hover {color:var(--acc-ink);background:color-mix(in srgb,var(--fg) 6%,transparent)}
   .err {text-align:center;line-height:1.35}
   .err button {color:var(--acc-ink)}
   .create {
-    display:grid;grid-template-columns:1fr .9fr 1.2fr;flex:none;align-items:center;
+    display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px;flex:none;align-items:center;
     padding:6px 0;width:100%;border-top:1px solid var(--soft-line);
   }
-  .create button {flex-direction:row;font-size:clamp(11px,3.55cqi,14px);gap:4px;padding:0}
-  .create :global(.ic) {width:16px;height:16px;color:var(--acc-ink);stroke-width:2}
+  .create button {flex-direction:row;font-size:clamp(11px,3.3cqi,13.5px);gap:4px;padding:0 4px;white-space:nowrap;min-width:0;overflow:hidden}
+  .add-short,.add-icon {display:none}
+  .create .symbol {width:18px;height:18px;flex:none}
+  .create :global(.ic) {width:15px;height:15px;flex:none;color:var(--acc-ink);stroke-width:2}
   .none {flex:1;display:grid;place-items:center;min-height:96px;margin:0;color:var(--fg2);font:500 14px/1.4 var(--sans);text-align:center}
-  .agenda-top {display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0 4px}
-  .agenda-h {margin:0;color:var(--fg2);font:650 13px/1.3 var(--sans)}
-  .agenda-all {display:inline-flex;align-items:center;gap:2px;color:var(--fg3);text-decoration:none}
+  .agenda-top {display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 0 4px;min-width:0}
+  .agenda-h {margin:0;color:var(--fg2);font:650 13px/1.3 var(--sans);white-space:nowrap}
+  .agenda-all {display:inline-flex;align-items:center;gap:3px;line-height:1;color:var(--fg3);text-decoration:none;white-space:nowrap;flex:none}
+  .agenda-all-short {display:none}
   .agenda-all:hover {color:var(--acc-ink)}
-  .agenda-all :global(.ic) {width:14px;height:14px}
-  .events {min-height:0;overflow:auto;scrollbar-width:none;padding-block:5px;flex:1}
+  .agenda-all :global(.ic) {width:14px;height:14px;display:block;flex:none}
+  .events {
+    min-height:0;overflow:auto;scrollbar-width:none;padding-block:5px 10px;flex:1;
+    -webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 12px),transparent 100%);
+    mask-image:linear-gradient(to bottom,#000 calc(100% - 12px),transparent 100%);
+  }
   .event,.ringing,.summary {display:flex;align-items:center}
-  .event,.ringing {padding:6px 0;min-height:56px}
+  .event,.ringing {padding:6px 0;min-height:54px;gap:4px}
   .events > div + div {border-top:1px solid var(--soft-line)}
   .event .summary {flex:1;min-width:0;gap:clamp(8px,2.8cqi,15px);justify-content:flex-start;padding:6px;text-align:left;color:var(--fg);font-size:14px}
-  .summary span,.ringing strong {min-width:0;overflow-wrap:anywhere;line-height:1.4}
-  .summary span {font-weight:600}
-  .summary small {display:block;color:var(--fg2);font-weight:500;line-height:1.4;margin-top:3px}
-  .summary b {font-weight:700;font-size:clamp(16px,4.75cqi,21px);line-height:1.25;font-variant-numeric:tabular-nums}
-  .summary .symbol {width:21px;height:21px;color:var(--acc-ink);flex:none}
-  .event .sw {padding:0 6px;min-height:42px}
-  .event button:not(.summary) {min-width:40px;padding:0 6px}
+  .summary span {min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;line-height:1.35;font-weight:600}
+  .ringing strong {min-width:0;overflow-wrap:break-word;line-height:1.4}
+  .summary small {display:block;color:var(--fg2);font-weight:500;line-height:1.35;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .summary b {flex:none;font-weight:700;font-size:clamp(16px,4.75cqi,21px);line-height:1.2;font-variant-numeric:tabular-nums;white-space:nowrap}
+  .summary .symbol {width:20px;height:20px;color:var(--acc-ink);flex:none}
+  .event .sw {padding:0 4px;min-height:40px;flex:none}
+  .event button:not(.summary) {min-width:36px;padding:0 5px;flex:none}
   .event.inactive .summary,.event.inactive .symbol {color:var(--fg2)}
   .ringing {gap:5px;flex-wrap:wrap}
   .ringing strong {margin-right:auto}
   .ringing button {color:var(--acc-ink);background:var(--acc-soft)}
   @media(max-width:860px) {
-    .agenda {padding-inline:10px}
+    .agenda {padding-inline:12px}
     .none {min-height:120px}
     .events {flex:0 1 auto;max-height:min(350px,48dvh)}
     .agenda button {min-height:44px}
@@ -247,10 +263,26 @@
     .event .summary {padding-block:3px}
     .events,.create {padding-block:2px}
   }
-  @container(max-width:335px) {
-    .event .summary {font-size:13px;padding-inline:1px}
-    .summary .symbol {width:18px;height:18px}
-    .create button {gap:2px}
+  @container(max-width:325px) {
+    .agenda-all-full {display:none}
+    .agenda-all-short {display:inline}
+    .add-full {display:none}
+    .add-short {display:inline}
+    .event {min-height:46px;padding:4px 0}
+    .event .summary {
+      display:grid;grid-template-columns:18px minmax(0,1fr);column-gap:8px;row-gap:1px;
+      align-items:center;padding:3px 2px;font-size:12.5px;
+    }
+    .summary .symbol {grid-row:1/span 2;width:18px;height:18px}
+    .summary b {grid-column:2;font-size:15.5px;line-height:1.15}
+    .summary span {grid-column:2;font-size:12px;line-height:1.25}
+    .summary small {display:inline;margin:0 0 0 5px;font-size:11px}
+    .summary small::before {content:"· ";opacity:.65}
+    .create button {gap:2px;font-size:11.5px;padding:0 2px}
     .create :global(.ic) {width:13px;height:13px}
+  }
+  @container(max-width:235px) {
+    .create .add-short {display:none}
+    .create .add-icon {display:inline-flex}
   }
 </style>

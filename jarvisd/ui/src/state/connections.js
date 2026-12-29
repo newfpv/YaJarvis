@@ -2,11 +2,11 @@
 // «Сервисы» — ключи и входы в аккаунты, плитками по разделам; всё остальное — в окне по нажатию.
 // «Плагины» — что стоит на колонке (список: включить, настроить) и что можно поставить.
 // Сервису, который живёт в плагине (YouTube, умный дом, VPN), окно предлагает поставить плагин и показывает его.
-import { tick } from "svelte";
+import { ask } from "#helpers/ask.js";
 import { act, api, plural, toast } from "#helpers/core.js";
 import { S, reload } from "./panelState.js";
-import { PL, plCatItem, plCatalog, plEnable, plHasUpdate, plInstall, plInstalled, plItems, plLoad, plMarkWarned, plOfficialItems,
-  plRemove, plRepo, plSave, plState, plUpdate, plUpdateAll, plUpdateCandidates, plUpload, plWarned } from "./plugins.js";
+import { PL, plCatItem, plCatalog, plEnable, plHasUpdate, plInstall, plInstalled, plItems, plLoad, plOfficialItems,
+  plRemove, plRepo, plSave, plState, plUpdate, plUpdateAll, plUpdateCandidates, plUpload } from "./plugins.js";
 
 const CONN = { open: "", net: {}, tab: "svc" };
 let connectionView;
@@ -120,7 +120,7 @@ export function bindConnections(modal, render, renderDialog, setPhase, openKey, 
     renderDialog,
     setPhase,
     phase: "hidden",
-    warningOnly: Boolean(options.warningOnly),
+    pageOnly: Boolean(options.pageOnly),
     onUploaded: options.onUploaded,
   };
   connectionView = view;
@@ -152,7 +152,6 @@ export function bindConnections(modal, render, renderDialog, setPhase, openKey, 
       connectionView = undefined;
       CONN.open = "";
     }
-    view.finishWarning?.(false);
   };
 }
 
@@ -269,7 +268,7 @@ function modalShow(view) {
 // connOpen открывает окно по ключу «svc:youtube» / «pl:weather» или id сервиса из /connections/youtube.
 export function connOpen(key) {
   const view = connectionView;
-  if (!view || !key || view.finishWarning || view.warningOnly) return false;
+  if (!view || !key || view.pageOnly) return false;
   if (key === "plugins" || key === "services") {
     selectConnectionTab(key === "plugins" ? "pl" : "svc");
     return true;
@@ -290,36 +289,8 @@ export function connOpen(key) {
   return true;
 }
 
-function connWarn(view, name) {
-  if (plWarned()) return Promise.resolve(true);
-  if (view.finishWarning) return Promise.resolve(false);
-  return new Promise((resolve) => {
-    const back = CONN.open;
-    CONN.open = "";
-    clearTimeout(view.focus);
-    let finishing = false;
-    const finish = async (yes, remember = false) => {
-      if (finishing) return;
-      finishing = true;
-      if (yes && remember) await plMarkWarned();
-      view.finishWarning = undefined;
-      if (connectionView !== view) { resolve(false); return; }
-      if (back && yes && connBody(back)) CONN.open = back;
-      else connClose();
-      resolve(yes);
-    };
-    view.finishWarning = finish;
-    view.renderDialog({ warning: { name, confirm: (remember) => finish(true, remember) } });
-    modalShow(view);
-    void tick().then(() => {
-      if (view.finishWarning === finish) view.modal.querySelector("button[data-close]")?.focus();
-    });
-  });
-}
-
 export function closeConnectionDialog() {
-  if (connectionView?.finishWarning) void connectionView.finishWarning(false);
-  else connClose();
+  connClose();
 }
 
 function connClose() {
@@ -407,7 +378,7 @@ export function updateConnectionPlugins() {
 
 export async function installConnectionPlugin(plugin) {
   const view = connectionView;
-  if (!view || (!plugin.official && !(await connWarn(view, plugin.id))) || connectionView !== view) return;
+  if (!view) return;
   await plInstall(plugin.repo, plugin.id, () => refreshConnectionState(view));
 }
 
@@ -427,12 +398,12 @@ export function removeConnectionPlugin(id, button = null) {
 
 export async function uploadConnectionPlugin(file) {
   const view = connectionView;
-  if (!view || !(await connWarn(view, file.name)) || connectionView !== view) return;
+  if (!view) return;
   await plUpload(file, async (plugin) => {
     await refreshConnectionState(view);
     if (connectionView === view && plugin?.id) {
       if (view.onUploaded) void view.onUploaded(plugin);
-      else if (!view.warningOnly) connOpen(plKey({ ...plugin, repo: plugin.source }));
+      else if (!view.pageOnly) connOpen(plKey({ ...plugin, repo: plugin.source }));
     }
   });
 }
@@ -471,19 +442,19 @@ export async function serviceAction(t, root, redraw) {
   const cg = t.closest("[data-cg-select], [data-cg-remove]");
   if (cg) {
     const removing = cg.dataset.cgRemove !== undefined;
-    if (removing && !confirm("Удалить этот аккаунт с колонки? Остальные сохранятся.")) return;
+    if (removing && !await ask("Удалить этот аккаунт с колонки? Остальные сохранятся.")) return;
     return act(cg, async () => { await api("POST", "/api/chatgpt/accounts", {action:removing ? "remove":"select", id:removing ? cg.dataset.cgRemove:cg.dataset.cgSelect}); await redraw(); }, removing ? "Аккаунт удалён":"Аккаунт выбран");
   }
   const gk = t.closest("[data-gk-remove], [data-gk-reset], [data-gk-reset-all], [data-gk-activate]");
   if (gk) {
     if (gk.dataset.gkResetAll !== undefined) {
-      if (confirm("Сбросить паузы по лимитам для всех ключей Google?")) {
+      if (await ask("Сбросить паузы по лимитам для всех ключей Google?")) {
         return act(gk, async () => { await api("PUT", "/api/gemini-keys", { reset_all: true }); await redraw(); }, "Лимиты всех ключей сброшены");
       }
       return;
     }
     if (gk.dataset.gkRemove !== undefined) {
-      if (confirm("Убрать этот ключ Google с колонки?")) {
+      if (await ask("Убрать этот ключ Google с колонки?")) {
         return act(gk, async () => { await api("PUT", "/api/gemini-keys", { remove: +gk.dataset.gkRemove }); await redraw(); }, "Ключ убран");
       }
       return;
@@ -498,7 +469,7 @@ export async function serviceAction(t, root, redraw) {
   const ek = t.closest("[data-ek-remove], [data-ek-reset]");
   if (ek) {
     const rm = ek.dataset.ekRemove !== undefined, i = +(rm ? ek.dataset.ekRemove : ek.dataset.ekReset);
-    if (rm && !confirm(`Убрать ключ ${i + 1} с колонки?`)) return;
+    if (rm && !await ask(`Убрать ключ ${i + 1} с колонки?`)) return;
     return act(ek, async () => { await api("PUT", "/api/eleven-keys", rm ? { remove: i } : { reset: i }); await redraw(); }, rm ? "Ключ убран" : "Ключ снова в работе");
   }
   const b = t.closest("[data-key]"), c = t.closest("[data-clear]");
@@ -518,25 +489,13 @@ export async function serviceAction(t, root, redraw) {
       }
     }, (b.dataset.key === "elevenlabs" && (S.eleven_keys || []).length > 1) || (b.dataset.key === "gemini" && (S.gemini_keys || []).length > 1) ? "Ключ добавлен в запас" : "Ключ сохранён");
   }
-  if (c) { if (confirm(c.dataset.clear === "elevenlabs" && (S.eleven_keys || []).length > 1 ? "Убрать все ключи ElevenLabs с колонки?" : c.dataset.clear === "gemini" && (S.gemini_keys || []).length > 1 ? "Убрать все ключи Google с колонки?" : "Убрать этот ключ с колонки?")) act(c, async () => { await api("PUT", "/api/keys", { [c.dataset.clear]: "" }); delete CONN.net[c.dataset.clear]; await redraw(); }); return; }
+  if (c) { if (await ask(c.dataset.clear === "elevenlabs" && (S.eleven_keys || []).length > 1 ? "Убрать все ключи ElevenLabs с колонки?" : c.dataset.clear === "gemini" && (S.gemini_keys || []).length > 1 ? "Убрать все ключи Google с колонки?" : "Убрать этот ключ с колонки?")) act(c, async () => { await api("PUT", "/api/keys", { [c.dataset.clear]: "" }); delete CONN.net[c.dataset.clear]; await redraw(); }); return; }
   if (t.id === "ym-quality") {
     const quality = t.value;
     return act(t, async () => {
       await api("POST", "/api/plugins/yandex-music/settings", { quality });
       await redraw();
     }, quality === "normal" ? "Качество: 192 кбит/с" : "Качество: до 320 кбит/с");
-  }
-  if (t.id === "ym-bio-enabled") {
-    const enabled = t.value === "true";
-    try {
-      await api("PUT", "/api/settings", { bio_enabled: enabled });
-      await redraw();
-      toast(enabled ? "Узнавание по голосу включено" : "Узнавание по голосу выключено");
-    } catch (error) {
-      t.value = String(!enabled);
-      toast(error.message, true);
-    }
-    return;
   }
   const ymBtn = t.closest("[data-ym-select], [data-ym-update], [data-ym-remove], [data-ym-check], [data-ym-wave]");
   if (ymBtn) {
@@ -562,7 +521,7 @@ export async function serviceAction(t, root, redraw) {
     }
     if (ymBtn.dataset.ymRemove !== undefined) {
       const id = ymBtn.dataset.ymRemove;
-      if (!confirm("Удалить этот аккаунт Яндекс Музыки с колонки?")) return;
+      if (!await ask("Удалить этот аккаунт Яндекс Музыки с колонки?")) return;
       return act(ymBtn, async () => {
         await api("POST", "/api/yandex-music/accounts", { action: "remove", id });
         await redraw();
@@ -589,26 +548,26 @@ export async function serviceAction(t, root, redraw) {
   if (!btn) return;
   switch (btn.id) {
     case "cg-in": return act(btn, async () => { await api("POST", "/api/chatgpt/login"); await redraw(); });
-    case "cg-out": if (confirm("Выйти из ChatGPT на колонке?")) act(btn, async () => { await api("DELETE", "/api/chatgpt"); await redraw(); }); return;
+    case "cg-out": if (await ask("Выйти из ChatGPT на колонке?")) act(btn, async () => { await api("DELETE", "/api/chatgpt"); await redraw(); }); return;
     case "sl-in": {
       const code = field("#sl-code").value.trim();
       if (!code) return toast("Сначала вставьте код пользователя из Smart Life", true);
       return act(btn, async () => { await api("POST", "/api/smartlife/login", { user_code: code }); await redraw(); });
     }
     case "sl-refresh": return act(btn, async () => { const r = await api("POST", "/api/smartlife/refresh"); await redraw(); toast(`Устройств: ${r.devices}`); });
-    case "sl-out": if (confirm("Выйти из Smart Life на колонке?")) act(btn, async () => { await api("DELETE", "/api/smartlife"); await redraw(); }); return;
+    case "sl-out": if (await ask("Выйти из Smart Life на колонке?")) act(btn, async () => { await api("DELETE", "/api/smartlife"); await redraw(); }); return;
     case "xm-in": return act(btn, async () => { await api("POST", "/api/xiaomi/login"); await redraw(); });
     case "xm-refresh": return act(btn, async () => { const r = await api("POST", "/api/xiaomi/refresh"); await redraw(); toast(`Устройств: ${r.devices}`); });
-    case "xm-out": if (confirm("Выйти из Xiaomi Home на колонке?")) act(btn, async () => { await api("DELETE", "/api/xiaomi"); await redraw(); }); return;
+    case "xm-out": if (await ask("Выйти из Xiaomi Home на колонке?")) act(btn, async () => { await api("DELETE", "/api/xiaomi"); await redraw(); }); return;
     case "ya-in": return act(btn, async () => { await api("POST", "/api/youtube/login"); await redraw(); });
-    case "ya-out": if (confirm("Выйти из YouTube на колонке?")) act(btn, async () => { await api("DELETE", "/api/youtube/login"); await redraw(); }); return;
+    case "ya-out": if (await ask("Выйти из YouTube на колонке?")) act(btn, async () => { await api("DELETE", "/api/youtube/login"); await redraw(); }); return;
     case "yt-save": {
       const input = field("#yt-cookies");
       const txt = input.value.trim();
       if (!txt) return toast("Сначала вставьте текст файла cookies.txt", true);
       return saveInput(btn, input, () => api("PUT", "/api/youtube", { cookies: txt }), "YouTube принял вход");
     }
-    case "yt-clear": if (confirm("Убрать вход в YouTube с колонки?")) act(btn, async () => { await api("DELETE", "/api/youtube"); await redraw(); }); return;
+    case "yt-clear": if (await ask("Убрать вход в YouTube с колонки?")) act(btn, async () => { await api("DELETE", "/api/youtube"); await redraw(); }); return;
     case "ym-login": {
       const label = field("#ym-label")?.value.trim() || "";
       const voiceprint_id = field("#ym-voiceprint")?.value || "";
@@ -651,7 +610,7 @@ export async function serviceAction(t, root, redraw) {
       await redraw();
       if (r?.message) toast(r.message);
     });
-    case "ym-clear": if (confirm("Выйти из всех аккаунтов Яндекс Музыки на колонке?")) {
+    case "ym-clear": if (await ask("Выйти из всех аккаунтов Яндекс Музыки на колонке?")) {
       return act(btn, async () => {
         await api("POST", "/api/yandex-music/accounts", { action: "clear" });
         await redraw();
@@ -663,6 +622,6 @@ export async function serviceAction(t, root, redraw) {
       if (!link) return;
       return saveInput(btn, input, () => api("PUT", "/api/vless", { link }), "Ссылка сохранена — проверьте связь");
     }
-    case "vless-clear": if (confirm("Убрать VPN? Колонка пойдёт в интернет напрямую.")) act(btn, async () => { await api("PUT", "/api/vless", { link: "" }); await redraw(); }); return;
+    case "vless-clear": if (await ask("Убрать VPN? Колонка пойдёт в интернет напрямую.")) act(btn, async () => { await api("PUT", "/api/vless", { link: "" }); await redraw(); }); return;
   }
 }

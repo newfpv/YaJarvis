@@ -20,6 +20,46 @@ pub(crate) fn block_search(model: &str) {
     log::info!("Gemini: на {model} поиск в интернете недоступен по квоте — отвечаю без него (YouTube, музыка и дом работают)");
 }
 
+/// Сколько подсказок языка убрать из setup для модели: 0 — ни одной, 1 — язык голоса, 2 — и язык расшифровки.
+/// Список кодов у Gemini Live не описан: незнакомый код закрывает сессию, и тогда разговор открываем без него.
+static LANGUAGE_RELAXED: LazyLock<Mutex<HashMap<String, u8>>> = LazyLock::new(Mutex::default);
+
+/// Отказ из-за кода языка (а не ключа, квоты или сети).
+pub(crate) fn is_language_error(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    !m.contains("api key") && (m.contains("language") || m.contains("invalid argument"))
+}
+
+/// Убрать следующую подсказку языка для модели. `false` — убирать больше нечего.
+pub(crate) fn relax_language(model: &str, language: &str) -> bool {
+    if language_code(language).is_none() {
+        return false;
+    }
+    let mut relaxed = LANGUAGE_RELAXED.lock().unwrap();
+    let level = relaxed.entry(format!("{model}/{language}")).or_default();
+    // У моделей без каталога голосов язык голоса и так не передаём.
+    let next = if *level == 0 && has_voice_catalog(model) { 1 } else { 2 };
+    if *level >= next {
+        return false;
+    }
+    *level = next;
+    log::warn!(
+        "Gemini: {model} не принял код языка «{language}» — открываю разговор без {}",
+        if next == 1 { "языка голоса" } else { "подсказки языка" }
+    );
+    true
+}
+
+fn language_code(language: &str) -> Option<&'static str> {
+    match language {
+        "ru" => Some("ru-RU"),
+        "en" => Some("en-US"),
+        "uk" => Some("uk-UA"),
+        "kk" => Some("kk-KZ"),
+        _ => None,
+    }
+}
+
 /// Отказ по квоте/тарифу (а не сеть или ключ).
 pub(crate) fn is_quota_error(msg: &str) -> bool {
     let m = msg.to_lowercase();
@@ -124,7 +164,8 @@ pub(crate) fn live_setup(model: &str, voice: &str, fallback_voice: &str, instruc
             "automaticActivityDetection": {
                 // Короткие ответы («да», «нет», «стоп») иначе не засчитываются как речь.
                 "startOfSpeechSensitivity": "START_SENSITIVITY_HIGH",
-                "prefixPaddingMs": 20,
+                // Сохраняем начало вопроса, когда VAD слышит голос только после остановки динамика.
+                "prefixPaddingMs": 300,
                 "endOfSpeechSensitivity": "END_SENSITIVITY_LOW",
                 "silenceDurationMs": 750
             }
@@ -132,16 +173,11 @@ pub(crate) fn live_setup(model: &str, voice: &str, fallback_voice: &str, instruc
         "inputAudioTranscription": {},
         "outputAudioTranscription": {}
     });
-    let language_code = match language {
-        "ru" => Some("ru-RU"),
-        "en" => Some("en-US"),
-        "uk" => Some("uk-UA"),
-        _ => None,
-    };
-    if let Some(code) = language_code {
+    let relaxed = LANGUAGE_RELAXED.lock().unwrap().get(&format!("{model}/{language}")).copied().unwrap_or(0);
+    if let Some(code) = language_code(language).filter(|_| relaxed < 2) {
         setup["inputAudioTranscription"]["languageCodes"] = json!([code]);
         // Gemini 4 без кода языка настраивает голос на американский английский и даёт акцент.
-        if has_voice_catalog(model) {
+        if has_voice_catalog(model) && relaxed < 1 {
             setup["generationConfig"]["speechConfig"]["languageCode"] = json!(code);
         }
     }
@@ -231,6 +267,7 @@ mod tests {
         assert!(!is_quota_error("API key not valid"));
         assert_eq!(setup["setup"]["inputAudioTranscription"], json!({"languageCodes": ["ru-RU"]}));
         assert_eq!(setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["silenceDurationMs"], 750);
+        assert_eq!(setup["setup"]["realtimeInputConfig"]["automaticActivityDetection"]["prefixPaddingMs"], 300);
         assert!(
             live_setup("model", "voice", "", "instructions", "", &[], false)["setup"]
                 .get("tools")
@@ -240,6 +277,35 @@ mod tests {
             live_setup("model", "voice", "", "instructions", "", &[], false)["setup"]["inputAudioTranscription"],
             json!({}),
         );
+    }
+
+    #[test]
+    fn kazakh_hints_are_sent_and_dropped_one_by_one() {
+        let setup = |model: &str| live_setup(model, "Charon", "", "i", "kk", &[], false)["setup"].clone();
+        let voice_code = |s: &Value| s["generationConfig"]["speechConfig"].get("languageCode").cloned();
+        let model = "gemini-4-test-kk";
+        let first = setup(model);
+        assert_eq!(first["inputAudioTranscription"], json!({"languageCodes": ["kk-KZ"]}));
+        assert_eq!(voice_code(&first), Some(json!("kk-KZ")));
+        assert!(relax_language(model, "kk"));
+        let second = setup(model);
+        assert_eq!(second["inputAudioTranscription"], json!({"languageCodes": ["kk-KZ"]}));
+        assert_eq!(voice_code(&second), None);
+        assert!(relax_language(model, "kk"));
+        let third = setup(model);
+        assert_eq!(third["inputAudioTranscription"], json!({}));
+        assert_eq!(voice_code(&third), None);
+        assert!(!relax_language(model, "kk"), "a third refusal is a real error");
+        // Без каталога голосов убирать нужно только язык расшифровки.
+        assert!(relax_language("gemini-3.8-test-kk", "kk"));
+        assert!(!relax_language("gemini-3.8-test-kk", "kk"));
+        assert!(!relax_language(model, ""));
+        // Другие языки не затронуты.
+        assert_eq!(live_setup(model, "Charon", "", "i", "ru", &[], false)["setup"]["inputAudioTranscription"], json!({"languageCodes": ["ru-RU"]}));
+        assert!(is_language_error("gemini: Unsupported language code 'kk-KZ' for model"));
+        assert!(is_language_error("gemini: Request contains an invalid argument."));
+        assert!(!is_language_error("API key not valid. Please pass a valid API key."));
+        assert!(!is_language_error("You exceeded your current quota"));
     }
 
     #[test]

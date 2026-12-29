@@ -192,7 +192,7 @@
 
   async function navigateIfNeeded(targetUrl) {
     if (!targetUrl || currentUrl() === targetUrl) return;
-    await goto(targetUrl, { keepFocus: false }).catch(() => {});
+    await goto(targetUrl).catch(() => {});
   }
 
   async function openStep(index) {

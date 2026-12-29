@@ -40,6 +40,7 @@
   // Всё расписание окном поверх главной: будильники, таймеры, напоминания и настройки будильника.
   import { onMount } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
+  import { ask } from "#helpers/ask.js";
   import { api, icon, toast } from "#helpers/core.js";
   import { S, reload } from "#state/panelState.js";
   import SettingSelect from "#components/SettingSelect.svelte";
@@ -71,6 +72,10 @@
   const top = new SvelteSet();
 
   let elapsed = $derived(Math.max(0, Math.floor((now - synced) / 1000)));
+  let watch = $derived(data.stopwatch);
+  let watchSeconds = $derived(Math.floor(((watch?.elapsed_ms ?? 0) + (watch?.running ? now - synced : 0)) / 1000));
+  let watchAction = $derived(watch?.running ? "pause" : watch?.paused ? "resume" : "start");
+  let watchLabel = $derived(watch?.running ? "Пауза" : watch?.paused ? "Продолжить" : "Запустить");
   let items = $derived(data.items || []);
   let ringing = $derived(data.ringing);
   let lists = $derived({
@@ -152,7 +157,7 @@
 
   async function remove(item) {
     const name = item.label ? `«${item.label}»` : `на ${item.time}`;
-    if (confirm(`Удалить ${item.kind === "alarm" ? "будильник" : "напоминание"} ${name}?`)) await change("DELETE", pathOf(item));
+    if (await ask(`Удалить ${item.kind === "alarm" ? "будильник" : "напоминание"} ${name}?`)) await change("DELETE", pathOf(item));
   }
 
   const pathOf = (item) => "/" + encodeURIComponent(item.id);
@@ -168,9 +173,13 @@
     ].filter(Boolean).join(" · ");
   }
 
-  function dayOf(item) {
-    if (!item.enabled) return "Прошло";
-    return item.date === data.today ? "Сегодня" : (item.date || "").split("-").reverse().join(".");
+  function reminderNote(item) {
+    const day = !item.enabled ? "Прошло" : item.date === data.today
+      ? "Сегодня" : (item.date || "").split("-").reverse().join(".");
+    const repeat = item.repeat_seconds
+      ? `Раз в ${Number((item.repeat_seconds / 60).toFixed(2))} мин${item.repeat_until ? " до " + item.repeat_until : ""}`
+      : item.repeat_days?.length ? daysText(item.repeat_days) : "";
+    return [day, repeat].filter(Boolean).join(" · ");
   }
 </script>
 
@@ -199,6 +208,21 @@
       </div>
     {/if}
 
+    {#if view === "timer" && watch}
+      <div class="box" role="group" aria-label="Секундомер">
+        <div class="item stopwatch">
+          <div class="main">
+            <time role="timer">{clock(watchSeconds)}</time>
+            <span class="what">Секундомер{#if watch.paused}<small>На паузе</small>{/if}</span>
+          </div>
+          <button type="button" class="act primary" disabled={busy} aria-label={watchLabel + " секундомер"}
+            title={watchLabel} onclick={() => change("POST", "/stopwatch", watchAction)}>{@html icon(watch.running ? "pause" : "play")}</button>
+          <button type="button" class="act" disabled={busy || !(watch.running || watch.paused)} aria-label="Сбросить секундомер"
+            title="Сбросить" onclick={() => change("POST", "/stopwatch", "reset")}>{@html icon("refresh")}</button>
+        </div>
+      </div>
+    {/if}
+
     <div class="box" data-list={view}>
       {#each rows as item (item.id)}
         {#if view === "timer"}
@@ -217,7 +241,7 @@
           </div>
         {:else}
           {@const alarm = view === "alarm"}
-          {@const note = alarm ? alarmNote(item) : dayOf(item)}
+          {@const note = alarm ? alarmNote(item) : reminderNote(item)}
           <div class="item" class:off={!isOn(item)}>
             <button type="button" class="main" title="Изменить" onclick={() => editor = item}>
               <time>{item.time || "--:--"}</time>
@@ -272,7 +296,7 @@
   dialog.schedule-sheet {
     position:fixed;inset:0;margin:max(12px,6dvh) auto auto;padding:0;width:min(480px,calc(100vw - 24px));max-width:none;outline:none;
     max-height:calc(100dvh - max(12px,6dvh) - 12px);overflow:auto;overscroll-behavior:contain;scrollbar-width:none;
-    color:var(--fg);background:var(--card);border:1px solid #ffffff1a;border-radius:24px;box-shadow:0 20px 85px #0008;
+    color:var(--fg);background:var(--card);border:1px solid color-mix(in srgb,var(--fg) 11%,transparent);border-radius:24px;box-shadow:0 20px 85px #0008;
   }
   dialog.schedule-sheet::backdrop {background:#08080d99;backdrop-filter:blur(8px)}
   header {
@@ -284,7 +308,7 @@
     display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;border:0;border-radius:12px;
     color:var(--fg2);background:none;cursor:pointer;
   }
-  .close:hover {color:var(--fg);background:#ffffff0d}
+  .close:hover {color:var(--fg);background:color-mix(in srgb,var(--fg) 6%,transparent)}
   .close :global(.ic) {width:18px;height:18px}
   .tabs {grid-column:1/-1;display:grid;grid-template-columns:1fr .9fr 1.15fr;gap:2px;padding:3px;border-radius:12px;background:var(--bg)}
   .tabs button {
@@ -304,7 +328,7 @@
     background:none;color:var(--fg);text-align:left;
   }
   button.main {cursor:pointer}
-  .item:has(button.main:hover) {background:#ffffff06}
+  .item:has(button.main:hover) {background:color-mix(in srgb,var(--fg) 3%,transparent)}
   time {flex:none;min-width:58px;font:700 21px/1.2 var(--sans);letter-spacing:-.02em;font-variant-numeric:tabular-nums}
   .what {display:grid;min-width:0;font:600 14px/1.35 var(--sans);overflow-wrap:anywhere}
   .what small {color:var(--fg2);font:500 12px/1.4 var(--sans)}
@@ -314,9 +338,11 @@
     display:grid;place-items:center;flex:none;width:36px;height:40px;padding:0;border:0;border-radius:10px;
     background:none;color:var(--fg3);cursor:pointer;
   }
-  .act:hover {color:var(--fg);background:#ffffff0d}
+  .act:hover {color:var(--fg);background:color-mix(in srgb,var(--fg) 6%,transparent)}
   .act :global(.ic) {width:16px;height:16px}
   .item .sw {flex:none;min-height:40px;margin-left:6px}
+  .stopwatch .main {flex-wrap:wrap;gap:2px 14px}
+  .stopwatch .primary {background:var(--acc-soft);color:var(--acc-ink);width:40px;margin-right:4px}
   .timer {padding-bottom:12px}
   progress {appearance:none;display:block;flex:0 0 calc(100% - 20px);height:4px;margin-left:16px;border:0;border-radius:2px;background:var(--raise);overflow:hidden}
   progress::-webkit-progress-bar {background:none}
@@ -335,7 +361,7 @@
     color:var(--fg2);font:600 13px var(--sans);cursor:pointer;
   }
   .add {color:var(--acc-ink);font-size:14px;font-weight:650}
-  .more:hover,.add:hover {background:#ffffff06}
+  .more:hover,.add:hover {background:color-mix(in srgb,var(--fg) 3%,transparent)}
   .add :global(.ic) {width:16px;height:16px}
   .ringing {display:flex;align-items:center;flex-wrap:wrap;gap:8px;padding:12px 14px;border-radius:16px;background:var(--bad-soft)}
   .ringing b {flex:1;min-width:120px;overflow-wrap:anywhere}

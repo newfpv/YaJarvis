@@ -21,7 +21,7 @@
 }
 
 .field:focus-within {
-  background: rgb(255 255 255 / .03);
+  background: color-mix(in srgb,var(--fg) 4%,transparent);
 }
 
 .field :global(.ic),

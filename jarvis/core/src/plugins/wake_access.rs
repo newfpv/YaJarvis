@@ -88,7 +88,7 @@ impl Host {
         self.save_voice_access(&mut g, id, state)
     }
 
-    fn save_voice_access(&self, g: &mut Inner, id: &str, updated: super::PluginState) -> Result<(), String> {
+    pub(super) fn save_voice_access(&self, g: &mut Inner, id: &str, updated: super::PluginState) -> Result<(), String> {
         let mut states = g.state.clone();
         states.insert(id.into(), updated);
         let bytes = serde_json::to_vec_pretty(&states).map_err(|e| e.to_string())?;

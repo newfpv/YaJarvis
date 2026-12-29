@@ -4,6 +4,7 @@
   // а список при открытии подменяется этим компонентом. Выбор пишется обратно в <option> и шлёт настоящие input/change.
   // На экранах телефона и сенсорных устройствах список выезжает шторкой снизу, на компьютере открывается под полем.
   import { onMount, tick } from "svelte";
+  import { pullDown } from "#helpers/pullDown.js";
 
   let host = $state.raw(null);
   let panel = $state.raw(null);
@@ -17,6 +18,7 @@
   let armed = null;
   let touch = null;
   let closedAt = 0;
+  let openedAt = 0;
   let typed = "";
   let typedAt = 0;
   const uid = "sm" + Math.random().toString(36).slice(2, 7);
@@ -74,6 +76,7 @@
     typed = "";
     (select.closest("dialog") ?? document.body).append(host);
     open = true;
+    openedAt = Date.now();
     select.setAttribute("aria-expanded", "true");
     try { host.showPopover(); } catch { open = false; select.setAttribute("aria-expanded", "false"); field = null; return; }
     await tick();
@@ -82,13 +85,20 @@
     reveal(true);
   }
 
+  // Фокус ставит скрипт, и браузер подсвечивает его, как после клавиатуры. После мыши и касания рамка не нужна.
+  let pointer = false;
+  function focusField(target) {
+    target.toggleAttribute("data-pointer", pointer);
+    target.focus({ preventScroll: true });
+  }
+
   function close(restore = true) {
     if (!open) return;
     open = false;
     closedAt = Date.now();
     try { host.hidePopover(); } catch {}
     field?.setAttribute("aria-expanded", "false");
-    if (restore) field?.focus({ preventScroll: true });
+    if (restore && field) focusField(field);
     field = null;
   }
 
@@ -116,6 +126,7 @@
 
   function onkeydown(event) {
     const { key } = event;
+    pointer = false;
     if (key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); return; }
     if (key === "Tab") { close(); return; }
     if (key === "ArrowDown") active = step(active, 1);
@@ -147,7 +158,8 @@
         armed = target;
         if (!target || event.button !== 0) return;
         event.preventDefault();
-        target.focus({ preventScroll: true });
+        pointer = true;
+        focusField(target);
       }, true),
       listen(document, "click", (event) => {
         const target = select(event);
@@ -169,12 +181,15 @@
         touch = null;
         if (!hit || !event.cancelable) return;
         event.preventDefault();
-        hit.target.focus({ preventScroll: true });
+        pointer = true;
+        focusField(hit.target);
         void show(hit.target);
       }, { capture: true }),
       listen(document, "keydown", (event) => {
         const target = select(event);
         if (!target || open) return;
+        pointer = false;
+        target.removeAttribute("data-pointer");
         if (event.key === "Enter" || event.key === " " || event.key === "F4" || (event.altKey && (event.key === "ArrowDown" || event.key === "ArrowUp"))) {
           event.preventDefault();
           void show(target);
@@ -186,23 +201,26 @@
           if (!event.target.hasAttribute("aria-expanded")) event.target.setAttribute("aria-expanded", "false");
         }
       }),
+      listen(document, "focusout", (event) => { event.target.removeAttribute?.("data-pointer"); }),
       listen(window, "resize", () => { if (!sheet) close(false); }),
       listen(window, "blur", () => { if (!sheet) close(false); }),
-      listen(document, "scroll", (event) => { if (open && !sheet && !panel?.contains(event.target)) close(false); }, true),
+      listen(document, "scroll", (event) => { if (open && !sheet && Date.now() - openedAt > 120 && !panel?.contains(event.target)) close(false); }, true),
     ];
     return () => { stops.forEach((stop) => stop()); host?.remove(); };
   });
 </script>
 
-<div bind:this={host} class="sm-host" class:sm-sheet={sheet} popover="manual" {onkeydown} role="presentation"
+<div bind:this={host} class="sm-host" class:sm-sheet={sheet} popover="manual" {onkeydown} role="presentation" onpointerdown={() => { pointer = true; }}
   onclick={(event) => { if (event.target === host) close(); }}
   onwheel={(event) => { if (event.target === host) close(false); }}>
   {#if open}
     <div bind:this={panel} class="sm-panel" style={place} role="listbox" tabindex="-1" aria-label={title || undefined}
       aria-activedescendant={active >= 0 ? `${uid}-${active}` : undefined}>
       {#if sheet}
-        <div class="sm-grab" aria-hidden="true"></div>
-        {#if title}<div class="sm-head">{title}</div>{/if}
+        <div class="sm-top" use:pullDown={{ tab: ".sm-grab", close }}>
+          <div class="sm-grab" aria-hidden="true"></div>
+          {#if title}<div class="sm-head">{title}</div>{/if}
+        </div>
       {/if}
       {#each items as item, i (i)}
         {#if item.group}
@@ -231,8 +249,16 @@
     transform-origin: top left; animation: sm-pop .16s var(--ease, ease-out); }
   .sm-sheet .sm-panel { left: 0; right: 0; max-width: none; bottom: 0; top: auto; max-height: min(72dvh, 560px); border-width: 1px 0 0; border-radius: 22px 22px 0 0; padding: 0 12px calc(12px + env(safe-area-inset-bottom));
     background: var(--raise); transform-origin: bottom; animation: sm-sheet .28s var(--ease, ease-out); }
-  .sm-grab { flex: none; width: 36px; height: 5px; border-radius: 3px; background: var(--line3); margin: 8px auto 4px; }
-  .sm-head { flex: none; padding: 8px 12px 12px; text-align: center; font-weight: 700; font-size: 15px; color: var(--fg2); }
+  /* Язычок с названием остаётся сверху, когда список прокручен: за него шторку тянут вниз. */
+  .sm-top { flex: none; position: sticky; top: 0; z-index: 1; margin: 0 -12px; padding-top: 12px; background: var(--raise); }
+  .sm-grab { display: none; }
+  @media (pointer: coarse) and (max-width: 639px), (pointer: coarse) and (max-height: 500px) {
+    .sm-top { padding-top: 0; touch-action: none; user-select: none; }
+    .sm-grab { display: grid; place-items: center; height: 24px; }
+    .sm-grab::before { content: ""; width: 40px; height: 5px; border-radius: 3px; background: var(--line3); transition: background .15s; }
+    .sm-top:active .sm-grab::before { background: var(--fg3); }
+  }
+  .sm-head { padding: 2px 12px 12px; text-align: center; font-weight: 700; font-size: 15px; color: var(--fg2); }
   .sm-grp { padding: 10px 12px 4px; font-size: 12px; font-weight: 700; letter-spacing: .02em; text-transform: uppercase; color: var(--fg3); }
   .sm-opt { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 6px 12px 6px 8px; border-radius: 9px; cursor: pointer; line-height: 20px; user-select: none; -webkit-tap-highlight-color: transparent; }
   .sm-sheet .sm-opt { min-height: 48px; padding-left: 12px; border-radius: 12px; font-size: 16px; }

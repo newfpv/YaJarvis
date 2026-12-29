@@ -1,5 +1,6 @@
 <script>
   import { onMount } from "svelte";
+  import { ask } from "#helpers/ask.js";
   import { api, icon, setDirty, toast } from "#helpers/core.js";
   import { S, reload } from "#state/panelState.js";
   import styles from "./Characters.module.css";
@@ -68,8 +69,8 @@
     if (!busy) closeEditor();
   }
 
-  function applyPreset(presetName, presetText) {
-    if (text.trim() && !confirm("Заменить текст образцом?")) return;
+  async function applyPreset(presetName, presetText) {
+    if (text.trim() && !await ask("Заменить текст образцом?")) return;
     text = presetText;
     if (!name.trim()) name = presetName;
   }
@@ -102,8 +103,8 @@
     void changeCharacter(() => api("PUT", "/api/prompt", character), "Характер сохранён");
   }
 
-  function deleteCharacter() {
-    if (!editing || used || busy || !confirm(`Удалить характер «${editing.name}»?`)) return;
+  async function deleteCharacter() {
+    if (!editing || used || busy || !await ask(`Удалить характер «${editing.name}»?`)) return;
     const url = "/api/prompt?id=" + encodeURIComponent(editing.id);
     void changeCharacter(() => api("DELETE", url), "Удалено");
   }
@@ -160,7 +161,7 @@
     <div class="f">
       <div class={styles.textLabel}>
         <label class="lbl" for="character-text">Как он говорит</label>
-        <span class="meta" id="character-count">{text.length} симв.</span>
+        <span class="meta" id="character-count">{text.length} симв.{#if text.length > 3500} ChatGPT может забыть такой длинный характер, надёжнее до 3500{/if}</span>
       </div>
       <textarea class="big" id="character-text" bind:value={text} disabled={busy}
         aria-describedby="character-count"

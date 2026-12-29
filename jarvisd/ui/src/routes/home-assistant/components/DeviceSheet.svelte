@@ -1,6 +1,6 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
-  import { formatNumber, isNumericSensor } from "./model.js";
+  import { canRoundSensor, formatNumber, isNumericSensor } from "./model.js";
   import {
     KINDS, KIND_LABEL, LIGHT_PRESETS, POWER, TYPED, catOf, details, domain, effectsOf,
     hasBrightness, hasColor, hasColorTemp, hasEffects, hexToRgb, iconOf, isOn,
@@ -9,7 +9,8 @@
 
   /** e — карточка из /panel; null закрывает окно. */
   /** siblings — другие сущности того же устройства HA, controls — его каналы/клавиши, device — {name, model} для заголовка группы. */
-  let { e, areas, haUrl, busy = false, siblings = [], controls = [], device = null, canSplit = false, automatic = false, split = false, onclose, onsave, onsplit, onpress, onselect = () => {} } = $props();
+  let { unit, categories, categoryId, categoryBusy, oncategory, oncreate,
+    e, areas, haUrl, busy = false, siblings = [], controls = [], device = null, canSplit = false, automatic = false, split = false, onclose, onsave, onsplit, onpress, onselect = () => {} } = $props();
 
   let dialog;
   let name = $state("");
@@ -41,12 +42,12 @@
   let on = $derived(e ? isOn(e) : false);
   let typed = $derived(TYPED.includes(d));
   let numericSensor = $derived(isNumericSensor(e));
-  let canRound = $derived(d === "sensor" && (numericSensor || Boolean(e?.round)));
+  let canRound = $derived(canRoundSensor(e));
   let unitSuffix = $derived(e?.attributes?.unit_of_measurement ? ` ${e.attributes.unit_of_measurement}` : "");
   let roundPreview = $derived.by(() => {
     if (!numericSensor) return "";
     const rounded = formatNumber(e.state, true);
-    const exact = formatNumber(e.state, false);
+    const exact = formatNumber(e.state, e.display_precision === 0);
     return rounded !== exact ? `В панели и голосом: ${rounded}${unitSuffix} вместо ${exact}${unitSuffix}` : "";
   });
   let bright = $state(0);
@@ -311,6 +312,28 @@
         {/if}
       </section>
 
+      {#if unit}
+        <section class="cfg">
+          <div class="f">
+            <label for="dev-category">Категория карточки</label>
+            <div class="with-btn">
+              <select id="dev-category" value={categoryId} disabled={categoryBusy}
+                onchange={(ev) => {
+                  const id = ev.currentTarget.value;
+                  ev.currentTarget.value = categoryId;
+                  oncategory({ op: "assign", key: unit.key, id });
+                }}>
+                <option value="">Авто · {categories.find((c) => c.id === unit.cat)?.label}</option>
+                {#each categories as c (c.id)}<option value={c.id}>{c.label}</option>{/each}
+              </select>
+              <button type="button" class="btn ghost sm" aria-label="Создать категорию" title="Создать категорию"
+                disabled={categoryBusy} onclick={() => oncreate(unit.key)}>{@html svg("plus", "ti")}</button>
+            </div>
+            <small class="hint">{unit.members.length > 1 ? "Для всей карточки. " : ""}Влияет только на расположение в панели.</small>
+          </div>
+        </section>
+      {/if}
+
       {#if otherSiblings.length}
         <section class="sib">
           <h3>Ещё в этом устройстве{#if device?.name} · {device.name}{/if}</h3>
@@ -385,10 +408,10 @@
     border-radius: 999px; border: 1px solid var(--line2); background: var(--raise); cursor: pointer; }
   .color-pick.disabled { opacity: .6; pointer-events: none; }
   .color-pick input[type="color"] { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
-  .swatch-cur { width: 18px; height: 18px; border-radius: 50%; border: 1px solid rgb(255 255 255 / .22); flex: none; }
+  .swatch-cur { width: 18px; height: 18px; border-radius: 50%; border: 1px solid color-mix(in srgb,var(--fg) 24%,transparent); flex: none; }
   .color-pick code { font-size: 11px; color: var(--fg2); }
   .swatches { display: flex; flex-wrap: wrap; gap: 8px; }
-  .swatch { width: 26px; height: 26px; padding: 0; border-radius: 50%; background: var(--sw); border: 2px solid rgb(255 255 255 / .16);
+  .swatch { width: 26px; height: 26px; padding: 0; border-radius: 50%; background: var(--sw); border: 2px solid color-mix(in srgb,var(--fg) 18%,transparent);
     cursor: pointer; transition: transform .12s var(--ease), border-color .12s var(--ease); }
   .swatch:hover { transform: scale(1.1); border-color: var(--fg); }
   .swatch.on { border-color: var(--fg); box-shadow: 0 0 0 2px var(--card), 0 0 0 4px var(--fg); }
@@ -405,7 +428,7 @@
   .vis > span:last-child { display: grid; gap: 2px; }
   .vis small, .hint { color: var(--fg3); font-size: 12px; }
   .with-btn { display: flex; gap: 8px; align-items: center; }
-  .with-btn input { flex: 1; min-width: 0; }
+  .with-btn select, .with-btn input { flex: 1; min-width: 0; }
   .sib { display: grid; gap: 8px; }
   .sib-list { display: grid; gap: 4px; }
   .sib-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 10px;

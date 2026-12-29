@@ -1,7 +1,8 @@
 <script>
   import { onMount } from "svelte";
+  import { ask } from "#helpers/ask.js";
   import { api, toast } from "#helpers/core.js";
-  import { QUESTION, trackDraft } from "#helpers/drafts.js";
+  import { askLeave, trackDraft } from "#helpers/drafts.js";
   import { svg } from "../model.js";
   import { ACTIONS, PROPS, ago, isPowered } from "./home.js";
 
@@ -39,8 +40,8 @@
     draft = scenario;
   }
 
-  function cancel() {
-    if (!changed() || confirm(QUESTION)) draft = null;
+  async function cancel() {
+    if (!changed() || await askLeave()) draft = null;
   }
   let saving = $state(false);
   let trying = $state(false);
@@ -186,7 +187,7 @@
   }
 
   async function remove(s) {
-    if (!confirm(`Удалить сценарий «${s.name}»?`)) return;
+    if (!await ask(`Удалить сценарий «${s.name}»?`)) return;
     try {
       await api("DELETE", `/api/home/scenarios/${s.id}`);
       draft = null;

@@ -7,6 +7,7 @@
   "main": "main.lua",
   "api": 1,
   "category": "assistant",
+  "types": ["llm"],
   "provides": ["llm"],
   "min_core": "0.10.5",
   "permissions": ["network"],

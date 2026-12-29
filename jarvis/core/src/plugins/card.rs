@@ -53,6 +53,8 @@ struct Prompt {
 struct Reply {
     #[serde(default)]
     message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    visible: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt: Option<Prompt>,
 }
@@ -61,6 +63,11 @@ fn checked_reply(value: Value) -> Result<Value, String> {
     let bad = || "Некорректный ответ действия плагина".to_owned();
     let reply: Reply = serde_json::from_value(value).map_err(|_| bad())?;
     if reply.message.chars().count() > 500 || (reply.prompt.is_none() && reply.message.trim().is_empty()) {
+        return Err(bad());
+    }
+    if let Some(ids) = &reply.visible
+        && (ids.len() > 16 || ids.iter().any(|id| !valid_id(id)))
+    {
         return Err(bad());
     }
     if let Some(p) = &reply.prompt {
@@ -83,19 +90,21 @@ impl Host {
             || (input.step.is_empty() && !input.value.is_empty()) {
             return Err("Некорректные данные шага".into());
         }
-        let runtime = {
+        let (runtime, state) = {
             let g = self.inner.lock().unwrap();
             let plugin = g.plugins.get(id).ok_or("Плагин не установлен")?;
-            if !plugin.manifest.actions.iter().any(|a| a.id == action) {
+            let state = action == "panel-state" && plugin.manifest.kind == "rust" && plugin.manifest.provides("panel_state");
+            if !state && !plugin.manifest.actions.iter().any(|a| a.id == action) {
                 return Err("Действие не объявлено плагином".into());
             }
             if !g.state.get(id).is_some_and(|s| s.enabled) {
                 return Err("Плагин выключен".into());
             }
-            plugin.rt.clone().ok_or("Плагин не запущен")?
+            (plugin.rt.clone().ok_or("Плагин не запущен")?, state)
         };
         let request = json!({"action":action,"step":input.step,"value":input.value});
         let result = match runtime {
+            Runtime::Process(p) if state => p.request("panel.state", json!({}), Duration::from_secs(2)).await,
             Runtime::Process(p) => p.request("panel.action", request, Duration::from_secs(21)).await,
             #[cfg(feature = "lua")]
             Runtime::Lua(p) => p.panel_action(request).await,
@@ -118,5 +127,7 @@ mod tests {
         assert!(checked_reply(prompt("password", choices)).is_err());
         assert!(checked_reply(json!({"prompt":{"step":"pin","type":"password","label":"PIN"}})).is_ok());
         assert!(checked_reply(prompt("html", json!([]))).is_err());
+        assert!(checked_reply(json!({"message":"OK", "visible":["../reset"]})).is_err());
+        assert_eq!(checked_reply(json!({"message":"OK", "visible":["check"]})).unwrap()["visible"], json!(["check"]));
     }
 }

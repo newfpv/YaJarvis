@@ -29,6 +29,9 @@ pub struct BackupPlugin {
     pub official: bool,
     pub version: String,
     pub enabled: bool,
+    /// Доступ плагина сообщества (`plugins/access.rs`): восстановление не даст ему больше. Старые копии его не хранят.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -42,6 +45,13 @@ pub struct BackupManifest {
     pub arch: String,
     pub files: Vec<BackupFile>,
     pub plugins: Vec<BackupPlugin>,
+    /// В архиве лежат ключи и токены открытым текстом. Копии до 0.11.9 отметки не имеют, ключи в них есть всегда.
+    #[serde(default = "with_secrets")]
+    pub secrets_included: bool,
+}
+
+fn with_secrets() -> bool {
+    true
 }
 
 pub fn is_valid_plugin_id(id: &str) -> bool {
@@ -334,6 +344,7 @@ mod tests {
                     official: true,
                     version: "0.3.4".into(),
                     enabled: true,
+                    access: None,
                 },
                 BackupPlugin {
                     id: "chatgpt".into(),
@@ -342,6 +353,7 @@ mod tests {
                     official: true,
                     version: "0.2.5".into(),
                     enabled: true,
+                    access: None,
                 },
                 BackupPlugin {
                     id: "weather".into(),
@@ -350,8 +362,10 @@ mod tests {
                     official: true,
                     version: "1.1.0".into(),
                     enabled: true,
+                    access: None,
                 },
             ],
+            secrets_included: false,
         };
         validate_manifest(&m).unwrap();
         let pending = pending_rust_plugins(&m);
@@ -383,5 +397,14 @@ mod tests {
         assert!(plugins.get("chatgpt").is_none());
         assert_eq!(plugins["vpn"]["enabled"], true);
         assert_eq!(plugins["weather"]["enabled"], true);
+    }
+
+    #[test]
+    fn legacy_manifest_without_secrets_flag_defaults_to_false() {
+        let manifest: BackupManifest = serde_json::from_str(
+            r#"{"format":"yajarvis-backup","schema_version":1,"app_version":"0.10.15","files":[]}"#,
+        )
+        .unwrap();
+        assert!(manifest.secrets_included, "старая копия вернёт и ключи");
     }
 }

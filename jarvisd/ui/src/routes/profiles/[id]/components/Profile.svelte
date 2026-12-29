@@ -1,6 +1,7 @@
 <script>
   import { onMount, untrack } from "svelte";
   import { goto } from "$app/navigation";
+  import { ask } from "#helpers/ask.js";
   import { api, setDirty, toast } from "#helpers/core.js";
   import { profileWakeWords, reload, S, speaker } from "#state/panelState.js";
   import { profilePath } from "#helpers/paths.js";
@@ -36,7 +37,8 @@
     const engine = profile.engine;
     const provider = ttsProvider;
     const ready = engineReady;
-    if (section) untrack(() => section.configure(engine, provider, ready, engines.length > 0));
+    const model = profile.live_model;
+    if (section) untrack(() => section.configure(engine, provider, ready, engines.length > 0, model));
   });
 
   $effect(() => {
@@ -128,8 +130,8 @@
     });
   }
 
-  function remove() {
-    if (!confirm(`Удалить ассистента «${profile.name}»?`)) return;
+  async function remove() {
+    if (!await ask(`Удалить ассистента «${profile.name}»?`)) return;
     return run("delete", async () => {
       await api("DELETE", "/api/profile?id=" + encodeURIComponent(profile.id), undefined, { signal });
       await reload();
@@ -159,7 +161,7 @@
   onedit={edit} onchange={mark} onrefreshvoices={() => voice?.refreshEleven()} />
 </div>
 <div hidden={tab!=="voice"}>
-<ProfileVoice bind:this={voice} initial={{
+<ProfileVoice {profile} bind:this={voice} initial={{
   voice: initial.voice, ttsVoice: initial.tts_voice, voiceFallback: initial.voice_fallback || "",
   ttsProvider: initial.engine === "eleven_realtime" ? "elevenlabs" : initial.tts_engine,
   volume: initial.volume,

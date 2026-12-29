@@ -208,6 +208,9 @@ impl ChatGpt {
         });*self.poller.lock().unwrap()=Some(task);Ok(state)
     }
     async fn codex(&self,params:Value)->Result<Value,String>{
+        self.codex_stream(params,None).await
+    }
+    pub async fn codex_stream(&self,params:Value,on_delta:Option<tokio::sync::mpsc::UnboundedSender<String>>)->Result<Value,String>{
         let generation=self.generation.load(std::sync::atomic::Ordering::SeqCst);
         (self.services)("accounts.prepare".into(),json!({"scope":"codex"})).await?;
         let mut tried=Vec::new();
@@ -227,7 +230,7 @@ impl ChatGpt {
                 if response.status().is_success(){
                     let _=(self.services)("accounts.ok".into(),json!({"id":auth["_local_id"],"scope":"codex"})).await;
                     // Never replay a request after streamed output/tool calls have started.
-                    match sse(response).await {
+                    match sse(response, on_delta.as_ref()).await {
                         Ok(val) => return Ok(val),
                         Err(err) if err.retryable && !overload_retried => {
                             overload_retried = true;
@@ -327,34 +330,49 @@ fn failure_reason(event:&Value)->String{
         (false,false)=>format!("ChatGPT не завершил запрос ({code}): {message}"),
     }
 }
-async fn sse(mut response:reqwest::Response)->Result<Value,SseError>{
-    let mut pending=Vec::new();let mut output=Vec::new();let mut complete=false;let mut total=0;
-    'stream: while let Some(chunk)=response.chunk().await.map_err(|_|SseError{message:"Обрыв ответа ChatGPT".into(),retryable:output.is_empty()})?{
+async fn sse(mut response:reqwest::Response,on_delta:Option<&tokio::sync::mpsc::UnboundedSender<String>>)->Result<Value,SseError>{
+    let mut pending=Vec::new();let mut output=Vec::new();let mut delta_answer=String::new();let mut emitted_delta=false;let mut complete=false;let mut total=0;
+    'stream: while let Some(chunk)=response.chunk().await.map_err(|_|SseError{message:"Обрыв ответа ChatGPT".into(),retryable:output.is_empty() && !emitted_delta})?{
         total+=chunk.len();if total>16*1024*1024{return Err(sse_err("Слишком большой ответ ChatGPT"));}pending.extend(chunk);
         while let Some(end)=pending.iter().position(|b|*b==b'\n'){
             let line:Vec<_>=pending.drain(..=end).collect();let text=std::str::from_utf8(&line).map_err(|_|sse_err("Неверная кодировка ChatGPT"))?.trim_end();
             let Some(data)=text.strip_prefix("data:").map(str::trim_start)else{continue;};if data=="[DONE]"{continue;}
             let event:Value=serde_json::from_str(data).map_err(|_|sse_err("Неверное SSE-событие ChatGPT"))?;
-            match event["type"].as_str(){Some("response.output_item.done")=>output.push(event["item"].clone()),Some("response.completed")=>{
-                complete=true;
-                // Codex can send a compact terminal event with output:[] after complete
-                // output_item.done events, notably when web_search is enabled.
-                // An empty summary must not erase the answer or pending tool calls.
-                if let Some(items)=event["response"]["output"].as_array().filter(|items|!items.is_empty()){output=items.clone();}
-            },Some("response.failed"|"response.incomplete"|"error")=>{
-                let retryable = output.is_empty()
-                    && matches!(
-                        failure_code(&event),
-                        "server_is_overloaded" | "service_unavailable" | "server_error" | "internal_server_error"
-                    );
-                return Err(SseError{message:failure_reason(&event),retryable});
-            },_=>{}}
+            match event["type"].as_str(){
+                Some("response.output_text.delta")=>{
+                    if let Some(delta)=event["delta"].as_str().filter(|s|!s.is_empty()){
+                        delta_answer.push_str(delta);
+                        if let Some(tx)=on_delta{
+                            emitted_delta=true;
+                            let _=tx.send(delta.to_owned());
+                        }
+                    }
+                }
+                Some("response.output_item.done")=>output.push(event["item"].clone()),
+                Some("response.completed")=>{
+                    complete=true;
+                    // Codex can send a compact terminal event with output:[] after complete
+                    // output_item.done events, notably when web_search is enabled.
+                    // An empty summary must not erase the answer or pending tool calls.
+                    if let Some(items)=event["response"]["output"].as_array().filter(|items|!items.is_empty()){output=items.clone();}
+                }
+                Some("response.failed"|"response.incomplete"|"error")=>{
+                    let retryable = output.is_empty() && !emitted_delta
+                        && matches!(
+                            failure_code(&event),
+                            "server_is_overloaded" | "service_unavailable" | "server_error" | "internal_server_error"
+                        );
+                    return Err(SseError{message:failure_reason(&event),retryable});
+                }
+                _=>{}
+            }
             if output.len()>512{return Err(sse_err("Слишком много элементов ответа ChatGPT"));}if complete{break 'stream;}
         }
     }
-    if !complete{return Err(SseError{message:"Ответ ChatGPT оборван до завершения".into(),retryable:output.is_empty()});}
+    if !complete{return Err(SseError{message:"Ответ ChatGPT оборван до завершения".into(),retryable:output.is_empty() && !emitted_delta});}
     let mut answer=String::new();let mut calls=vec![];
     for item in &output{if item["type"]=="function_call"{calls.push(item.clone());}if item["type"]=="message"{for part in item["content"].as_array().into_iter().flatten(){if part["type"]=="output_text"{answer.push_str(part["text"].as_str().unwrap_or(""));}}}}
+    if answer.is_empty() && calls.is_empty() && !delta_answer.is_empty() { answer = delta_answer; }
     Ok(json!({"answer":answer,"calls":calls,"output":output}))
 }
 
@@ -375,7 +393,7 @@ async fn sse(mut response:reqwest::Response)->Result<Value,SseError>{
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/",listener.local_addr().unwrap());
         let events=[json!({"type":"response.output_item.done","item":{"type":"function_call","name":"weather","call_id":"call-1","arguments":"{}"}}),json!({"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"Ответ"}]}}),json!({"type":"response.completed","response":{"status":"completed","output":[]}})].iter().map(|v|format!("data: {v}\r\n\r\n")).collect::<String>();
         let server=tokio::spawn(async move{let (mut io,_)=listener.accept().await.unwrap();io.read(&mut [0;1024]).await.unwrap();io.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",events.len()).as_bytes()).await.unwrap();});
-        let result=sse(client(&json!({})).unwrap().get(url).send().await.unwrap()).await.unwrap();
+        let result=sse(client(&json!({})).unwrap().get(url).send().await.unwrap(),None).await.unwrap();
         assert_eq!(result["answer"],"Ответ");assert_eq!(result["calls"][0]["call_id"],"call-1");assert_eq!(result["output"].as_array().unwrap().len(),2);server.await.unwrap();
     }
     #[tokio::test]
@@ -385,7 +403,7 @@ async fn sse(mut response:reqwest::Response)->Result<Value,SseError>{
             let mut events=String::from("data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Привет\"}]}}\n\n");
             if complete{events.push_str("data: {\"type\":\"response.completed\"}\n\n");}
             let server=tokio::spawn(async move{let (mut socket,_)=listener.accept().await.unwrap();let mut request=[0;1024];socket.read(&mut request).await.unwrap();socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",events.len()).as_bytes()).await.unwrap();for part in events.as_bytes().chunks(3){if socket.write_all(part).await.is_err(){break;}tokio::task::yield_now().await;}});
-            let response=client(&json!({})).unwrap().get(url).send().await.unwrap();let result=sse(response).await.map_err(|e|e.message);if complete{assert_eq!(result.unwrap()["answer"],"Привет");}else{assert!(result.unwrap_err().contains("оборван"));}server.await.unwrap();
+            let response=client(&json!({})).unwrap().get(url).send().await.unwrap();let result=sse(response,None).await.map_err(|e|e.message);if complete{assert_eq!(result.unwrap()["answer"],"Привет");}else{assert!(result.unwrap_err().contains("оборван"));}server.await.unwrap();
         }
     }
     #[tokio::test]
@@ -456,6 +474,32 @@ async fn sse(mut response:reqwest::Response)->Result<Value,SseError>{
         let err=provider.codex(json!({"session":"s2","body":{"input":[]}})).await.unwrap_err();
         assert!(err.contains("server_is_overloaded"),"{err}");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst),1);
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn codex_stream_emits_deltas_and_never_retries_after_delta(){
+        let auth=Arc::new(Mutex::new(json!({"refresh":"r","account":"acc","access":"tok","expires":now()+3600,"_local_id":"a1"})));
+        let mut provider=ChatGpt::new(services(auth));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        provider.codex=format!("http://{}/codex",listener.local_addr().unwrap());
+        let server=tokio::spawn(async move{
+            let (mut socket,_)=listener.accept().await.unwrap();
+            let mut req=[0;4096];
+            let _=socket.read(&mut req).await.unwrap();
+            let body=concat!(
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Привет, \"}\n\n",
+                "data: {\"type\":\"response.output_text.delta\",\"delta\":\"мир!\"}\n\n",
+                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Привет, мир!\"}]}}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"
+            );
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).as_bytes()).await.unwrap();
+        });
+        let (tx, mut rx)=tokio::sync::mpsc::unbounded_channel();
+        let result=provider.codex_stream(json!({"session":"s3","body":{"input":[]}}), Some(tx)).await.unwrap();
+        assert_eq!(result["answer"],"Привет, мир!");
+        let mut deltas=Vec::new();
+        while let Ok(d)=rx.try_recv(){deltas.push(d);}
+        assert_eq!(deltas, vec!["Привет, ", "мир!"]);
         server.await.unwrap();
     }
     #[test]

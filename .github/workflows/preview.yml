@@ -21,7 +21,7 @@ jobs:
         if: ${{ !startsWith(github.ref_name, 'preview-build/voice-') }}
         run: npm ci
       - run: rustup update stable
-      - run: rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
+      - run: rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf armv7-unknown-linux-gnueabihf
       - if: ${{ matrix.arch == 'armv7' && !startsWith(github.ref_name, 'preview-build/core-') }}
         run: sudo apt-get install -y libclang-dev
       - uses: mlugg/setup-zig@v2

@@ -74,6 +74,10 @@ jobs:
           cargo build --locked --release -p jarvis-setup
           mkdir -p ../build/setup
           cp "target/release/${{ matrix.bin }}" "../build/setup/JarvisSetup-${{ matrix.asset }}"
+          if [[ "${{ matrix.runner }}" == macos-* ]]; then
+            codesign --force --sign - "../build/setup/JarvisSetup-${{ matrix.asset }}"
+            codesign --verify --strict --verbose=2 "../build/setup/JarvisSetup-${{ matrix.asset }}"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: setup-${{ matrix.asset }}

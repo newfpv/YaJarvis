@@ -1,7 +1,7 @@
 //! Установка плагина: архив zip с компьютера или из релиза GitHub. Проверяем всё: только обычные файлы,
 //! без выхода за папку, разумный размер, правильный plugin.json. Данные плагина переживают обновление.
 
-use super::{Host, Manifest, PluginState, valid_id};
+use super::{Host, Manifest, PluginState, access::{self, Consent, Report}, valid_id};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -13,7 +13,7 @@ pub const ZIP_MAX: usize = 24 << 20;
 pub const UNPACK_MAX: usize = 48 << 20;
 pub const INSTALL_DEFERRED: &str = "Колонка занята. Установка отложена";
 
-#[derive(serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
 pub struct InstallRequest {
     pub id: String,
     #[serde(default)]
@@ -22,13 +22,44 @@ pub struct InstallRequest {
     pub expected_version: String,
     #[serde(default)]
     pub update: bool,
+    /// SHA-256 архива, доступ которого владелец уже увидел и одобрил.
+    #[serde(default)]
+    pub approved: String,
+    /// Панель покажет список доступа и для официального плагина.
+    #[serde(default)]
+    pub ask: bool,
+    /// Заполнено только планировщиком ночного автообновления.
+    #[serde(default, skip_serializing)]
+    pub automatic: bool,
 }
 
 pub struct Installation {
     pub manifest: Manifest,
     pub changed: bool,
     pub reboot_from: Option<String>,
+    /// На колонке ничего не изменилось: сначала владелец решает, давать ли доступ.
+    pub consent: Option<Box<Consent>>,
 }
+
+impl Installation {
+    fn unchanged(manifest: Manifest) -> Self {
+        Installation { manifest, changed: false, reboot_from: None, consent: None }
+    }
+}
+
+/// Кто отвечает за доступ плагина.
+#[derive(Clone, Copy)]
+enum Access<'a> {
+    /// Ставит сама колонка: встроенный модуль, проверка.
+    Trusted,
+    /// Владелец в панели. `approved` — архив, с которым он согласился.
+    Owner { approved: &'a str, ask: bool },
+    /// Восстановление из копии: доступ, который был у плагина тогда. Старые копии его не хранят.
+    Saved(Option<&'a [String]>),
+}
+
+/// Архив, который ждёт ответа владельца: после согласия второй раз его не качаем.
+const WAITING: &str = "consent.dl.zip";
 
 pub fn boot_id() -> Option<String> {
     let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
@@ -303,9 +334,33 @@ fn offline_plugin<'a>(raw: &[u8], pins: &'a str) -> Option<&'a str> {
         .find_map(|(id, hash)| (valid_id(id) && hash == actual).then_some(id))
 }
 
+fn digest(raw: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(raw))
+}
+
+/// Что получит плагин из архива: объявленное и найденное в коде.
+fn archive_report<R: Read + std::io::Seek>(zr: &mut zip::ZipArchive<R>, plan: &ArchPlan) -> Result<Report, String> {
+    let mut scan = access::Scan::new(&plan.manifest);
+    for (idx, name) in &plan.entries {
+        let file = zr.by_index(*idx).map_err(|e| e.to_string())?;
+        scan.file(name, file).map_err(|e| format!("{name}: {e}"))?;
+    }
+    Ok(scan.report())
+}
+
 impl Host {
-    /// Поставить (или обновить) плагин из zip. source — owner/repo или file.
+    /// Поставить плагин из zip без вопросов: встроенный модуль и проверки. source — owner/repo или file.
     pub async fn install(self: &Arc<Self>, raw: &[u8], source: &str, official: bool) -> Result<Installation, String> {
+        self.install_raw(raw, source, official, Access::Trusted).await
+    }
+
+    /// Плагин из файла, который выбрал владелец. Без согласия с этим архивом вернётся список доступа.
+    pub async fn upload(self: &Arc<Self>, raw: &[u8], approved: &str) -> Result<Installation, String> {
+        self.install_raw(raw, "file", false, Access::Owner { approved, ask: true }).await
+    }
+
+    async fn install_raw(self: &Arc<Self>, raw: &[u8], source: &str, official: bool, access: Access<'_>) -> Result<Installation, String> {
         if raw.len() > ZIP_MAX {
             return Err(format!("архив плагина больше {} МБ", ZIP_MAX >> 20));
         }
@@ -317,12 +372,11 @@ impl Host {
         {
             let request = InstallRequest {
                 id: id.into(),
-                repo: crate::DEFAULT_REPO.into(),
-                expected_version: String::new(),
-                update: false,
+                repo: crate::PLUGINS_REPO.into(),
+                ..Default::default()
             };
             return self
-                .install_reader(std::io::Cursor::new(raw), crate::DEFAULT_REPO, true, Some(&request), || true)
+                .install_reader(std::io::Cursor::new(raw), &digest(raw), crate::PLUGINS_REPO, true, Some(&request), access, Some(official_integrity(&digest(raw))), || true)
                 .await;
         }
         // An offline maintenance build can pin one trusted training ZIP.
@@ -332,11 +386,10 @@ impl Host {
         }) {
             let request = InstallRequest {
                 id: "training".into(),
-                repo: crate::DEFAULT_REPO.into(),
-                expected_version: String::new(),
-                update: false,
+                repo: crate::PLUGINS_REPO.into(),
+                ..Default::default()
             };
-            return self.install_reader(std::io::Cursor::new(raw), crate::DEFAULT_REPO, true, Some(&request), || true).await;
+            return self.install_reader(std::io::Cursor::new(raw), &digest(raw), crate::PLUGINS_REPO, true, Some(&request), access, Some(official_integrity(&digest(raw))), || true).await;
         }
         if source == "file" && !official {
             if let Ok(mut zr) = open_archive(std::io::Cursor::new(raw))
@@ -363,12 +416,12 @@ impl Host {
                 if bundled || is_original(&plan.manifest, &asset, &actual, KNOWN_SUMS, &base).await? {
                     let request = InstallRequest {
                         id,
-                        repo: crate::DEFAULT_REPO.into(),
+                        repo: crate::PLUGINS_REPO.into(),
                         expected_version: ver,
-                        update: false,
+                        ..Default::default()
                     };
                     return self
-                        .install_reader(std::io::Cursor::new(raw), crate::DEFAULT_REPO, true, Some(&request), || true)
+                        .install_reader(std::io::Cursor::new(raw), &digest(raw), crate::PLUGINS_REPO, true, Some(&request), access, Some(official_integrity(&actual)), || true)
                         .await;
                 }
                 return Err(format!(
@@ -377,15 +430,31 @@ impl Host {
                 ));
             }
         }
-        self.install_reader(std::io::Cursor::new(raw), source, official, None, || true).await
+        let d = digest(raw);
+        let integrity = if source == "file" && !official {
+            Some(access::Integrity {
+                status: "none".into(),
+                detail: "Загружен вручную из файла, контрольная сумма релиза не проверялась".into(),
+                sha256: d.clone(),
+            })
+        } else if official {
+            Some(official_integrity(&d))
+        } else {
+            None
+        };
+        self.install_reader(std::io::Cursor::new(raw), &d, source, official, None, access, integrity, || true).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn install_reader<R: Read + std::io::Seek + Send>(
         self: &Arc<Self>,
         rd: R,
+        archive: &str,
         source: &str,
         official: bool,
         request: Option<&InstallRequest>,
+        access: Access<'_>,
+        integrity: Option<access::Integrity>,
         can_apply: impl Fn() -> bool + Send,
     ) -> Result<Installation, String> {
         let _g = self.install_lock.lock().await; // две установки сразу делили бы одну временную папку
@@ -413,7 +482,7 @@ impl Host {
             return Err(format!("«{}» уже встроен в ядро Джарвиса", m.id));
         }
         let official_pkg = official
-            && source == crate::DEFAULT_REPO
+            && source == crate::PLUGINS_REPO
             && m.provides == [m.id.clone()]
             && ((m.kind == "rust" && (super::modules::official_rust(&m.id) || super::modules::official_lua_service(&m.id)))
                 || (m.kind == "lua" && super::modules::official_lua_service(&m.id)));
@@ -441,13 +510,41 @@ impl Host {
         if let Some((prior, _)) = &previous {
             if (updating || official) && super::newer(&prior.version, &m.version) {
                 if updating && !official && request.is_some_and(|r| r.expected_version.is_empty()) {
-                    return Ok(Installation { manifest: prior.clone(), changed: false, reboot_from: None });
+                    return Ok(Installation::unchanged(prior.clone()));
                 }
                 return Err(format!("На колонке уже стоит более новая версия {}", prior.version));
             }
             if updating && m.version == prior.version {
-                return Ok(Installation { manifest: prior.clone(), changed: false, reboot_from: None });
+                return Ok(Installation::unchanged(prior.clone()));
             }
+        }
+        let mut note = String::new();
+        match access {
+            Access::Owner { approved, ask } if approved != archive && (!official || ask && !had) => {
+                let mut report = archive_report(&mut zr, &plan)?;
+                let mut update_from = String::new();
+                if let Some((prior, _)) = previous.as_ref().filter(|_| updating) {
+                    report = access::wider(&access::of_dir(prior, &self.dir().join(&m.id)), &report);
+                    update_from.clone_from(&prior.version);
+                }
+                let show_unverified = !official
+                    && !request.is_some_and(|r| r.automatic)
+                    && integrity.as_ref().is_some_and(|i| i.status != "sha256sums");
+                if update_from.is_empty() || !report.is_empty() || show_unverified {
+                    let consent = Consent {
+                        archive: archive.into(), official, source: source.into(), update_from, size: plan.total_hint, integrity, report,
+                        plugin: serde_json::json!({"id": m.id, "name": m.name, "version": m.version, "author": m.author,
+                            "description": m.description, "homepage": m.homepage, "kind": m.kind}),
+                    };
+                    return Ok(Installation { consent: Some(Box::new(consent)), ..Installation::unchanged(m) });
+                }
+            }
+            Access::Saved(Some(saved)) if !official => {
+                if archive_report(&mut zr, &plan)?.keys().iter().any(|key| !saved.contains(key)) {
+                    note = "Новой версии нужно больше доступа, чем было в копии. Посмотрите раздел «Доступ» и включите плагин.".into();
+                }
+            }
+            _ => {}
         }
         let reboot_from = if m.reboot_on_update && previous.as_ref().is_some_and(|(prior, _)| prior.version != m.version)
             && previous_state.as_ref().is_some_and(|state| state.enabled) {
@@ -497,11 +594,30 @@ impl Host {
                 },
             );
             let st = g.state.entry(m.id.clone()).or_insert_with(PluginState::default);
-            st.source = source.into();
+            // У двух разных ZIP источник одинаковый («file»). При загрузке из файла
+            // и при смене репозитория разрешение нужно дать заново.
+            if !had || source == "file" || !st.source.eq_ignore_ascii_case(source)
+                || !previous.as_ref().is_some_and(|(prior, _)| prior.permissions.iter().any(|p| p == "dialog.start"))
+                || !m.permissions.iter().any(|p| p == "dialog.start")
+            {
+                st.dialog_start_allowed = false;
+                st.dialog_prompt_allowed = false;
+            }
+            if !previous.as_ref().is_some_and(|(prior, _)| prior.permissions.iter().any(|p| p == "dialog.prompt"))
+                || !m.permissions.iter().any(|p| p == "dialog.prompt")
+            {
+                st.dialog_prompt_allowed = false;
+            }
+            let prior_source = std::mem::replace(&mut st.source, source.into());
             st.official = official;
             st.installed_at = super::now_rfc3339();
             if !had {
-                st.enabled = true;
+                st.enabled = note.is_empty();
+            }
+            st.access_note.clone_from(&note);
+            st.verified = integrity.as_ref().map(|i| i.status.clone()).unwrap_or_default();
+            if !st.source.eq_ignore_ascii_case(&prior_source) {
+                st.auto_update = false; // разрешали другому автору
             }
             st.removed = false;
             let en = st.enabled;
@@ -547,19 +663,33 @@ impl Host {
         }
         let _ = std::fs::remove_dir_all(&bak);
         log::info!("плагины: установлен {} {} ({source})", m.id, m.version);
-        Ok(Installation { manifest: m, changed: true, reboot_from })
+        Ok(Installation { manifest: m, changed: true, reboot_from, consent: None })
     }
 
     /// Скачать релиз репозитория GitHub и поставить. tag "" — последний релиз.
     /// Ищется jarvis-plugin-<arch>.zip, иначе jarvis-plugin.zip. Официальные плагины живут каждый
     /// в своём репозитории (`newfpv/yajarvis-plugin-<id>`), версия — из каталога ядра.
     pub async fn install_repo(self: &Arc<Self>, request: &InstallRequest, can_apply: impl Fn() -> bool + Send) -> Result<Installation, String> {
-        let repo = if request.repo.is_empty() { crate::DEFAULT_REPO } else { &request.repo };
+        self.install_from(request, Access::Owner { approved: &request.approved, ask: request.ask }, can_apply).await
+    }
+
+    /// Вернуть плагин из резервной копии: доступ не должен стать шире сохранённого.
+    pub async fn restore_repo(self: &Arc<Self>, request: &InstallRequest, saved: Option<&[String]>) -> Result<Installation, String> {
+        self.install_from(request, Access::Saved(saved), || true).await
+    }
+
+    async fn install_from(self: &Arc<Self>, request: &InstallRequest, access: Access<'_>, can_apply: impl Fn() -> bool + Send) -> Result<Installation, String> {
+        let repo = if request.repo.is_empty() { crate::PLUGINS_REPO } else { &request.repo };
         let id = request.id.as_str();
         if !super::catalog::valid_repo(repo) {
             return Err("репозиторий — вида owner/name".into());
         }
-        let official = repo.eq_ignore_ascii_case(crate::DEFAULT_REPO);
+        let official = repo.eq_ignore_ascii_case(crate::PLUGINS_REPO);
+        let target = (repo.to_ascii_lowercase(), if official { id.to_owned() } else { String::new() });
+        if let Some((file, _guard, kept_integrity)) = self.take_waiting(&request.approved, &target) {
+            return self.install_reader(std::io::BufReader::new(file), &request.approved, if official { crate::PLUGINS_REPO } else { repo },
+                official, Some(request), access, kept_integrity, can_apply).await;
+        }
         if official {
             if !valid_id(id) {
                 return Err("не указан плагин".into());
@@ -571,9 +701,11 @@ impl Host {
             let item = items.iter().find(|item| item["id"] == id);
             let tmp_path = self.dir().join(format!("{id}.dl.zip"));
             let _guard = TempFile(tmp_path.clone());
-            download_official(id, item, &tmp_path).await?;
+            let archive = download_official(id, item, &tmp_path).await?;
             let file = std::fs::File::open(&tmp_path).map_err(|e| e.to_string())?;
-            return self.install_reader(std::io::BufReader::new(file), crate::DEFAULT_REPO, true, Some(request), can_apply).await;
+            let result = self.install_reader(std::io::BufReader::new(file), &archive, crate::PLUGINS_REPO, true, Some(request), access, Some(official_integrity(&archive)), can_apply).await?;
+            self.keep_waiting(&result, target, &tmp_path);
+            return Ok(result);
         }
         let names: Vec<String> = vec![format!("jarvis-plugin-{}.zip", super::arch()), "jarvis-plugin.zip".into()];
         let api = super::catalog::github_api();
@@ -585,28 +717,192 @@ impl Host {
                 format!("релиз {repo}: {e}")
             }
         })?;
-        let assets = rel.get("assets").and_then(|a| a.as_array()).cloned().unwrap_or_default();
-        let link = names.iter().find_map(|want| {
-            assets.iter().find_map(|a| {
-                let ok = a.get("name").and_then(|v| v.as_str()) == Some(want.as_str())
-                    && a.get("size").and_then(|v| v.as_u64()).unwrap_or(0) as usize <= ZIP_MAX;
-                ok.then(|| a.get("browser_download_url").and_then(|v| v.as_str()).unwrap_or("").to_string())
-            })
-        });
-        let Some(link) = link.filter(|l| !l.is_empty()) else {
-            return Err(format!("в последнем релизе {repo} нет {}", names.join(" или ")));
-        };
         let tmp_path = self.dir().join("repo.dl.zip");
         let _guard = TempFile(tmp_path.clone());
-        download_to_temp(&link, ZIP_MAX, &tmp_path).await?;
+        let (archive, integrity, version_hint) = verify_community_release(repo, &rel, &names, &tmp_path).await?;
+        if request.automatic && integrity.status != "sha256sums" {
+            self.note_unverified(id, &version_hint);
+            return Err("В релизе нет SHA256SUMS для автоматического обновления".into());
+        }
         let file = std::fs::File::open(&tmp_path).map_err(|e| e.to_string())?;
-        self.install_reader(std::io::BufReader::new(file), repo, official, Some(request), can_apply).await
+        let result = self.install_reader(std::io::BufReader::new(file), &archive, repo, official, Some(request), access, Some(integrity), can_apply).await?;
+        self.keep_waiting(&result, target, &tmp_path);
+        Ok(result)
     }
+
+    /// Согласие относится к архиву, который показали. Спросили про другой — прежний больше не нужен.
+    fn take_waiting(&self, approved: &str, target: &(String, String)) -> Option<(std::fs::File, TempFile, Option<access::Integrity>)> {
+        let waiting = self.waiting.lock().unwrap().take();
+        let kept = TempFile(self.dir().join(WAITING));
+        let (archive, shown, integrity) = waiting?;
+        if archive != approved || shown != *target { return None; }
+        Some((std::fs::File::open(&kept.0).ok()?, kept, integrity))
+    }
+
+    /// Архив ждёт согласия: оставляем его до ответа или до следующей установки.
+    fn keep_waiting(&self, result: &Installation, target: (String, String), path: &Path) {
+        if let Some(consent) = &result.consent && std::fs::rename(path, self.dir().join(WAITING)).is_ok() {
+            *self.waiting.lock().unwrap() = Some((consent.archive.clone(), target, consent.integrity.clone()));
+        }
+    }
+
+    /// Доступ установленного плагина — для его страницы и резервной копии.
+    pub fn access(&self, id: &str) -> Option<Report> {
+        let (manifest, dir) = self.inner.lock().unwrap().plugins.get(id).map(|p| (p.manifest.clone(), p.dir.clone()))?;
+        Some(access::of_dir(&manifest, &dir))
+    }
+
+    /// Обновлять этот плагин сообщества самому. По умолчанию выключено.
+    pub fn set_auto_update(&self, id: &str, on: bool) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap();
+        if !g.plugins.contains_key(id) {
+            return Err("Плагин не установлен".into());
+        }
+        let state = g.state_mut(id);
+        if on && (state.official || !super::catalog::valid_repo(&state.source)) {
+            return Err("Обновлять этот плагин отсюда нельзя: у него нет своего репозитория".into());
+        }
+        state.auto_update = on;
+        self.save(&g);
+        Ok(())
+    }
+
+    /// Есть плагины сообщества, которые владелец разрешил обновлять ночью.
+    pub fn auto_updating(&self) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.plugins.keys().any(|id| g.state.get(id).is_some_and(|s| s.auto_update && !s.official))
+    }
+
+    /// Ночью спросить некого: версию с новым доступом пропускаем и говорим об этом в карточке.
+    pub fn note_wider(&self, consent: &Consent) {
+        let id = consent.plugin["id"].as_str().unwrap_or("");
+        let mut g = self.inner.lock().unwrap();
+        if g.plugins.contains_key(id) {
+            g.state_mut(id).access_note = format!("Версия {} просит больше доступа и сама не поставится. Нажмите «Обновить», чтобы посмотреть.",
+                consent.plugin["version"].as_str().unwrap_or(""));
+            self.save(&g);
+        }
+    }
+
+    /// Ночью без SHA256SUMS от автора не обновляем, чтобы не подменить пакет.
+    pub fn note_unverified(&self, id: &str, version: &str) {
+        let mut g = self.inner.lock().unwrap();
+        if g.plugins.contains_key(id) {
+            let label = if version.is_empty() { String::new() } else { format!(" {version}") };
+            g.state_mut(id).access_note = format!(
+                "Автообновление{label} пропущено: в релизе нет SHA256SUMS для проверки целостности. Обновите вручную, если доверяете автору."
+            );
+            self.save(&g);
+        }
+    }
+}
+
+fn official_integrity(sha256: &str) -> access::Integrity {
+    access::Integrity {
+        status: "official".into(),
+        detail: "Проверено по SHA256SUMS официального релиза".into(),
+        sha256: sha256.into(),
+    }
+}
+
+fn sha256_from_github_digest(raw: Option<&str>) -> Option<String> {
+    let hex_part = raw?.trim().strip_prefix("sha256:")?;
+    (hex_part.len() == 64 && hex_part.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hex_part.to_ascii_lowercase())
+}
+
+fn classify_community_integrity(
+    actual_sha256: &str,
+    asset_name: &str,
+    gh_digest: Option<&str>,
+    sums_text: Option<&str>,
+) -> Result<access::Integrity, String> {
+    let gh_expected = sha256_from_github_digest(gh_digest);
+    if let Some(expected) = gh_expected.as_deref()
+        && expected != actual_sha256
+    {
+        return Err("Контрольная сумма пакета не совпала с подписью релиза GitHub".into());
+    }
+    if let Some(sums) = sums_text {
+        let expected = jarvis_station::checksum(sums, asset_name)
+            .ok_or_else(|| format!("В SHA256SUMS релиза нет записи для {asset_name}"))?;
+        if expected != actual_sha256 {
+            return Err("Контрольная сумма пакета не совпала с SHA256SUMS релиза".into());
+        }
+        return Ok(access::Integrity {
+            status: "sha256sums".into(),
+            detail: "Проверено по SHA256SUMS релиза".into(),
+            sha256: actual_sha256.into(),
+        });
+    }
+    if gh_expected.is_some() {
+        return Ok(access::Integrity {
+            status: "github_digest".into(),
+            detail: "Загрузка подтверждена GitHub, но автор не приложил SHA256SUMS".into(),
+            sha256: actual_sha256.into(),
+        });
+    }
+    Ok(access::Integrity {
+        status: "none".into(),
+        detail: "Контрольная сумма релиза не проверена (нет SHA256SUMS)".into(),
+        sha256: actual_sha256.into(),
+    })
+}
+
+async fn verify_community_release(
+    repo: &str,
+    rel: &serde_json::Value,
+    names: &[String],
+    tmp_path: &Path,
+) -> Result<(String, access::Integrity, String), String> {
+    let assets = rel.get("assets").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+    let picked = names.iter().find_map(|want| {
+        assets.iter().find_map(|a| {
+            let name = a.get("name").and_then(|v| v.as_str())?;
+            let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let url = a.get("browser_download_url").and_then(|v| v.as_str()).unwrap_or("");
+            (name == want.as_str() && size <= ZIP_MAX && !url.is_empty()).then(|| {
+                (
+                    name.to_string(),
+                    url.to_string(),
+                    a.get("digest").and_then(|v| v.as_str()).map(str::to_string),
+                )
+            })
+        })
+    });
+    let Some((asset_name, link, gh_digest)) = picked else {
+        return Err(format!("в последнем релизе {repo} нет {}", names.join(" или ")));
+    };
+    let sums_url = assets.iter().find_map(|a| {
+        let name = a.get("name").and_then(|v| v.as_str())?;
+        let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let url = a.get("browser_download_url").and_then(|v| v.as_str()).unwrap_or("");
+        (matches!(name, "SHA256SUMS" | "SHA256SUMS.txt") && size <= (64 << 10) && !url.is_empty())
+            .then(|| url.to_string())
+    });
+    let actual = download_to_temp(&link, ZIP_MAX, tmp_path).await?;
+    let sums_text = match sums_url {
+        Some(url) => {
+            let bytes = crate::net::download(&url, 64 << 10)
+                .await
+                .map_err(|e| format!("Не удалось скачать SHA256SUMS релиза: {e}"))?;
+            Some(String::from_utf8(bytes).map_err(|_| "Неверный формат SHA256SUMS".to_string())?)
+        }
+        None => None,
+    };
+    let integrity = classify_community_integrity(
+        &actual,
+        &asset_name,
+        gh_digest.as_deref(),
+        sums_text.as_deref(),
+    )?;
+    let version_hint = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    Ok((actual, integrity, version_hint))
 }
 
 /// Официальный плагин из его репозитория: архив релиза и SHA256SUMS того же релиза.
 /// Версия — из каталога; каталог недоступен — последний релиз.
-async fn download_official(id: &str, item: Option<&serde_json::Value>, tmp_path: &Path) -> Result<(), String> {
+async fn download_official(id: &str, item: Option<&serde_json::Value>, tmp_path: &Path) -> Result<String, String> {
     let rust = item.map_or(super::modules::official_rust(id), |item| item["kind"] == "rust");
     let asset = if rust { format!("jarvis-plugin-{}.zip", super::arch()) } else { "jarvis-plugin.zip".to_owned() };
     let version = item
@@ -627,7 +923,7 @@ async fn download_official(id: &str, item: Option<&serde_json::Value>, tmp_path:
     if plan.manifest.id != id || (plan.manifest.kind == "rust") != rust {
         return Err("В архиве другой плагин".into());
     }
-    Ok(())
+    Ok(actual)
 }
 
 /// Суммы выпущенных официальных плагинов (scripts/plugin-checksums.py).
@@ -728,6 +1024,180 @@ pub(super) mod tests {
         // Незнакомую версию без GitHub не проверить: говорим об этом прямо и называем ту, что поставится.
         let error = is_original(&vpn("0.5.0"), "jarvis-plugin-arm64.zip", &ours, &known, nowhere).await.unwrap_err();
         assert!(error.contains("GitHub") && error.contains("0.4.0"), "{error}");
+    }
+
+    fn owner_host() -> (Arc<Host>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("jarvis-consent-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        (Host::new(dir.clone(), super::super::Hooks::default()), dir)
+    }
+
+    fn dice(version: &str, permissions: &[&str], hosts: &[&str]) -> Vec<u8> {
+        let manifest = serde_json::json!({"id": "dice", "name": "Кубик", "author": "Автор", "version": version, "kind": "lua", "category": "fun",
+            "main": "main.lua", "permissions": permissions, "network_allow": hosts});
+        make_zip(&[("plugin.json", &manifest.to_string()), ("main.lua", "return {tools={}}")])
+    }
+
+    /// Установка из репозитория автора, как её просит панель.
+    async fn from_repo(host: &Arc<Host>, zip: &[u8], source: &str, update: bool, access: Access<'_>) -> Installation {
+        let request = InstallRequest { id: "dice".into(), repo: source.into(), update, ..Default::default() };
+        host.install_reader(std::io::Cursor::new(zip), &digest(zip), source, false, Some(&request), access, None, || true).await.unwrap()
+    }
+    fn owner(approved: &str) -> Access<'_> { Access::Owner { approved, ask: false } }
+    fn row(host: &Host) -> serde_json::Value { host.list().into_iter().find(|p| p["id"] == "dice").unwrap_or_default() }
+
+    #[tokio::test]
+    async fn a_file_is_not_installed_until_the_owner_agrees_to_this_very_archive() {
+        let (host, dir) = owner_host();
+        let zip = dice("1.0", &["tools", "network"], &["api.example.com"]);
+        for approved in ["", &digest(b"another archive")] {
+            let result = host.upload(&zip, approved).await.unwrap();
+            let consent = result.consent.expect("нужно согласие");
+            assert!(!result.changed && consent.update_from.is_empty() && !consent.official);
+            assert_eq!(consent.archive, digest(&zip));
+            assert_eq!((consent.plugin["name"].as_str(), consent.plugin["author"].as_str()), (Some("Кубик"), Some("Автор")));
+            assert_eq!(consent.report.access[0].values, ["api.example.com"]);
+            assert!(host.list().is_empty() && !dir.join("plugins/dice").exists(), "до согласия на колонке ничего нет");
+        }
+        let done = host.upload(&zip, &digest(&zip)).await.unwrap();
+        assert!(done.changed && done.consent.is_none());
+        assert_eq!((row(&host)["enabled"].as_bool(), row(&host)["auto_update"].as_bool()), (Some(true), Some(false)));
+        // Второй файл с тем же именем плагина мог прислать кто угодно: спрашиваем заново.
+        assert!(host.upload(&dice("1.1", &["tools"], &[]), "").await.unwrap().consent.is_some());
+        assert_eq!(row(&host)["version"], "1.0");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn an_update_asks_only_about_new_important_access() {
+        let (host, dir) = owner_host();
+        let first = dice("1.0", &["tools", "network"], &["a.com"]);
+        assert!(from_repo(&host, &first, "author/dice", false, owner(&digest(&first))).await.changed);
+        // Прав не прибавилось или прибавилось обычное: ставим без вопроса.
+        assert!(from_repo(&host, &dice("1.1", &["tools", "network", "storage"], &["a.com"]), "author/dice", true, owner("")).await.changed);
+        let wide = dice("1.2", &["tools", "network", "storage", "plugins"], &["a.com", "b.com"]);
+        let result = from_repo(&host, &wide, "author/dice", true, owner("")).await;
+        let consent = result.consent.unwrap();
+        assert_eq!(consent.update_from, "1.1");
+        let shown: Vec<_> = consent.report.access.iter().map(|i| (i.id.as_str(), i.values.clone())).collect();
+        assert_eq!(shown, [("plugins", vec![]), ("network", vec!["b.com".to_string()])], "только новое");
+        assert_eq!(row(&host)["version"], "1.1");
+        host.note_wider(&consent);
+        assert!(row(&host)["access_note"].as_str().unwrap().contains("1.2"));
+        assert!(from_repo(&host, &wide, "author/dice", true, owner(&consent.archive)).await.changed);
+        assert_eq!((row(&host)["version"].as_str(), row(&host).get("access_note")), (Some("1.2"), None));
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn official_plugin_shows_its_access_once_and_never_blocks_the_setup() {
+        let (host, dir) = owner_host();
+        let install = |zip: Vec<u8>, ask: bool, approved: &'static str| {
+            let host = host.clone();
+            async move {
+                let request = InstallRequest { id: "dice".into(), ask, ..Default::default() };
+                host.install_reader(std::io::Cursor::new(&zip), &digest(&zip), crate::PLUGINS_REPO, true, Some(&request),
+                    Access::Owner { approved, ask }, Some(official_integrity(&digest(&zip))), || true).await.unwrap()
+            }
+        };
+        let consent = install(dice("1.0", &["plugins"], &[]), true, "").await.consent.unwrap();
+        assert!(consent.official);
+        assert!(install(dice("1.0", &["plugins"], &[]), false, "").await.changed, "мастер настройки ставит без окна");
+        assert!(install(dice("1.1", &["plugins", "say"], &[]), true, "").await.changed, "обновление официального не спрашивает");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn only_a_plugin_with_its_own_repository_updates_itself() {
+        let (host, dir) = owner_host();
+        assert!(host.set_auto_update("dice", true).is_err());
+        let zip = dice("1.0", &["tools"], &[]);
+        host.upload(&zip, &digest(&zip)).await.unwrap();
+        assert!(host.set_auto_update("dice", true).is_err(), "у файла нет репозитория");
+        from_repo(&host, &zip, "author/dice", false, owner(&digest(&zip))).await;
+        assert!(!host.auto_updating());
+        host.set_auto_update("dice", true).unwrap();
+        assert!(host.auto_updating());
+        let next = dice("1.1", &["tools"], &[]);
+        from_repo(&host, &next, "author/dice", true, owner("")).await;
+        assert_eq!(row(&host)["auto_update"], true, "обновление не сбрасывает выбор");
+        from_repo(&host, &next, "stranger/dice", false, owner(&digest(&next))).await;
+        assert_eq!(row(&host)["auto_update"], false, "другому автору не разрешали");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_backup_does_not_give_more_access_than_it_had() {
+        for (saved, enabled) in [
+            (None, true), // старые копии доступ не хранили
+            (Some(vec!["network".to_string(), "network:a.com".into(), "say".into()]), true),
+            (Some(vec!["network".to_string()]), false),
+        ] {
+            let (host, dir) = owner_host();
+            let zip = dice("2.0", &["tools", "network"], &["a.com"]);
+            assert!(from_repo(&host, &zip, "author/dice", false, Access::Saved(saved.as_deref())).await.changed);
+            assert_eq!(row(&host)["enabled"], enabled, "{saved:?}");
+            assert_eq!(row(&host)["access_note"].is_string(), !enabled);
+            if !enabled {
+                host.set_enabled("dice", true).await.unwrap();
+                assert!(row(&host)["access_note"].is_null(), "владелец решил");
+            }
+            assert_eq!(host.backup_plugins()[0].access.as_ref().unwrap(), &["network", "network:a.com"]);
+            host.stop_all().await;
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn waiting_archive_is_used_once_and_only_for_its_plugin() {
+        let (host, dir) = owner_host();
+        let file = dir.join("plugins").join(WAITING);
+        let mine = ("author/dice".to_string(), String::new());
+        let wait = || {
+            std::fs::write(&file, "zip").unwrap();
+            *host.waiting.lock().unwrap() = Some(("aa".into(), mine.clone(), None));
+        };
+        wait();
+        assert!(host.take_waiting("aa", &mine).is_some());
+        assert!(!file.exists(), "после установки архив удалён");
+        for (approved, target) in [("bb", mine.clone()), ("", mine.clone()), ("aa", ("newfpv/yajarvis".into(), "vpn".into()))] {
+            wait();
+            assert!(host.take_waiting(approved, &target).is_none());
+            assert!(!file.exists() && host.take_waiting("aa", &mine).is_none());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn community_integrity_blocks_mismatched_hashes_and_unverified_auto_updates() {
+        let good = "a".repeat(64);
+        let bad = "b".repeat(64);
+        let sums = format!("{good}  jarvis-plugin.zip\n");
+        assert_eq!(classify_community_integrity(&good, "jarvis-plugin.zip", Some(&format!("sha256:{good}")), Some(&sums)).unwrap().status, "sha256sums");
+        assert!(classify_community_integrity(&good, "jarvis-plugin.zip", Some(&format!("sha256:{bad}")), Some(&sums)).unwrap_err().contains("GitHub"));
+        assert!(classify_community_integrity(&good, "jarvis-plugin.zip", None, Some(&format!("{bad}  jarvis-plugin.zip\n"))).unwrap_err().contains("SHA256SUMS"));
+        assert!(classify_community_integrity(&good, "jarvis-plugin.zip", None, Some(&format!("{good}  other.zip\n"))).unwrap_err().contains("SHA256SUMS"));
+        assert_eq!(classify_community_integrity(&good, "jarvis-plugin.zip", Some(&format!("sha256:{good}")), None).unwrap().status, "github_digest");
+        assert_eq!(classify_community_integrity(&good, "jarvis-plugin.zip", None, None).unwrap().status, "none");
+
+        let (host, dir) = owner_host();
+        let v1 = dice("1.0", &["tools"], &[]);
+        assert!(from_repo(&host, &v1, "author/dice", false, owner(&digest(&v1))).await.changed);
+        let v2 = dice("1.1", &["tools"], &[]);
+        let unverified = access::Integrity { status: "github_digest".into(), detail: "нет SHA256SUMS".into(), sha256: digest(&v2) };
+        let req = InstallRequest { id: "dice".into(), repo: "author/dice".into(), update: true, ..Default::default() };
+        let res = host.install_reader(std::io::Cursor::new(&v2), &digest(&v2), "author/dice", false, Some(&req), owner(""), Some(unverified), || true).await.unwrap();
+        let consent = res.consent.expect("обновление без SHA256SUMS должно показать статус проверки");
+        assert_eq!(consent.integrity.unwrap().status, "github_digest");
+        assert_eq!(row(&host)["version"], "1.0");
+        host.note_unverified("dice", "v1.1");
+        assert!(row(&host)["access_note"].as_str().unwrap().contains("SHA256SUMS"));
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

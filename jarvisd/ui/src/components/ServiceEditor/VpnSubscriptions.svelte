@@ -1,5 +1,6 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
+  import { ask } from "#helpers/ask.js";
   import { api, icon, toast } from "#helpers/core.js";
   import styles from "./VpnSubscriptions.module.css";
 
@@ -189,7 +190,7 @@
   }
 
   async function removeSub(sub) {
-    if (busySub[sub.id] || !confirm(`Удалить «${sub.name}»?`)) return;
+    if (busySub[sub.id] || !await ask(`Удалить «${sub.name}»?`)) return;
     busySub = { ...busySub, [sub.id]: "delete" };
     try {
       await api("DELETE", `/api/vpn/subscriptions/${encodeURIComponent(sub.id)}`);

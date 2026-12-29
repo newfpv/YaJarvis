@@ -47,7 +47,9 @@
 #define DEFAULT_CTL_SOCK "/tmp/jarvisd/vqe.ctl"
 #define DEFAULT_MULTI_SOCK "/tmp/jarvisd/multi.sock"
 #define DEFAULT_REF_SOCK "/tmp/jarvisd/ref.sock"
-#define REF_RING_CAP 65536u
+/* Музыка, голос и сигнал поверх них: каждый процесс присылает свой звук. */
+#define REF_SOURCES 4u
+#define REF_RING_CAP 32768u
 #define REF_RING_MASK (REF_RING_CAP - 1u)
 #define REF_MAX_BACKLOG 24000u
 #define PRESET_OVERRIDE_FILE "/data/opt/jarvisd/vqe-preset"
@@ -473,6 +475,8 @@ static int open_ref_socket(const char *path) {
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     strcpy(addr.sun_path, path);
+    int passcred = 1; /* Linux подпишет пакеты номером процесса-отправителя */
+    setsockopt(fd, SOL_SOCKET, SO_PASSCRED, &passcred, sizeof(passcred));
     socklen_t len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + strlen(path) + 1);
     if (bind(fd, (struct sockaddr *)&addr, len) != 0) {
         fprintf(stderr, "jarvis-vqe: bind ref %s: %s\n", path, strerror(errno));
@@ -483,10 +487,20 @@ static int open_ref_socket(const char *path) {
     return fd;
 }
 
+/* Очередь одного отправителя. */
 typedef struct {
     float ring[REF_RING_CAP];
     size_t rd;
     size_t count;
+    pid_t pid;
+    uint64_t last_rx_ms;
+} ref_source_t;
+
+/* Звуки, которые колонка играет одновременно, складываются. В общей очереди они встали бы друг
+ * за другом: после щелчка поверх музыки опорный звук отставал от эха до полусекунды, и до конца
+ * трека вычитать его было бесполезно. */
+typedef struct {
+    ref_source_t src[REF_SOURCES];
     double frac;
     float prev;
     uint64_t packets;
@@ -495,45 +509,87 @@ typedef struct {
 
 static uint64_t monotonic_ms(void);
 
+static ssize_t recv_ref(int fd, int16_t *buf, size_t size, pid_t *pid) {
+    union {
+        struct cmsghdr align;
+        char data[CMSG_SPACE(sizeof(struct ucred))];
+    } control;
+    struct iovec iov = {buf, size};
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = &control;
+    msg.msg_controllen = sizeof(control);
+    ssize_t n = recvmsg(fd, &msg, MSG_DONTWAIT);
+    *pid = 0;
+    if (n <= 0) return n;
+    const struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS) {
+        struct ucred cred;
+        memcpy(&cred, CMSG_DATA(c), sizeof(cred));
+        *pid = cred.pid;
+    }
+    return n;
+}
+
+/* Очередь этого процесса, иначе свободная, иначе та, что молчит дольше всех. */
+static ref_source_t *ref_source(ref_ring_t *r, pid_t pid) {
+    ref_source_t *best = NULL;
+    for (size_t i = 0; i < REF_SOURCES; i++) {
+        ref_source_t *s = &r->src[i];
+        if (s->last_rx_ms && s->pid == pid) return s;
+        if (!best || (best->count && (!s->count || s->last_rx_ms < best->last_rx_ms))) best = s;
+    }
+    best->pid = pid;
+    best->rd = 0;
+    best->count = 0;
+    return best;
+}
+
 static void drain_ref_sock(int fd, ref_ring_t *r) {
     if (fd < 0 || !r) return;
     int16_t buf[2048];
     const float inv16 = 1.0f / 32768.0f;
     for (int iter = 0; iter < 64; iter++) {
-        ssize_t n = recv(fd, buf, sizeof(buf), MSG_DONTWAIT);
+        pid_t pid;
+        ssize_t n = recv_ref(fd, buf, sizeof(buf), &pid);
         if (n <= 0) break;
         size_t samples = (size_t)n / sizeof(int16_t);
         if (samples > sizeof(buf) / sizeof(buf[0])) samples = sizeof(buf) / sizeof(buf[0]);
         if (samples == 0) continue;
+        ref_source_t *s = ref_source(r, pid);
         r->packets++;
-        r->last_rx_ms = monotonic_ms();
-        if (samples >= REF_MAX_BACKLOG) {
-            size_t skip = samples - REF_MAX_BACKLOG;
-            r->rd = 0;
-            r->count = 0;
-            for (size_t i = skip; i < samples; i++) {
-                size_t wr = (r->rd + r->count) & REF_RING_MASK;
-                r->ring[wr] = (float)buf[i] * inv16;
-                r->count++;
-            }
-            continue;
-        }
-        if (r->count + samples > REF_MAX_BACKLOG) {
-            size_t drop = (r->count + samples) - REF_MAX_BACKLOG;
-            if (drop >= r->count) {
-                r->rd = 0;
-                r->count = 0;
-            } else {
-                r->rd = (r->rd + drop) & REF_RING_MASK;
-                r->count -= drop;
-            }
+        r->last_rx_ms = s->last_rx_ms = monotonic_ms();
+        if (s->count + samples > REF_MAX_BACKLOG) {
+            size_t drop = (s->count + samples) - REF_MAX_BACKLOG;
+            s->rd = (s->rd + drop) & REF_RING_MASK;
+            s->count -= drop;
         }
         for (size_t i = 0; i < samples; i++) {
-            size_t wr = (r->rd + r->count) & REF_RING_MASK;
-            r->ring[wr] = (float)buf[i] * inv16;
-            r->count++;
+            size_t wr = (s->rd + s->count) & REF_RING_MASK;
+            s->ring[wr] = (float)buf[i] * inv16;
+            s->count++;
         }
     }
+}
+
+/* Следующий отсчёт: сумма всех, кто сейчас звучит. 0 — все очереди пусты. */
+static int ref_next(ref_ring_t *r, float *out, int take) {
+    float sum = 0.0f;
+    int any = 0;
+    for (size_t i = 0; i < REF_SOURCES; i++) {
+        ref_source_t *s = &r->src[i];
+        if (!s->count) continue;
+        sum += s->ring[s->rd];
+        any = 1;
+        if (take) {
+            s->rd = (s->rd + 1u) & REF_RING_MASK;
+            s->count--;
+        }
+    }
+    *out = sum > 1.0f ? 1.0f : (sum < -1.0f ? -1.0f : sum);
+    return any;
 }
 
 static size_t pull_ref_samples(ref_ring_t *r, float *out_mono, uint32_t frames, unsigned int out_rate) {
@@ -541,36 +597,20 @@ static size_t pull_ref_samples(ref_ring_t *r, float *out_mono, uint32_t frames, 
     size_t non_empty = 0;
     if (out_rate == 48000 || out_rate == 0) {
         for (uint32_t i = 0; i < frames; i++) {
-            float v = 0.0f;
-            if (r->count > 0) {
-                v = r->ring[r->rd];
-                r->rd = (r->rd + 1u) & REF_RING_MASK;
-                r->count--;
-                non_empty++;
-            }
-            r->prev = v;
-            out_mono[i] = v;
+            non_empty += (size_t)ref_next(r, &r->prev, 1);
+            out_mono[i] = r->prev;
         }
         r->frac = 0.0;
     } else {
         double step = 48000.0 / (double)out_rate;
         for (uint32_t i = 0; i < frames; i++) {
-            float next = 0.0f;
-            if (r->count > 0) {
-                next = r->ring[r->rd];
-                non_empty++;
-            }
+            float next;
+            non_empty += (size_t)ref_next(r, &next, 0);
             out_mono[i] = r->prev + (next - r->prev) * (float)r->frac;
             r->frac += step;
             while (r->frac >= 1.0) {
                 r->frac -= 1.0;
-                if (r->count > 0) {
-                    r->prev = r->ring[r->rd];
-                    r->rd = (r->rd + 1u) & REF_RING_MASK;
-                    r->count--;
-                } else {
-                    r->prev = 0.0f;
-                }
+                ref_next(r, &r->prev, 1);
             }
         }
     }
@@ -914,7 +954,7 @@ static int str_contains_ci(const char *haystack, const char *needle) {
 typedef struct {
     char preset[64], device[64], models[512];
     char legacy[4][64];
-    unsigned int mics, speakers, rate, period, bytes;
+    unsigned int mics, unknown, speakers, rate, period, bytes;
     int has_speakers;
 } audio_profile_t;
 static audio_profile_t profile;
@@ -984,6 +1024,7 @@ static void read_audio_profile(void) {
     member_string(dev, "deviceName", profile.device, sizeof(profile.device));
     if (!valid_audio_name(profile.device)) profile.device[0] = 0;
     member_uint(dev, "micChannels", 16, &profile.mics);
+    member_uint(dev, "micUnknownChannels", 8, &profile.unknown);
     profile.has_speakers = member_uint(dev, "spkChannels", 8, &profile.speakers);
     member_uint(dev, "inRate", 192000, &profile.rate);
     member_uint(dev, "periodSize", 16384, &profile.period);
@@ -1668,6 +1709,20 @@ static void probe_capture(snd_pcm_t *p, int fmt, unsigned int ch, unsigned int m
     }
 }
 
+/* Между микрофонами и динамиком бывают неиспользуемые каналы (Мини 1: 4 + 2 + 2). */
+static unsigned int wide_channels(unsigned int mics, unsigned int spks) {
+    return mics + (spks ? profile.unknown : 0) + spks;
+}
+
+static unsigned int speaker_offset(unsigned int channels, unsigned int mics, unsigned int spks) {
+    return spks && channels >= wide_channels(mics, spks) ? mics + profile.unknown : mics;
+}
+
+static unsigned int speaker_count(unsigned int channels, unsigned int mics, unsigned int spks) {
+    unsigned int at = speaker_offset(channels, mics, spks);
+    return channels > at ? channels - at : 0;
+}
+
 /* Preserve the native mic + speaker layout for the Yandex filter. A valid
  * hw_params result is not proof of capture: some Mini images accept six
  * channels on default yet return constant zeros, even with live loopback. */
@@ -1687,16 +1742,17 @@ static snd_pcm_t *open_native_capture(const char *device, unsigned int rate, uns
         {"mics", 1},
     };
     const char *silent = NULL;
-    unsigned int silent_ch = mics + spks;
+    const unsigned int wide = wide_channels(mics, spks);
+    unsigned int silent_ch = wide;
     unsigned int period = profile.period ? profile.period : chunk;
     for (size_t i = 0; g_running && i < sizeof(cands) / sizeof(*cands); ++i) {
         const char *name = cands[i].name;
         if (!name || !*name) continue;
         int direct = cands[i].direct;
-        unsigned int ch = direct ? mics : mics + spks;
+        unsigned int ch = direct ? mics : wide;
         int duplicate = 0;
         for (size_t j = 0; j < i; ++j) {
-            unsigned int prev_ch = cands[j].direct ? mics : mics + spks;
+            unsigned int prev_ch = cands[j].direct ? mics : wide;
             if (cands[j].name && !strcmp(name, cands[j].name) && ch == prev_ch) {
                 duplicate = 1;
                 break;
@@ -1704,6 +1760,10 @@ static snd_pcm_t *open_native_capture(const char *device, unsigned int rate, uns
         }
         if (duplicate) continue;
         snd_pcm_t *p = open_alsa_capture(name, &rate, ch, period, format);
+        if (!p && !direct && wide > mics + spks) {
+            ch = mics + spks;
+            p = open_alsa_capture(name, &rate, ch, period, format);
+        }
         if (!p) continue;
         unsigned int pick = 0;
         uint32_t peak = 0;
@@ -1791,7 +1851,7 @@ static int reopen_native_alsa(const char *pref_dev, const char *why,
     *raw_bytes_per_sample = (next_fmt == ALSA_FORMAT_S32_LE) ? 4 : 2;
     st->device = next_dev;
     st->channels = next_ch;
-    st->speaker_channels = next_ch > mics ? (next_ch - mics) : 0;
+    st->speaker_channels = speaker_count(next_ch, mics, spks);
     st->reason = (spks > 0 && next_ch <= mics) ? "no_reference" : "ok";
     st->reopens++;
     st->silent_ms = 0;
@@ -1901,7 +1961,7 @@ int main(int argc, char **argv) {
     uint32_t probed_peak = 0;
 
     if (vqe) {
-        fprintf(stderr, "jarvis-vqe: открываю ALSA %s (ch=%u rate=%u)\n", device, total_ch, in_rate);
+        fprintf(stderr, "jarvis-vqe: открываю ALSA %s (ch=%u rate=%u)\n", device, wide_channels(mics, spks), in_rate);
         pcm = open_native_capture(device, in_rate, mics, spks, chunk, 0, &used_dev, &total_ch, &alsa_fmt);
     }
 
@@ -2044,7 +2104,9 @@ int main(int argc, char **argv) {
 
     size_t raw_bytes_per_sample = (alsa_fmt == ALSA_FORMAT_S32_LE) ? 4 : 2;
     unsigned int mic_stat_ch = vqe ? mics : (total_ch < STAT_MAX_MICS ? total_ch : STAT_MAX_MICS);
-    unsigned int buf_ch = total_ch > (mics + spks) ? total_ch : (mics + spks);
+    /* После переоткрытия раскладка может стать шире: буфер сразу под самую широкую. */
+    const unsigned int widest = wide_channels(mics, spks);
+    unsigned int buf_ch = total_ch > widest ? total_ch : widest;
     uint8_t *alsa_buf = malloc((size_t)chunk * buf_ch * sizeof(int32_t));
     float *mic_buf = malloc((size_t)(vqe ? mics : mic_stat_ch) * chunk * sizeof(float));
     float *spk_buf = spks ? malloc((size_t)spks * chunk * sizeof(float)) : NULL;
@@ -2062,7 +2124,7 @@ int main(int argc, char **argv) {
         .reason = reason,
         .channels = total_ch,
         .mic_channels = vqe ? mics : total_ch,
-        .speaker_channels = (vqe && total_ch > mics) ? (total_ch - mics) : 0,
+        .speaker_channels = vqe ? speaker_count(total_ch, mics, spks) : 0,
         .rate = in_rate,
         .pick = raw_ch,
         .volume = 5,
@@ -2167,6 +2229,7 @@ int main(int argc, char **argv) {
                         continue;
                     }
             }
+            const uint32_t spk_at = speaker_offset(total_ch, mics, spks);
             const float inv16 = 1.0f / 32768.0f;
             const float inv32 = 1.0f / 2147483648.0f;
             if (alsa_fmt == ALSA_FORMAT_S32_LE) {
@@ -2175,7 +2238,7 @@ int main(int argc, char **argv) {
                     for (uint32_t c = 0; c < mics; c++)
                         mic_buf[(size_t)i * mics + c] = (float)src[(size_t)i * total_ch + c] * inv32;
                     for (uint32_t c = 0; c < spks; c++)
-                        spk_buf[(size_t)i * spks + c] = (mics + c < total_ch) ? (float)src[(size_t)i * total_ch + mics + c] * inv32 : 0.0f;
+                        spk_buf[(size_t)i * spks + c] = (spk_at + c < total_ch) ? (float)src[(size_t)i * total_ch + spk_at + c] * inv32 : 0.0f;
                 }
             } else {
                 const int16_t *src = (const int16_t *)alsa_buf;
@@ -2183,7 +2246,7 @@ int main(int argc, char **argv) {
                     for (uint32_t c = 0; c < mics; c++)
                         mic_buf[(size_t)i * mics + c] = (float)src[(size_t)i * total_ch + c] * inv16;
                     for (uint32_t c = 0; c < spks; c++)
-                        spk_buf[(size_t)i * spks + c] = (mics + c < total_ch) ? (float)src[(size_t)i * total_ch + mics + c] * inv16 : 0.0f;
+                        spk_buf[(size_t)i * spks + c] = (spk_at + c < total_ch) ? (float)src[(size_t)i * total_ch + spk_at + c] * inv16 : 0.0f;
                 }
             }
 

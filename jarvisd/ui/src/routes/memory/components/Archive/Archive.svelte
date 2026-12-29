@@ -6,6 +6,7 @@
 <script>
   import { onMount } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
+  import { ask } from "#helpers/ask.js";
   import { api, icon, toast } from "#helpers/core.js";
   import styles from "./Archive.module.css";
 
@@ -94,8 +95,8 @@
     });
   }
 
-  function forgetSelected() {
-    if (selected.size && confirm(`Удалить выбранные реплики (${selected.size})? Джарвис их больше не вспомнит.`)) {
+  async function forgetSelected() {
+    if (selected.size && await ask(`Удалить выбранные реплики (${selected.size})? Джарвис их больше не вспомнит.`)) {
       forget([...selected]);
     }
   }

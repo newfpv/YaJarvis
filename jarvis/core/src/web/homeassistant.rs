@@ -41,7 +41,12 @@ pub async fn panel(State(app): State<App>) -> Response {
         return reply(StatusCode::OK, json!({"entities": [], "areas": [], "live": false}));
     }
     match call(&app, "panel", config, Value::Null).await {
-        Ok(v) => reply(StatusCode::OK, v),
+        Ok(mut v) => {
+            if let Some(panel) = v.as_object_mut() {
+                panel.insert("categories".into(), app.store.with(|s| json!(s.ha_categories)));
+            }
+            reply(StatusCode::OK, v)
+        }
         Err(e) => bad(e),
     }
 }
@@ -83,7 +88,7 @@ pub async fn device(State(app): State<App>, Json(input): Json<Value>) -> Respons
         if s.home_assistant != before {
             return Err(std::io::Error::other("Настройки изменились; повтори"));
         }
-        s.home_assistant = updated;
+        s.set_home_assistant(updated);
         Ok(())
     }) {
         Ok(()) => ok(),
@@ -314,7 +319,7 @@ pub async fn put(State(app): State<App>, Json(config): Json<Value>) -> Response 
             ));
         }
         let was = s.home_connected("homeassistant");
-        s.home_assistant = validated;
+        s.set_home_assistant(validated);
         if !was {
             s.home_use.remove("homeassistant");
         }
@@ -326,7 +331,7 @@ pub async fn put(State(app): State<App>, Json(config): Json<Value>) -> Response 
 }
 pub async fn delete(State(app): State<App>) -> Response {
     match app.store.update(|s| -> Result<(), std::io::Error> {
-        s.home_assistant = json!({});
+        s.set_home_assistant(json!({}));
         Ok(())
     }) {
         Ok(()) => {

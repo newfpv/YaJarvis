@@ -1,7 +1,7 @@
 use crate::{
     gemini_pool::{GeminiPool, effective_keys, now_unix, selected_live_models},
     journal::Journal,
-    plugins::{Host, Runtime},
+    plugins::{Host, Runtime, dialog_access::PromptAccess},
     session::{Dialog, Session, queue_mic, take_mic},
     settings::{Profile, Settings, Store},
     tools::Tools,
@@ -42,7 +42,24 @@ impl Drop for MusicLoadGuard {
     }
 }
 
+/// Что ответить модели, когда она вызвала инструмент, которого ей не давали. Gemini так просит поиск,
+/// когда он выключен или у ключа кончилась его квота: на сухое «не объявлен» она молчала или повторяла вызов.
+fn missing_tool(name: &str, defs: &[Value]) -> String {
+    let search = |name: &str| {
+        let name = name.to_lowercase();
+        name.contains("search") && ["google", "web", "internet"].iter().any(|word| name.contains(word))
+    };
+    if !search(name) {
+        return "Такого инструмента нет, не вызывай его снова. Ответь без него или честно скажи, что этого не умеешь.".into();
+    }
+    match defs.iter().filter_map(|d| d["name"].as_str()).find(|other| search(other)) {
+        Some(other) => format!("Поиск Google сейчас недоступен. Вызови вместо него {other} с тем же вопросом."),
+        None => "Поиск в интернете сейчас недоступен, не вызывай его снова. Ответь по памяти и предупреди, что свежих данных нет.".into(),
+    }
+}
+
 pub struct VoiceOptions {
+    pub plugin_started: bool,
     pub gemini_pool: Option<Arc<GeminiPool>>,
     pub store: Option<Store>,
     pub proxy: Option<Arc<Proxy>>,
@@ -54,6 +71,7 @@ pub struct VoiceOptions {
 impl Default for VoiceOptions {
     fn default() -> Self {
         Self {
+            plugin_started: false,
             gemini_pool: None,
             store: None,
             proxy: None,
@@ -73,6 +91,42 @@ fn max_samples_per_tick(provider_id: &str, samples_per_tick: usize) -> usize {
     }
 }
 
+fn gemini_candidates(
+    keys: &[String],
+    active_key: &str,
+    models: &[String],
+    pool: Option<&GeminiPool>,
+    allow_failover: bool,
+    now: i64,
+) -> Vec<crate::gemini_pool::Candidate> {
+    let mut candidates = if let Some(pool) = pool {
+        pool.candidates(keys, active_key, models, now)
+    } else if let (Some(key), Some(model)) = (keys.first(), models.first()) {
+        vec![crate::gemini_pool::Candidate {
+            key_index: 0,
+            key: key.clone(),
+            tail: crate::gemini_pool::key_tail(key),
+            model: model.clone(),
+        }]
+    } else {
+        vec![]
+    };
+    if !allow_failover {
+        candidates.truncate(1);
+    }
+    candidates
+}
+
+/// Состояние входящего звука Gemini. Расшифровка может запаздывать или
+/// опережать звук, поэтому границу ответа определяем по событиям сервера.
+#[derive(Default, PartialEq)]
+enum GeminiAudio {
+    #[default]
+    Idle,
+    Streaming,
+    Discarding,
+}
+
 pub struct Voice {
     id: String,
     dialog: Arc<Dialog>,
@@ -85,20 +139,31 @@ pub struct Voice {
     cancelled: AtomicBool,
     close: tokio::sync::Notify,
     interrupted: AtomicBool,
+    gemini_audio: Mutex<GeminiAudio>,
     last_failure: Mutex<Option<VoiceFailure>>,
     mic_level: Mutex<MicLevel>,
+    prompt_access: Option<PromptAccess>,
 }
 
-/// Усиление тихого микрофона для ElevenLabs. Конец фразы там ищет сервер, и на тихой записи он слышит
+/// Предел усиления тихого голоса для Gemini: выше поднимается уже шум комнаты.
+const GEMINI_MIC_GAIN: f32 = 10.0;
+/// То же, пока звучит ответ и новая фраза не подтверждена: остаток эха не должен её начать.
+pub(crate) const GEMINI_GAIN_OVER_REPLY: f32 = 2.0;
+
+/// Усиление тихого микрофона для ElevenLabs, ChatGPT и Gemini. Конец фразы там ищет сервер, и на тихой записи он слышит
 /// только её начало: разговор молча висит до тайм-аута. Мерка — первый голос в записи, обычно само слово активации.
 #[derive(Default)]
-struct MicLevel {
+pub(crate) struct MicLevel {
     heard: Vec<i16>,
     gain: Option<f32>,
 }
 
 impl MicLevel {
-    fn gain(&mut self, engine: &str, pcm: &[i16]) -> f32 {
+    /// Уже найденное усиление; нового звука не слушает.
+    fn known(&self) -> Option<f32> {
+        self.gain
+    }
+    pub(crate) fn gain(&mut self, who: &str, pcm: &[i16]) -> f32 {
         if let Some(gain) = self.gain {
             return gain;
         }
@@ -109,11 +174,15 @@ impl MicLevel {
         if let Some(gain) = self.gain {
             self.heard = Vec::new();
             if gain > 1.0 {
-                log::info!("{engine}: микрофон тихий, усиливаю в {gain:.1} раза");
+                log::info!("{who}: микрофон тихий, нужно усиление в {gain:.1} раза");
             }
         }
         self.gain.unwrap_or(1.0)
     }
+}
+
+pub(crate) fn louder(pcm: &[i16], gain: f32) -> Vec<i16> {
+    pcm.iter().map(|&v| jarvis_dsp::audio::soft_clip_f32(f32::from(v) * gain)).collect()
 }
 
 /// Эти сервисы сами решают, где началась речь, и на тихом микрофоне Мини 2 и Мини 3 её не слышат.
@@ -124,6 +193,19 @@ fn boosts_quiet_mic(engine: &str) -> bool {
 /// Порог речи у xAI по умолчанию 0,85: с метра от колонки сервер не замечал, что с ним говорят.
 fn grok_session(instructions: &str, voice: &str, defs: &[Value]) -> Value {
     json!({"type":"session.update","session":{"instructions":instructions,"voice":voice,"turn_detection":{"type":"server_vad","threshold":0.5},"audio":{"input":{"format":{"type":"audio/pcm","rate":24000}},"output":{"format":{"type":"audio/pcm","rate":24000}}},"tools":defs}})
+}
+
+fn isolated_openai_start(p: &Profile, model: &str, voice: &str, instructions: &str) -> Value {
+    json!({
+        "type": "session.start",
+        "session": {"model": model, "instructions": instructions,
+            "audio": {"format": {"type": "audio/pcm", "rate": 16000}, "output": {"voice": voice}}},
+        "delegation": {"type": "responses", "responses": {
+            "model": if p.backend_model.is_empty() { crate::settings::BACKEND_MODELS[0] } else { &p.backend_model },
+            "instructions": instructions, "tools": [], "tool_choice": "none",
+            "reasoning": {"effort": crate::chatgpt::effort(&p.backend_model, &p.effort)}
+        }}
+    })
 }
 
 /// None — голоса ещё не было, усиливать пока нечего: поднялся бы только шум комнаты.
@@ -176,9 +258,41 @@ impl Voice {
         journal: Arc<Journal>,
         settings: Settings,
         profile: Profile,
+        instructions: String,
+        opts: VoiceOptions,
+    ) -> Arc<Self> {
+        Self::open_mode(rt, host, tools, journal, settings, profile, instructions, opts, None)
+    }
+
+    /// Отдельный разговор плагина без инструментов, памяти и переключения движка.
+    pub fn open_isolated(
+        rt: &tokio::runtime::Handle,
+        host: Arc<Host>,
+        settings: Settings,
+        profile: Profile,
+        instructions: String,
+        plugin: &str,
+        proxy: Arc<Proxy>,
+        gemini_pool: Arc<GeminiPool>,
+    ) -> Arc<Self> {
+        let access = PromptAccess::new(&host, plugin);
+        let opts = VoiceOptions { plugin_started: true, allow_failover: false, proxy: Some(proxy), gemini_pool: Some(gemini_pool), ..Default::default() };
+        Self::open_mode(rt, host, None, Arc::new(Journal::default()), settings, profile, instructions, opts, Some(access))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_mode(
+        rt: &tokio::runtime::Handle,
+        host: Arc<Host>,
+        tools: Option<Arc<Tools>>,
+        journal: Arc<Journal>,
+        settings: Settings,
+        profile: Profile,
         mut instructions: String,
         mut opts: VoiceOptions,
+        prompt_access: Option<PromptAccess>,
     ) -> Arc<Self> {
+        let isolated = prompt_access.is_some();
         let id = match profile.engine.as_str() {
             "" | "live" => "openai",
             "eleven_realtime" => "elevenlabs",
@@ -190,7 +304,7 @@ impl Voice {
         let (commands, command_rx) = tokio::sync::mpsc::channel(16);
         let me = Arc::new(Self {
             id: id.clone(),
-            dialog: Arc::new(Dialog::new(journal, &id, &profile.live_model)),
+            dialog: Arc::new(Dialog::new(journal, &id, &profile.live_model).with_plugin_opening(opts.plugin_started)),
             rt: rt.clone(),
             pending: Mutex::default(),
             output: Mutex::new(Some(tx)),
@@ -200,8 +314,10 @@ impl Voice {
             cancelled: AtomicBool::new(false),
             close: tokio::sync::Notify::new(),
             interrupted: AtomicBool::new(false),
+            gemini_audio: Mutex::default(),
             last_failure: Mutex::new(None),
             mic_level: Default::default(),
+            prompt_access,
         });
         let run = me.clone();
         rt.spawn(async move {
@@ -211,10 +327,15 @@ impl Voice {
                 text.push_str(&note);
             }
             let result = tokio::select! {
-                result = run.run(host, tools, settings, profile, instructions, ready.clone(), command_rx, opts) => result,
+                result = run.run(host, tools, settings, profile, instructions, ready.clone(), command_rx, opts, isolated) => result,
                 _ = run.close.notified() => Ok(()),
             };
             if let Err(error) = result {
+                // Ответ провайдера может содержать фрагмент инструкций.
+                let error = if isolated {
+                    if run.prompt_revoked() { "Разрешение на инструкции отозвано".to_string() }
+                    else { "Не удалось открыть или продолжить голосовой разговор".to_string() }
+                } else { error };
                 // Если ready ещё не принят — ошибку запишет Engine::converse (без дубля в журнале).
                 if ready.try_send(Err(error.clone())).is_err() {
                     run.dialog.finish_turn(&error);
@@ -226,8 +347,19 @@ impl Voice {
         me
     }
 
-    fn set_failure(&self, failure: VoiceFailure) {
+    fn set_failure(&self, mut failure: VoiceFailure) {
+        if self.prompt_access.is_some() {
+            failure.detail = format!("Голосовой движок вернул ошибку ({})", failure.code());
+        }
         *self.last_failure.lock().unwrap() = Some(failure);
+    }
+
+    fn prompt_revoked(&self) -> bool {
+        self.prompt_access.as_ref().is_some_and(PromptAccess::revoked)
+    }
+
+    fn check_prompt_access(&self) -> Result<(), String> {
+        if self.prompt_revoked() { Err("Разрешение на инструкции отозвано".into()) } else { Ok(()) }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -241,7 +373,12 @@ impl Voice {
         ready: SyncSender<Result<(), String>>,
         mut commands: tokio::sync::mpsc::Receiver<String>,
         opts: VoiceOptions,
+        isolated: bool,
     ) -> Result<(), String> {
+        self.check_prompt_access()?;
+        if isolated && (p.is_classic() || !matches!(self.id.as_str(), "openai" | "gemini" | "grok" | "elevenlabs")) {
+            return Err("Движок не поддерживает разговор с инструкциями".into());
+        }
         let provider = host.provider(&self.id)?;
         let vpn_blocked = || {
             opts.proxy
@@ -262,6 +399,7 @@ impl Voice {
                     &mut commands,
                     opts,
                     &tz,
+                    isolated,
                 )
                 .await;
         }
@@ -277,6 +415,7 @@ impl Voice {
                     &mut commands,
                     opts,
                     &tz,
+                    isolated,
                 )
                 .await;
         }
@@ -321,6 +460,7 @@ impl Voice {
         };
         let start = match self.id.as_str() {
             "grok" => grok_session(&format!("{instructions}\n{context}"), voice, &defs),
+            "openai" if isolated => isolated_openai_start(&p, model, voice, &instructions),
             _ => {
                 let mut backend = defs.clone();
                 if p.web_search {
@@ -359,6 +499,7 @@ impl Voice {
         commands: &mut tokio::sync::mpsc::Receiver<String>,
         opts: VoiceOptions,
         tz: &jiff::tz::TimeZone,
+        isolated: bool,
     ) -> Result<(), String> {
         let vpn_blocked = || {
             opts.proxy
@@ -399,14 +540,16 @@ impl Voice {
             }
         };
         push_candidate("полный промпт".into(), format!("{instructions}\n{context}"));
-        for (label, alt) in &opts.eleven_fallbacks {
-            push_candidate(label.clone(), format!("{alt}\n{context}"));
-        }
-        if !context.trim().is_empty() {
-            if let Some((_, last_alt)) = opts.eleven_fallbacks.last() {
-                push_candidate("базовый промпт без контекста".into(), last_alt.clone());
-            } else {
-                push_candidate("промпт без контекста".into(), instructions);
+        if !isolated {
+            for (label, alt) in &opts.eleven_fallbacks {
+                push_candidate(label.clone(), format!("{alt}\n{context}"));
+            }
+            if !context.trim().is_empty() {
+                if let Some((_, last_alt)) = opts.eleven_fallbacks.last() {
+                    push_candidate("базовый промпт без контекста".into(), last_alt.clone());
+                } else {
+                    push_candidate("промпт без контекста".into(), instructions);
+                }
             }
         }
 
@@ -416,6 +559,7 @@ impl Voice {
         };
         let total = candidates.len();
         for (attempt_idx, (label, cand_instructions)) in candidates.iter().enumerate() {
+            self.check_prompt_access()?;
             if self.cancelled.load(Ordering::SeqCst) {
                 return Ok(());
             }
@@ -494,6 +638,7 @@ impl Voice {
         commands: &mut tokio::sync::mpsc::Receiver<String>,
         opts: VoiceOptions,
         tz: &jiff::tz::TimeZone,
+        isolated: bool,
     ) -> Result<(), String> {
         let vpn_blocked = || {
             opts.proxy
@@ -513,21 +658,16 @@ impl Voice {
         };
         let voice = if p.voice.is_empty() { "Kore" } else { &p.voice };
 
-        let mut candidates = if let Some(pool) = &opts.gemini_pool {
-            pool.candidates(&all_keys, &settings.gemini_key, &models, now_unix())
-        } else {
-            vec![crate::gemini_pool::Candidate {
-                key_index: 0,
-                key: all_keys[0].clone(),
-                tail: crate::gemini_pool::key_tail(&all_keys[0]),
-                model: models[0].clone(),
-            }]
-        };
-        if !opts.allow_failover && candidates.len() > 1 {
-            candidates.truncate(1);
-        }
+        let candidates = gemini_candidates(
+            &all_keys, &settings.gemini_key, &models, opts.gemini_pool.as_deref(), opts.allow_failover, now_unix(),
+        );
 
         if candidates.is_empty() {
+            if isolated {
+                let failure = classify("gemini", Stage::Connect, "Нет доступной пары ключа и модели Gemini", None, false);
+                self.set_failure(failure.clone());
+                return Err(failure.detail);
+            }
             let failure = opts
                 .gemini_pool
                 .as_ref()
@@ -547,13 +687,15 @@ impl Voice {
                 .is_none_or(|pool| pool.available(&candidate.key, &candidate.model, now_unix()));
             if !available(cand) { continue; }
             let next_cand = || candidates[attempt_idx + 1..].iter().find(|c| available(c));
-            let mut search = tools.is_some() && p.web_search && !crate::gemini::search_blocked(&cand.model);
+            let mut search = !isolated && tools.is_some() && p.web_search && !crate::gemini::search_blocked(&cand.model);
             loop {
+            self.check_prompt_access()?;
             let socket = match Link::open(provider.clone(), &cand.key, Value::Null).await {
                 Ok(s) => s,
                 Err(err) => {
                     let failure = classify("gemini", Stage::Connect, &err, None, vpn_blocked());
                     if let Some(pool) = &opts.gemini_pool
+                        && !isolated
                         && let Some(ev) = pool.record_failure(
                             &cand.key,
                             cand.key_index,
@@ -585,13 +727,14 @@ impl Voice {
             let start = crate::gemini::live_setup(
                 &cand.model,
                 voice,
-                &p.voice_fallback,
-                &format!("{instructions}\n{context}"),
+                if isolated { "" } else { &p.voice_fallback },
+                &format!("{instructions}\n{context}{}", crate::rules::model_note(&cand.model)),
                 &settings.language,
                 &defs,
                 search,
             );
             let mut socket = socket;
+            self.check_prompt_access()?;
             if let Err(err) = send(&mut socket, start).await {
                 let failure = classify("gemini", Stage::Connect, &err, None, vpn_blocked());
                 self.set_failure(failure);
@@ -601,7 +744,7 @@ impl Voice {
             // Ждём setupComplete или мгновенный отказ по квоте/ключу (WS Close 1011 / error) до старта разговора.
             match wait_gemini_setup(&mut socket, &cand.key).await {
                 Ok(()) => {
-                    if let Some(pool) = &opts.gemini_pool {
+                    if !isolated && let Some(pool) = &opts.gemini_pool {
                         pool.record_success(&cand.key, &cand.model);
                     }
                     self.dialog.set_model(&cand.model);
@@ -635,7 +778,7 @@ impl Voice {
                             defs,
                             ready,
                             commands,
-                            opts.gemini_pool.as_ref().map(|p| (p.clone(), cand.key_index)),
+                            if isolated { None } else { opts.gemini_pool.as_ref().map(|p| (p.clone(), cand.key_index)) },
                             Some(true),
                             None,
                             tz,
@@ -650,8 +793,13 @@ impl Voice {
                         search = false;
                         continue;
                     }
+                    // код языка не подошёл модели: тот же ключ и модель, но без него
+                    if crate::gemini::is_language_error(&err_msg) && crate::gemini::relax_language(&cand.model, &settings.language) {
+                        continue;
+                    }
                     let failure = classify("gemini", Stage::Connect, &err_msg, ws_code, vpn_blocked());
                     if let Some(pool) = &opts.gemini_pool
+                        && !isolated
                         && let Some(ev) = pool.record_failure(
                             &cand.key,
                             cand.key_index,
@@ -682,6 +830,11 @@ impl Voice {
             }
         }
 
+        if isolated {
+            let failure = classify("gemini", Stage::Connect, "Нет доступной пары ключа и модели Gemini", None, false);
+            self.set_failure(failure.clone());
+            return Err(failure.detail);
+        }
         let failure = opts
             .gemini_pool
             .as_ref()
@@ -708,6 +861,7 @@ impl Voice {
         tz: &jiff::tz::TimeZone,
         vpn_blocked: &impl Fn() -> bool,
     ) -> Result<(), String> {
+        self.check_prompt_access()?;
         if let Some(start) = initial_send {
             if let Err(err) = send(&mut socket, start).await {
                 self.set_failure(classify(&self.id, Stage::Connect, &err, None, vpn_blocked()));
@@ -726,7 +880,7 @@ impl Voice {
         let _music_guard = MusicLoadGuard { tools: tools.clone(), pending: music_loading.clone(), who: self.id.clone() };
         let mut interval = tokio::time::interval(Duration::from_millis(TICK_MS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut handles = std::collections::HashMap::<String, tokio::task::AbortHandle>::new();
+        let mut handles = std::collections::HashMap::<String, RunningTool>::new();
         let mut seen = std::collections::HashSet::new();
         let mut pending_calls = Vec::<Value>::new();
         let mut backend = BackendWork::default();
@@ -739,10 +893,8 @@ impl Voice {
         let mut gemini_turn_grounded = false;
         let mut gemini_turn_interrupted = false;
         let mut gemini_nudged_turn = 0i64;
-        // Gemini Live продолжает говорить после каждого ответа инструмента. Если модель вызвала
-        // несколько инструментов сразу (настроение + музыка), отдельные ответы дают два одинаковых
-        // ответа подряд — поэтому отдаём их одним сообщением, когда закончатся все.
-        let mut gemini_responses: Vec<Value> = Vec::new();
+        let mut gemini_calls = GeminiCalls::default();
+        let mut batch = ToolBatch::default();
         let mut diag = SessionDiag::new(
             &self.id,
             initial_input_rate.unwrap_or(if matches!(self.id.as_str(), "grok" | "elevenlabs") {
@@ -758,16 +910,26 @@ impl Voice {
                     self.dialog.working(-1);
                     let (name, args, outcome, value) = match result.ok_or("Вызов инструмента завершился")? {
                         Ok(item) => item,
-                        Err(e) if e.is_cancelled() => continue,
+                        Err(e) if e.is_cancelled() => {
+                            if tasks.is_empty() && !self.dialog.stop_requested()
+                                && let Some(message) = batch.finish() {
+                                send(&mut socket, message).await?;
+                            }
+                            continue;
+                        }
                         Err(e) => return Err(e.to_string()),
                     };
-                    let id = value
-                        .pointer("/toolResponse/functionResponses/0/id")
-                        .or_else(|| value.pointer("/item/call_id"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    handles.remove(&id);
+                    let id = if gemini { value.get("id") } else { value.pointer("/item/call_id") };
+                    let id = id.and_then(Value::as_str).unwrap_or_default();
+                    // abort() can race completion. Ignore an already finished result
+                    // when the provider withdrew its call before we joined it.
+                    let Some(running) = handles.remove(id) else {
+                        if tasks.is_empty() && !self.dialog.stop_requested()
+                            && let Some(message) = batch.finish() {
+                            send(&mut socket, message).await?;
+                        }
+                        continue;
+                    };
                     let turn_id = self.dialog.utterance().0;
                     if turn_id != music_turn_id {
                         music_turn = crate::music::MusicTurnTracker::default();
@@ -775,7 +937,7 @@ impl Voice {
                     }
                     music_turn.observe_tool(&name, &args, &outcome);
                     if tasks.is_empty() && self.dialog.user_turns()==1
-                        && matches!(name.as_str(),"set_lamp" | "set_speaker_volume" | "bluetooth" | "schedule" | "delayed_action" | "smart_home" | "alice_command")
+                        && matches!(name.as_str(),"set_lamp" | "set_speaker_volume" | "get_speaker_volume" | "bluetooth" | "schedule" | "delayed_action" | "smart_home" | "alice_command")
                         && !outcome.starts_with("Команду обрабатывает") && !outcome.ends_with('?')
                         && !crate::music::wants_keep_talking(&self.dialog.utterance().1)
                     {
@@ -794,28 +956,32 @@ impl Voice {
                         let short_hint = format!(
                             "{outcome} Музыка уже играет, разговор сразу закроется после твоего ответа. Если перед запуском ты уже сказал, что включаешь, не повторяйся — подтверди 1–2 словами (например: «Включил», «Готово», «Всё, сделал»), без повтора плейлиста, источника и названия трека и без вопросов."
                         );
-                        if let Some(res_slot) = value.pointer_mut("/toolResponse/functionResponses/0/response/result") {
+                        if let Some(res_slot) = value.pointer_mut("/response/result") {
                             *res_slot = Value::String(short_hint);
                         } else if let Some(out_slot) = value.pointer_mut("/item/output") {
                             *out_slot = Value::String(short_hint);
                         }
                     }
-                    if self.id == "gemini" {
-                        if let Some(items) = value.pointer("/toolResponse/functionResponses").and_then(Value::as_array) {
-                            gemini_responses.extend(items.iter().cloned());
+                    match self.id.as_str() {
+                        "gemini" => {
+                            gemini_calls.complete(value);
+                            gemini_calls.flush(&socket).await?;
                         }
-                        if !tasks.is_empty() {
-                            continue;
+                        "openai" | "elevenlabs" => {
+                            send(&mut socket, value).await?;
+                            batch.resume.insert(running.response);
                         }
-                        value = json!({"toolResponse": {"functionResponses": std::mem::take(&mut gemini_responses)}});
+                        _ => {
+                            send(&mut socket, value).await?;
+                            send(&mut socket, json!({"type":"response.create"})).await?;
+                        }
                     }
-                    send(&mut socket, value).await?;
-                    // GPT-Live и ElevenLabs продолжают ответ, только когда вернулись результаты всех вызовов.
-                    if self.id != "gemini" && (!matches!(self.id.as_str(), "elevenlabs" | "openai") || tasks.is_empty()) {
-                        send(&mut socket, json!({"type":"response.create"})).await?;
+                    if tasks.is_empty() && let Some(message) = batch.finish() {
+                        send(&mut socket, message).await?;
                     }
                 },
                 Some(text) = commands.recv(), if started => {
+                    if self.prompt_access.is_some() { continue; }
                     let value = match self.id.as_str() {
                         "gemini" => json!({"clientContent":{"turns":[{"role":"user","parts":[{"text":format!("Произнеси дословно: {text}")}]}],"turnComplete":true}}),
                         "grok" | "elevenlabs" => json!({"type":"conversation.item.create","item":{"type":"message","role":"user","content":[{"type":"input_text","text":format!("Произнеси дословно: {text}")}]}}),
@@ -826,7 +992,8 @@ impl Voice {
                         send(&mut socket, json!({"type":"response.create"})).await?;
                     }
                 },
-                _ = interval.tick(), if started && (!gemini || tools.is_some()) => {
+                _ = interval.tick(), if started && (!gemini || tools.is_some() || self.prompt_access.is_some()) => {
+                    self.check_prompt_access()?;
                     let mut pcm = take_mic(&mut self.pending.lock().unwrap(), max_samples_per_tick);
                     if pcm.is_empty() {
                         pcm.resize(SAMPLES_PER_TICK, 0);
@@ -845,6 +1012,7 @@ impl Voice {
                         "grok" | "elevenlabs" => json!({"type":"input_audio_buffer.append","audio":data}),
                         _ => json!({"type":"session.input_audio.append","audio":data}),
                     };
+                    self.check_prompt_access()?;
                     if let Err(err) = send(&mut socket, value).await {
                         self.set_failure(classify(&self.id, Stage::Stream, &err, None, vpn_blocked()));
                         return Err(err);
@@ -883,13 +1051,26 @@ impl Voice {
                         return Ok(());
                     }
                     let event = message["event"].take();
-                    for id in event.pointer("/toolCallCancellation/ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-                        if let Some(handle) = handles.remove(id) {
-                            handle.abort();
+                    if gemini && let Some(ids) = event.pointer("/toolCallCancellation/ids").and_then(Value::as_array) {
+                        for id in ids.iter().filter_map(Value::as_str) {
+                            if let Some(running) = handles.remove(id) {
+                                running.abort.abort();
+                            }
+                        }
+                        // Withdraw all IDs before flushing, including already completed siblings.
+                        gemini_calls.cancel(ids);
+                        if !self.dialog.stop_requested() {
+                            gemini_calls.flush(&socket).await?;
                         }
                     }
+                    if let Some(id) = failed_response(&event) {
+                        handles.retain(|_, running| running.response != id);
+                        batch.resume.remove(id);
+                        pending_calls.retain(|call| call["response_id"] != id);
+                    }
                     let kind = event["type"].as_str().unwrap_or("");
-                    diag.note_event(kind);
+                    // Тип события приходит от провайдера и может содержать произвольный текст.
+                    diag.note_event(if self.prompt_access.is_some() { "" } else { kind });
                     if event.get("setupComplete").is_some() || ["session.started", "session.updated", "session.created"].contains(&kind) {
                         if let Some(rate) = negotiated_input_rate(&event) {
                             diag.input_rate = rate;
@@ -915,7 +1096,9 @@ impl Voice {
                             .unwrap_or("Провайдер отклонил голосовую сессию");
                         let msg: String = message.replace(key, "***").chars().take(240).collect();
                         if self.id == "openai" && started && live_error_is_minor(&event) {
-                            log::warn!("openai: {msg}");
+                            if self.prompt_access.is_none() {
+                                log::warn!("openai: {msg}");
+                            }
                             continue;
                         }
                         let st = if started { Stage::Stream } else { Stage::Connect };
@@ -942,10 +1125,16 @@ impl Voice {
                         self.dialog.confirmed_speech(std::time::Instant::now());
                     }
                     if should_interrupt_on_event(kind, speaking, &event) {
-                        log::info!("{}: сервер оборвал ответ ({})", self.id, if kind.is_empty() { "interrupted" } else { kind });
+                        if self.prompt_access.is_none() {
+                            log::info!("{}: сервер оборвал ответ ({})", self.id, if kind.is_empty() { "interrupted" } else { kind });
+                        }
                         // Gemini ends the interrupted turn on the wire. Muting until a
                         // transcript arrives can swallow the next short reply entirely.
-                        if !gemini { self.dialog.mute(); }
+                        if gemini {
+                            self.finish_gemini_audio();
+                        } else {
+                            self.dialog.mute();
+                        }
                         self.interrupted.store(true, Ordering::SeqCst);
                         speaking = false;
                         gemini_turn_interrupted = true;
@@ -1007,11 +1196,13 @@ impl Voice {
                             }
                         }
                         if content["turnComplete"].as_bool() == Some(true) {
+                            gemini_turn_interrupted |= self.finish_gemini_audio();
                             let has_wire_tool_calls = event
                                 .pointer("/toolCall/functionCalls")
                                 .and_then(Value::as_array)
                                 .is_some_and(|calls| !calls.is_empty());
-                            let nudge = self.id == "gemini"
+                            let nudge = self.prompt_access.is_none()
+                                && self.id == "gemini"
                                 && tasks.is_empty()
                                 && !has_wire_tool_calls
                                 && !gemini_turn_interrupted
@@ -1053,12 +1244,16 @@ impl Voice {
                     if kind == "session.delegation.created" {
                         self.dialog.note_tool_call();
                     }
-                    if let Some(delta) = backend.step(&event) {
+                    if self.prompt_access.is_none() && let Some(delta) = backend.step(&event) {
                         self.dialog.working(delta);
                     }
                     let mut calls = vec![];
                     if kind == "response.event" && event["event"]["type"] == "response.output_item.done" && event["event"]["item"]["type"] == "function_call" {
-                        calls.push(event["event"]["item"].clone());
+                        let mut item = event["event"]["item"].clone();
+                        if !item["response_id"].is_string() {
+                            item["response_id"] = event["event"]["response_id"].clone();
+                        }
+                        calls.push(item);
                     }
                     if kind == "response.function_call_arguments.done" {
                         if self.id == "elevenlabs" {
@@ -1073,9 +1268,10 @@ impl Voice {
                         }
                     }
                     if self.id == "elevenlabs" && kind == "response.done" {
-                        calls = std::mem::take(&mut pending_calls);
+                        calls = take_eleven_calls(&mut pending_calls, &event);
                     }
                     calls.extend(event.pointer("/toolCall/functionCalls").and_then(Value::as_array).cloned().unwrap_or_default());
+                    let mut group = Vec::new();
                     for call in calls {
                         if tasks.len() >= 16 {
                             return Err("Слишком много вызовов инструментов".into());
@@ -1093,15 +1289,30 @@ impl Voice {
                         let Some(tools) = tools.clone() else { continue };
                         let id = self.id.clone();
                         let declared = defs.iter().any(|d| d["name"] == call["name"]);
+                        let missing = (!declared).then(|| missing_tool(call["name"].as_str().unwrap_or_default(), &defs));
                         let dialog = self.dialog.clone();
-                        let turn_id = dialog.user_turn_snapshot().turn_id;
-                        if declared && !matches!(call["name"].as_str(),Some("schedule" | "set_lamp" | "delayed_action")) {
+                        let can_delegate = dialog.can_delegate();
+                        let turn = dialog.user_turn_snapshot();
+                        let turn_id = turn.turn_id;
+                        let mark_call = declared && !matches!(call["name"].as_str(),Some("schedule" | "set_lamp" | "delayed_action"));
+                        if mark_call && can_delegate {
                             self.dialog.note_tool_call();
                         }
                         self.dialog.working(1);
                         let music_loading = music_loading.clone();
+                        let response_id = call["response_id"].as_str().unwrap_or_default().to_owned();
+                        let (cancel, cancelled) = tokio::sync::oneshot::channel();
                         let handle = tasks.spawn(async move {
                             let name = call["name"].as_str().unwrap_or("").to_owned();
+                            if !can_delegate && !dialog.wait_for_plugin_reply(turn.has_recent_input).await {
+                                let result = "Человек ещё не ответил. Ничего не выполняй до его ответа.".to_owned();
+                                let payload = match id.as_str() {
+                                    "gemini" => json!({"id":call["id"],"name":name,"response":{"result":result}}),
+                                    _ => tool_output(&id, &call["call_id"], &result),
+                                };
+                                return (name, String::new(), result, payload);
+                            }
+                            if !can_delegate && mark_call { dialog.note_tool_call(); }
                             let arguments = call["arguments"].as_str().map(str::to_string).unwrap_or_else(|| call["args"].to_string());
                             let vacuum = crate::tools::ha_starts_cleaning(&name, &arguments);
                             log::info!("{id}: модель вызвала инструмент {name} {}", arguments.chars().take(160).collect::<String>());
@@ -1141,7 +1352,10 @@ impl Voice {
                             } else if local {
                                 "Команду обрабатывает колонка. Не повторяй действие и не озвучивай подтверждение.".to_string()
                             } else if declared {
-                                match tokio::time::timeout(Duration::from_secs(limit), tools.call(&name, &arguments)).await {
+                                match dialog.deferred.native_until(
+                                    tokio::time::timeout(Duration::from_secs(limit), tools.call(&name, &arguments)),
+                                    async move { let _ = cancelled.await; },
+                                ).await {
                                     Ok(result) => result,
                                     Err(_) => {
                                         if name == "play_music" {
@@ -1151,26 +1365,34 @@ impl Voice {
                                     }
                                 }
                             } else {
-                                "Этот инструмент не был объявлен".into()
+                                missing.unwrap_or_default()
                             };
                             if music {
                                 music_loading.fetch_sub(1, Ordering::SeqCst);
                             }
                             log::info!("{id}: инструмент {name} → {}", result.chars().take(160).collect::<String>());
                             let payload = match id.as_str() {
-                                "gemini" => json!({"toolResponse":{"functionResponses":[{"id":call["id"],"name":name,"response":{"result":result}}]}}),
+                                "gemini" => json!({"id":call["id"],"name":name,"response":{"result":result}}),
                                 _ => tool_output(&id, &call["call_id"], &result),
                             };
                             (name, arguments, result, payload)
                         });
-                        handles.insert(call_id, handle);
+                        if gemini {
+                            group.push(call_id.clone());
+                        }
+                        handles.insert(call_id, RunningTool { response: response_id, abort: handle, _cancel: cancel });
                     }
+                    gemini_calls.register(group);
                     if speaking && ["session.output_audio.done", "response.done"].contains(&kind) {
                         speaking = false;
                     }
                 }
             }
         }
+    }
+
+    fn finish_gemini_audio(&self) -> bool {
+        std::mem::take(&mut *self.gemini_audio.lock().unwrap()) == GeminiAudio::Discarding
     }
 
     async fn audio(&self, data: &str) -> Result<(), String> {
@@ -1200,7 +1422,19 @@ impl Voice {
                     if self.cancelled.load(Ordering::SeqCst) {
                         return Ok(());
                     }
-                    match output.try_send(pcm) {
+                    // Синхронизируем проверку и отправку с потоком микрофона.
+                    // После сброса очереди ни один старый фрагмент не должен запустить плеер.
+                    let sent = if self.id == "gemini" {
+                        let mut state = self.gemini_audio.lock().unwrap();
+                        if *state == GeminiAudio::Discarding {
+                            return Ok(());
+                        }
+                        *state = GeminiAudio::Streaming;
+                        output.try_send(pcm)
+                    } else {
+                        output.try_send(pcm)
+                    };
+                    match sent {
                         Ok(()) => break,
                         Err(TrySendError::Full(pending)) if tokio::time::Instant::now() < deadline => pcm = pending,
                         Err(TrySendError::Full(_)) => return Err("Динамик не успевает принять голос".into()),
@@ -1212,6 +1446,103 @@ impl Voice {
         }
         Ok(())
     }
+}
+
+struct RunningTool {
+    response: String,
+    abort: tokio::task::AbortHandle,
+    // Removing the entry signals the deferred receiver without aborting tools.
+    _cancel: tokio::sync::oneshot::Sender<()>,
+}
+
+// Gemini speaks after a tool response. Reply once per server toolCall, keeping
+// siblings together but never blocking a later turn behind a slow earlier call.
+// Each nonempty pending group has at least one outstanding task (limit 16).
+#[derive(Default)]
+struct GeminiCalls {
+    groups: Vec<Vec<GeminiCall>>,
+}
+
+struct GeminiCall {
+    id: String,
+    reply: Option<Value>,
+}
+
+impl GeminiCalls {
+    fn register(&mut self, ids: Vec<String>) {
+        if !ids.is_empty() {
+            self.groups.push(ids.into_iter().map(|id| GeminiCall { id, reply: None }).collect());
+        }
+    }
+
+    fn complete(&mut self, reply: Value) {
+        if let Some(call) = self.groups.iter_mut().flatten().find(|call| reply["id"] == call.id) {
+            call.reply = Some(reply);
+        }
+    }
+
+    fn cancel(&mut self, ids: &[Value]) {
+        self.groups.retain_mut(|group| {
+            group.retain(|call| !ids.iter().any(|id| id.as_str() == Some(call.id.as_str())));
+            !group.is_empty()
+        });
+    }
+
+    fn take_ready(&mut self) -> Option<Value> {
+        let i = self.groups.iter().position(|g| g.iter().all(|c| c.reply.is_some()))?;
+        let replies: Vec<_> = self.groups.remove(i).into_iter().filter_map(|c| c.reply).collect();
+        Some(json!({"toolResponse":{"functionResponses":replies}}))
+    }
+
+    async fn flush(&mut self, socket: &Link) -> Result<(), String> {
+        while let Some(message) = self.take_ready() {
+            let count = message["toolResponse"]["functionResponses"].as_array().map_or(0, Vec::len);
+            send(socket, message).await?;
+            log::info!("gemini: tool_response sent={count} pending_groups={}", self.groups.len());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct ToolBatch {
+    resume: std::collections::HashSet<String>,
+}
+
+impl ToolBatch {
+    fn finish(&mut self) -> Option<Value> {
+        if self.resume.is_empty() { return None; }
+        self.resume.clear();
+        Some(json!({"type":"response.create"}))
+    }
+}
+
+fn response_id(event: &Value) -> Option<&str> {
+    event["response"]["id"].as_str().or_else(|| event["response_id"].as_str()).filter(|id| !id.is_empty())
+}
+
+fn failed_response(event: &Value) -> Option<&str> {
+    let v = if event["type"] == "response.event" { &event["event"] } else { event };
+    match v["type"].as_str()? {
+        "response.cancelled" | "response.canceled" | "response.failed" | "response.incomplete" => response_id(v),
+        "response.done" if matches!(v["response"]["status"].as_str(),
+            Some("cancelled" | "canceled" | "failed" | "incomplete")) => response_id(v),
+        _ => None,
+    }
+}
+
+// Older ElevenLabs events may not include a response id. Keep the original
+// single-batch behaviour only for unassociated calls.
+fn take_eleven_calls(pending: &mut Vec<Value>, event: &Value) -> Vec<Value> {
+    let id = response_id(event);
+    let ok = matches!(event["response"]["status"].as_str(), None | Some("completed"));
+    let mut calls = Vec::new();
+    pending.retain(|call| {
+        if let (Some(a), Some(b)) = (id, response_id(call)) && a != b { return true; }
+        if ok { calls.push(call.clone()); }
+        false
+    });
+    calls
 }
 
 /// Живая модель OpenAI по ключу API, если в профиле не выбрана другая.
@@ -1520,6 +1851,177 @@ fn eleven_session(profile: &Profile, language: &str, instructions: &str, tools: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_to_a_tool_that_was_not_given_gets_a_useful_answer() {
+        let defs = [json!({"name": "play_music"}), json!({"type": "function", "name": "internet_search"})];
+        let other = missing_tool("google_search", &defs);
+        assert!(other.contains("internet_search"), "{other}");
+        let none = missing_tool("google_search", &defs[..1]);
+        assert!(none.contains("не вызывай") && none.contains("по памяти"), "{none}");
+        let unknown = missing_tool("make_coffee", &defs);
+        assert!(unknown.contains("нет") && !unknown.contains("Поиск"), "{unknown}");
+    }
+
+    #[test]
+    fn isolated_gemini_selects_one_available_pair() {
+        let path = std::env::temp_dir().join(format!("jarvis-prompt-pool-{}.json", crate::settings::rand_hex(6)));
+        let pool = GeminiPool::load(path.clone());
+        let keys = vec!["first-key".to_string(), "second-key".to_string()];
+        let models = vec!["first-model".to_string(), "second-model".to_string()];
+        let now = now_unix();
+        let failure = classify("gemini", Stage::Connect, "HTTP 429 [retry=45s, quota=PerMinute]", None, false);
+        let tz = jiff::tz::TimeZone::UTC;
+        pool.record_failure(&keys[0], 0, &models[0], &failure, now, &tz).unwrap();
+        let candidates = gemini_candidates(&keys, &keys[0], &models, Some(&pool), false, now);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].key, keys[1]);
+        assert_eq!(candidates[0].model, models[0]);
+        pool.record_failure(&keys[1], 1, &models[0], &failure, now, &tz).unwrap();
+        let candidates = gemini_candidates(&keys, &keys[0], &models, Some(&pool), false, now);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].key, keys[0]);
+        assert_eq!(candidates[0].model, models[1]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn isolated_cloud_setup_has_no_tools_or_profile_prompt() {
+        let mut p = Profile::default();
+        p.web_search = true;
+        p.prompt = "private-profile-prompt".into();
+        p.gemini_agent_id = "private-agent".into();
+        let instructions = "Говори коротко.";
+        let openai = isolated_openai_start(&p, "live", "voice", instructions);
+        assert_eq!(openai["session"]["instructions"], instructions);
+        assert_eq!(openai["delegation"]["responses"]["instructions"], instructions);
+        assert_eq!(openai["delegation"]["responses"]["tools"], json!([]));
+        assert_eq!(openai["delegation"]["responses"]["tool_choice"], "none");
+        let grok = grok_session(instructions, "voice", &[]);
+        assert_eq!(grok["session"]["instructions"], instructions);
+        assert_eq!(grok["session"]["tools"], json!([]));
+        let gemini = crate::gemini::live_setup("model", "Kore", "", instructions, "ru", &[], false);
+        assert_eq!(gemini["setup"]["systemInstruction"]["parts"][0]["text"], instructions);
+        assert!(gemini["setup"].get("tools").is_none());
+        let eleven = eleven_session(&p, "ru", instructions, &[]);
+        assert_eq!(eleven["instructions"], instructions);
+        assert_eq!(eleven["tools"], json!([]));
+        for config in [openai, grok, gemini, eleven] {
+            let encoded = config.to_string();
+            assert!(!encoded.contains("private-profile-prompt"));
+            assert!(!encoded.contains("private-agent"));
+            assert!(!encoded.contains("web_search"));
+            assert!(!encoded.contains("googleSearch"));
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_prompt_discards_pending_microphone_audio() {
+        let host = Host::new(std::env::temp_dir(), crate::plugins::Hooks::default());
+        let access = PromptAccess::new(&host, "missing");
+        let voice = Voice {
+            id: "openai".into(),
+            dialog: Arc::new(Dialog::new(Arc::new(Journal::default()), "openai", "test")),
+            rt: tokio::runtime::Handle::current(),
+            pending: Mutex::new(vec![1, 2, 3]),
+            output: Mutex::default(),
+            audio: Mutex::default(),
+            ready: Mutex::default(),
+            commands: tokio::sync::mpsc::channel(1).0,
+            cancelled: AtomicBool::new(false),
+            close: tokio::sync::Notify::new(),
+            interrupted: AtomicBool::new(false),
+            gemini_audio: Mutex::default(),
+            last_failure: Mutex::default(),
+            mic_level: Default::default(),
+            prompt_access: Some(access),
+        };
+        assert!(voice.check_prompt_access().is_err());
+        voice.feed(&[4, 5, 6]);
+        assert!(voice.pending.lock().unwrap().is_empty());
+        assert!(voice.say("команда").is_err());
+    }
+
+    #[test]
+    fn gemini_independent_turn_can_finish_while_probe_is_pending() {
+        let mut calls = GeminiCalls::default();
+        calls.register(vec!["slow".into()]);
+        calls.register(vec!["mood".into()]);
+        let mood = json!({"id":"mood","name":"show_mood","response":{"result":"ok"}});
+        calls.complete(mood.clone());
+        assert_eq!(calls.take_ready(), Some(json!({"toolResponse":{"functionResponses":[mood]}})));
+        assert!(calls.take_ready().is_none());
+        let probe = json!({"id":"slow","name":"dialog_probe","response":{"result":"data"}});
+        calls.complete(probe.clone());
+        assert_eq!(calls.take_ready(), Some(json!({"toolResponse":{"functionResponses":[probe]}})));
+        assert!(calls.take_ready().is_none());
+    }
+
+    #[test]
+    fn gemini_parallel_siblings_reply_once_in_request_order() {
+        let mut calls = GeminiCalls::default();
+        calls.register(vec![]);
+        calls.register(vec!["a".into(), "b".into()]);
+        calls.complete(json!({"id":"b"}));
+        assert!(calls.take_ready().is_none());
+        calls.complete(json!({"id":"a"}));
+        assert_eq!(calls.take_ready().unwrap()["toolResponse"]["functionResponses"], json!([{"id":"a"},{"id":"b"}]));
+        assert!(calls.take_ready().is_none());
+    }
+
+    #[test]
+    fn cancelled_gemini_call_does_not_strand_or_replay_the_rest_of_the_batch() {
+        let mut calls = GeminiCalls::default();
+        calls.register(vec!["first".into(), "second".into(), "third".into()]);
+        calls.register(vec!["other".into()]);
+        calls.complete(json!({"id":"first"}));
+        calls.complete(json!({"id":"second"}));
+        calls.cancel(&[json!("third"),json!("second"),json!("unknown")]);
+        assert_eq!(calls.take_ready().unwrap()["toolResponse"]["functionResponses"], json!([{"id":"first"}]));
+        calls.cancel(&[json!("other")]);
+        calls.complete(json!({"id":"other"}));
+        assert!(calls.take_ready().is_none());
+        assert!(calls.groups.is_empty());
+    }
+
+    #[test]
+    fn eleven_waits_for_matching_success_and_drops_cancelled_calls() {
+        let mut pending = vec![json!({"response_id":"a","call_id":"1"}),json!({"response_id":"b","call_id":"2"})];
+        for id in ["a","b"] {
+            let event = json!({"type":"response.done","response":{"id":id,"status":if id=="a" {"cancelled"} else {"completed"}}});
+            let calls = take_eleven_calls(&mut pending, &event);
+            if id == "a" {
+                assert!(calls.is_empty());
+                assert_eq!(pending.len(),1);
+                assert_eq!(failed_response(&event),Some("a"));
+            } else {
+                assert!(pending.is_empty());
+                assert_eq!(calls[0]["call_id"],"2");
+                assert_eq!(failed_response(&event),None);
+            }
+        }
+        pending.push(json!({"call_id":"3"}));
+        assert!(take_eleven_calls(&mut pending,&json!({"type":"response.done","response":{"status":"failed"}})).is_empty());
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn only_a_failed_response_cancels_its_own_continuation() {
+        let mut batch = ToolBatch::default();
+        batch.resume.extend(["a".to_owned(),"b".to_owned()]);
+        let event = json!({"type":"response.event","event":{"type":"response.cancelled","response":{"id":"a"}}});
+        batch.resume.remove(failed_response(&event).unwrap());
+        assert_eq!(batch.finish(),Some(json!({"type":"response.create"})));
+        assert!(batch.finish().is_none());
+        assert_eq!(failed_response(&json!({"type":"response.failed","response_id":"b"})),Some("b"));
+        assert_eq!(failed_response(&json!({"type":"response.completed","response_id":"c"})),None);
+        for id in ["grok", "elevenlabs"] {
+            let value = tool_output(id, &json!("abc"), "result");
+            assert_eq!(value["type"], "conversation.item.create");
+            assert_eq!(value["item"]["call_id"], "abc");
+        }
+    }
+
     #[test]
     fn live_tool_results_use_the_live_event() {
         let id = json!("call_1");
@@ -1564,11 +2066,11 @@ mod tests {
         // Без начала записи (играл отклик) мерка — первая фраза; найденное усиление больше не меняется.
         let mut level = MicLevel::default();
         let quiet = record(2.0, 250.0);
-        assert_eq!(level.gain("ElevenLabs", &quiet[..32_000]), 1.0);
-        for chunk in quiet[32_000..].chunks(320) { level.gain("ElevenLabs", chunk); }
-        let gain = level.gain("ElevenLabs", &[0; 320]);
+        assert_eq!(level.gain("test", &quiet[..32_000]), 1.0);
+        for chunk in quiet[32_000..].chunks(320) { level.gain("test", chunk); }
+        let gain = level.gain("test", &[0; 320]);
         assert!(gain > 8.0, "{gain}");
-        assert_eq!(level.gain("ElevenLabs", &record(80.0, 4000.0)), gain);
+        assert_eq!(level.gain("test", &record(80.0, 4000.0)), gain);
     }
 
     #[test]
@@ -1586,23 +2088,134 @@ mod tests {
         assert_eq!(config["instructions"], "Jarvis");
     }
 
-    #[tokio::test]
-    async fn gemini_onset_after_turn_complete_discards_buffered_reply_without_muting_next_turn() {
-        let voice = Voice {
-            id: "gemini".into(),
-            dialog: Arc::new(Dialog::new(Arc::new(Journal::default()), "gemini", "test")),
+    fn test_voice(id: &str) -> Voice {
+        let (tx, rx) = sync_channel(4);
+        Voice {
+            id: id.into(),
+            dialog: Arc::new(Dialog::new(Arc::new(Journal::default()), id, "test")),
             rt: tokio::runtime::Handle::current(),
             pending: Mutex::default(),
-            output: Mutex::default(),
-            audio: Mutex::default(),
+            output: Mutex::new(Some(tx)),
+            audio: Mutex::new(Some(rx)),
             ready: Mutex::default(),
             commands: tokio::sync::mpsc::channel(1).0,
             cancelled: AtomicBool::new(false),
             close: tokio::sync::Notify::new(),
             interrupted: AtomicBool::new(false),
+            gemini_audio: Mutex::default(),
             last_failure: Mutex::default(),
             mic_level: Default::default(),
-        };
+            prompt_access: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_local_onset_stops_streaming_and_discards_late_audio() {
+        let voice = test_voice("gemini");
+        let out = voice.take_audio().unwrap();
+        voice.dialog.on_user("Вопрос");
+        voice.dialog.on_bot("Ответ");
+        voice.audio(&B64.encode([1, 0])).await.unwrap();
+        assert_eq!(out.try_recv().unwrap(), [1]);
+        voice.speech_onset();
+        assert!(voice.interrupted(), "local speech must stop playback before turnComplete");
+        assert!(!voice.interrupted());
+        voice.audio(&B64.encode([2, 0])).await.unwrap();
+        assert!(out.try_recv().is_err(), "late PCM restarted the old answer");
+        voice.speech_onset();
+        assert!(!voice.interrupted());
+        assert!(voice.finish_gemini_audio());
+        voice.dialog.provider_turn_complete();
+        // Не ждём расшифровки новой фразы, она может прийти позже звука.
+        voice.audio(&B64.encode([3, 0])).await.unwrap();
+        assert_eq!(out.try_recv().unwrap(), [3]);
+        assert!(!voice.dialog.muted());
+    }
+
+    #[tokio::test]
+    async fn music_does_not_cut_a_reply_that_is_still_coming() {
+        let voice = test_voice("gemini");
+        let out = voice.take_audio().unwrap();
+        voice.dialog.on_user("Вопрос");
+        voice.dialog.on_bot("Ответ");
+        voice.audio(&B64.encode([1, 0])).await.unwrap();
+        voice.speech_onset_over_music();
+        assert!(!voice.interrupted(), "под музыку ответ обрывает только сервер");
+        voice.audio(&B64.encode([2, 0])).await.unwrap();
+        assert_eq!(out.try_iter().flatten().collect::<Vec<_>>(), [1, 2]);
+        voice.dialog.provider_turn_complete();
+        voice.speech_onset_over_music();
+        assert!(voice.interrupted(), "сервер закончил: хвост в плеере сбрасываем, как раньше");
+    }
+
+    #[tokio::test]
+    async fn gemini_interrupt_discards_pcm_waiting_for_queue_space() {
+        let voice = test_voice("gemini");
+        let out = voice.take_audio().unwrap();
+        // Четыре пакета заполняют очередь. Пятый ждёт, пока плеер освободит место.
+        let data = B64.encode(vec![1; 5 * 2400]);
+        let writing = voice.audio(&data);
+        tokio::pin!(writing);
+        tokio::select! {
+            biased;
+            _ = &mut writing => panic!("the fifth packet should still be pending"),
+            _ = tokio::task::yield_now() => {}
+        }
+        voice.speech_onset();
+        assert!(voice.interrupted());
+        assert_eq!(out.try_iter().count(), 4);
+        writing.await.unwrap();
+        assert!(out.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn gemini_raises_a_quiet_voice_by_the_wake_word_but_less_over_the_reply() {
+        let tone = |amp: f32, n: usize| -> Vec<i16> { (0..n).map(|i| (amp * (i as f32 * 0.3).sin()) as i16).collect() };
+        let rms = |pcm: &[i16]| (pcm.iter().map(|&v| f32::from(v).powi(2)).sum::<f32>() / pcm.len() as f32).sqrt();
+        let mut wake = tone(2.0, 16_000);
+        wake.extend(tone(176.0, 8_000)); // голос издалека: RMS около 125 после +12 дБ
+        let phrase = tone(176.0, 1_600);
+        let sent = |voice: &Voice| rms(&std::mem::take(&mut *voice.pending.lock().unwrap()));
+
+        let voice = test_voice("gemini");
+        voice.feed_over_reply(&wake);
+        assert_eq!(voice.mic_gain(), None, "по остатку ответа громкость не меряется");
+        voice.pending.lock().unwrap().clear();
+        voice.calibrate_mic(&wake);
+        assert!(voice.pending.lock().unwrap().is_empty(), "слово активации модели не уходит");
+        assert!(voice.mic_gain().is_some_and(|gain| gain > GEMINI_MIC_GAIN));
+        voice.feed_over_reply(&phrase);
+        assert!((sent(&voice) / rms(&phrase) - GEMINI_GAIN_OVER_REPLY).abs() < 0.1);
+        voice.feed_over_reply_unboosted(&phrase);
+        assert!((sent(&voice) / rms(&phrase) - 1.0).abs() < 0.05);
+        voice.feed(&phrase);
+        assert!((sent(&voice) / rms(&phrase) - GEMINI_MIC_GAIN).abs() < 0.3);
+
+        let loud = test_voice("gemini");
+        wake.truncate(16_000);
+        wake.extend(tone(6_000.0, 8_000));
+        loud.calibrate_mic(&wake);
+        loud.feed(&phrase);
+        assert_eq!(*loud.pending.lock().unwrap(), phrase, "громкий голос не трогаем");
+
+        let other = test_voice("openai");
+        other.calibrate_mic(&wake);
+        other.feed(&phrase);
+        assert_eq!(*other.pending.lock().unwrap(), phrase);
+    }
+
+    #[tokio::test]
+    async fn local_onset_does_not_stop_other_providers() {
+        let voice = test_voice("openai");
+        voice.audio(&B64.encode([1, 0])).await.unwrap();
+        voice.speech_onset();
+        assert!(!voice.interrupted());
+        assert!(!voice.needs_settled_playback());
+    }
+
+    #[tokio::test]
+    async fn gemini_onset_after_turn_complete_discards_buffered_reply_without_muting_next_turn() {
+        let voice = test_voice("gemini");
         voice.dialog.on_user("Вопрос");
         voice.dialog.on_bot("Ответ");
         voice.speech_onset();
@@ -1755,22 +2368,55 @@ async fn send(socket: &Link, value: Value) -> Result<(), String> {
         .map(|_| ())
 }
 
+impl Voice {
+    fn queue(&self, pcm: &[i16], gain: f32) {
+        let mut pending = self.pending.lock().unwrap();
+        if gain > 1.0 {
+            queue_mic(&mut pending, &louder(pcm, gain));
+        } else {
+            queue_mic(&mut pending, pcm);
+        }
+    }
+}
+
 impl Session for Voice {
     fn out_boost(&self) -> f64 {
         if self.id == "elevenlabs" { 0.35 } else { 1.0 }
     }
     fn feed(&self, pcm: &[i16]) {
-        let gain = if boosts_quiet_mic(&self.id) {
-            self.mic_level.lock().unwrap().gain(&self.id, pcm)
-        } else {
-            1.0
-        };
-        if gain > 1.0 {
-            let louder: Vec<i16> = pcm.iter().map(|&v| jarvis_dsp::audio::soft_clip_f32(f32::from(v) * gain)).collect();
-            queue_mic(&mut self.pending.lock().unwrap(), &louder);
-        } else {
-            queue_mic(&mut self.pending.lock().unwrap(), pcm);
+        if self.prompt_revoked() {
+            self.pending.lock().unwrap().clear();
+            return;
         }
+        let gain = match self.id.as_str() {
+            "gemini" => self.mic_level.lock().unwrap().gain("Gemini", pcm).min(GEMINI_MIC_GAIN),
+            id if boosts_quiet_mic(id) => self.mic_level.lock().unwrap().gain(id, pcm),
+            _ => 1.0,
+        };
+        self.queue(pcm, gain);
+    }
+    fn feed_over_reply(&self, pcm: &[i16]) {
+        if self.id == "gemini" {
+            // Громкость здесь не мерим: в звуке может быть остаток нашего же ответа.
+            self.queue(pcm, self.mic_gain().unwrap_or(1.0).min(GEMINI_GAIN_OVER_REPLY));
+        } else {
+            self.feed(pcm);
+        }
+    }
+    fn feed_over_reply_unboosted(&self, pcm: &[i16]) {
+        if self.id == "gemini" {
+            self.queue(pcm, 1.0);
+        } else {
+            self.feed(pcm);
+        }
+    }
+    fn calibrate_mic(&self, wake: &[i16]) {
+        if self.id == "gemini" {
+            self.mic_level.lock().unwrap().gain("Gemini", wake);
+        }
+    }
+    fn mic_gain(&self) -> Option<f32> {
+        if self.id == "gemini" { self.mic_level.lock().unwrap().known() } else { None }
     }
     fn take_audio(&self) -> Option<Receiver<Vec<i16>>> {
         self.audio.lock().unwrap().take()
@@ -1786,6 +2432,9 @@ impl Session for Voice {
             .map_err(|_| "Голосовая сессия не открылась".to_string())?
     }
     fn say(&self, text: &str) -> Result<(), String> {
+        if self.prompt_access.is_some() {
+            return Err("Команды недоступны в разговоре плагина с инструкциями".into());
+        }
         self.commands.try_send(text.to_string()).map_err(|e| e.to_string())
     }
     fn close(&self) {
@@ -1795,9 +2444,26 @@ impl Session for Voice {
     fn dialog(&self) -> &Dialog {
         &self.dialog
     }
+    fn needs_settled_playback(&self) -> bool {
+        self.id == "gemini"
+    }
     fn speech_onset(&self) {
-        // Once turnComplete has arrived, Gemini no longer has a running
-        // response to interrupt, but the speaker can still be draining it.
+        if self.id != "gemini" {
+            return;
+        }
+        let mut state = self.gemini_audio.lock().unwrap();
+        match *state {
+            GeminiAudio::Streaming => {
+                *state = GeminiAudio::Discarding;
+                log::info!("gemini: локальное перебивание во время генерации");
+            }
+            // Сервер уже закончил, но в плеере остался звук.
+            GeminiAudio::Idle if self.dialog.is_turn_complete() => {}
+            _ => return,
+        }
+        self.interrupted.store(true, Ordering::SeqCst);
+    }
+    fn speech_onset_over_music(&self) {
         if self.id == "gemini" && self.dialog.is_turn_complete() {
             self.interrupted.store(true, Ordering::SeqCst);
         }

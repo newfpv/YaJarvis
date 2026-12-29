@@ -1,0 +1,17 @@
+{
+  "id": "lua-recipes",
+  "name": "Рецепты",
+  "version": "1.0.0",
+  "description": "Пример живой страницы: списки и подсказки берутся из recipes.json",
+  "kind": "lua",
+  "main": "main.lua",
+  "category": "info",
+  "icon": "list",
+  "permissions": ["commands"],
+  "live_page": true,
+  "settings": [
+    { "key": "kind", "type": "select", "label": "Что готовим", "default": "Завтрак" },
+    { "key": "dish", "type": "select", "label": "Блюдо", "default": "omelette" },
+    { "key": "people", "type": "range", "label": "На сколько человек", "min": 1, "max": 8, "default": 2 }
+  ]
+}

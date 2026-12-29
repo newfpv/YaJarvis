@@ -1,5 +1,6 @@
 <script module>
   import { api } from "#helpers/core.js";
+  import { pullDown } from "#helpers/pullDown.js";
 
   let shared = null;
   let lastFetch = 0;
@@ -52,8 +53,48 @@
   let open = $state(false);
   let busyId = $state("");
   let stereoView = $state(false);
+  let drag = $state.raw(null);
   let selectedPartnerId = $state("");
   let checkingAudio = $state(false);
+  let ghost = null;
+  let dragFrame = 0;
+  let dragX = 0;
+  let dragY = 0;
+
+  const MODEL_LABELS = {
+    mini1: "Станция Мини",
+    mini2: "Станция Мини 2",
+    mini3: "Станция Мини 3",
+    mini3pro: "Станция Мини 3 Про",
+    lite: "Станция Лайт",
+    lite2: "Станция Лайт 2",
+    midi: "Станция Миди",
+    station1: "Станция 1",
+    station2: "Станция 2",
+    station3: "Станция 3",
+    max: "Станция Макс",
+    street: "Станция Стрит",
+    fiero: "Fiero Hi",
+    hub: "Умный хаб",
+    jbl: "JBL Link",
+  };
+
+  function virtualIconKey(raw) {
+    const v = String(raw || "").trim().toLowerCase();
+    if (["phone", "телефон", "смартфон", "smartphone"].includes(v)) return "phone";
+    if (["laptop", "ноутбук"].includes(v)) return "laptop";
+    if (["tablet", "планшет"].includes(v)) return "tablet";
+    if (["headphones", "наушники"].includes(v)) return "headphones";
+    if (["tv", "телевизор", "тв"].includes(v)) return "tv";
+    if (["speaker", "колонка"].includes(v)) return "speaker";
+    return "pc";
+  }
+
+  function speakerModelHint(item) {
+    if (!item || item.group === "virtual") return "";
+    const m = String(item.model || "").trim().toLowerCase();
+    return MODEL_LABELS[m] || "";
+  }
 
   let outputs = $derived(Array.isArray(data?.outputs) ? data.outputs : []);
   let physicalOutputs = $derived(outputs.filter((o) => o.group !== "virtual"));
@@ -104,6 +145,9 @@
     }
   });
   $effect(() => {
+    if (!open && drag) cancelDrag();
+  });
+  $effect(() => {
     if (!canStereo && stereoView) stereoView = false;
   });
 
@@ -112,6 +156,7 @@
     const unsubMusic = subscribeMusic(() => { void refreshOutputs(false); });
     void refreshOutputs(true);
     return () => {
+      cancelDrag();
       unsub();
       unsubMusic();
     };
@@ -133,11 +178,17 @@
 
   function closeSheet() {
     if (busyId || checkingAudio) return;
+    cancelDrag();
     open = false;
     stereoView = false;
   }
 
   function onKeydown(event) {
+    if (drag && event.key === "Escape") {
+      event.preventDefault();
+      cancelDrag();
+      return;
+    }
     if (open && event.key === "Escape") {
       event.preventDefault();
       closeSheet();
@@ -188,6 +239,130 @@
     await sendPayload({ sync_volume: !syncVolume }, "__sync_vol");
   }
 
+  async function moveOutputTo(group, fromIdx, toIdx) {
+    if (busyId || checkingAudio || fromIdx === toIdx) return;
+    const physList = [...otherPhysicalOutputs];
+    const virtList = [...virtualOutputs];
+    const list = group === "virtual" ? virtList : physList;
+    if (fromIdx < 0 || fromIdx >= list.length || toIdx < 0 || toIdx >= list.length) return;
+    const moved = list.splice(fromIdx, 1)[0];
+    list.splice(toIdx, 0, moved);
+    const stereoHead = stereoPartnerItem ? ["station", `house:${stereoPartnerItem.house_id}`] : [];
+    const order = [...stereoHead, ...physList.map((o) => o.id), ...virtList.map((o) => o.id)];
+    const byId = new Map(outputs.map((o) => [o.id, o]));
+    const nextOutputs = order.map((id) => byId.get(id)).filter(Boolean);
+    for (const o of outputs) {
+      if (!nextOutputs.includes(o)) nextOutputs.push(o);
+    }
+    if (data) setSharedOutputs({ ...data, output_order: order, outputs: nextOutputs });
+    await sendPayload({ order }, "__order");
+  }
+
+  function beginDrag(event, group, index) {
+    if (busyId || checkingAudio || !event.isPrimary || event.button !== 0 || drag) return;
+    const listItems = group === "virtual" ? virtualOutputs : otherPhysicalOutputs;
+    if (listItems.length < 2) return;
+    const grip = event.currentTarget;
+    const row = grip.closest(".op-row-wrap");
+    const list = row?.parentElement;
+    if (!row || !list) return;
+    const box = row.getBoundingClientRect();
+    const scroll = list.closest(".op-sheet") || document.scrollingElement;
+    grip.setPointerCapture(event.pointerId);
+    ghost = row.cloneNode(true);
+    ghost.inert = true;
+    ghost.setAttribute("aria-hidden", "true");
+    ghost.classList.add("op-row-floating");
+    ghost.style.width = box.width + "px";
+    ghost.style.transformOrigin = (event.clientX - box.left) + "px " + (event.clientY - box.top) + "px";
+    document.body.append(ghost);
+    const step = box.height;
+    list.style.setProperty("--op-step", step + "px");
+    drag = {
+      pointer: event.pointerId,
+      group,
+      index,
+      to: index,
+      count: listItems.length,
+      grip,
+      list,
+      scroll,
+      step,
+      height: box.height,
+      startY: event.clientY,
+      dx: event.clientX - box.left,
+      dy: event.clientY - box.top,
+    };
+    dragOver(event);
+  }
+
+  function dragOver(event) {
+    if (drag?.pointer !== event.pointerId) return;
+    dragX = event.clientX;
+    dragY = event.clientY;
+    if (ghost) {
+      ghost.style.transform = `translate3d(${dragX - drag.dx}px,${dragY - drag.dy}px,0) scale(.97)`;
+    }
+    updateDragTarget();
+  }
+
+  function updateDragTarget() {
+    cancelAnimationFrame(dragFrame);
+    if (!drag) return;
+    const { scroll, list, grip, step, height, dy, startY, count } = drag;
+    if (!grip.isConnected) return cancelDrag();
+    const sbox = scroll.getBoundingClientRect();
+    const top = Math.max(sbox.top, 0);
+    const bottom = Math.min(sbox.bottom, innerHeight);
+    const speed = Math.abs(dragY - startY) < 4
+      ? 0
+      : Math.min(10, Math.max(0, (dragY - bottom + 40) / 3)) -
+        Math.min(10, Math.max(0, (top + 40 - dragY) / 3));
+    if (speed && dragX >= sbox.left && dragX <= sbox.right) {
+      const before = scroll.scrollTop;
+      scroll.scrollTop += speed;
+      if (before !== scroll.scrollTop) dragFrame = requestAnimationFrame(updateDragTarget);
+    }
+    const center = dragY - dy + height / 2;
+    const offset = center - list.getBoundingClientRect().top - height / 2;
+    const to = Math.max(0, Math.min(count - 1, Math.round(offset / step)));
+    if (to !== drag.to) drag = { ...drag, to };
+  }
+
+  function cancelDrag() {
+    if (!drag) return;
+    const { grip, list, pointer } = drag;
+    drag = null;
+    cancelAnimationFrame(dragFrame);
+    list.style.removeProperty("--op-step");
+    ghost?.remove();
+    ghost = null;
+    if (grip.hasPointerCapture?.(pointer)) {
+      grip.releasePointerCapture(pointer);
+    }
+  }
+
+  function dropDrag(event) {
+    if (drag?.pointer !== event.pointerId) return;
+    dragOver(event);
+    const { group, index, to } = drag;
+    cancelDrag();
+    void moveOutputTo(group, index, to);
+  }
+
+  function keyMoveOutput(event, group, index) {
+    if (drag || busyId || checkingAudio) return;
+    if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
+    const listItems = group === "virtual" ? virtualOutputs : otherPhysicalOutputs;
+    const to = index + (event.key === "ArrowUp" ? -1 : 1);
+    if (to < 0 || to >= listItems.length) return;
+    event.preventDefault();
+    const listEl = event.currentTarget.closest(".op-list");
+    void moveOutputTo(group, index, to).then(() => {
+      listEl?.children[to]?.querySelector(".op-grip")?.focus();
+    });
+  }
+
   async function checkChannels() {
     const id = activePartnerId || partnerId;
     if (!id || busyId || checkingAudio) return;
@@ -203,54 +378,173 @@
   }
 </script>
 
-<svelte:window onkeydown={onKeydown} />
+<svelte:window onkeydown={onKeydown} onblur={cancelDrag} />
 
-{#snippet deviceRow(item)}
-  <button
-    class="op-row"
+{#snippet deviceIcon(item)}
+  {#if item.kind === "station" || item.kind === "house"}
+    {@const m = String(item.model || "").toLowerCase()}
+    {#if m === "mini1" || m === "mini2" || m === "mini3" || m === "mini3pro"}
+      <svg viewBox="0 0 24 24" fill="currentColor">
+        <ellipse cx="12" cy="9.5" rx="8.2" ry="3.1" opacity="0.95"></ellipse>
+        <path d="M3.8 9.5v5.1c0 1.85 3.67 3.35 8.2 3.35s8.2-1.5 8.2-3.35V9.5c-1.55 1.7-4.65 2.65-8.2 2.65s-6.65-.95-8.2-2.65z" opacity="0.72"></path>
+        {#if m === "mini2" || m === "mini3" || m === "mini3pro"}
+          <rect x="8.8" y="13.8" width="2.4" height="1.4" rx="0.5" fill="#141416" opacity="0.82"></rect>
+          <rect x="12.8" y="13.8" width="2.4" height="1.4" rx="0.5" fill="#141416" opacity="0.82"></rect>
+        {/if}
+      </svg>
+    {:else if m === "lite" || m === "lite2"}
+      <svg viewBox="0 0 24 24" fill="currentColor">
+        <ellipse cx="12" cy="10.2" rx="6.6" ry="2.8" opacity="0.95"></ellipse>
+        <path d="M5.4 10.2v4.6c0 1.6 2.95 2.9 6.6 2.9s6.6-1.3 6.6-2.9v-4.6c-1.25 1.45-3.75 2.25-6.6 2.25s-5.35-.8-6.6-2.25z" opacity="0.72"></path>
+        <circle cx="12" cy="10.2" r="1.15" fill="#141416" opacity="0.5"></circle>
+      </svg>
+    {:else if m === "station2" || m === "midi"}
+      <svg viewBox="0 0 24 24" fill="currentColor">
+        <path d="M6.8 4.2h10.4c.9 0 1.65.65 1.78 1.54l1.12 12.1c.12 1.28-.88 2.36-2.16 2.36H6.06c-1.28 0-2.28-1.08-2.16-2.36l1.12-12.1c.13-.89.88-1.54 1.78-1.54z" opacity="0.82"></path>
+        <rect x="6.9" y="5.6" width="10.2" height="1.7" rx="0.85" fill="#141416" opacity="0.65"></rect>
+        {#if m === "midi"}
+          <rect x="9.3" y="10.4" width="2.2" height="1.6" rx="0.45" fill="#141416" opacity="0.78"></rect>
+          <rect x="12.5" y="10.4" width="2.2" height="1.6" rx="0.45" fill="#141416" opacity="0.78"></rect>
+        {/if}
+      </svg>
+    {:else if m === "station1" || m === "max"}
+      <svg viewBox="0 0 24 24" fill="currentColor">
+        <rect x="6.5" y="2.6" width="11" height="18.8" rx="3" opacity="0.82"></rect>
+        <ellipse cx="12" cy="5.6" rx="3.4" ry="1.1" fill="#141416" opacity="0.62"></ellipse>
+        {#if m === "max"}
+          <rect x="9" y="10.3" width="6" height="2.1" rx="0.6" fill="#141416" opacity="0.72"></rect>
+        {:else}
+          <circle cx="12" cy="14" r="2.1" fill="#141416" opacity="0.35"></circle>
+        {/if}
+      </svg>
+    {:else if m === "station3"}
+      <svg viewBox="0 0 24 24" fill="currentColor">
+        <ellipse cx="12" cy="6.8" rx="6.4" ry="2.2" opacity="0.95"></ellipse>
+        <path d="M5.6 6.8C4.3 11.4 4.3 15.8 6 19.2c.6 1.2 2.9 2 6 2s5.4-.8 6-2c1.7-3.4 1.7-7.8.4-12.4-1.3 1.2-3.7 1.9-6.4 1.9s-5.1-.7-6.4-1.9z" opacity="0.76"></path>
+        <rect x="8.8" y="12.2" width="6.4" height="2.2" rx="1.1" fill="#141416" opacity="0.62"></rect>
+      </svg>
+    {:else if m === "street"}
+      <svg viewBox="0 0 24 24" fill="currentColor">
+        <path d="M8.5 6.2V4.8a3.5 3.5 0 0 1 7 0v1.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"></path>
+        <rect x="5" y="6.2" width="14" height="14.2" rx="3.4" opacity="0.82"></rect>
+        <circle cx="12" cy="13.4" r="3.4" fill="#141416" opacity="0.45"></circle>
+        <circle cx="12" cy="13.4" r="1.4" opacity="0.9"></circle>
+      </svg>
+    {:else}
+      <svg viewBox="0 0 24 24" fill="currentColor">
+        <ellipse cx="12" cy="8.5" rx="8" ry="3.2" opacity="0.9"></ellipse>
+        <path d="M4 8.5V15c0 1.9 3.6 3.5 8 3.5s8-1.6 8-3.5V8.5c-1.5 1.8-4.5 2.7-8 2.7s-6.5-.9-8-2.7z" opacity="0.72"></path>
+      </svg>
+    {/if}
+  {:else}
+    {@const vk = virtualIconKey(item.icon)}
+    {#if vk === "phone"}
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="6.5" y="2.5" width="11" height="19" rx="2.5"></rect>
+        <line x1="10.5" y1="18.3" x2="13.5" y2="18.3"></line>
+      </svg>
+    {:else if vk === "laptop"}
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="4" y="5" width="16" height="11" rx="2"></rect>
+        <path d="M2 19h20"></path>
+      </svg>
+    {:else if vk === "tablet"}
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="4.5" y="3" width="15" height="18" rx="2.4"></rect>
+        <line x1="11" y1="17.8" x2="13" y2="17.8"></line>
+      </svg>
+    {:else if vk === "headphones"}
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 14v-2a8 8 0 0 1 16 0v2"></path>
+        <rect x="3" y="13" width="4.2" height="7" rx="1.6"></rect>
+        <rect x="16.8" y="13" width="4.2" height="7" rx="1.6"></rect>
+      </svg>
+    {:else if vk === "tv"}
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="2.5" y="5" width="19" height="13" rx="2"></rect>
+        <path d="M8 21h8M12 18v3"></path>
+      </svg>
+    {:else if vk === "speaker"}
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="5" y="2.5" width="14" height="19" rx="2.8"></rect>
+        <circle cx="12" cy="14" r="3.6"></circle>
+        <circle cx="12" cy="7" r="1"></circle>
+      </svg>
+    {:else}
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="4" width="18" height="12" rx="2.5"></rect>
+        <path d="M8 20h8M12 16v4"></path>
+      </svg>
+    {/if}
+  {/if}
+{/snippet}
+
+{#snippet deviceRow(item, group, idx, total)}
+  {@const modelHint = speakerModelHint(item)}
+  {@const isDraggingGroup = drag && drag.group === group}
+  <div
+    class="op-row-wrap"
     class:op-offline={!item.online}
-    class:active={item.active}
-    type="button"
-    role="checkbox"
-    aria-checked={Boolean(item.active)}
-    disabled={!item.online || isFollower || busyId === item.id}
-    onclick={() => toggleItem(item)}>
-    <span class="op-row-ic" aria-hidden="true">
-      {#if item.kind === "station" || item.kind === "house"}
-        <svg viewBox="0 0 24 24" fill="currentColor">
-          <ellipse cx="12" cy="8.5" rx="8" ry="3.2" opacity="0.9"></ellipse>
-          <path d="M4 8.5V15c0 1.9 3.6 3.5 8 3.5s8-1.6 8-3.5V8.5c-1.5 1.8-4.5 2.7-8 2.7s-6.5-.9-8-2.7z" opacity="0.72"></path>
+    class:op-lifted={isDraggingGroup && drag.index === idx}
+    class:op-move-up={isDraggingGroup && drag.index < idx && idx <= drag.to}
+    class:op-move-down={isDraggingGroup && drag.to <= idx && idx < drag.index}>
+    {#if total > 1}
+      <button
+        class="op-grip"
+        type="button"
+        aria-label={`Переместить «${item.label}»`}
+        aria-keyshortcuts="ArrowUp ArrowDown"
+        disabled={Boolean(busyId) || checkingAudio}
+        onpointerdown={(e) => beginDrag(e, group, idx)}
+        onpointermove={dragOver}
+        onpointerup={dropDrag}
+        onlostpointercapture={cancelDrag}
+        onpointercancel={cancelDrag}
+        onkeydown={(e) => keyMoveOutput(e, group, idx)}>
+        <svg width="14" height="20" viewBox="0 0 16 22" fill="currentColor" aria-hidden="true">
+          {#each [5, 11, 17] as y}<circle cx="5" cy={y} r="1.6" /><circle cx="11" cy={y} r="1.6" />{/each}
         </svg>
-      {:else}
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="3" y="4" width="18" height="12" rx="2.5"></rect>
-          <path d="M8 20h8M12 16v4"></path>
-        </svg>
-      {/if}
-    </span>
-    <span class="op-row-text">
-      <span class="op-row-label-line">
-        <span class="op-row-label">{item.label}</span>
-        {#if item.channel === "L" || item.channel === "R"}
-          <span class="op-ch-badge" aria-label={item.channel === "L" ? "Левый канал" : "Правый канал"}>{item.channel}</span>
+      </button>
+    {/if}
+    <button
+      class="op-row"
+      class:with-grip={total > 1}
+      class:op-offline={!item.online}
+      class:active={item.active}
+      type="button"
+      role="checkbox"
+      aria-checked={Boolean(item.active)}
+      disabled={!item.online || isFollower || busyId === item.id}
+      onclick={() => toggleItem(item)}>
+      <span class="op-row-ic" aria-hidden="true" title={modelHint || undefined}>
+        {@render deviceIcon(item)}
+      </span>
+      <span class="op-row-text">
+        <span class="op-row-label-line">
+          <span class="op-row-label">{item.label}</span>
+          {#if item.channel === "L" || item.channel === "R"}
+            <span class="op-ch-badge" aria-label={item.channel === "L" ? "Левый канал" : "Правый канал"}>{item.channel}</span>
+          {/if}
+        </span>
+        <span class="op-row-sub">
+          {#if !item.online}
+            не в сети
+          {:else if modelHint}
+            {modelHint}
+          {:else if item.sub}
+            {item.sub}
+          {/if}
+        </span>
+      </span>
+      <span class="op-checkbox" class:checked={item.active} aria-hidden="true">
+        {#if item.active}
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="20 6 9 17 4 12"></polyline>
+          </svg>
         {/if}
       </span>
-      <span class="op-row-sub">
-        {#if !item.online}
-          не в сети
-        {:else if item.sub}
-          {item.sub}
-        {/if}
-      </span>
-    </span>
-    <span class="op-checkbox" class:checked={item.active} aria-hidden="true">
-      {#if item.active}
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
-          <polyline points="20 6 9 17 4 12"></polyline>
-        </svg>
-      {/if}
-    </span>
-  </button>
+    </button>
+  </div>
 {/snippet}
 
 {#if visible}
@@ -282,8 +576,10 @@
 {#if open}
   <div class="op-backdrop" use:portal role="presentation" onclick={(e) => { if (e.target === e.currentTarget) closeSheet(); }}>
     <div class="op-sheet" role="dialog" aria-modal="true" aria-labelledby="op-sheet-title">
-      <div class="op-handle" aria-hidden="true"></div>
-      <h3 class="op-title" id="op-sheet-title">Выберите устройство</h3>
+      <div class="op-top" use:pullDown={{ tab: ".op-handle", close: closeSheet }}>
+        <div class="op-handle" aria-hidden="true"></div>
+        <h3 class="op-title" id="op-sheet-title">Выберите устройство</h3>
+      </div>
 
       <div class="op-presets" class:single={!canStereo}>
         <button
@@ -474,9 +770,14 @@
             {/if}
 
             {#if otherPhysicalOutputs.length > 0}
-              <div class="op-list" role="group" aria-label="Физические колонки в доме">
-                {#each otherPhysicalOutputs as item (item.id)}
-                  {@render deviceRow(item)}
+              <div
+                class="op-list"
+                class:op-sorting={drag?.group === "physical"}
+                style:--slot={drag?.group === "physical" ? drag.to * drag.step + "px" : null}
+                role="group"
+                aria-label="Физические колонки в доме">
+                {#each otherPhysicalOutputs as item, idx (item.id)}
+                  {@render deviceRow(item, "physical", idx, otherPhysicalOutputs.length)}
                 {/each}
               </div>
             {/if}
@@ -500,9 +801,14 @@
             {#if showGroupHeaders}
               <div class="op-group-label">Виртуальные колонки</div>
             {/if}
-            <div class="op-list" role="group" aria-label="Виртуальные колонки">
-              {#each virtualOutputs as item (item.id)}
-                {@render deviceRow(item)}
+            <div
+              class="op-list"
+              class:op-sorting={drag?.group === "virtual"}
+              style:--slot={drag?.group === "virtual" ? drag.to * drag.step + "px" : null}
+              role="group"
+              aria-label="Виртуальные колонки">
+              {#each virtualOutputs as item, idx (item.id)}
+                {@render deviceRow(item, "virtual", idx, virtualOutputs.length)}
               {/each}
             </div>
           {/if}
@@ -530,9 +836,9 @@
     min-width: 0;
     padding: 8px 12px;
     border-radius: 12px;
-    border: 1px solid #ffffff1a;
-    background: #0f101480;
-    color: #ffffffdf;
+    border: 1px solid var(--soft-line);
+    background: var(--raise);
+    color: var(--fg);
     font: inherit;
     font-size: 12.5px;
     font-weight: 550;
@@ -540,8 +846,20 @@
     transition: background 0.14s, border-color 0.14s;
   }
   .op-pill:hover {
+    background: var(--raise2);
+    border-color: var(--line2);
+  }
+  :global(.np:has(img.ok)) .op-pill {
+    border-color: #ffffff24;
+    background: #0f101480;
+    color: #ffffffdf;
+  }
+  :global(.np:has(img.ok)) .op-pill:hover {
     background: #1b1d24a8;
-    border-color: #ffffff2c;
+    border-color: #ffffff38;
+  }
+  :global(.np:has(img.ok)) .op-prefix {
+    color: #ffffff96;
   }
   .op-ic {
     width: 15px;
@@ -550,7 +868,7 @@
     opacity: 0.85;
   }
   .op-prefix {
-    color: #ffffff96;
+    color: var(--fg2);
     flex-shrink: 0;
   }
   .op-name {
@@ -590,23 +908,29 @@
     max-width: 420px;
     max-height: 85vh;
     overflow-y: auto;
-    background: #141416;
-    border: 1px solid #ffffff16;
+    background: var(--card);
+    border: 1px solid var(--soft-line);
     border-radius: 26px;
     padding: 12px 16px 16px;
-    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.68);
-    color: #f5f5f7;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.38);
+    color: var(--fg);
     font-family: inherit;
     display: flex;
     flex-direction: column;
     gap: 12px;
   }
-  .op-handle {
-    width: 38px;
-    height: 4px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.22);
-    margin: 0 auto 2px;
+  /* Язычок с названием: за него шторку тянут вниз. */
+  .op-top {
+    flex: none;
+    margin: -12px -16px 0;
+    padding-top: 18px;
+  }
+  .op-handle { display: none; }
+  @media (pointer: coarse) and (max-width: 639px), (pointer: coarse) and (max-height: 500px) {
+    .op-top { padding-top: 0; touch-action: none; user-select: none; }
+    .op-handle { display: grid; place-items: center; height: 28px; }
+    .op-handle::before { content: ""; width: 40px; height: 5px; border-radius: 999px; background: var(--line3); transition: background 0.15s; }
+    .op-top:active .op-handle::before { background: var(--fg3); }
   }
   .op-title {
     margin: 0;
@@ -614,7 +938,7 @@
     font-size: 20px;
     font-weight: 700;
     letter-spacing: -0.01em;
-    color: #ffffff;
+    color: var(--fg);
   }
   .op-presets {
     display: grid;
@@ -630,21 +954,21 @@
     gap: 8px;
     padding: 11px 13px;
     border-radius: 14px;
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: var(--raise);
+    border: 1px solid var(--soft-line);
   }
   .op-follower-text {
     font-size: 13px;
-    color: rgba(255, 255, 255, 0.88);
+    color: var(--fg);
     font-weight: 550;
   }
   .op-follower-btn {
     align-self: flex-start;
     padding: 7px 12px;
     border-radius: 10px;
-    border: 1px solid rgba(255, 110, 110, 0.35);
-    background: rgba(255, 80, 80, 0.14);
-    color: #ffb4b4;
+    border: 1px solid color-mix(in srgb, var(--bad) 45%, transparent);
+    background: var(--bad-soft);
+    color: var(--bad);
     font: inherit;
     font-size: 12.5px;
     font-weight: 600;
@@ -662,13 +986,13 @@
   .op-stereo-head {
     font-size: 14.5px;
     font-weight: 650;
-    color: #ffffff;
+    color: var(--fg);
   }
   .op-stereo-hint {
     margin: -4px 0 0;
     font-size: 12px;
     line-height: 1.4;
-    color: rgba(255, 255, 255, 0.56);
+    color: var(--fg2);
   }
   .op-partner-chips {
     display: flex;
@@ -678,18 +1002,18 @@
   .op-chip {
     padding: 6px 11px;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: #1f1f23;
-    color: #e5e7eb;
+    border: 1px solid var(--soft-line);
+    background: var(--raise);
+    color: var(--fg);
     font: inherit;
     font-size: 12.5px;
     font-weight: 550;
     cursor: pointer;
   }
   .op-chip.active {
-    background: #ffffff;
-    color: #111114;
-    border-color: #ffffff;
+    background: var(--acc);
+    color: var(--on-acc);
+    border-color: var(--acc);
   }
   .op-stereo-row {
     width: 100%;
@@ -700,16 +1024,16 @@
     padding: 13px 15px;
     border: 0;
     background: transparent;
-    color: #f5f5f7;
+    color: var(--fg);
     font: inherit;
     text-align: left;
     cursor: pointer;
   }
   .op-stereo-row + .op-stereo-row {
-    border-top: 1px solid rgba(255, 255, 255, 0.07);
+    border-top: 1px solid var(--soft-line);
   }
   .op-stereo-row:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.06);
+    background: color-mix(in srgb, var(--fg) 6%, transparent);
   }
   .op-stereo-row:disabled {
     opacity: 0.45;
@@ -728,7 +1052,7 @@
   }
   .op-stereo-plus {
     font-size: 13px;
-    color: rgba(255, 255, 255, 0.45);
+    color: var(--fg3);
   }
   .op-ch-badge {
     display: inline-grid;
@@ -737,8 +1061,8 @@
     height: 19px;
     padding: 0 5px;
     border-radius: 6px;
-    background: rgba(255, 255, 255, 0.16);
-    color: #ffffff;
+    background: var(--raise2);
+    color: var(--fg);
     font-size: 11px;
     font-weight: 700;
     line-height: 1;
@@ -748,19 +1072,19 @@
     width: 18px;
     height: 18px;
     border-radius: 999px;
-    border: 2px solid rgba(255, 255, 255, 0.3);
+    border: 2px solid var(--line3);
     flex-shrink: 0;
     position: relative;
   }
   .op-radio.checked {
-    border-color: #ffffff;
+    border-color: var(--acc);
   }
   .op-radio.checked::after {
     content: "";
     position: absolute;
     inset: 3px;
     border-radius: 999px;
-    background: #ffffff;
+    background: var(--acc);
   }
   .op-stereo-actions {
     display: grid;
@@ -770,18 +1094,18 @@
   .op-action-btn {
     padding: 9px 10px;
     border-radius: 12px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: #1f1f23;
-    color: #f5f5f7;
+    border: 1px solid var(--soft-line);
+    background: var(--raise);
+    color: var(--fg);
     font: inherit;
     font-size: 13px;
     font-weight: 600;
     cursor: pointer;
   }
   .op-action-btn.danger {
-    border-color: rgba(255, 110, 110, 0.3);
-    background: rgba(255, 80, 80, 0.12);
-    color: #ffb4b4;
+    border-color: color-mix(in srgb, var(--bad) 40%, transparent);
+    background: var(--bad-soft);
+    color: var(--bad);
   }
   .op-action-btn:disabled {
     opacity: 0.45;
@@ -799,12 +1123,12 @@
     gap: 8px;
   }
   .op-done.secondary {
-    background: #1f1f23;
-    color: rgba(255, 255, 255, 0.86);
+    background: var(--raise);
+    color: var(--fg);
   }
   .op-merged-card {
-    background: #1f1f23;
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: var(--raise);
+    border: 1px solid var(--soft-line);
     border-radius: 18px;
     padding: 13px 14px;
     display: flex;
@@ -825,7 +1149,7 @@
   .op-merged-name {
     font-size: 14.5px;
     font-weight: 650;
-    color: #ffffff;
+    color: var(--fg);
   }
   .op-merged-actions {
     display: grid;
@@ -840,9 +1164,9 @@
     gap: 8px;
     padding: 10px 12px;
     border-radius: 14px;
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    background: rgba(255, 255, 255, 0.08);
-    color: #ffffff;
+    border: 1px solid var(--soft-line);
+    background: var(--raise);
+    color: var(--fg);
     font: inherit;
     font-size: 13px;
     font-weight: 600;
@@ -850,8 +1174,8 @@
     transition: background 0.12s, border-color 0.12s;
   }
   .op-merge-btn:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.14);
-    border-color: rgba(255, 255, 255, 0.28);
+    background: var(--raise2);
+    border-color: var(--line2);
   }
   .op-merge-btn:disabled {
     opacity: 0.45;
@@ -865,9 +1189,9 @@
   .op-preset {
     padding: 9px 10px;
     border-radius: 12px;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    background: #1f1f23;
-    color: #e5e7eb;
+    border: 1px solid var(--soft-line);
+    background: var(--raise);
+    color: var(--fg);
     font: inherit;
     font-size: 13px;
     font-weight: 600;
@@ -878,12 +1202,12 @@
     transition: background 0.12s, border-color 0.12s;
   }
   .op-preset:hover:not(:disabled) {
-    background: #2a2a30;
+    background: var(--raise2);
   }
   .op-preset.active {
-    background: #ffffff;
-    color: #111114;
-    border-color: #ffffff;
+    background: var(--acc);
+    color: var(--on-acc);
+    border-color: var(--acc);
   }
   .op-preset:disabled {
     opacity: 0.45;
@@ -899,15 +1223,17 @@
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.04em;
-    color: rgba(255, 255, 255, 0.45);
+    color: var(--fg3);
     padding: 4px 6px 0;
   }
   .op-list {
-    background: #1f1f23;
+    background: var(--raise);
     border-radius: 18px;
     overflow: hidden;
   }
   .op-row {
+    flex: 1;
+    min-width: 0;
     width: 100%;
     display: flex;
     align-items: center;
@@ -915,20 +1241,17 @@
     padding: 13px 15px;
     border: 0;
     background: transparent;
-    color: #f5f5f7;
+    color: var(--fg);
     font: inherit;
     text-align: left;
     cursor: pointer;
     transition: background 0.12s;
   }
-  .op-row + .op-row {
-    border-top: 1px solid rgba(255, 255, 255, 0.07);
-  }
   .op-row:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.06);
+    background: color-mix(in srgb, var(--fg) 6%, transparent);
   }
   .op-row.op-offline {
-    color: rgba(255, 255, 255, 0.42);
+    color: var(--fg3);
     cursor: not-allowed;
   }
   .op-row-ic {
@@ -962,40 +1285,128 @@
   }
   .op-row-sub {
     font-size: 12px;
-    color: rgba(255, 255, 255, 0.48);
+    color: var(--fg2);
   }
   .op-checkbox {
     width: 22px;
     height: 22px;
     border-radius: 7px;
-    border: 2px solid rgba(255, 255, 255, 0.28);
+    border: 2px solid var(--line3);
     display: grid;
     place-items: center;
     flex-shrink: 0;
     transition: background 0.12s, border-color 0.12s;
   }
   .op-checkbox.checked {
-    background: #ffffff;
-    border-color: #ffffff;
-    color: #111114;
+    background: var(--acc);
+    border-color: var(--acc);
+    color: var(--on-acc);
   }
   .op-checkbox svg {
     width: 14px;
     height: 14px;
+  }
+  .op-row-wrap {
+    display: flex;
+    align-items: center;
+    background: transparent;
+    transition: background 0.12s;
+  }
+  .op-row-wrap + .op-row-wrap {
+    border-top: 1px solid rgba(255, 255, 255, 0.07);
+  }
+  .op-row.with-grip {
+    padding-left: 4px;
+  }
+  .op-grip {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    min-height: 48px;
+    flex-shrink: 0;
+    padding: 0 0 0 6px;
+    border: 0;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.34);
+    touch-action: none;
+    cursor: grab;
+    user-select: none;
+    transition: color 0.12s;
+  }
+  .op-grip:is(:hover, :focus-visible) {
+    color: rgba(255, 255, 255, 0.85);
+  }
+  .op-grip:active {
+    cursor: grabbing;
+  }
+  .op-grip:disabled {
+    opacity: 0.3;
+    cursor: not-allowed;
+  }
+  .op-list.op-sorting {
+    position: relative;
+    cursor: grabbing;
+    user-select: none;
+    overflow-anchor: none;
+  }
+  .op-list.op-sorting::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: var(--op-step);
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.06);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.2);
+    transform: translateY(var(--slot));
+    pointer-events: none;
+  }
+  .op-list.op-sorting .op-row-wrap {
+    border-top-color: transparent;
+    transition: transform 0.16s cubic-bezier(0.22, 0.75, 0.22, 1);
+  }
+  .op-row-wrap.op-lifted {
+    opacity: 0;
+  }
+  .op-row-wrap.op-move-up {
+    transform: translateY(calc(-1 * var(--op-step)));
+  }
+  .op-row-wrap.op-move-down {
+    transform: translateY(var(--op-step));
+  }
+  :global(.op-row-floating) {
+    position: fixed;
+    inset: 0 auto auto 0;
+    z-index: 10050;
+    display: flex;
+    align-items: center;
+    pointer-events: none;
+    border-radius: 16px;
+    background: #28282f;
+    color: #f5f5f7;
+    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.22);
+    will-change: transform;
+  }
+  :global(.op-row-floating *) {
+    pointer-events: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .op-list.op-sorting .op-row-wrap {
+      transition: none;
+    }
   }
   .op-done {
     width: 100%;
     padding: 12px;
     border-radius: 14px;
     border: 0;
-    background: rgba(255, 255, 255, 0.1);
-    color: #ffffff;
+    background: var(--raise2);
+    color: var(--fg);
     font: inherit;
     font-size: 15px;
     font-weight: 650;
     cursor: pointer;
   }
   .op-done:hover {
-    background: rgba(255, 255, 255, 0.16);
+    background: color-mix(in srgb, var(--fg) 14%, var(--raise));
   }
 </style>

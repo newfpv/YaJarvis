@@ -1,5 +1,6 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
+  import { ask } from "#helpers/ask.js";
   import { api, toast } from "#helpers/core.js";
   import { household } from "#state/house.js";
   let name=$state(null), password=$state(""), target=$state(""), busy=$state(""), text=$state(""), mode=$state("message"), minutes=$state(5);
@@ -194,7 +195,7 @@
       {#if $household.linked}
         <div class="f">
           <label for="house-unlink">Отключить от дома</label>
-          <button id="house-unlink" class="btn ghost danger" disabled={!!busy} onclick={()=>{if(confirm("Отключить эту колонку от дома?"))run("unlink")}}>Отключить</button>
+          <button id="house-unlink" class="btn ghost danger" disabled={!!busy} onclick={async()=>{if(await ask("Отключить эту колонку от дома?"))run("unlink")}}>Отключить</button>
           <small>Колонка перестанет видеть остальные, пока вы снова не объедините её паролем.</small>
         </div>
       {/if}

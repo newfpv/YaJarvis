@@ -18,7 +18,7 @@
 
 <script>
   import { untrack } from "svelte";
-  import { icon, toast } from "#helpers/core.js";
+  import { icon, tip, toast } from "#helpers/core.js";
   import { animateAnswer } from "./animateAnswer.js";
 
   let { row, animate, follow } = $props();
@@ -55,6 +55,11 @@
   });
 </script>
 
+{#snippet timestamp()}
+  {#if row.fragments}{@html tip("Сообщения могут быть сгруппированы неточно")}{/if}
+  {row.time}
+{/snippet}
+
 <div bind:this={node} class={messageClasses[row.kind]} class:new={entering && row.kind !== "answer"} aria-label={messageLabels[row.kind]}>
   {#if row.kind === "day" || row.kind === "service"}
     {row.text}
@@ -67,7 +72,7 @@
           {@html icon(playing ? "stop" : "play", "solid")}{playing ? "Стоп" : "Послушать"}
         </button>
       {/if}
-      {row.time}
+      {@render timestamp()}
       {#if row.kind === "message"}{@html icon(row.answered ? "read" : "sent")}{/if}
     </span>
   {:else if row.kind === "listening"}
@@ -80,6 +85,6 @@
     <span class="t">Отвечает</span>
   {:else if row.kind === "answer"}
     <span class="t" use:animateAnswer={{ text: row.answer, animate, follow, measure: () => previousSize }}></span>
-    <span class="m">{row.time}</span>
+    <span class="m">{@render timestamp()}</span>
   {/if}
 </div>

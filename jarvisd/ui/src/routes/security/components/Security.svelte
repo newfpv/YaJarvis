@@ -1,6 +1,7 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
   import { page } from "$app/state";
+  import { ask } from "#helpers/ask.js";
   import { settingFor } from "#helpers/preferences.js";
   let current = $derived(settingFor(page.url));
   import { act, api, icon } from "#helpers/core.js";
@@ -15,6 +16,10 @@
   let changingPassword = $state(false);
   let lanOnly = $state(!!S.settings.lan_only);
   let changingAccess = $state(false);
+  let httpsInfo = $state.raw(S.https || null);
+  let httpsBusy = $state(false);
+  let isHttpsNow = $derived(typeof location !== "undefined" ? location.protocol === "https:" : !!httpsInfo?.active);
+  let httpsUrl = $derived(typeof location !== "undefined" ? `https://${location.host}${location.pathname}${location.hash}` : "");
   let checks = $state.raw(S.security);
   let serviceBusy = $state("");
 
@@ -31,7 +36,7 @@
 
   async function changeService(check) {
     if (serviceBusy) return;
-    if (!confirm(serviceWarning(check))) return;
+    if (!await ask(serviceWarning(check))) return;
     serviceBusy = check.id;
     try {
       await act(null, async () => {
@@ -56,7 +61,7 @@
   }
 
   async function changeAccess(allowedOnlyFromLan) {
-    if (!allowedOnlyFromLan && !confirm("Разрешить вход в настройки не только из домашней сети?")) {
+    if (!allowedOnlyFromLan && !await ask("Разрешить вход в настройки не только из домашней сети?")) {
       return;
     }
     changingAccess = true;
@@ -67,6 +72,37 @@
       checks = S.security;
     });
     changingAccess = false;
+  }
+
+  async function setHttpsOnly(next) {
+    if (httpsBusy) return;
+    if (next && !isHttpsNow) return;
+    if (next && !await ask("Закрыть вход в панель по HTTP?\n\nОстальные браузеры выйдут из настроек, а открывать панель нужно будет по https://. При сбросе пароля кнопками колонки режим выключится сам.")) return;
+    httpsBusy = true;
+    try {
+      await act(null, async () => {
+        const res = await api("PUT", "/api/security/https", { only: next });
+        httpsInfo = res.https;
+        await reload();
+      }, next ? "Включён режим только HTTPS" : "HTTP снова разрешён");
+    } finally {
+      httpsBusy = false;
+    }
+  }
+
+  async function rotateHttpsCert() {
+    if (httpsBusy) return;
+    if (!await ask("Перевыпустить сертификат панели?\n\nБраузеры попросят заново подтвердить новый сертификат при следующем открытии по HTTPS.")) return;
+    httpsBusy = true;
+    try {
+      await act(null, async () => {
+        const res = await api("POST", "/api/security/https/rotate");
+        httpsInfo = res.https;
+        await reload();
+      }, "Сертификат обновлён");
+    } finally {
+      httpsBusy = false;
+    }
   }
 </script>
 
@@ -119,6 +155,45 @@
 </section>
 
 <section class="sec">
+  <div class="sec-h"><h2>Шифрование (HTTPS)</h2><p>Защищённое подключение к панели в домашней сети.</p></div>
+  <div class="sec-b">
+    <div class="f">
+      <label for="https-status">Текущее подключение</label>
+      <span class="ctl">
+        <span id="https-status" class={["st", isHttpsNow ? "ok" : ""]}>{isHttpsNow ? "HTTPS" : "HTTP"}</span>
+        {#if !isHttpsNow && httpsUrl}
+          <a class="btn sm" href={httpsUrl}>Открыть по HTTPS</a>
+        {/if}
+      </span>
+      <small>Используется собственный сертификат колонки — при первом открытии по HTTPS браузер попросит его подтвердить.</small>
+    </div>
+    <div class="f">
+      <label for="https-only">Только HTTPS</label>
+      <SettingSelect id="https-only" label="Только HTTPS" value={!!httpsInfo?.only}
+        disabled={httpsBusy || (!isHttpsNow && !httpsInfo?.only)} onchange={setHttpsOnly} />
+      <small>
+        {#if !isHttpsNow && !httpsInfo?.only}Сначала откройте панель по HTTPS и сверьте отпечаток сертификата, потом включите этот режим.
+        {:else}Вход и запросы по HTTP блокируются, cookie сеанса помечаются флагом Secure.{/if}
+      </small>
+    </div>
+    {#if httpsInfo?.fingerprint}
+      <div class="f">
+        <label for="https-fp">Отпечаток SHA-256</label>
+        <code id="https-fp" class="tls-fp">{httpsInfo.fingerprint}</code>
+        <small>{httpsInfo.valid_until ? `Действует до ${httpsInfo.valid_until}. ` : ""}{httpsInfo.sans?.length ? `Адреса: ${httpsInfo.sans.join(", ")}.` : ""}</small>
+      </div>
+      <div class="f">
+        <label for="https-cert">Сертификат</label>
+        <span class="ctl">
+          <a id="https-cert" class="btn" href="/api/security/https/cert" download="yajarvis-panel.crt">Скачать (.crt)</a>
+          <button class="btn ghost" type="button" disabled={httpsBusy} onclick={rotateHttpsCert}>Перевыпустить</button>
+        </span>
+      </div>
+    {/if}
+  </div>
+</section>
+
+<section class="sec">
   <div class="sec-h"><h2>Пароль настроек</h2></div>
   <form class="sec-b" onsubmit={changePassword}>
     <div class="f">
@@ -158,3 +233,7 @@
 </section>
 
 {/if}
+
+<style>
+  .tls-fp {font-family:var(--mono,monospace);font-size:12px;line-height:1.5;word-break:break-all;color:var(--fg)}
+</style>

@@ -40,7 +40,7 @@
   gap: 12px;
   padding: 16px;
   border-radius: 18px;
-  background: color-mix(in srgb, #18181f 94%, var(--card));
+  background: color-mix(in srgb, var(--card) 96%, transparent);
   border: 1px solid var(--line2);
   box-shadow: 0 20px 60px rgb(0 0 0 / .62), 0 0 0 1px rgb(255 255 255 / .04);
   backdrop-filter: blur(18px) saturate(140%);
@@ -117,13 +117,13 @@
   border: 0;
   border-radius: 999px;
   padding: 0;
-  background: rgb(255 255 255 / .14);
+  background: color-mix(in srgb, var(--fg) 14%, transparent);
   cursor: pointer;
   transition: background-color .16s ease, transform .16s ease;
 }
 
 .dotBtn:hover {
-  background: rgb(255 255 255 / .28);
+  background: color-mix(in srgb, var(--fg) 26%, transparent);
 }
 
 .dotDone {
@@ -168,7 +168,7 @@
   gap: 8px;
   padding: 11px 12px;
   border-radius: 12px;
-  background: rgb(255 255 255 / .035);
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
   border: 1px solid var(--soft-line);
 }
 
@@ -322,7 +322,7 @@
   padding: 0 14px;
   border-radius: 999px;
   border: 1px solid var(--line2);
-  background: color-mix(in srgb, #18181f 92%, var(--card));
+  background: color-mix(in srgb, var(--bg0) 60%, var(--card));
   color: var(--fg);
   font: 650 13px var(--sans);
   box-shadow: 0 14px 36px rgb(0 0 0 / .55);

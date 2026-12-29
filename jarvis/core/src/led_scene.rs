@@ -436,10 +436,42 @@ pub struct ClockAnim {
 
 impl ClockAnim {
     pub fn decode(packed: &[u8]) -> Option<Self> {
+        Self::parse(&Self::unpack(packed)?)
+    }
+
+    fn unpack(packed: &[u8]) -> Option<Vec<u8>> {
         use std::io::Read;
         let mut raw = vec![];
         ruzstd::decoding::StreamingDecoder::new(&mut &packed[..]).ok()?.read_to_end(&mut raw).ok()?;
-        Self::parse(&raw)
+        Some(raw)
+    }
+
+    /// То же для часов Мини 2.
+    pub fn mini2(packed: &[u8]) -> Option<Self> {
+        Self::parse_mini2(&Self::unpack(packed)?)
+    }
+
+    /// Кадр Мини 2 — 35 байт: флаг начала, 28 сегментов цифр (a..g подряд), две точки двоеточия,
+    /// черта между ними, градус и длительность в мс двумя байтами.
+    pub fn parse_mini2(raw: &[u8]) -> Option<Self> {
+        if raw.is_empty() || raw.len() % 35 != 0 {
+            return None;
+        }
+        let frames: Vec<(Frame, u32)> = raw.chunks_exact(35).map(|f| {
+            let mut frame = [0u8; crate::led_midi::SEGMENTS.len()];
+            for (n, place) in (0..28).chain([36, 41, 28, 44]).enumerate() {
+                let v = f[1 + n];
+                // Слабое свечение в конце затухания не теряем.
+                frame[place] = (((u32::from(v) * 100 + 127) / 255) as u8).max(u8::from(v > 0));
+            }
+            (frame, u32::from(u16::from_be_bytes([f[33], f[34]])).max(1))
+        }).collect();
+        let total_ms = frames.iter().map(|(_, ms)| ms).sum();
+        Some(Self { frames, total_ms })
+    }
+
+    pub fn lasts(&self) -> Duration {
+        Duration::from_millis(u64::from(self.total_ms))
     }
 
     pub fn parse(raw: &[u8]) -> Option<Self> {
@@ -620,6 +652,27 @@ pub fn temperature_frame(t: i32, level: u8) -> Frame {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn mini2_clock_animation_runs_from_the_edges_to_the_middle() {
+        // Первые кадры «слушаю»: крайние черты, потом средние, потом середина.
+        let frame = |lit: &[usize]| {
+            let mut f = [0u8; 35];
+            for &i in lit { f[i] = 223; }
+            f[34] = 20;
+            f
+        };
+        let mut raw = [frame(&[7, 28]), frame(&[7, 14, 21, 28]), frame(&[31])].concat();
+        raw[2 * 35 + 33] = 1; // 276 мс
+        let anim = super::ClockAnim::parse_mini2(&raw).unwrap();
+        let lit = |t: f64| SEGMENTS.iter().zip(anim.frame_at(t)).filter(|(_, v)| *v > 0).map(|(n, _)| *n).collect::<Vec<_>>();
+        assert_eq!(lit(0.01), ["g1", "g4"]);
+        assert_eq!(lit(0.03), ["g1", "g2", "g3", "g4"]);
+        assert_eq!(lit(0.1), ["h1"], "черта между цифрами");
+        assert_eq!(lit(0.32), ["g1", "g4"], "по кругу");
+        assert_eq!(anim.lasts(), std::time::Duration::from_millis(316));
+        assert!(super::ClockAnim::parse_mini2(&raw[1..]).is_none());
+    }
 
     #[test]
     fn alice_clock_animation_maps_digit_blocks() {

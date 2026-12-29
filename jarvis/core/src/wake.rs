@@ -604,6 +604,8 @@ pub struct Doubt {
     /// Сколько проверок подряд оказались зря.
     strikes: [u32; 2],
     asked: Option<Instant>,
+    /// Когда имя после тишины засчитали без проверки.
+    trusted: Option<Instant>,
 }
 
 impl Doubt {
@@ -633,6 +635,30 @@ impl Doubt {
     /// Начинающийся разговор — проверка? Не начался сразу (звонок, будильник) — вопрос снят.
     pub fn take(&mut self, now: Instant) -> bool {
         self.asked.take().is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1))
+    }
+
+    /// Имя чуть ниже порога после тишины засчитываем без проверки. Но не во время паузы после зряшных
+    /// срабатываний: телевизор или разговор о Джарвисе не должны будить колонку раз за разом.
+    pub fn trust(&mut self, now: Instant) -> bool {
+        if self.until[0].is_some_and(|until| now < until) {
+            return false;
+        }
+        self.trusted = Some(now);
+        true
+    }
+
+    /// Начинающийся разговор открыт таким именем? Не начался сразу — вопрос снят, как у `take`.
+    pub fn take_trusted(&mut self, now: Instant) -> bool {
+        self.trusted.take().is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1))
+    }
+
+    /// Разговор, открытый именем без проверки, кончился впустую: считаем как зряшную проверку.
+    /// Вернёт, сколько секунд такие имена теперь не засчитываются.
+    pub fn wasted(&mut self, now: Instant) -> u64 {
+        let pause = (30 << self.strikes[0].min(5)).min(600);
+        self.until[0] = Some(now + Duration::from_secs(pause));
+        self.strikes[0] += 1;
+        pause
     }
 
     /// Звали действительно нас.
@@ -744,6 +770,38 @@ mod tests {
         for _ in 0..40 { d.until[0] = None; assert!(d.ask(at(100), [0.6; 3])); }
         assert_eq!(d.until[0], Some(at(700)), "реже раза в 10 минут не бывает");
         assert!(d.ask_whispered(at(101)) && !d.ask_whispered(at(102)), "у шёпота пауза своя");
+    }
+
+    #[test]
+    fn a_name_trusted_without_check_is_known_only_to_its_own_talk() {
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let mut d = Doubt::default();
+        assert!(d.trust(at(0)));
+        assert!(!d.take(at(100)), "это не сомнительный разговор");
+        assert!(d.take_trusted(at(100)) && !d.take_trusted(at(100)));
+        assert!(d.trust(at(0)));
+        assert!(!d.take_trusted(at(1500)), "разговор так и не начался");
+        assert!(d.ask(at(1600), [0.6; 3]), "пауза проверок не тронута");
+    }
+
+    #[test]
+    fn a_wasted_trusted_name_is_not_trusted_again_at_once() {
+        let now = Instant::now();
+        let at = |s| now + Duration::from_secs(s);
+        let mut d = Doubt::default();
+        // Телевизор: имя после паузы открыло разговор, а спросить никто ничего не спросил.
+        assert!(d.trust(at(0)) && d.take_trusted(at(0)));
+        assert_eq!(d.wasted(at(5)), 30);
+        assert!(!d.trust(at(20)), "полминуты такие имена не засчитываются");
+        assert!(!d.ask(at(20), [0.85; 3]), "и модель в это время не спрашиваем");
+        assert!(d.trust(at(36)) && d.take_trusted(at(36)));
+        assert_eq!(d.wasted(at(40)), 60, "снова зря — пауза вдвое дольше");
+        assert!(!d.trust(at(90)) && d.trust(at(101)));
+        // Настоящий разговор возвращает всё как было.
+        d.confirmed();
+        assert!(d.trust(at(102)));
+        assert_eq!(d.wasted(at(103)), 30);
     }
 
     #[test]

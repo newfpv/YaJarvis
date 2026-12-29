@@ -153,16 +153,20 @@ impl ConversationProfile {
     }
 }
 
-/// Чем кончился разговор, который разбудило имя шёпотом. Итог записывается при выходе любым путём.
-/// `None` — ни то ни сё: команду выполнила сама колонка, ответил плагин, не открылась сессия.
-/// Такие разговоры доверие к шёпоту не меняют.
-struct WhisperTalk<'a> {
+/// Чем кончился разговор, который разбудило имя шёпотом или имя, засчитанное без проверки.
+/// Итог записывается при выходе любым путём. `None` — ни то ни сё: команду выполнила сама колонка,
+/// ответил плагин, не открылась сессия. Такие разговоры доверие не меняют.
+struct WakeOutcome<'a> {
     trust: &'a Mutex<crate::whisper::Trust>,
+    doubt: &'a Mutex<crate::wake::Doubt>,
+    /// Разбудило имя шёпотом.
     whispered: bool,
+    /// Разбудило имя чуть ниже порога после тишины, без проверки моделью.
+    trusted: bool,
     outcome: Option<bool>,
 }
 
-impl WhisperTalk<'_> {
+impl WakeOutcome<'_> {
     /// Слово сработало впустую: никто ничего не спросил, имя послышалось или модель промолчала.
     fn empty(&mut self) {
         if self.outcome.is_none() {
@@ -171,14 +175,20 @@ impl WhisperTalk<'_> {
     }
 }
 
-impl Drop for WhisperTalk<'_> {
+impl Drop for WakeOutcome<'_> {
     fn drop(&mut self) {
-        let Some(answered) = self.outcome.filter(|_| self.whispered) else { return };
-        if let Some(pause) = self.trust.lock().unwrap().ended(Instant::now(), answered) {
+        let Some(answered) = self.outcome else { return };
+        if self.whispered
+            && let Some(pause) = self.trust.lock().unwrap().ended(Instant::now(), answered)
+        {
             log::info!(
                 "слово активации: имя шёпотом дважды сработало впустую — {} мин его не слушаю, обычным голосом зовите как всегда",
                 pause.as_secs() / 60
             );
+        }
+        if self.trusted && !answered {
+            let pause = self.doubt.lock().unwrap().wasted(Instant::now());
+            log::info!("слово активации: имя без проверки сработало впустую — {pause} с такие имена не засчитываю");
         }
     }
 }
@@ -221,6 +231,10 @@ struct St {
     after_silence: bool,
     /// Уверенности не хватило и по порогу для шёпота: разговор открыт, чтобы имя проверила модель.
     doubtful: bool,
+    /// Имя чуть ниже порога после тишины засчитано без проверки моделью.
+    trusted: bool,
+    /// Колонка уже начала отвечать на эту реплику: имя после этого перебивает ответ.
+    replied: bool,
     hold_echo: usize, // столько отсчётов с начала hold мог звучать отклик («Да?»)
     phrase_claimed: bool,
     local_turn: LocalTurn,
@@ -396,6 +410,26 @@ fn should_wake_interrupt(
         return false;
     }
     wake_prob >= WAKE_INTERRUPT_MIN_PROB
+}
+
+/// Колонка ещё ничего не ответила. Плеер Gemini открыт с начала разговора и ждёт голоса модели,
+/// поэтому «плеер открыт» не значит «говорит». Имя в это время — часть просьбы («Алиса, включи
+/// группу Алиса») или повторный оклик: перебивать нечего.
+fn reply_not_begun(replied: bool, playback_started_at: Option<Instant>) -> bool {
+    !replied && playback_started_at.is_none()
+}
+
+/// Сомнительный оклик ещё ждёт ответа, а имя прозвучало снова с уверенностью не ниже той,
+/// с которой имя после тишины засчитывается без проверки: звали нас.
+fn repeat_confirms(misheard: bool, replied: bool, recent: bool, prob: f32, sure: f32) -> bool {
+    misheard && !replied && !recent && prob >= sure
+}
+
+/// Имя чуть ниже порога, но с уверенностью выше, чем у слов чужого разговора (до 0,73), и перед ним
+/// тишина: так зовут. Задержка на проверку у модели не нужна. Посреди речи и ниже `sure` проверка прежняя.
+/// Усиленный канал не учитываем: в нём уверенность выше у всех слов.
+fn named_after_silence(main: f32, second: f32, sure: f32, after_silence: bool) -> bool {
+    after_silence && main.max(second) >= sure
 }
 
 fn samples_to_ms(samples: u64) -> u64 {
@@ -2650,11 +2684,21 @@ impl Engine {
                                 format!("{voice}, {}", if ear.after_silence() { "после тишины" } else { "посреди речи" })
                             };
                             log::info!("слово активации: почти услышал имя (основной {main:.2}, без фона {second:.2}, усиленный {lifted:.2}, в комнате {room}, {how})");
-                            if whispers && !far_paused && !e.music_playing() && e.checks_doubtful_name() && e.ear.lock().unwrap().voiced()
-                                && e.doubt.lock().unwrap().ask(Instant::now(), [main, second, lifted])
-                            {
-                                log::info!("слово активации: проверю у модели, звали ли меня");
-                                hit = det.default_hit(main.max(second));
+                            if whispers && !far_paused && !e.music_playing() && e.checks_doubtful_name() {
+                                let (voiced, after_silence) = {
+                                    let mut ear = e.ear.lock().unwrap();
+                                    (ear.voiced(), ear.after_silence())
+                                };
+                                if voiced && named_after_silence(main, second, sure_wake(&e.listener.phrase()), after_silence)
+                                    && e.doubt.lock().unwrap().trust(Instant::now())
+                                {
+                                    log::info!("слово активации: имя после тишины ({:.2}) — зову без проверки", main.max(second));
+                                    hit = det.default_hit(main.max(second));
+                                } else if voiced && e.doubt.lock().unwrap().ask(Instant::now(), [main, second, lifted]) {
+                                    log::info!("слово активации: проверю у модели, звали ли меня");
+                                    // Имя услышал только усиленный канал: его уверенность в шкале основного, а не 0.
+                                    hit = det.default_hit(crate::whisper::Name::sure(main.max(second), lifted, e.store.wake_sensitivity()));
+                                }
                             }
                         }
                     }
@@ -2924,12 +2968,14 @@ impl Engine {
                         // «Джарвис» (или слово другого ассистента) во время разговора — замолкает, слушает или переключается
                         if let Some(h) = hit {
                             let now = Instant::now();
-                            let (recent, playback_started_at, current_id) = {
+                            let (recent, playback_started_at, current_id, replied, misheard) = {
                                 let st = e.st.lock().unwrap();
                                 (
                                     st.last_wake.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(2500)),
                                     st.playback_started_at,
                                     st.dialog_profile_id.clone(),
+                                    st.replied,
+                                    st.misheard,
                                 )
                             };
                             let target_id = h.profile_id.clone().unwrap_or_else(|| e.store.with(|s| s.active.clone()));
@@ -2947,7 +2993,18 @@ impl Engine {
                                     prob: wake_prob,
                                     profile_id: Some(target_id),
                                 });
-                            } else if should_wake_interrupt(
+                            } else if repeat_confirms(misheard, replied, recent, wake_prob, sure_wake(&h.phrase)) {
+                                // Новый разговор уверенный: с откликом и без проверки по расшифровке.
+                                // Паузу между проверками снимет он сам, если дойдёт до ответа на просьбу с именем.
+                                det.reset();
+                                log::info!("Джарвис: имя повторили (уверенность {wake_prob:.2}) — звали меня, начинаю разговор заново");
+                                e.restart_live_dialog(&live, PendingWake {
+                                    source: "слово".into(),
+                                    phrase: h.phrase,
+                                    prob: wake_prob,
+                                    profile_id: Some(target_id),
+                                });
+                            } else if !reply_not_begun(replied, playback_started_at) && should_wake_interrupt(
                                 e.store.wake_interrupt(),
                                 e.player.playing(),
                                 recent,
@@ -3037,6 +3094,11 @@ impl Engine {
             next.phrase,
             next.prob
         );
+        self.restart_live_dialog(live, next);
+    }
+
+    /// Закрыть идущий разговор и сразу начать новый с этим словом.
+    fn restart_live_dialog(&self, live: &Arc<dyn Session>, next: PendingWake) {
         {
             let mut st = self.st.lock().unwrap();
             if !self.mic.is_muted() && st.live.as_ref().is_some_and(|l| same(l, live)) {
@@ -3079,7 +3141,7 @@ impl Engine {
             log::info!("Джарвис: «{phrase}» сразу после своего слова — это оно же, пропускаю");
             return;
         }
-        let (live, busy, recent, playback_started_at, current_id) = {
+        let (live, busy, recent, playback_started_at, current_id, replied) = {
             let st = self.st.lock().unwrap();
             (
                 st.live.clone(),
@@ -3088,6 +3150,7 @@ impl Engine {
                     .is_some_and(|t| t.elapsed() < Duration::from_millis(2500)),
                 st.playback_started_at,
                 st.dialog_profile_id.clone(),
+                st.replied,
             )
         };
         let wake_prob = 0.99;
@@ -3105,7 +3168,7 @@ impl Engine {
                         profile_id: Some(resolved_target),
                     },
                 );
-            } else if should_wake_interrupt(
+            } else if !reply_not_begun(replied, playback_started_at) && should_wake_interrupt(
                 self.store.wake_interrupt(),
                 self.player.playing(),
                 recent,
@@ -3988,6 +4051,7 @@ impl Engine {
         opening: Option<PluginOpening>,
     ) -> Result<(), &'static str> {
         let doubtful = self.doubt.lock().unwrap().take(Instant::now());
+        let trusted = self.doubt.lock().unwrap().take_trusted(Instant::now());
         // Разговор плагина идёт с тем ассистентом, которого он открыл: голос его не меняет.
         let allow_voice_switch = opening.is_none() && {
             let active_id = self.store.with(|s| s.active.clone());
@@ -4046,6 +4110,8 @@ impl Engine {
             st.misheard = false;
             st.after_silence = false;
             st.doubtful = false;
+            st.trusted = trusted;
+            st.replied = false;
             st.hold_echo = 0;
             // Для плагина можно собирать ответ только после воспроизведения вопроса.
             st.holding = opening.is_none();
@@ -4065,8 +4131,9 @@ impl Engine {
         }
         let by_word = matches!(source, "слово" | "алиса" | "яндекс");
         let unsure = source == "слово" && prob < sure_wake(&wake_phrase) && self.store.with(|s| s.wake_check);
-        // Музыка из колонки звучит без пауз и сошла бы за речь.
-        if by_word && !self.music_playing() && self.store.with(|s| s.ignore_mentions) {
+        // Музыка из колонки звучит без пауз и сошла бы за речь. Имя после тишины, засчитанное без проверки,
+        // пришло на полсекунды позже слова: тишину перед ним уже проверили по звуку с этим запасом.
+        if by_word && !trusted && !self.music_playing() && self.store.with(|s| s.ignore_mentions) {
             self.st.lock().unwrap().in_phrase = crate::addressed::phrase_before(&clip);
         }
         let (name, silence) = {
@@ -4596,8 +4663,9 @@ impl Engine {
             let st = self.st.lock().unwrap();
             // Имя шёпотом могло послышаться, и подсказка про not_for_me нужна при любой настройке.
             // На вопрос плагина отвечают без имени: проверять обращение незачем.
-            (if opening.is_none() && (s.ignore_mentions || st.misheard) { rules::addressing(phrase) } else { String::new() })
-                + if st.misheard { rules::MISHEARD } else if st.in_phrase.is_some() { rules::MENTIONED } else { "" }
+            // Имя, засчитанное без проверки, тоже могло послышаться: модель получает то же предупреждение.
+            (if opening.is_none() && (s.ignore_mentions || st.misheard || st.trusted) { rules::addressing(phrase) } else { String::new() })
+                + if st.misheard || st.trusted { rules::MISHEARD } else if st.in_phrase.is_some() { rules::MENTIONED } else { "" }
                 + if s.whisper_reply { rules::WHISPER_RULES } else { "" } + if st.whispered { rules::WHISPER_NOW } else { "" }
         };
         if p.is_classic() {
@@ -5604,9 +5672,11 @@ impl Engine {
         let mut speaking = false;
         let mut was_working = false;
         let mut answered = false;
-        let mut whisper_talk = WhisperTalk {
+        let mut whisper_talk = WakeOutcome {
             trust: &self.whisper_trust,
+            doubt: &self.doubt,
             whispered: source == "слово" && self.whisper_trust.lock().unwrap().began(Instant::now()),
+            trusted: source == "слово" && self.st.lock().unwrap().trusted,
             outcome: None,
         };
         let mut user_spoke = !by_word && opening.is_none();
@@ -5629,9 +5699,9 @@ impl Engine {
         let close_after_flag = Arc::new(AtomicBool::new(false));
         let stop_session_flag = Arc::new(AtomicBool::new(false));
         let not_called_flag = Arc::new(AtomicBool::new(false));
-        let (in_phrase, whispered, misheard, after_silence, doubtful) = {
+        let (in_phrase, whispered, misheard, after_silence, doubtful, trusted) = {
             let st = self.st.lock().unwrap();
-            (st.in_phrase.is_some(), st.whispered, st.misheard, st.after_silence, st.doubtful)
+            (st.in_phrase.is_some(), st.whispered, st.misheard, st.after_silence, st.doubtful, st.trusted)
         };
         let mut hushed = whispered; // последнюю реплику сказали шёпотом
         let mut asked = usize::MAX; // после скольких реплик человека решали, шептать ли
@@ -5724,7 +5794,7 @@ impl Engine {
                     })
                 })
             }),
-            not_called: (by_word && (s.ignore_mentions || misheard) && !p.is_classic() && p.engine != "chatgpt").then(|| {
+            not_called: (by_word && (s.ignore_mentions || misheard || trusted) && !p.is_classic() && p.engine != "chatgpt").then(|| {
                 let flag = not_called_flag.clone();
                 let active = active_session.clone();
                 let wake_phrase = wake_phrase.clone();
@@ -6053,6 +6123,7 @@ impl Engine {
                             let mut reply = crate::hushed::Reply::new(&self.rt, self.whisper_synth(&s, &p), turn, given, x.dialog().is_turn_complete(), loud);
                             reply.keep(pcm);
                             whisper = Some(reply);
+                            self.st.lock().unwrap().replied = true;
                             self.leds.set(Mode::Thinking);
                             continue;
                         }
@@ -6103,11 +6174,13 @@ impl Engine {
                                 let mut st = self.st.lock().unwrap();
                                 st.keep_replay = false;
                                 st.replay = None;
+                                st.replied = true;
                             }
                             answered = true;
                             whisper_talk.outcome = Some(true);
                             // Ответ без имени в расшифровке мог быть и чужим: паузу между проверками не сбрасываем.
-                            if misheard && fastcmd::heard_name(&x.dialog().utterance().1, &wake_phrase) {
+                            // Для уверенного оклика так же: после него сомнительные имена снова проверяются без паузы.
+                            if (misheard || source == "слово") && fastcmd::heard_name(&x.dialog().utterance().1, &wake_phrase) {
                                 self.doubt.lock().unwrap().confirmed();
                             }
                             if p.single_reply {
@@ -6128,10 +6201,16 @@ impl Engine {
                         } else if !is_loud && speaking {
                             let drained = playback_drained(self.st.lock().unwrap().playback_ends_at, Instant::now());
                             if drained {
+                                // Ответ доиграл целиком: имя в следующей просьбе («Алиса, включи группу Алиса»)
+                                // перебивать уже нечего. Между фразами одного ответа перебивание остаётся.
+                                let reply_over = x.dialog().is_turn_complete() || (p.engine != "gemini" && !p.is_classic());
                                 {
                                     let mut st = self.st.lock().unwrap();
                                     st.playback_started_at = None;
                                     st.playback_ends_at = None;
+                                    if reply_over {
+                                        st.replied = false;
+                                    }
                                 }
                                 speaking = false;
                                 x.dialog().touch();
@@ -9605,6 +9684,43 @@ mod tests {
         assert!(!super::should_wake_interrupt(true, true, false, Some(now - ms(800)), 0.72, now));
         // Уверенный оклик после окна сходимости — перебиваем.
         assert!(super::should_wake_interrupt(true, true, false, Some(now - ms(800)), 0.92, now));
+    }
+
+    #[test]
+    fn a_name_before_any_reply_does_not_interrupt() {
+        use super::{reply_not_begun, should_wake_interrupt};
+        let now = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+        let interrupts = |replied, started| !reply_not_begun(replied, started) && should_wake_interrupt(true, true, false, started, 0.99, now);
+        // Станция 2: «Алиса, включи группу Алиса» — плеер открыт, но колонка ещё ни слова не сказала.
+        assert!(!interrupts(false, None));
+        // Ответ звучит — перебиваем, как раньше.
+        assert!(interrupts(false, Some(now - ms(800))));
+        // Между фразами ответа плеер открыт и молчит: тоже перебиваем, как раньше.
+        assert!(interrupts(true, None));
+    }
+
+    #[test]
+    fn a_repeated_name_confirms_a_doubtful_call() {
+        use super::repeat_confirms;
+        // Станция 2: сомнительный оклик 0,70, через 3 с имя повторили с 0,93.
+        assert!(repeat_confirms(true, false, false, 0.93, 0.8));
+        assert!(!repeat_confirms(false, false, false, 0.93, 0.8), "оклик и так был уверенный");
+        assert!(!repeat_confirms(true, true, false, 0.93, 0.8), "колонка уже отвечает — это перебивание");
+        assert!(!repeat_confirms(true, false, true, 0.99, 0.8), "хвост того же слова");
+        assert!(!repeat_confirms(true, false, false, 0.7, 0.8), "второе сомнительное имя ничего не подтверждает");
+    }
+
+    #[test]
+    fn a_loud_name_after_silence_needs_no_check() {
+        use super::named_after_silence;
+        // Станция 2: 0,82 и 0,83 после тишины — так зовут.
+        assert!(named_after_silence(0.82, 0.01, 0.8, true));
+        assert!(named_after_silence(0.0, 0.81, 0.8, true));
+        assert!(!named_after_silence(0.82, 0.0, 0.8, false), "посреди речи — проверяет модель");
+        assert!(!named_after_silence(0.70, 0.0, 0.8, true), "ниже уверенного — проверяет модель");
+        assert!(!named_after_silence(0.64, 0.0, 0.8, false));
+        assert!(!named_after_silence(0.0, 0.0, 0.8, true), "только в усиленном канале — проверяет модель");
     }
 
     #[tokio::test]

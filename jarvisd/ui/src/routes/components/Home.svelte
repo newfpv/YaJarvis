@@ -427,16 +427,50 @@
     } else cancelEdit();
   }
 
+  // Пальцем карточку берут после короткого удержания заголовка: обычный свайп по нему листает страницу.
+  // Раньше любой свайп, начатый на заголовке, превращался в перетаскивание, и страница «цеплялась».
+  const HOLD_MS = 220;
+  const HOLD_SLOP = 8;
+  let mobHold = null; // { x, y, timer }
+
+  function cancelMobHold() {
+    clearTimeout(mobHold?.timer);
+    mobHold = null;
+  }
+
+  function armMobDrag(target, pointerId, w, idx) {
+    cancelMobHold();
+    mobDrag = { id: w.id, fromIdx: idx, overIdx: idx };
+    try { target.setPointerCapture(pointerId); } catch { /* ignore */ }
+  }
+
   function startMobDrag(e, w, idx) {
     if (!editing || !activeMobileMode) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
-    e.preventDefault();
     e.stopPropagation();
-    mobDrag = { id: w.id, fromIdx: idx, overIdx: idx };
-    try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    const target = e.currentTarget;
+    const pointerId = e.pointerId;
+    if (e.pointerType !== "touch") {
+      e.preventDefault();
+      armMobDrag(target, pointerId, w, idx);
+      return;
+    }
+    cancelMobHold();
+    mobHold = {
+      x: e.clientX, y: e.clientY,
+      timer: setTimeout(() => { armMobDrag(target, pointerId, w, idx); navigator.vibrate?.(12); }, HOLD_MS),
+    };
+  }
+
+  /** Пока карточку несут, страница под пальцем стоит. Svelte вешает touchmove пассивным, поэтому слушатель свой. */
+  function holdsPage(node) {
+    const block = (event) => { if (mobDrag) event.preventDefault(); };
+    node.addEventListener("touchmove", block, { passive: false });
+    return { destroy: () => node.removeEventListener("touchmove", block) };
   }
 
   function moveMobDrag(e) {
+    if (mobHold && Math.hypot(e.clientX - mobHold.x, e.clientY - mobHold.y) > HOLD_SLOP) cancelMobHold();
     const md = mobDrag;
     if (!md || !gridEl) return;
     pointer = { clientX: e.clientX, clientY: e.clientY };
@@ -458,6 +492,7 @@
   }
 
   function endMobDrag(e) {
+    cancelMobHold();
     const md = mobDrag;
     try { e?.currentTarget?.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
     mobDrag = null;
@@ -570,7 +605,7 @@
     <p class="he-hint">
       {!activeMobileMode
         ? "Перетаскивайте карточки и тяните за края для размера. Тонкая настройка — в «Темы»."
-        : "За точки слева меняйте порядок, за полосу внизу — высоту."}
+        : "Чтобы переставить карточку, задержите палец на её заголовке и тяните. Высоту меняет полоса внизу."}
     </p>
   </section>
 {/if}
@@ -642,6 +677,8 @@
             <span
               role="presentation"
               class={["hw-title", activeMobileMode && "hw-mob-handle"]}
+              use:holdsPage
+              oncontextmenu={(e) => { if (activeMobileMode) e.preventDefault(); }}
               onpointerdown={(e) => startMobDrag(e, w, idx)}
               onpointermove={moveMobDrag}
               onpointerup={endMobDrag}
@@ -810,9 +847,10 @@
     flex: 1;
     min-height: 36px;
     padding-right: 6px;
-    touch-action: none;
+    touch-action: pan-y;
     cursor: grab;
     user-select: none;
+    -webkit-touch-callout: none;
   }
   .hw-slot.is-mob-dragging { opacity: .48; }
   .hw-slot.is-mob-dragging .hw-mob-handle { cursor: grabbing; }
@@ -1156,7 +1194,7 @@
 
   .hw-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; flex: none; }
   /* На ПК даём место под плашку в зазоре между карточками, чтобы она не задевала заголовки внутри. */
-  :global(.dashboard.custom-grid:not(.is-mobile-grid):has(.hw-bar)) { row-gap: max(28px, var(--space, 14px)); padding-top: 16px; }
+  :global(.dashboard.custom-grid.is-editing-grid:not(.is-mobile-grid)) { row-gap: max(28px, var(--space, 14px)); padding-top: 16px; }
   .custom-grid:not(.is-mobile-grid) .hw-bar {
     position: absolute; top: -24px; left: 16px; z-index: 7;
     max-width: calc(100% - 32px); height: 20px; padding: 0 2px 0 8px; gap: 4px; font-size: 11.5px;

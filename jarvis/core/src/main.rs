@@ -749,6 +749,21 @@ async fn run(f: Flags, store: settings::Store) {
         });
     }
     {
+        // События подсветки могут приходить и из потоков без tokio: рассылаем через рантайм.
+        let (sink_host, sub_host, rt) = (
+            Arc::downgrade(&host),
+            Arc::downgrade(&host),
+            tokio::runtime::Handle::current(),
+        );
+        led::set_event_sink(
+            move |payload| {
+                let Some(h) = sink_host.upgrade() else { return };
+                rt.spawn(async move { h.emit_event(payload); });
+            },
+            move || sub_host.upgrade().is_some_and(|h| h.has_mood_listener()),
+        );
+    }
+    {
         let (host, proxy, store) = (host.clone(), proxy.clone(), store.clone());
         let installing = std::env::var_os("JARVIS_INSTALL_MODULE").is_some();
         if installing {

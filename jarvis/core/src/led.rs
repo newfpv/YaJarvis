@@ -3920,6 +3920,29 @@ impl Leds {
 
 static GLOBAL: std::sync::OnceLock<std::sync::Weak<Inner>> = std::sync::OnceLock::new();
 static STANDALONE_RING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+type LedEventSink = Box<dyn Fn(serde_json::Value) + Send + Sync>;
+type LedEventSubscriber = Box<dyn Fn() -> bool + Send + Sync>;
+static EVENT_SINK: std::sync::OnceLock<LedEventSink> = std::sync::OnceLock::new();
+static EVENT_SUBSCRIBER: std::sync::OnceLock<LedEventSubscriber> = std::sync::OnceLock::new();
+
+/// Подключить рассылку событий подсветки (`led.mood`, `led.lamp`) плагинам.
+pub fn set_event_sink(
+    sink: impl Fn(serde_json::Value) + Send + Sync + 'static,
+    has_subscriber: impl Fn() -> bool + Send + Sync + 'static,
+) {
+    let _ = EVENT_SINK.set(Box::new(sink));
+    let _ = EVENT_SUBSCRIBER.set(Box::new(has_subscriber));
+}
+
+fn emit_led_event(payload: serde_json::Value) {
+    if let Some(sink) = EVENT_SINK.get() {
+        sink(payload);
+    }
+}
+
+fn has_external_listener() -> bool {
+    EVENT_SUBSCRIBER.get().is_some_and(|f| f())
+}
 
 /// Событие для анимации дисплея Миди («home_on», «home_off»…). Без дисплея — ничего не делает.
 pub fn fire_event(event: &str) {
@@ -4128,7 +4151,7 @@ pub fn show_mood(mood: crate::led_face::Mood, duration: Duration) -> Result<(), 
 
 /// Можно ли сейчас показывать настроения (для списка инструментов модели).
 pub fn moods_available() -> bool {
-    GLOBAL.get().and_then(std::sync::Weak::upgrade).is_some_and(|inner| {
+    has_external_listener() || GLOBAL.get().and_then(std::sync::Weak::upgrade).is_some_and(|inner| {
         let st = inner.st.lock().unwrap();
         st.can_show_mood()
     })
@@ -4155,36 +4178,62 @@ impl Inner {
     }
 
     fn set_lamp(&self, lamp: Option<crate::led_scene::Lamp>) -> bool {
-        let mut st = self.st.lock().unwrap();
-        if lamp.map_or(st.lamps().is_empty(), |lamp| !st.lamps().contains(&lamp)) {
-            return false;
-        }
-        if st.lamp.as_ref().map(|l| l.lamp) != lamp {
-            if lamp.is_some() { st.drop_plugin_ring(); }
-            st.lamp = lamp.map(crate::led_scene::LampShow::new);
-            if lamp.is_none() && st.mode == Mode::Off && !st.muted && st.midi.ring.is_none() {
-                st.finish_idle_overlay();
-                if let Some(mini1) = &mut st.mini1 { mini1.release(); }
+        let changed = {
+            let mut st = self.st.lock().unwrap();
+            if lamp.map_or(st.lamps().is_empty(), |lamp| !st.lamps().contains(&lamp)) {
+                return false;
             }
-            match lamp {
-                Some(lamp) => log::info!("подсветка: {} включена", lamp.title()),
-                None => log::info!("подсветка: лампа выключена"),
+            let changed = st.lamp.as_ref().map(|l| l.lamp) != lamp;
+            if changed {
+                if lamp.is_some() { st.drop_plugin_ring(); }
+                st.lamp = lamp.map(crate::led_scene::LampShow::new);
+                if lamp.is_none() && st.mode == Mode::Off && !st.muted && st.midi.ring.is_none() {
+                    st.finish_idle_overlay();
+                    if let Some(mini1) = &mut st.mini1 { mini1.release(); }
+                }
+                match lamp {
+                    Some(lamp) => log::info!("подсветка: {} включена", lamp.title()),
+                    None => log::info!("подсветка: лампа выключена"),
+                }
             }
+            self.wake.notify_one();
+            changed
+        };
+        if changed {
+            emit_led_event(serde_json::json!({
+                "type": "led.lamp",
+                "lamp": lamp.map(|l| l.id()),
+                "on": lamp.is_some(),
+            }));
         }
-        self.wake.notify_one();
         true
     }
 
     fn mood(&self, mood: crate::led_face::Mood, duration: Duration) -> bool {
-        let mut st = self.st.lock().unwrap();
-        if st.off || !st.can_show_mood() {
-            return false;
-        }
-        let now = Instant::now();
         let duration = duration.clamp(Duration::from_secs(1), Duration::from_secs(15));
-        st.mood = Some(MoodShow { mood, start: now, until: now + duration });
-        log::info!("подсветка: настроение «{}» на {:.0} с", mood.title(), duration.as_secs_f64());
-        self.wake.notify_one();
+        let external = has_external_listener();
+        let local = {
+            let mut st = self.st.lock().unwrap();
+            let local = !st.off && st.can_show_mood();
+            if !local && !external {
+                return false;
+            }
+            if local {
+                let now = Instant::now();
+                st.mood = Some(MoodShow { mood, start: now, until: now + duration });
+                log::info!("подсветка: настроение «{}» на {:.0} с", mood.title(), duration.as_secs_f64());
+                self.wake.notify_one();
+            } else {
+                log::info!("подсветка: настроение «{}» передано плагинам на {:.0} с", mood.title(), duration.as_secs_f64());
+            }
+            local
+        };
+        emit_led_event(serde_json::json!({
+            "type": "led.mood",
+            "mood": mood.id(),
+            "duration_s": duration.as_secs_f64(),
+            "local": local,
+        }));
         true
     }
 
@@ -6615,6 +6664,30 @@ mod tests {
         bright.store(100, std::sync::atomic::Ordering::Relaxed);
         st.draw_clock_time();
         assert_ne!(shown(&st), theirs, "включённые часы снова видны");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn led_events_emit_mood_and_lamp() {
+        let events = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured = events.clone();
+        set_event_sink(
+            move |v| captured.lock().unwrap().push(v),
+            || true,
+        );
+        events.lock().unwrap().clear();
+        let (dir, chans) = six_leds("events_lite", "[none] timer");
+        let mut st = state_with_clock(vec![]);
+        (st.chans, st.groups) = (chans, 6);
+        let inner = inner_of(st);
+        assert!(inner.mood(crate::led_face::Mood::Happy, Duration::from_secs(4)));
+        assert!(inner.set_lamp(Some(Lamp::Lava)));
+        assert!(inner.set_lamp(None));
+        let got = events.lock().unwrap().clone();
+        let mood_ev = serde_json::json!({"type": "led.mood", "mood": "happy", "duration_s": 4.0, "local": false});
+        let lamp_on = serde_json::json!({"type": "led.lamp", "lamp": "lava", "on": true});
+        let lamp_off = serde_json::json!({"type": "led.lamp", "lamp": serde_json::Value::Null, "on": false});
+        assert!(got.windows(3).any(|w| w == [mood_ev.clone(), lamp_on.clone(), lamp_off.clone()]), "unexpected events: {got:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

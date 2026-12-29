@@ -2528,6 +2528,16 @@ impl Host {
         }
     }
 
+    /// Есть ли запущенный плагин, подписанный на события `led.mood` (`events` + `led.mood`).
+    pub fn has_mood_listener(&self) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.plugins.values().any(|p| {
+            (p.manifest.provides("events") || p.manifest.permissions.iter().any(|x| x == "events"))
+                && p.manifest.permissions.iter().any(|x| x == "led.mood")
+                && p.rt.as_ref().is_some_and(|rt| rt.running())
+        })
+    }
+
     /// Запущенный провайдер cap: отдельный процесс или выбранный встроенный Rust-модуль.
     pub fn provider(&self, cap: &str) -> Result<Runtime, String> {
         self.provider_named(cap).map(|(_,runtime)|runtime)

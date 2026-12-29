@@ -197,6 +197,12 @@ pub enum MusicDisplayStyle {
     #[default]
     #[serde(alias = "mirror")]
     Bars,
+    // Отдельные значения: старый дефолт Bars на Станции 3 оставляет часы.
+    OrionSpectrum,
+    OrionColumns,
+    OrionMirror,
+    OrionPulse,
+    OrionWave,
     /// Бегущая строка из названия текущего трека.
     Title,
     /// Глаза или человечек реагируют на ритм музыки.
@@ -211,6 +217,16 @@ pub enum MusicDisplayStyle {
     Off,
 }
 
+impl MusicDisplayStyle {
+    pub fn supported_on(self, model: &str) -> bool {
+        !self.orion_eq() || model == "station3"
+    }
+
+    pub fn orion_eq(self) -> bool {
+        matches!(self, Self::OrionSpectrum | Self::OrionColumns | Self::OrionMirror | Self::OrionPulse | Self::OrionWave)
+    }
+
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LedSettings {
@@ -373,6 +389,9 @@ pub struct Profile {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub gemini_agent_id: String,
     pub live_model: String,
+    /// Absent on legacy profiles. An explicit empty map opts in to model and voice selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realtime_options: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nd")]
     pub gemini_models: Vec<String>,
     pub voice: String,
@@ -388,6 +407,8 @@ pub struct Profile {
     pub web_search: bool,
     pub idle_s: f64,
     pub single_reply: bool,
+    /// Вместе с `single_reply`: задал вопрос сам — слушает ответ без имени.
+    pub listen_if_asked: bool,
     #[serde(default)]
     pub stt_silence_s: f64,
     pub prompt: String,
@@ -645,11 +666,67 @@ impl Default for AlarmPrep {
     }
 }
 
+fn is_zero_u32(v: &u32) -> bool { *v == 0 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextSettings {
+    /// Сжимать системные правила (убирать дубликаты правил ожидания).
+    #[serde(skip_serializing_if = "is_false")]
+    pub compact_rules: bool,
+    /// Выносить динамический контекст (время, снимок умного дома) в инструмент get_context для стабильного кэша промпта.
+    #[serde(skip_serializing_if = "is_false")]
+    pub dynamic_via_tool: bool,
+    /// Включать снимок устройств и датчиков умного дома в системный промпт.
+    #[serde(default = "default_true")]
+    pub include_smart_home: bool,
+    /// Включать текущие дату и время в системный промпт.
+    #[serde(default = "default_true")]
+    pub include_time: bool,
+    /// Включать досье о хозяине в системный промпт.
+    #[serde(default = "default_true")]
+    pub include_profile: bool,
+    /// Включать конспект недавних разговоров в системный промпт.
+    #[serde(default = "default_true")]
+    pub include_summary: bool,
+    /// Включать дословные прошлые реплики в системный промпт (выкл = история только в текущем диалоге).
+    #[serde(default = "default_true")]
+    pub include_recent: bool,
+    /// Включать подробные правила подбора видео YouTube в системный промпт.
+    #[serde(default = "default_true")]
+    pub include_video_rules: bool,
+    /// Лимит символов памяти в системном промпте (0 = стандартный).
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub memory_chars: u32,
+}
+
+impl Default for ContextSettings {
+    fn default() -> Self {
+        Self {
+            compact_rules: false,
+            dynamic_via_tool: false,
+            include_smart_home: true,
+            include_time: true,
+            include_profile: true,
+            include_summary: true,
+            include_recent: true,
+            include_video_rules: true,
+            memory_chars: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MemorySettings {
     #[serde(skip_serializing_if = "is_false")]
     pub separate: bool,
+    /// Своя память у каждого уверенно узнанного по голосу человека (по слепку), а не по ассистенту.
+    #[serde(skip_serializing_if = "is_false")]
+    pub people: bool,
+    /// Устаревшее поле (до переноса в профиль человека): читается только для миграции.
+    #[serde(default, skip_serializing)]
+    pub people_off: Vec<String>,
     #[serde(skip_serializing_if = "is_false")]
     pub off: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -763,6 +840,15 @@ pub const ALICE_DUCK_DB: (i64, i64) = (6, 30);
 fn default_alice_duck() -> bool { true }
 fn default_alice_duck_db() -> i64 { DEFAULT_ALICE_DUCK_DB }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatGptVoiceTransport {
+    #[default]
+    Auto,
+    Tcp,
+    Udp,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -785,6 +871,7 @@ pub struct Settings {
     pub chatgpt_accounts: Vec<crate::chatgpt_accounts::Account>,
     pub chatgpt_active: String,
     pub chatgpt_auto_switch: bool,
+    pub chatgpt_voice_transport: ChatGptVoiceTransport,
     pub xiaomi: Value,
     pub tuya: Value,
     pub elevenlabs_key: String,
@@ -817,6 +904,12 @@ pub struct Settings {
     /// Перебивать ответ голосом: пока Джарвис говорит, в облако идёт настоящий микрофон, а не тишина.
     #[serde(default = "default_true")]
     pub voice_barge_in: bool,
+    /// Молчать, когда имя прозвучало в чужом разговоре: говорят об ассистенте, а не с ним.
+    #[serde(default = "default_true")]
+    pub ignore_mentions: bool,
+    /// На шёпот отвечать шёпотом.
+    #[serde(default = "default_true")]
+    pub whisper_reply: bool,
     /// Короткий нисходящий сигнал, когда Джарвис перестал слушать (тишина после ответа). По умолчанию выключен.
     #[serde(default)]
     pub end_chime: bool,
@@ -828,6 +921,10 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub voice_error_alice: bool,
     pub wake_profile: String,
+    /// Слово `wake_profile` уже назначено ассистенту (раньше оно срабатывало и без этого).
+    pub wake_profile_bound: bool,
+    /// Какому ассистенту его назначила колонка. Пусто — человек добавил слово сам, и смена «активной фразы» его не уберёт.
+    pub wake_profile_owner: String,
     pub wake_check: bool,
     pub wake_sensitivity: i64,
     /// Ноль означает общую чувствительность.
@@ -846,6 +943,8 @@ pub struct Settings {
     pub room_eq: [i64; 5],
     pub follow_up_s: f64,
     pub memory: MemorySettings,
+    #[serde(default)]
+    pub context: ContextSettings,
     pub city: String,
     pub timezone: String,
     pub place_moved: bool,
@@ -927,10 +1026,18 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub alarm_stream_url: String,
     pub offline_home_commands: bool,
+    /// Устаревшее поле (до переноса в профиль человека): читается только для миграции.
+    #[serde(default, skip_serializing)]
     pub bio_enabled: bool,
-    /// Выбирать ассистента по уверенно узнанному голосу в начале разговора. По умолчанию выключено.
-    #[serde(default)]
+    /// Устаревшее поле (до переноса в профиль человека): читается только для миграции.
+    #[serde(default, skip_serializing)]
     pub bio_auto_profile: bool,
+    /// Устаревшее поле (до переноса в профиль человека): читается только для миграции.
+    #[serde(default, skip_serializing)]
+    pub people_auto_assistant: Vec<String>,
+    /// Старые настройки узнавания уже перенесены в профили людей.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub people_migrated: bool,
     /// Порог узнавания голоса по ассистентам, проценты. Нет записи — 81,5.
     pub bio_thresholds: std::collections::BTreeMap<String, f64>,
     pub counteractivation_enabled: bool,
@@ -992,6 +1099,7 @@ impl Default for Settings {
             grok_key: String::new(),
             chatgpt: Value::Object(Map::new()),
             chatgpt_accounts: vec![], chatgpt_active: String::new(), chatgpt_auto_switch: false,
+            chatgpt_voice_transport: ChatGptVoiceTransport::Auto,
             xiaomi: Value::Object(Map::new()),
             tuya: Value::Object(Map::new()),
             elevenlabs_key: String::new(),
@@ -1026,12 +1134,16 @@ impl Default for Settings {
             wake_enabled: true,
             wake_interrupt: true,
             voice_barge_in: true,
+            ignore_mentions: true,
+            whisper_reply: true,
             end_chime: false,
             wake_reply_enabled: true,
             wake_reply_instant: false,
             wake_reply_sound: "voice".into(),
             voice_error_alice: true,
             wake_profile: String::new(),
+            wake_profile_bound: false,
+            wake_profile_owner: String::new(),
             wake_check: false,
             wake_sensitivity: 5,
             wake_sensitivity_music: 0,
@@ -1044,6 +1156,7 @@ impl Default for Settings {
             room_eq: [0; 5],
             follow_up_s: 6.0,
             memory: MemorySettings::default(),
+            context: ContextSettings::default(),
             city: String::new(),
             timezone: "UTC".into(),
             place_moved: false,
@@ -1085,6 +1198,8 @@ impl Default for Settings {
             offline_home_commands: false,
             bio_enabled: false,
             bio_auto_profile: false,
+            people_auto_assistant: Vec::new(),
+            people_migrated: false,
             bio_thresholds: Default::default(),
             counteractivation_enabled: false,
             gemini_voice_likes: Vec::new(),
@@ -1329,7 +1444,14 @@ impl Settings {
         HOME_CHANNELS.iter().map(|ch| (ch.to_string(), self.use_home(ch))).collect()
     }
 
+    fn normalize_music_display(&mut self, model: &str) -> bool {
+        if self.led.music_display.supported_on(model) { return false; }
+        self.led.music_display = MusicDisplayStyle::default();
+        true
+    }
+
     pub fn normalize(&mut self) {
+        self.normalize_music_display(crate::hardware::station_model().id);
         self.migrate_wake_words();
         self.migrate_gemini_agent();
     }
@@ -1421,6 +1543,7 @@ struct Hot {
     wake_enabled: AtomicBool,
     wake_interrupt: AtomicBool,
     voice_barge_in: AtomicBool,
+    whisper_reply: AtomicBool,
     mic_boost_db: AtomicI64,
     mic_gain_db: AtomicI64,
     wake_sensitivity: AtomicI64,
@@ -1431,6 +1554,10 @@ struct Hot {
     train_limit_mb: AtomicI64,
     tz: RwLock<jiff::tz::TimeZone>,
     dialog_profile: RwLock<Option<String>>,
+    /// Кто сейчас говорит в этом разговоре (по голосу), для личной памяти и подсказок модели.
+    dialog_speaker: RwLock<Option<crate::bio::SpeakerMatch>>,
+    /// Идёт голосовой разговор по слову активации: в режиме «по людям» неузнанный голос = гость без памяти.
+    dialog_voice_active: AtomicBool,
 }
 
 impl Hot {
@@ -1443,6 +1570,7 @@ impl Hot {
             wake_enabled: AtomicBool::new(s.wake_enabled),
             wake_interrupt: AtomicBool::new(s.wake_interrupt),
             voice_barge_in: AtomicBool::new(s.voice_barge_in),
+            whisper_reply: AtomicBool::new(s.whisper_reply),
             mic_boost_db: AtomicI64::new(s.mic_boost_db),
             mic_gain_db: AtomicI64::new(s.mic_gain_db),
             wake_sensitivity: AtomicI64::new(s.wake_sensitivity),
@@ -1453,6 +1581,8 @@ impl Hot {
             train_limit_mb: AtomicI64::new(s.train_limit_mb),
             tz: RwLock::new(Self::parse_tz(&s.timezone)),
             dialog_profile: RwLock::new(None),
+            dialog_speaker: RwLock::new(None),
+            dialog_voice_active: AtomicBool::new(false),
         }
     }
 
@@ -1460,6 +1590,7 @@ impl Hot {
         self.wake_enabled.store(s.wake_enabled, Ordering::Relaxed);
         self.wake_interrupt.store(s.wake_interrupt, Ordering::Relaxed);
         self.voice_barge_in.store(s.voice_barge_in, Ordering::Relaxed);
+        self.whisper_reply.store(s.whisper_reply, Ordering::Relaxed);
         self.mic_boost_db.store(s.mic_boost_db, Ordering::Relaxed);
         self.mic_gain_db.store(s.mic_gain_db, Ordering::Relaxed);
         self.wake_sensitivity.store(s.wake_sensitivity, Ordering::Relaxed);
@@ -1517,6 +1648,7 @@ impl Store {
     pub fn wake_enabled(&self) -> bool { self.hot.wake_enabled.load(Ordering::Relaxed) }
     pub fn wake_interrupt(&self) -> bool { self.hot.wake_interrupt.load(Ordering::Relaxed) }
     pub fn voice_barge_in(&self) -> bool { self.hot.voice_barge_in.load(Ordering::Relaxed) }
+    pub fn whisper_reply(&self) -> bool { self.hot.whisper_reply.load(Ordering::Relaxed) }
     pub fn mic_boost_db(&self) -> i64 { self.hot.mic_boost_db.load(Ordering::Relaxed) }
     pub fn mic_gain_db(&self) -> i64 { self.hot.mic_gain_db.load(Ordering::Relaxed) }
     pub fn wake_sensitivity(&self) -> i64 { self.hot.wake_sensitivity.load(Ordering::Relaxed) }
@@ -1532,11 +1664,31 @@ impl Store {
         self.with(|s| s.is_night_in(&tz))
     }
     pub fn set_dialog_profile(&self, id: Option<String>) {
+        if id.is_none() {
+            *self.hot.dialog_speaker.write().unwrap() = None;
+            self.hot.dialog_voice_active.store(false, Ordering::Release);
+        }
         *self.hot.dialog_profile.write().unwrap() = id;
+    }
+
+    pub fn set_dialog_voice_active(&self, active: bool) {
+        self.hot.dialog_voice_active.store(active, Ordering::Release);
+    }
+
+    pub fn dialog_voice_active(&self) -> bool {
+        self.hot.dialog_voice_active.load(Ordering::Acquire)
     }
 
     pub fn dialog_profile_id(&self) -> Option<String> {
         self.hot.dialog_profile.read().unwrap().clone()
+    }
+
+    pub fn set_dialog_speaker(&self, speaker: Option<crate::bio::SpeakerMatch>) {
+        *self.hot.dialog_speaker.write().unwrap() = speaker;
+    }
+
+    pub fn dialog_speaker(&self) -> Option<crate::bio::SpeakerMatch> {
+        self.hot.dialog_speaker.read().unwrap().clone()
     }
 
     pub fn voice_volume(&self) -> i64 {
@@ -1681,6 +1833,7 @@ pub const MIC_GAIN_DB: (i64, i64) = (0, 42);
 
 fn migrate(s: &mut Settings) -> bool {
     let mut dirty = crate::chatgpt_accounts::ensure(s);
+    dirty |= s.normalize_music_display(crate::hardware::station_model().id);
     let boost = s.mic_boost_db.clamp(MIC_BOOST_DB.0, MIC_BOOST_DB.1);
     if boost != s.mic_boost_db {
         s.mic_boost_db = boost;
@@ -1864,6 +2017,27 @@ mod tests {
         s.profiles[0].gemini_models.remove(0);
         migrate(&mut s);
         assert_eq!(s.profiles[0].gemini_models, ["gemini-3.8-live", "gemini-3.1-flash-live-preview"]);
+    }
+
+    #[test]
+    fn orion_tuning_import_respects_model() {
+        use MusicDisplayStyle::*;
+        let mut s = Settings::default();
+        for model in ["midi", "mini3pro", "station2", "unknown"] {
+            for style in [OrionSpectrum, OrionColumns, OrionMirror, OrionPulse, OrionWave] {
+                s.led.music_display = style;
+                assert!(!s.normalize_music_display("station3"));
+                assert_eq!(s.led.music_display, style);
+                assert!(s.normalize_music_display(model));
+                assert_eq!(s.led.music_display, Bars);
+                assert!(!s.normalize_music_display(model));
+            }
+            for style in [Off, Bars, Eyes, Title, Elapsed, Remaining] {
+                s.led.music_display = style;
+                assert!(!s.normalize_music_display(model));
+                assert_eq!(s.led.music_display, style);
+            }
+        }
     }
 
     #[test]

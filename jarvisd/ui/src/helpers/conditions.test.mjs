@@ -1,0 +1,13 @@
+import assert from "node:assert/strict";
+import { shownFor, neededFor } from "./conditions.js";
+assert.equal(shownFor({key:"old"},{}),true);
+assert.equal(shownFor({visible_if:[{key:"bogus"}]},{}),false);
+const list = { type: "table", section: "Advanced", visible_if: [{ key: "mode", one_of: ["manual"] }] };
+const secret = { type: "password", required_if: list.visible_if, section: list.section };
+assert.equal(shownFor(list,{mode:"auto"}),false);
+assert.equal(shownFor(list,{mode:"manual"}),true);
+assert.equal(neededFor(secret,{mode:"manual"}),true);
+assert.equal(neededFor(secret,{mode:"auto"}),false);
+const rules = [{key:"model",one_of:["audio"]},{key:"mode",one_of:["manual"]}];
+assert.equal(shownFor({visible_if:rules},{model:"audio",mode:"manual"}),true);
+assert.equal(shownFor({visible_if:rules},{model:"text",mode:"manual"}),false);

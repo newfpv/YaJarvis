@@ -50,3 +50,6 @@ ruzstd = { version = "0.8", default-features = false, features = ["std"] }
 
 [build-dependencies]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

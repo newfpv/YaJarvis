@@ -2,6 +2,11 @@
 //! Рисуем, только когда часы принадлежат Джарвису, то есть в режиме без Алисы.
 //! Поверх часов — шкала громкости с кольца и штатные анимации (пауза/плей, mute).
 
+#[path = "led_station3_face.rs"]
+mod face;
+#[path = "led_station3_eq.rs"]
+mod eq;
+use crate::led_face::Expression;
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
@@ -158,7 +163,19 @@ struct Clip {
     total: Duration,
 }
 
+struct Portrait {
+    expression: Option<Expression>,
+    start: Instant,
+    from: Pixels,
+    mix: f64,
+}
+
+const FADE: f64 = 0.240;
+
 pub(super) struct Screen {
+    portrait: Option<Box<Portrait>>,
+    playing_since: Option<(crate::settings::MusicDisplayStyle, Instant)>,
+    eq_visible: bool,
     file: File,
     dev: PathBuf,
     screen_dir: PathBuf,
@@ -189,6 +206,9 @@ impl Screen {
         }
         let file = OpenOptions::new().write(true).open(dev).ok()?;
         Some(Self {
+            portrait: None,
+            playing_since: None,
+            eq_visible: false,
             file,
             dev: dev.to_path_buf(),
             screen_dir: PathBuf::from(SCREEN_DIR),
@@ -203,7 +223,77 @@ impl Screen {
         })
     }
 
-    fn write(&mut self, pixels: Pixels) {
+    pub(super) fn set_playing(&mut self, style: Option<crate::settings::MusicDisplayStyle>) -> bool {
+        if self.playing_since.map(|p| p.0) == style { return false; }
+        self.playing_since = style.map(|s| (s, Instant::now()));
+        true
+    }
+
+    pub(super) fn playing(&self) -> bool { self.playing_since.is_some() }
+
+    pub(super) fn show_eq(&mut self,
+        sound: &crate::music_meter::Sound, now: Instant, level: u8) -> bool {
+        let Some((style, start)) = self.playing_since else { return false; };
+        let t = now.saturating_duration_since(start).as_secs_f64();
+        let frame = eq::render(style, sound, t, level);
+        // Тишина внутри трека — пустой кадр. Часы вернёт остановка плеера.
+        self.kick_pending = true;
+        self.write(frame);
+        self.eq_visible = true;
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_volume_frames(&mut self) {
+        self.volume_frames = Some(Arc::new(vec![[199; W * H * 3]; 500]));
+    }
+
+    pub(super) fn face_active(&self) -> bool {
+        self.portrait.is_some()
+    }
+
+    pub(super) fn cancel_face(&mut self) {
+        if self.portrait.take().is_some() {
+            self.kick_pending = true;
+        }
+    }
+
+    pub(super) fn show_face(&mut self, expression: Expression, now: Instant, level: u8) {
+        if self.portrait.as_ref().and_then(|p| p.expression) != Some(expression) {
+            self.portrait = Some(Box::new(Portrait {
+                expression: Some(expression), start: now,
+                from: self.shown.unwrap_or([0; W * H * 3]), mix: 0.0,
+            }));
+        }
+        let p = self.portrait.as_mut().unwrap();
+        let t = now.saturating_duration_since(p.start).as_secs_f64();
+        p.mix = face::ease(t / FADE);
+        let opening = if expression == Expression::Mode(super::Mode::Listening) { p.mix } else { 1.0 };
+        self.write(face::render(expression, t, opening, level));
+    }
+
+    // Смешиваем с текущим кадром часов или прогресса, а не со снимком до диалога.
+    pub(super) fn finish_face(&mut self, now: Instant) {
+        let Some(p) = self.portrait.as_mut() else { return };
+        if p.expression.take().is_some() {
+            p.start = now;
+            p.from = self.shown.unwrap_or([0; W * H * 3]);
+        }
+        p.mix = face::ease(now.saturating_duration_since(p.start).as_secs_f64() / FADE);
+        if p.mix >= 1.0 { self.cancel_face(); }
+    }
+
+    fn write(&mut self, mut pixels: Pixels) {
+        // После спектра дочитываем именно следующий кадр (часы, лицо или оверлей).
+        self.kick_pending |= std::mem::take(&mut self.eq_visible);
+        if let Some(p) = &self.portrait {
+            self.kick_pending = true;
+            if p.mix < 1.0 {
+                for (to, &from) in pixels.iter_mut().zip(&p.from) {
+                    *to = (f64::from(from) * (1.0 - p.mix) + f64::from(*to) * p.mix).round() as u8;
+                }
+            }
+        }
         // Раз в минуту повторяем и тот же кадр: экран мог очистить кто-то ещё.
         self.writes = self.writes.wrapping_add(1);
         if self.shown == Some(pixels) && self.writes % 60 != 0 {
@@ -267,6 +357,7 @@ impl Screen {
 
     /// Показать кадр оверлея (шкала громкости или анимация) как есть.
     pub(super) fn show_pixels(&mut self, pixels: Pixels) {
+        self.cancel_face();
         self.write(pixels);
     }
 
@@ -412,10 +503,13 @@ impl Screen {
 
     /// Часы снова рисует Алиса: её кадр не трогаем.
     pub(super) fn forget(&mut self) {
+        self.eq_visible = false;
+        self.portrait = None;
         self.shown = None;
     }
 
     pub(super) fn clear(&mut self) {
+        self.portrait = None;
         self.volume = None;
         self.clip = None;
         self.kick_pending = false;
@@ -439,6 +533,59 @@ mod tests {
         let mut screen = Screen::open("station3", dir, &fb).unwrap();
         screen.screen_dir = dir.join("patterns");
         screen
+    }
+
+    #[test]
+    fn face_returns_to_the_current_clock() {
+        use crate::led::Mode;
+        let dir = std::env::temp_dir().join(format!("station3-{}", crate::settings::rand_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let mut screen = test_screen(&dir);
+        let now = Instant::now();
+        let digits = super::super::clock_digits_mask(12, 34);
+        screen.clock(&digits, false, 80);
+        let clock = screen.shown;
+        let e = Expression::Mode(Mode::Listening);
+        screen.show_face(e, now, 80);
+        screen.show_face(e, now + Duration::from_secs(1), 80);
+        assert_ne!(screen.shown, clock);
+        assert!(screen.shown.unwrap().iter().all(|&v| v <= 80));
+        screen.finish_face(now + Duration::from_secs(2));
+        screen.clock(&digits, false, 80);
+        assert!(screen.face_active());
+        screen.finish_face(now + Duration::from_secs(3));
+        screen.clock(&digits, false, 80);
+        assert!(!screen.face_active());
+        assert_eq!(screen.shown, clock);
+        assert!(!screen.kick_pending);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_mood_is_distinct_and_moves() {
+        let mut frames = std::collections::HashSet::new();
+        for mood in crate::led_face::Mood::ALL {
+            let e = Expression::Mood(mood);
+            let first = face::render(e, 1.1, 1.0, 255);
+            assert!(first.iter().any(|&v| v > 0));
+            assert!(frames.insert(first));
+            assert!((1..50).any(|n| face::render(e, n as f64 / 25.0, 1.0, 255) != first));
+        }
+    }
+
+    #[test]
+    fn volume_interrupts_face_without_blending() {
+        let dir = std::env::temp_dir().join(format!("station3-{}", crate::settings::rand_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        let mut screen = test_screen(&dir);
+        screen.show_face(Expression::Mood(crate::led_face::Mood::Happy), Instant::now(), 100);
+        screen.volume_frames = Some(Arc::new((0..500).map(|i| [i as u8; W * H * 3]).collect()));
+        screen.show_volume(4.0, true);
+        let frame = screen.overlay(Instant::now()).unwrap();
+        screen.show_pixels(frame);
+        assert_eq!(screen.shown, Some([199; W * H * 3]));
+        assert!(!screen.face_active());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

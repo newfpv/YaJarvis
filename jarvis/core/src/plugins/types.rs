@@ -1,8 +1,8 @@
 //! Тип плагина: что именно он добавляет. По типам фильтрует каталог.
 //!
-//! Новые плагины указывают `types` сами: в `plugin.json` своего репозитория, а официальные ещё и
-//! в `plugins/index.json`. У вышедших раньше поля нет, их тип выводим из `provides`.
-use super::{Manifest, newer};
+//! Авторы указывают `types` в `plugin.json` своего репозитория, а официальные плагины ещё и
+//! в `plugins/index.json`. Нет поля — выводим тип из `provides`.
+use super::Manifest;
 use serde_json::Value;
 use std::{collections::HashMap, sync::OnceLock};
 
@@ -21,10 +21,6 @@ pub const TYPES: &[(&str, &str, &str)] = &[
     ("other", "Другое", "ничего из перечисленного"),
 ];
 const MAX: usize = 3;
-/// Плагин для этой версии ядра и новее обязан указать `types`.
-pub const SINCE_CORE: &str = "0.11.9";
-/// Репозиторий, созданный с этого дня, без `types` в каталог не попадает.
-pub const SINCE_DATE: &str = "2027-01-15";
 
 fn list() -> String {
     TYPES.iter().map(|t| t.0).collect::<Vec<_>>().join(", ")
@@ -99,21 +95,12 @@ pub fn official(item: &Value) -> Vec<String> {
     declared(item).or_else(|| bundled(item["id"].as_str()?)).unwrap_or_else(|| vec!["other".into()])
 }
 
-/// Типы плагина сообщества. `Err` — он новый, а поля нет: в каталог такой не берём.
-pub fn community(manifest: &Value, created: &str) -> Result<Vec<String>, ()> {
-    if let Some(types) = declared(manifest) {
-        return Ok(types);
-    }
-    let modern = manifest["min_core"].as_str().is_some_and(needs_types);
-    if modern || created >= SINCE_DATE || !manifest["types"].is_null() {
-        return Err(());
-    }
-    let provides: Vec<String> = serde_json::from_value(manifest["provides"].clone()).unwrap_or_default();
-    Ok(infer(&provides, manifest["widgets"].as_array().is_some_and(|w| !w.is_empty())))
-}
-
-fn needs_types(min_core: &str) -> bool {
-    !min_core.is_empty() && !newer(SINCE_CORE, min_core)
+/// Типы плагина сообщества. Поля нет или в нём ошибка — плагин всё равно показываем.
+pub fn community(manifest: &Value) -> Vec<String> {
+    declared(manifest).unwrap_or_else(|| {
+        let provides: Vec<String> = serde_json::from_value(manifest["provides"].clone()).unwrap_or_default();
+        infer(&provides, manifest["widgets"].as_array().is_some_and(|w| !w.is_empty()))
+    })
 }
 
 impl Manifest {
@@ -122,13 +109,7 @@ impl Manifest {
     }
 
     pub(super) fn validate_types(&self) -> Result<(), String> {
-        if !self.types.is_empty() {
-            return check(&self.types);
-        }
-        if self.kind != "module" && needs_types(&self.min_core) {
-            return Err(format!("Плагину для Джарвиса {SINCE_CORE} и новее нужно поле types: что он добавляет, из списка {}", list()));
-        }
-        Ok(())
+        if self.types.is_empty() { Ok(()) } else { check(&self.types) }
     }
 }
 
@@ -160,32 +141,23 @@ mod tests {
     }
 
     #[test]
-    fn new_plugins_must_name_their_type() {
-        let manifest = |min_core: &str, list: &[&str]| Manifest {
-            kind: "lua".into(), min_core: min_core.into(), types: types(list), provides: types(&["tts"]), ..Default::default()
+    fn type_is_optional_but_must_be_known() {
+        let manifest = |list: &[&str]| Manifest {
+            kind: "lua".into(), min_core: "1.0.0".into(), types: types(list), provides: types(&["tts"]), ..Default::default()
         };
-        for old in ["", "0.10.35", "0.11.8"] {
-            assert_eq!(manifest(old, &[]).validate_types(), Ok(()), "{old}");
-            assert_eq!(manifest(old, &[]).plugin_types(), ["tts"]);
-        }
-        for new in ["0.11.9", "0.12", "1.0.0"] {
-            assert!(manifest(new, &[]).validate_types().unwrap_err().contains("types"), "{new}");
-            assert_eq!(manifest(new, &["music", "tts"]).validate_types(), Ok(()));
-        }
-        // Указанный неверно тип — ошибка у любого плагина.
+        assert_eq!(manifest(&[]).validate_types(), Ok(()));
+        assert_eq!(manifest(&[]).plugin_types(), ["tts"]);
+        assert_eq!(manifest(&["music", "tts"]).validate_types(), Ok(()));
         for bad in [&["musik"][..], &["tts", "tts"], &["tts", "stt", "llm", "music"]] {
-            assert!(manifest("", bad).validate_types().is_err(), "{bad:?}");
+            assert!(manifest(bad).validate_types().is_err(), "{bad:?}");
         }
     }
 
     #[test]
-    fn catalogue_hides_new_repositories_without_a_type() {
-        let old = json!({"provides": ["stt"], "min_core": "0.11.0"});
-        assert_eq!(community(&old, "2026-10-01T10:00:00Z"), Ok(types(&["stt"])));
-        assert_eq!(community(&old, "2027-01-15T00:00:01Z"), Err(()));
-        assert_eq!(community(&json!({"provides": ["stt"], "min_core": "0.11.9"}), "2026-10-01"), Err(()));
-        assert_eq!(community(&json!({"types": ["tts"], "provides": ["stt"]}), "2028-01-01"), Ok(types(&["tts"])));
-        assert_eq!(community(&json!({"types": ["нет"], "provides": ["stt"]}), "2026-10-01"), Err(()));
+    fn catalogue_keeps_plugins_without_a_type() {
+        assert_eq!(community(&json!({"provides": ["stt"], "min_core": "1.0.0"})), ["stt"]);
+        assert_eq!(community(&json!({"types": ["tts"], "provides": ["stt"]})), ["tts"]);
+        assert_eq!(community(&json!({"types": ["нет"], "provides": ["stt"]})), ["stt"]);
     }
 
     /// Каждая запись каталога и каждый пример называют тип явно: так же, как требуем от авторов.

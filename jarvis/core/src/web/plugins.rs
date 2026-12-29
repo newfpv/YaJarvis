@@ -24,7 +24,7 @@ pub async fn list(State(app): State<App>) -> Json<Value> {
         "installed": app.plugins.list(), "composition_pending": app.data_dir.join(jarvis_station::PENDING).exists(),
         "modules": crate::plugins::compiled_modules(), "arch": arch(), "api": PLUGIN_API,
         "free_mb": free_mb(&app.data_dir), "categories": categories_json(), "warned": app.store.with(|s| s.plugins_warned),
-        "topic": TOPIC, "repo": crate::DEFAULT_REPO, "boot_id": boot_id(),
+        "topic": TOPIC, "repo": crate::PLUGINS_REPO, "boot_id": boot_id(),
     }))
 }
 
@@ -54,8 +54,8 @@ fn field<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
 pub async fn install(State(app): State<App>, body: Bytes) -> Response {
     let Ok(operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     let Ok(req) = serde_json::from_slice::<InstallRequest>(&body) else { return bad("Не указан плагин") };
-    let repo = if req.repo.is_empty() { crate::DEFAULT_REPO } else { &req.repo };
-    if repo.eq_ignore_ascii_case(crate::DEFAULT_REPO) {
+    let repo = if req.repo.is_empty() { crate::PLUGINS_REPO } else { &req.repo };
+    if repo.eq_ignore_ascii_case(crate::PLUGINS_REPO) {
         if crate::plugins::compiled_modules().iter().any(|module| module == &req.id) && !req.update {
             return match app.plugins.install_module(&req.id).await {Ok(m)=>reply(StatusCode::OK,json!({"ok":true,"plugin":m})),Err(e)=>bad(e)};
         }
@@ -145,7 +145,7 @@ fn automatic_requests(installed: &[Value], catalog: &[Value], official: bool, co
             return None;
         }
         let repo = if is_official {
-            crate::DEFAULT_REPO
+            crate::PLUGINS_REPO
         } else {
             plugin["source"].as_str()?
         };
@@ -251,6 +251,14 @@ pub async fn card_action(
     }
 }
 
+/// Живая страница плагина: что подставить в поля настроек.
+pub async fn page(State(app): State<App>, Path(id): Path<String>, Json(request): Json<crate::plugins::page::Request>) -> Response {
+    match app.plugins.plugin_page(&id, request).await {
+        Ok(page) => reply(StatusCode::OK, page),
+        Err(error) => bad(error),
+    }
+}
+
 pub async fn settings(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
     let Ok(req) = serde_json::from_slice::<Map<String, Value>>(&body) else { return bad("настройки не JSON") };
     match app.plugins.set_settings(&id, &req) {
@@ -322,7 +330,7 @@ mod tests {
 
     #[test]
     fn nightly_updates_select_only_installed_plugins_with_tracked_packages() {
-        let repo = crate::DEFAULT_REPO;
+        let repo = crate::PLUGINS_REPO;
         let installed = [
             json!({"id":"chatgpt","official":true,"source":repo,"kind":"rust","version":"0.2.4"}),
             json!({"id":"gemini","official":true,"source":repo,"kind":"rust","version":"1.1.0"}),
@@ -365,8 +373,8 @@ mod tests {
         assert_eq!(
             mapped,
             [
-                ("yandexhome", crate::DEFAULT_REPO, "0.2.3"),
-                ("weather", crate::DEFAULT_REPO, "1.0.1"),
+                ("yandexhome", crate::PLUGINS_REPO, "0.2.3"),
+                ("weather", crate::PLUGINS_REPO, "1.0.1"),
             ]
         );
     }

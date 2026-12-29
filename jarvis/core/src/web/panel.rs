@@ -380,7 +380,8 @@ pub fn sanitize_custom_css(raw: &str) -> Result<String, String> {
         return Err("В CSS обнаружен нулевой байт".into());
     }
     let low = raw.to_ascii_lowercase();
-    for forbidden in ["@import", "@charset", "expression(", "behavior:", "-moz-binding", "javascript:", "vbscript:", "</style", "<script"] {
+    // Обратная черта позволяет записать `url(` кодами символов, а `image-set("…")` и `src(…)` грузят файл без `url(`.
+    for forbidden in ["\\", "@import", "@charset", "image-set(", "image(", "src(", "expression(", "behavior:", "-moz-binding", "javascript:", "vbscript:", "</style", "<script"] {
         if low.contains(forbidden) {
             return Err(format!("Запрещённая конструкция в CSS: {forbidden}"));
         }
@@ -393,7 +394,7 @@ pub fn sanitize_custom_css(raw: &str) -> Result<String, String> {
             return Err("Незакрытый url(...) в CSS".into());
         };
         let inner = after[..end].trim().trim_matches(|c| c == '\'' || c == '"').trim();
-        let ok_local = inner.starts_with("/api/panel/themes/");
+        let ok_local = inner.starts_with("/api/panel/themes/") && !inner.contains("..");
         let ok_data = inner.starts_with("data:image/png;")
             || inner.starts_with("data:image/jpeg;")
             || inner.starts_with("data:image/webp;");
@@ -479,6 +480,10 @@ fn percent_decode(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn valid_bg_name(name: &str) -> bool {
+    !name.starts_with('.') && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 fn read_custom_theme(dir: &FsPath) -> Option<ThemeManifest> {
     let raw = fs::read(dir.join("theme.json")).ok()?;
     let mut t: ThemeManifest = read_tree(&raw)?;
@@ -492,7 +497,8 @@ fn read_custom_theme(dir: &FsPath) -> Option<ThemeManifest> {
     if let Ok(css) = fs::read_to_string(dir.join("custom.css")) {
         t.custom_css = sanitize_custom_css(&css).unwrap_or_default();
     }
-    if !t.bg_file.is_empty() && !dir.join(&t.bg_file).is_file() {
+    // Файл темы кладёт на диск и восстановление из копии: имя обоев не должно выводить из папки темы.
+    if !t.bg_file.is_empty() && (!valid_bg_name(&t.bg_file) || !dir.join(&t.bg_file).is_file()) {
         t.bg_file.clear();
     }
     Some(t)
@@ -1019,11 +1025,28 @@ pub(super) fn slugify_theme_id(raw: &str) -> String {
     slugify_id(raw)
 }
 
+/// Откуда взялась тема. Стили из чужого репозитория панель не подключает: они могут подменить надписи
+/// и спрятать кнопки. Цвета, обои, шрифт и иконки от этого не страдают.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum ThemeOrigin {
+    Owner,
+    Community,
+}
+
+fn drop_foreign_css(theme: &mut ThemeManifest, origin: ThemeOrigin) -> Option<String> {
+    let foreign = origin == ThemeOrigin::Community && !theme.custom_css.is_empty();
+    foreign.then(|| {
+        theme.custom_css.clear();
+        "Стили CSS из темы сообщества не подключены: цвета, обои, шрифт и иконки на месте".into()
+    })
+}
+
 pub(super) fn install_theme_bytes(
     app: &App,
     bytes: &[u8],
     hint_name: &str,
     activate: bool,
+    origin: ThemeOrigin,
 ) -> Result<Value, String> {
     if bytes.is_empty() || bytes.len() > THEME_ZIP_MAX {
         return Err("Файл темы пустой или больше 10 МБ".into());
@@ -1053,7 +1076,7 @@ pub(super) fn install_theme_bytes(
         ThemeFile { manifest, bg: None, icons: Value::Null, font: Value::Null }
     };
     // Плохие иконки или шрифт не повод отказываться от темы: ставим её без них и говорим почему.
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = drop_foreign_css(&mut manifest, origin).into_iter().collect();
     match icon_packs::install_embedded(&app.data_dir, &icons, &manifest.name) {
         Ok(id) => manifest.icon_pack = id,
         Err(e) => warnings.push(format!("Иконки темы не загрузились: {e}")),
@@ -1098,7 +1121,7 @@ pub async fn theme_import(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Импортированная тема".into());
 
-    match install_theme_bytes(&app, &body, &hint_name, activate) {
+    match install_theme_bytes(&app, &body, &hint_name, activate, ThemeOrigin::Owner) {
         Ok(resp) => reply(StatusCode::OK, resp),
         Err(e) => bad(e),
     }
@@ -1787,6 +1810,39 @@ mod tests {
         assert!(sanitize_custom_css("@import url('https://evil.test/x.css');").is_err());
         assert!(sanitize_custom_css("body { background: url(https://evil.test/x.png); }").is_err());
         assert!(sanitize_custom_css("body { behavior: url(x.htc); }").is_err());
+        for sneaky in [
+            "body { background: \\75rl(https://evil.test/x.png); }",
+            "body { background: image-set(\"https://evil.test/x.png\" 1x); }",
+            "body { background: -webkit-image-set('https://evil.test/x.png' 1x); }",
+            "@font-face { font-family: x; src: src(\"https://evil.test/x.woff2\"); }",
+            "body { background: url(/api/panel/themes/../../logout); }",
+        ] {
+            assert!(sanitize_custom_css(sneaky).is_err(), "{sneaky}");
+        }
+    }
+
+    #[test]
+    fn background_name_stays_inside_the_theme_folder() {
+        let dir = std::env::temp_dir().join(format!("jarvis-theme-bg-{}", rand_hex(6)));
+        let theme = dir.join("ocean");
+        fs::create_dir_all(&theme).unwrap();
+        fs::write(dir.join("settings.json"), "секрет").unwrap();
+        fs::write(theme.join("bg.png"), "png").unwrap();
+        for (name, kept) in [("bg.png", true), ("../settings.json", false), ("..", false), ("..\\settings.json", false)] {
+            fs::write(theme.join("theme.json"), json!({"id": "ocean", "name": "Ocean", "bg_file": name}).to_string()).unwrap();
+            assert_eq!(!read_custom_theme(&theme).unwrap().bg_file.is_empty(), kept, "{name}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn community_theme_comes_without_its_css() {
+        let theme = || ThemeManifest { custom_css: ".card { display: none; }".into(), ..Default::default() };
+        let (mut own, mut foreign) = (theme(), theme());
+        assert!(drop_foreign_css(&mut own, ThemeOrigin::Owner).is_none());
+        assert!(!own.custom_css.is_empty());
+        assert!(drop_foreign_css(&mut foreign, ThemeOrigin::Community).unwrap().contains("CSS"));
+        assert!(foreign.custom_css.is_empty());
     }
 
     #[test]

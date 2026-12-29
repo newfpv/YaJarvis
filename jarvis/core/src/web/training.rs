@@ -94,11 +94,24 @@ fn result(result: Result<Value, String>) -> Response {
 
 #[derive(Deserialize, Default)]
 struct ListQuery {
+    profile_id: Option<String>,
     #[serde(default)]
     refresh: Option<u8>,
 }
 
+fn selected(app: &App, query: &ListQuery) -> Result<String, String> {
+    let active = app.store.with(|s| s.wake_profile.clone());
+    if query.profile_id.as_ref().is_some_and(|id| *id != active) {
+        return Err("Активная фраза изменилась. Обновите страницу".into());
+    }
+    Ok(active)
+}
+
 async fn list(State(app): State<App>, Query(q): Query<ListQuery>) -> Response {
+    let profile_id = match selected(&app, &q) {
+        Ok(id) => id,
+        Err(e) => return bad(e),
+    };
     let (mode, limit, voice_review) =
         app.store.with(|s| (s.train_mode, s.train_limit_mb, s.train_voice_review));
     let refresh = q.refresh.unwrap_or(0) != 0;
@@ -106,7 +119,7 @@ async fn list(State(app): State<App>, Query(q): Query<ListQuery>) -> Response {
         request(
             &app,
             "training.records",
-            json!({"mode": mode, "limit": limit, "voice_review": voice_review, "refresh": refresh}),
+            json!({"profile_id": profile_id, "mode": mode, "limit": limit, "voice_review": voice_review, "refresh": refresh}),
         )
         .await,
     )
@@ -196,7 +209,8 @@ where
 async fn clip(State(app): State<App>, Query(input): Query<ClipQuery>) -> Response {
     let (kind, name) = (input.kind, input.name.clone());
     let transfer = match received(move |file| async move {
-        request(&app, "training.clip", json!({"kind":kind,"name":name,"file":file})).await
+        let profile_id = app.store.with(|s| s.wake_profile.clone());
+        request(&app, "training.clip", json!({"profile_id":profile_id,"kind":kind,"name":name,"file":file})).await
     }).await {
         Ok(transfer) => transfer,
         Err(error) => return bad(error),
@@ -230,19 +244,27 @@ async fn move_clip(State(app): State<App>, Json(input): Json<Move>) -> Response 
         request(
             &app,
             "training.move",
-            json!({"kind":input.clip.kind,"name":input.clip.name,"to":input.to}),
+            json!({"profile_id":app.store.with(|s| s.wake_profile.clone()), "kind":input.clip.kind,"name":input.clip.name,"to":input.to}),
         )
         .await,
     )
 }
 
-async fn clear(State(app): State<App>) -> Response {
-    result(request(&app, "training.clear", Value::Null).await)
+async fn clear(State(app): State<App>, Query(q): Query<ListQuery>) -> Response {
+    let profile_id = match selected(&app, &q) {
+        Ok(id) => id,
+        Err(e) => return bad(e),
+    };
+    result(request(&app, "training.clear", json!({"profile_id":profile_id})).await)
 }
 
-async fn download(State(app): State<App>) -> Response {
+async fn download(State(app): State<App>, Query(q): Query<ListQuery>) -> Response {
+    let profile_id = match selected(&app, &q) {
+        Ok(id) => id,
+        Err(e) => return bad(e),
+    };
     let sensitivity = app.store.with(|s| s.wake_sensitivity);
-    let (body, length) = match archive(app, sensitivity).await {
+    let (body, length) = match archive(app, sensitivity, profile_id).await {
         Ok(archive) => archive,
         Err(error) => return bad(error),
     };
@@ -260,10 +282,10 @@ async fn download(State(app): State<App>) -> Response {
     response.body(body).unwrap()
 }
 
-async fn archive(app: App, sensitivity: i64) -> Result<(Body, Option<u64>), String> {
+async fn archive(app: App, sensitivity: i64, profile_id: String) -> Result<(Body, Option<u64>), String> {
     // Старые версии плагина используют файл и игнорируют путь сокета.
     let transfer = Transfer::new()?;
-    let params = json!({"sensitivity": sensitivity, "file": transfer.path()});
+    let params = json!({"profile_id": profile_id, "sensitivity": sensitivity, "file": transfer.path()});
     #[cfg(unix)]
     if let Ok((socket, listener)) = training_io::ArchiveSocket::bind() {
         let mut params = params;

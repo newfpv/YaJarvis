@@ -100,6 +100,7 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "settings.json.bak",
     "seed.json",
     "chatgpt-chat.json",
+    "chatgpt-chat.bak.json",
     "chatgpt-chat-archive.jsonl",
     "profile-memory",
     "gemini-quota.json",
@@ -107,6 +108,8 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "delayed.json",
     "timers-missed.json",
     "voiceprints.json",
+    "libtflite.so",
+    "bio_lingware",
     "music-recent.json",
     "counter.json",
     "restore-plugins.json",
@@ -486,6 +489,7 @@ pub(crate) async fn execute_sale_prep(
                 stop_quasar_daemons().await;
             }
             let wpa_conf = crate::wifi::detect_wpa_conf_path();
+            crate::home::stop_saving();
             let report = tokio::task::spawn_blocking(move || {
                 run_sale_wipes(
                     &data_dir,

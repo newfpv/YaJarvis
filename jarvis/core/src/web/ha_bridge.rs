@@ -320,7 +320,7 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
     impl Drop for RestoreVol {
         fn drop(&mut self) {
             if let Some(old) = self.0.take() {
-                let _ = crate::speakervol::set_alice_volume(old);
+                let _ = crate::speakervol::set_alice_volume_quiet(old);
             }
         }
     }
@@ -366,7 +366,7 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
         };
         let _vol_guard = if let Some(v) = target_vol {
             let old = crate::speakervol::speaker_volume();
-            let _ = crate::speakervol::set_alice_volume(v);
+            let _ = crate::speakervol::set_alice_volume_quiet(v);
             Some(RestoreVol(old))
         } else {
             None
@@ -684,6 +684,8 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
                 return bad(e.to_string());
             }
             app.engine.leds.configure(&app.store.led_for());
+            let store = app.store.clone();
+            let _ = tokio::task::spawn_blocking(move || crate::speakervol::night_cap(&store)).await;
             reply(StatusCode::OK, json!({"ok": true, "night_mode": enabled}))
         }
         "wake" => {
@@ -1105,8 +1107,11 @@ mod tests {
             .update(|s| -> std::io::Result<()> {
                 s.ha_bridge_token = "bridge-secret-token-1234".into();
                 s.night.enabled = true;
-                s.night.from = "00:00".into();
-                s.night.to = "23:59".into();
+                // Ночь вокруг текущей минуты: с полуночи до 23:59 тест падал в последнюю минуту суток.
+                let now = s.now();
+                let hhmm = |t: jiff::Zoned| format!("{:02}:{:02}", t.hour(), t.minute());
+                s.night.from = hhmm(&now - jiff::ToSpan::hours(1));
+                s.night.to = hhmm(&now + jiff::ToSpan::hours(1));
                 Ok(())
             })
             .unwrap();

@@ -82,6 +82,11 @@ export function isNumericSensor(e) {
   return Number.isFinite(Number(e.state));
 }
 
+export function canRoundSensor(e) {
+  // Сохранённое округление всегда можно выключить, даже если датчик недоступен.
+  return e?.round ? domain(e) === "sensor" : isNumericSensor(e) && e.display_precision !== 0;
+}
+
 export function formatNumber(raw, round = false) {
   if (!String(raw ?? "").trim()) return "—";
   const n = Number(raw);
@@ -102,11 +107,12 @@ export function stateText(e) {
     if (e.state === "off") return no;
   }
   if (d === "sensor" && !String(e.state ?? "").trim()) return "—";
+  const round = d === "sensor" && (e.round || e.display_precision === 0);
   if (a.unit_of_measurement && !["unavailable", "unknown"].includes(e.state)) {
-    const v = formatNumber(e.state, Boolean(e.round));
+    const v = formatNumber(e.state, round);
     return `${v} ${a.unit_of_measurement}`;
   }
-  if (d === "sensor" && e.round && isNumericSensor(e)) {
+  if (round && isNumericSensor(e)) {
     return formatNumber(e.state, true);
   }
   return STATES[e.state] || e.state;

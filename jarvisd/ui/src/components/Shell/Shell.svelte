@@ -18,6 +18,19 @@
   let active = $derived(access.status === "active");
   let profiles = $derived(sidebar?.profiles || []);
   let page = $derived(navigation?.nav || "home");
+  let people = $state([]);
+  // Не на каждой колонке есть чем узнавать голос.
+  let knowsVoices = $state(false);
+  async function loadPeople() {
+    try {
+      const data = await api("GET", "/api/people");
+      people = data.voiceprints || [];
+      knowsVoices = !!data.available;
+    } catch {}
+  }
+  $effect(() => {
+    if (page === "people" || page.startsWith("people:")) void loadPeople();
+  });
   import { destinations as staticDestinations, matches, pluginNav, settingFor } from "#helpers/preferences.js";
   import { reveal } from "#helpers/reveal.js";
   import { findSettings } from "#helpers/settingsIndex.js";
@@ -79,7 +92,10 @@
     const mq=matchMedia("(min-width:861px)");
     const refresh=()=>desktop=mq.matches;
     refresh();mq.addEventListener("change",refresh);
-    return ()=>mq.removeEventListener("change",refresh);
+    void loadPeople();
+    const onPeople=()=>void loadPeople();
+    window.addEventListener("jarvis-people-changed",onPeople);
+    return ()=>{mq.removeEventListener("change",refresh);window.removeEventListener("jarvis-people-changed",onPeople);};
   });
   beforeNavigate(({from,to})=>{
     if(!desktop||!to||!from||settingFor(from.url)&&!from.url.searchParams.has("pin")||!settingFor(to.url)||to.url.searchParams.has("pin"))return;
@@ -246,6 +262,19 @@
         {/each}
       </div>
       <a href={profilePath("new")} class="navbtn" id="add-profile">{@html icon("plus")}Новый ассистент</a>
+      {#if knowsVoices || people.length}
+      <div class="nav-group">Люди {@html tip("Кто говорит с колонкой: голос, личная память и ассистент. Гости, которых не записали, не запоминаются.")}</div>
+      <div id="people" class="profiles">
+        {#each people as person (person.id)}
+          {@const color = (person.name.length % 6) + 1}
+          <a href={"/people/" + encodeURIComponent(person.id)} class="prof" class:on={page === "people:" + person.id}>
+            <span class={"av c" + color}>{person.name.slice(0, 1).toUpperCase()}</span>
+            <div class="meta"><div class="n">{person.name}</div><div class="s">{person.samples} обр. · {person.memory ? "помнит" : "гость"}</div></div>
+          </a>
+        {/each}
+      </div>
+      <a href="/people/new" class="navbtn" id="add-person" class:on={page === "people:new"}>{@html icon("plus")}Новый человек</a>
+      {/if}
       <div class="nav-sep"></div>
       <a class="open-preferences" href="/speaker#audio" class:on={modal} data-page="settings">{@html icon("tune")}Настройки{#if sidebar?.updateAvailable || hasPluginUpdates}<span class="dot"></span>{/if}</a>
 
@@ -321,7 +350,7 @@
         <button type="button" class="ib" aria-label="Закрыть" onclick={closeSettings}>{@html icon("x")}</button>
       </header>
     {/if}
-    <main class:settings-list={!!current || page.startsWith("p:")} class:pinned-page={pinnedView && !!current} data-route={page} id="view" tabindex="-1" class="view"
+    <main class:settings-list={!!current || page.startsWith("p:") || page.startsWith("people:")} class:pinned-page={pinnedView && !!current} data-route={page.startsWith("people:") ? "p:" + page : page} id="view" tabindex="-1" class="view"
       aria-label={pinnedHere ? current[1] : undefined}
       use:scrollThumb={pinnedHere}
       use:observePills bind:this={panel}>

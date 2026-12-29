@@ -53,8 +53,48 @@
   let open = $state(false);
   let busyId = $state("");
   let stereoView = $state(false);
+  let drag = $state.raw(null);
   let selectedPartnerId = $state("");
   let checkingAudio = $state(false);
+  let ghost = null;
+  let dragFrame = 0;
+  let dragX = 0;
+  let dragY = 0;
+
+  const MODEL_LABELS = {
+    mini1: "Станция Мини",
+    mini2: "Станция Мини 2",
+    mini3: "Станция Мини 3",
+    mini3pro: "Станция Мини 3 Про",
+    lite: "Станция Лайт",
+    lite2: "Станция Лайт 2",
+    midi: "Станция Миди",
+    station1: "Станция 1",
+    station2: "Станция 2",
+    station3: "Станция 3",
+    max: "Станция Макс",
+    street: "Станция Стрит",
+    fiero: "Fiero Hi",
+    hub: "Умный хаб",
+    jbl: "JBL Link",
+  };
+
+  function virtualIconKey(raw) {
+    const v = String(raw || "").trim().toLowerCase();
+    if (["phone", "телефон", "смартфон", "smartphone"].includes(v)) return "phone";
+    if (["laptop", "ноутбук"].includes(v)) return "laptop";
+    if (["tablet", "планшет"].includes(v)) return "tablet";
+    if (["headphones", "наушники"].includes(v)) return "headphones";
+    if (["tv", "телевизор", "тв"].includes(v)) return "tv";
+    if (["speaker", "колонка"].includes(v)) return "speaker";
+    return "pc";
+  }
+
+  function speakerModelHint(item) {
+    if (!item || item.group === "virtual") return "";
+    const m = String(item.model || "").trim().toLowerCase();
+    return MODEL_LABELS[m] || "";
+  }
 
   let outputs = $derived(Array.isArray(data?.outputs) ? data.outputs : []);
   let physicalOutputs = $derived(outputs.filter((o) => o.group !== "virtual"));
@@ -105,6 +145,9 @@
     }
   });
   $effect(() => {
+    if (!open && drag) cancelDrag();
+  });
+  $effect(() => {
     if (!canStereo && stereoView) stereoView = false;
   });
 
@@ -113,6 +156,7 @@
     const unsubMusic = subscribeMusic(() => { void refreshOutputs(false); });
     void refreshOutputs(true);
     return () => {
+      cancelDrag();
       unsub();
       unsubMusic();
     };
@@ -134,11 +178,17 @@
 
   function closeSheet() {
     if (busyId || checkingAudio) return;
+    cancelDrag();
     open = false;
     stereoView = false;
   }
 
   function onKeydown(event) {
+    if (drag && event.key === "Escape") {
+      event.preventDefault();
+      cancelDrag();
+      return;
+    }
     if (open && event.key === "Escape") {
       event.preventDefault();
       closeSheet();
@@ -189,6 +239,130 @@
     await sendPayload({ sync_volume: !syncVolume }, "__sync_vol");
   }
 
+  async function moveOutputTo(group, fromIdx, toIdx) {
+    if (busyId || checkingAudio || fromIdx === toIdx) return;
+    const physList = [...otherPhysicalOutputs];
+    const virtList = [...virtualOutputs];
+    const list = group === "virtual" ? virtList : physList;
+    if (fromIdx < 0 || fromIdx >= list.length || toIdx < 0 || toIdx >= list.length) return;
+    const moved = list.splice(fromIdx, 1)[0];
+    list.splice(toIdx, 0, moved);
+    const stereoHead = stereoPartnerItem ? ["station", `house:${stereoPartnerItem.house_id}`] : [];
+    const order = [...stereoHead, ...physList.map((o) => o.id), ...virtList.map((o) => o.id)];
+    const byId = new Map(outputs.map((o) => [o.id, o]));
+    const nextOutputs = order.map((id) => byId.get(id)).filter(Boolean);
+    for (const o of outputs) {
+      if (!nextOutputs.includes(o)) nextOutputs.push(o);
+    }
+    if (data) setSharedOutputs({ ...data, output_order: order, outputs: nextOutputs });
+    await sendPayload({ order }, "__order");
+  }
+
+  function beginDrag(event, group, index) {
+    if (busyId || checkingAudio || !event.isPrimary || event.button !== 0 || drag) return;
+    const listItems = group === "virtual" ? virtualOutputs : otherPhysicalOutputs;
+    if (listItems.length < 2) return;
+    const grip = event.currentTarget;
+    const row = grip.closest(".op-row-wrap");
+    const list = row?.parentElement;
+    if (!row || !list) return;
+    const box = row.getBoundingClientRect();
+    const scroll = list.closest(".op-sheet") || document.scrollingElement;
+    grip.setPointerCapture(event.pointerId);
+    ghost = row.cloneNode(true);
+    ghost.inert = true;
+    ghost.setAttribute("aria-hidden", "true");
+    ghost.classList.add("op-row-floating");
+    ghost.style.width = box.width + "px";
+    ghost.style.transformOrigin = (event.clientX - box.left) + "px " + (event.clientY - box.top) + "px";
+    document.body.append(ghost);
+    const step = box.height;
+    list.style.setProperty("--op-step", step + "px");
+    drag = {
+      pointer: event.pointerId,
+      group,
+      index,
+      to: index,
+      count: listItems.length,
+      grip,
+      list,
+      scroll,
+      step,
+      height: box.height,
+      startY: event.clientY,
+      dx: event.clientX - box.left,
+      dy: event.clientY - box.top,
+    };
+    dragOver(event);
+  }
+
+  function dragOver(event) {
+    if (drag?.pointer !== event.pointerId) return;
+    dragX = event.clientX;
+    dragY = event.clientY;
+    if (ghost) {
+      ghost.style.transform = `translate3d(${dragX - drag.dx}px,${dragY - drag.dy}px,0) scale(.97)`;
+    }
+    updateDragTarget();
+  }
+
+  function updateDragTarget() {
+    cancelAnimationFrame(dragFrame);
+    if (!drag) return;
+    const { scroll, list, grip, step, height, dy, startY, count } = drag;
+    if (!grip.isConnected) return cancelDrag();
+    const sbox = scroll.getBoundingClientRect();
+    const top = Math.max(sbox.top, 0);
+    const bottom = Math.min(sbox.bottom, innerHeight);
+    const speed = Math.abs(dragY - startY) < 4
+      ? 0
+      : Math.min(10, Math.max(0, (dragY - bottom + 40) / 3)) -
+        Math.min(10, Math.max(0, (top + 40 - dragY) / 3));
+    if (speed && dragX >= sbox.left && dragX <= sbox.right) {
+      const before = scroll.scrollTop;
+      scroll.scrollTop += speed;
+      if (before !== scroll.scrollTop) dragFrame = requestAnimationFrame(updateDragTarget);
+    }
+    const center = dragY - dy + height / 2;
+    const offset = center - list.getBoundingClientRect().top - height / 2;
+    const to = Math.max(0, Math.min(count - 1, Math.round(offset / step)));
+    if (to !== drag.to) drag = { ...drag, to };
+  }
+
+  function cancelDrag() {
+    if (!drag) return;
+    const { grip, list, pointer } = drag;
+    drag = null;
+    cancelAnimationFrame(dragFrame);
+    list.style.removeProperty("--op-step");
+    ghost?.remove();
+    ghost = null;
+    if (grip.hasPointerCapture?.(pointer)) {
+      grip.releasePointerCapture(pointer);
+    }
+  }
+
+  function dropDrag(event) {
+    if (drag?.pointer !== event.pointerId) return;
+    dragOver(event);
+    const { group, index, to } = drag;
+    cancelDrag();
+    void moveOutputTo(group, index, to);
+  }
+
+  function keyMoveOutput(event, group, index) {
+    if (drag || busyId || checkingAudio) return;
+    if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
+    const listItems = group === "virtual" ? virtualOutputs : otherPhysicalOutputs;
+    const to = index + (event.key === "ArrowUp" ? -1 : 1);
+    if (to < 0 || to >= listItems.length) return;
+    event.preventDefault();
+    const listEl = event.currentTarget.closest(".op-list");
+    void moveOutputTo(group, index, to).then(() => {
+      listEl?.children[to]?.querySelector(".op-grip")?.focus();
+    });
+  }
+
   async function checkChannels() {
     const id = activePartnerId || partnerId;
     if (!id || busyId || checkingAudio) return;
@@ -204,54 +378,173 @@
   }
 </script>
 
-<svelte:window onkeydown={onKeydown} />
+<svelte:window onkeydown={onKeydown} onblur={cancelDrag} />
 
-{#snippet deviceRow(item)}
-  <button
-    class="op-row"
+{#snippet deviceIcon(item)}
+  {#if item.kind === "station" || item.kind === "house"}
+    {@const m = String(item.model || "").toLowerCase()}
+    {#if m === "mini1" || m === "mini2" || m === "mini3" || m === "mini3pro"}
+      <svg viewBox="0 0 24 24" fill="currentColor">
+        <ellipse cx="12" cy="9.5" rx="8.2" ry="3.1" opacity="0.95"></ellipse>
+        <path d="M3.8 9.5v5.1c0 1.85 3.67 3.35 8.2 3.35s8.2-1.5 8.2-3.35V9.5c-1.55 1.7-4.65 2.65-8.2 2.65s-6.65-.95-8.2-2.65z" opacity="0.72"></path>
+        {#if m === "mini2" || m === "mini3" || m === "mini3pro"}
+          <rect x="8.8" y="13.8" width="2.4" height="1.4" rx="0.5" fill="#141416" opacity="0.82"></rect>
+          <rect x="12.8" y="13.8" width="2.4" height="1.4" rx="0.5" fill="#141416" opacity="0.82"></rect>
+        {/if}
+      </svg>
+    {:else if m === "lite" || m === "lite2"}
+      <svg viewBox="0 0 24 24" fill="currentColor">
+        <ellipse cx="12" cy="10.2" rx="6.6" ry="2.8" opacity="0.95"></ellipse>
+        <path d="M5.4 10.2v4.6c0 1.6 2.95 2.9 6.6 2.9s6.6-1.3 6.6-2.9v-4.6c-1.25 1.45-3.75 2.25-6.6 2.25s-5.35-.8-6.6-2.25z" opacity="0.72"></path>
+        <circle cx="12" cy="10.2" r="1.15" fill="#141416" opacity="0.5"></circle>
+      </svg>
+    {:else if m === "station2" || m === "midi"}
+      <svg viewBox="0 0 24 24" fill="currentColor">
+        <path d="M6.8 4.2h10.4c.9 0 1.65.65 1.78 1.54l1.12 12.1c.12 1.28-.88 2.36-2.16 2.36H6.06c-1.28 0-2.28-1.08-2.16-2.36l1.12-12.1c.13-.89.88-1.54 1.78-1.54z" opacity="0.82"></path>
+        <rect x="6.9" y="5.6" width="10.2" height="1.7" rx="0.85" fill="#141416" opacity="0.65"></rect>
+        {#if m === "midi"}
+          <rect x="9.3" y="10.4" width="2.2" height="1.6" rx="0.45" fill="#141416" opacity="0.78"></rect>
+          <rect x="12.5" y="10.4" width="2.2" height="1.6" rx="0.45" fill="#141416" opacity="0.78"></rect>
+        {/if}
+      </svg>
+    {:else if m === "station1" || m === "max"}
+      <svg viewBox="0 0 24 24" fill="currentColor">
+        <rect x="6.5" y="2.6" width="11" height="18.8" rx="3" opacity="0.82"></rect>
+        <ellipse cx="12" cy="5.6" rx="3.4" ry="1.1" fill="#141416" opacity="0.62"></ellipse>
+        {#if m === "max"}
+          <rect x="9" y="10.3" width="6" height="2.1" rx="0.6" fill="#141416" opacity="0.72"></rect>
+        {:else}
+          <circle cx="12" cy="14" r="2.1" fill="#141416" opacity="0.35"></circle>
+        {/if}
+      </svg>
+    {:else if m === "station3"}
+      <svg viewBox="0 0 24 24" fill="currentColor">
+        <ellipse cx="12" cy="6.8" rx="6.4" ry="2.2" opacity="0.95"></ellipse>
+        <path d="M5.6 6.8C4.3 11.4 4.3 15.8 6 19.2c.6 1.2 2.9 2 6 2s5.4-.8 6-2c1.7-3.4 1.7-7.8.4-12.4-1.3 1.2-3.7 1.9-6.4 1.9s-5.1-.7-6.4-1.9z" opacity="0.76"></path>
+        <rect x="8.8" y="12.2" width="6.4" height="2.2" rx="1.1" fill="#141416" opacity="0.62"></rect>
+      </svg>
+    {:else if m === "street"}
+      <svg viewBox="0 0 24 24" fill="currentColor">
+        <path d="M8.5 6.2V4.8a3.5 3.5 0 0 1 7 0v1.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"></path>
+        <rect x="5" y="6.2" width="14" height="14.2" rx="3.4" opacity="0.82"></rect>
+        <circle cx="12" cy="13.4" r="3.4" fill="#141416" opacity="0.45"></circle>
+        <circle cx="12" cy="13.4" r="1.4" opacity="0.9"></circle>
+      </svg>
+    {:else}
+      <svg viewBox="0 0 24 24" fill="currentColor">
+        <ellipse cx="12" cy="8.5" rx="8" ry="3.2" opacity="0.9"></ellipse>
+        <path d="M4 8.5V15c0 1.9 3.6 3.5 8 3.5s8-1.6 8-3.5V8.5c-1.5 1.8-4.5 2.7-8 2.7s-6.5-.9-8-2.7z" opacity="0.72"></path>
+      </svg>
+    {/if}
+  {:else}
+    {@const vk = virtualIconKey(item.icon)}
+    {#if vk === "phone"}
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="6.5" y="2.5" width="11" height="19" rx="2.5"></rect>
+        <line x1="10.5" y1="18.3" x2="13.5" y2="18.3"></line>
+      </svg>
+    {:else if vk === "laptop"}
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="4" y="5" width="16" height="11" rx="2"></rect>
+        <path d="M2 19h20"></path>
+      </svg>
+    {:else if vk === "tablet"}
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="4.5" y="3" width="15" height="18" rx="2.4"></rect>
+        <line x1="11" y1="17.8" x2="13" y2="17.8"></line>
+      </svg>
+    {:else if vk === "headphones"}
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 14v-2a8 8 0 0 1 16 0v2"></path>
+        <rect x="3" y="13" width="4.2" height="7" rx="1.6"></rect>
+        <rect x="16.8" y="13" width="4.2" height="7" rx="1.6"></rect>
+      </svg>
+    {:else if vk === "tv"}
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="2.5" y="5" width="19" height="13" rx="2"></rect>
+        <path d="M8 21h8M12 18v3"></path>
+      </svg>
+    {:else if vk === "speaker"}
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="5" y="2.5" width="14" height="19" rx="2.8"></rect>
+        <circle cx="12" cy="14" r="3.6"></circle>
+        <circle cx="12" cy="7" r="1"></circle>
+      </svg>
+    {:else}
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="4" width="18" height="12" rx="2.5"></rect>
+        <path d="M8 20h8M12 16v4"></path>
+      </svg>
+    {/if}
+  {/if}
+{/snippet}
+
+{#snippet deviceRow(item, group, idx, total)}
+  {@const modelHint = speakerModelHint(item)}
+  {@const isDraggingGroup = drag && drag.group === group}
+  <div
+    class="op-row-wrap"
     class:op-offline={!item.online}
-    class:active={item.active}
-    type="button"
-    role="checkbox"
-    aria-checked={Boolean(item.active)}
-    disabled={!item.online || isFollower || busyId === item.id}
-    onclick={() => toggleItem(item)}>
-    <span class="op-row-ic" aria-hidden="true">
-      {#if item.kind === "station" || item.kind === "house"}
-        <svg viewBox="0 0 24 24" fill="currentColor">
-          <ellipse cx="12" cy="8.5" rx="8" ry="3.2" opacity="0.9"></ellipse>
-          <path d="M4 8.5V15c0 1.9 3.6 3.5 8 3.5s8-1.6 8-3.5V8.5c-1.5 1.8-4.5 2.7-8 2.7s-6.5-.9-8-2.7z" opacity="0.72"></path>
+    class:op-lifted={isDraggingGroup && drag.index === idx}
+    class:op-move-up={isDraggingGroup && drag.index < idx && idx <= drag.to}
+    class:op-move-down={isDraggingGroup && drag.to <= idx && idx < drag.index}>
+    {#if total > 1}
+      <button
+        class="op-grip"
+        type="button"
+        aria-label={`Переместить «${item.label}»`}
+        aria-keyshortcuts="ArrowUp ArrowDown"
+        disabled={Boolean(busyId) || checkingAudio}
+        onpointerdown={(e) => beginDrag(e, group, idx)}
+        onpointermove={dragOver}
+        onpointerup={dropDrag}
+        onlostpointercapture={cancelDrag}
+        onpointercancel={cancelDrag}
+        onkeydown={(e) => keyMoveOutput(e, group, idx)}>
+        <svg width="14" height="20" viewBox="0 0 16 22" fill="currentColor" aria-hidden="true">
+          {#each [5, 11, 17] as y}<circle cx="5" cy={y} r="1.6" /><circle cx="11" cy={y} r="1.6" />{/each}
         </svg>
-      {:else}
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="3" y="4" width="18" height="12" rx="2.5"></rect>
-          <path d="M8 20h8M12 16v4"></path>
-        </svg>
-      {/if}
-    </span>
-    <span class="op-row-text">
-      <span class="op-row-label-line">
-        <span class="op-row-label">{item.label}</span>
-        {#if item.channel === "L" || item.channel === "R"}
-          <span class="op-ch-badge" aria-label={item.channel === "L" ? "Левый канал" : "Правый канал"}>{item.channel}</span>
+      </button>
+    {/if}
+    <button
+      class="op-row"
+      class:with-grip={total > 1}
+      class:op-offline={!item.online}
+      class:active={item.active}
+      type="button"
+      role="checkbox"
+      aria-checked={Boolean(item.active)}
+      disabled={!item.online || isFollower || busyId === item.id}
+      onclick={() => toggleItem(item)}>
+      <span class="op-row-ic" aria-hidden="true" title={modelHint || undefined}>
+        {@render deviceIcon(item)}
+      </span>
+      <span class="op-row-text">
+        <span class="op-row-label-line">
+          <span class="op-row-label">{item.label}</span>
+          {#if item.channel === "L" || item.channel === "R"}
+            <span class="op-ch-badge" aria-label={item.channel === "L" ? "Левый канал" : "Правый канал"}>{item.channel}</span>
+          {/if}
+        </span>
+        <span class="op-row-sub">
+          {#if !item.online}
+            не в сети
+          {:else if modelHint}
+            {modelHint}
+          {:else if item.sub}
+            {item.sub}
+          {/if}
+        </span>
+      </span>
+      <span class="op-checkbox" class:checked={item.active} aria-hidden="true">
+        {#if item.active}
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="20 6 9 17 4 12"></polyline>
+          </svg>
         {/if}
       </span>
-      <span class="op-row-sub">
-        {#if !item.online}
-          не в сети
-        {:else if item.sub}
-          {item.sub}
-        {/if}
-      </span>
-    </span>
-    <span class="op-checkbox" class:checked={item.active} aria-hidden="true">
-      {#if item.active}
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
-          <polyline points="20 6 9 17 4 12"></polyline>
-        </svg>
-      {/if}
-    </span>
-  </button>
+    </button>
+  </div>
 {/snippet}
 
 {#if visible}
@@ -477,9 +770,14 @@
             {/if}
 
             {#if otherPhysicalOutputs.length > 0}
-              <div class="op-list" role="group" aria-label="Физические колонки в доме">
-                {#each otherPhysicalOutputs as item (item.id)}
-                  {@render deviceRow(item)}
+              <div
+                class="op-list"
+                class:op-sorting={drag?.group === "physical"}
+                style:--slot={drag?.group === "physical" ? drag.to * drag.step + "px" : null}
+                role="group"
+                aria-label="Физические колонки в доме">
+                {#each otherPhysicalOutputs as item, idx (item.id)}
+                  {@render deviceRow(item, "physical", idx, otherPhysicalOutputs.length)}
                 {/each}
               </div>
             {/if}
@@ -503,9 +801,14 @@
             {#if showGroupHeaders}
               <div class="op-group-label">Виртуальные колонки</div>
             {/if}
-            <div class="op-list" role="group" aria-label="Виртуальные колонки">
-              {#each virtualOutputs as item (item.id)}
-                {@render deviceRow(item)}
+            <div
+              class="op-list"
+              class:op-sorting={drag?.group === "virtual"}
+              style:--slot={drag?.group === "virtual" ? drag.to * drag.step + "px" : null}
+              role="group"
+              aria-label="Виртуальные колонки">
+              {#each virtualOutputs as item, idx (item.id)}
+                {@render deviceRow(item, "virtual", idx, virtualOutputs.length)}
               {/each}
             </div>
           {/if}
@@ -929,6 +1232,8 @@
     overflow: hidden;
   }
   .op-row {
+    flex: 1;
+    min-width: 0;
     width: 100%;
     display: flex;
     align-items: center;
@@ -941,9 +1246,6 @@
     text-align: left;
     cursor: pointer;
     transition: background 0.12s;
-  }
-  .op-row + .op-row {
-    border-top: 1px solid var(--soft-line);
   }
   .op-row:hover:not(:disabled) {
     background: color-mix(in srgb, var(--fg) 6%, transparent);
@@ -1003,6 +1305,94 @@
   .op-checkbox svg {
     width: 14px;
     height: 14px;
+  }
+  .op-row-wrap {
+    display: flex;
+    align-items: center;
+    background: transparent;
+    transition: background 0.12s;
+  }
+  .op-row-wrap + .op-row-wrap {
+    border-top: 1px solid rgba(255, 255, 255, 0.07);
+  }
+  .op-row.with-grip {
+    padding-left: 4px;
+  }
+  .op-grip {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    min-height: 48px;
+    flex-shrink: 0;
+    padding: 0 0 0 6px;
+    border: 0;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.34);
+    touch-action: none;
+    cursor: grab;
+    user-select: none;
+    transition: color 0.12s;
+  }
+  .op-grip:is(:hover, :focus-visible) {
+    color: rgba(255, 255, 255, 0.85);
+  }
+  .op-grip:active {
+    cursor: grabbing;
+  }
+  .op-grip:disabled {
+    opacity: 0.3;
+    cursor: not-allowed;
+  }
+  .op-list.op-sorting {
+    position: relative;
+    cursor: grabbing;
+    user-select: none;
+    overflow-anchor: none;
+  }
+  .op-list.op-sorting::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: var(--op-step);
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.06);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.2);
+    transform: translateY(var(--slot));
+    pointer-events: none;
+  }
+  .op-list.op-sorting .op-row-wrap {
+    border-top-color: transparent;
+    transition: transform 0.16s cubic-bezier(0.22, 0.75, 0.22, 1);
+  }
+  .op-row-wrap.op-lifted {
+    opacity: 0;
+  }
+  .op-row-wrap.op-move-up {
+    transform: translateY(calc(-1 * var(--op-step)));
+  }
+  .op-row-wrap.op-move-down {
+    transform: translateY(var(--op-step));
+  }
+  :global(.op-row-floating) {
+    position: fixed;
+    inset: 0 auto auto 0;
+    z-index: 10050;
+    display: flex;
+    align-items: center;
+    pointer-events: none;
+    border-radius: 16px;
+    background: #28282f;
+    color: #f5f5f7;
+    box-shadow: 0 14px 34px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.22);
+    will-change: transform;
+  }
+  :global(.op-row-floating *) {
+    pointer-events: none;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .op-list.op-sorting .op-row-wrap {
+      transition: none;
+    }
   }
   .op-done {
     width: 100%;

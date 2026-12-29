@@ -14,6 +14,10 @@ use std::{
 /// Открытый голосовой разговор с моделью. Микрофон — в feed, голос модели — из канала take_audio.
 pub trait Session: Send + Sync {
     fn handles_commands(&self)->bool{false}
+    /// External callbacks may race the local home command. True means the local
+    /// command won and this session is retiring, including during readback.
+    fn local_home(&self) -> Option<&tokio::sync::Mutex<bool>> { None }
+    fn retry_silent_say(&self) -> bool { true }
     /// Кадр микрофона, 16 кГц.
     fn feed(&self, pcm: &[i16]);
     /// В ближайших `samples` отсчётах может звучать наш отклик или хвост слова активации:
@@ -32,6 +36,12 @@ pub trait Session: Send + Sync {
     fn out_boost(&self) -> f64 {
         1.0
     }
+    /// True only for response-labelled PCM. A quiet first block can contain speech.
+    fn addressed_audio(&self) -> bool { false }
+    /// Consume a cancelled prefix before writing any newer frame to the player.
+    fn cut_output(&self, _out: &Receiver<Vec<i16>>, _frame: &mut Result<Vec<i16>, std::sync::mpsc::RecvTimeoutError>) -> bool {
+        false
+    }
     /// Модель сама услышала, что её перебили (сбрасывается при чтении).
     fn interrupted(&self) -> bool {
         false
@@ -42,6 +52,11 @@ pub trait Session: Send + Sync {
     }
     /// Локально подтверждено начало новой фразы во время ответа.
     fn speech_onset(&self) {}
+    fn wake_interrupt(&self) { self.dialog().mute(); }
+    // Observations only. Never drive mute or cancellation from these lossy samples.
+    fn input_state(&self, _active: bool, _muted: bool, _gated: bool) {}
+    fn playback(&self, _event: &'static str) {}
+    fn wants_playback(&self) -> bool { false }
     /// Последний типизированный сбой голосовой сессии (если разговор прервался из-за ошибки).
     fn last_failure(&self) -> Option<crate::voice_error::VoiceFailure> {
         None
@@ -54,6 +69,11 @@ const REPLY_WAIT_S: f64 = 8.0;
 
 #[derive(Default)]
 struct DState {
+    fragments: bool,
+    addressed: std::collections::VecDeque<addressed::Row>,
+    // Only the wake-word path arms this. Zero means waiting for a fresh onset.
+    wake_turn: Option<u64>,
+    last_onset: u64,
     last_activity: Option<Instant>,
     last_input: Option<Instant>,
     last_speech: Option<Instant>,
@@ -80,6 +100,8 @@ struct DState {
     /// В разговоре уже что-то выполняли: повторять вопрос другому ассистенту нельзя.
     acted: bool,
     awaiting_tool_reply: bool,
+    /// Колонка уточнила что-то готовой фразой.
+    asked: bool,
     tool_finished_at: Option<Instant>,
     model: String,
     /// С какого места записи начинается звук следующей реплики (ответ модели уже пошёл).
@@ -113,6 +135,16 @@ pub struct Dialog {
 }
 
 const PROMISES: &[&str] = &["поищу", "найду", "подберу", "включу", "включаю", "поставлю", "запущу", "гляну", "проверю", "посмотрю"];
+
+/// Ответ ждёт продолжения: вопрос или просьба уточнить. «Чем ещё помочь?» — вежливость, её ответом не считаем.
+fn expects_answer(answer: &str) -> bool {
+    let answer = answer.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '?').to_lowercase().replace('ё', "е");
+    let last = last_sentence(answer.trim_end_matches('?')).trim_start();
+    if answer.ends_with('?') {
+        return !(last.contains("еще") && ["помочь", "помогу", "подсказать", "что-нибудь", "что-то", "вопрос", "интересует"].iter().any(|w| last.contains(w)));
+    }
+    ["уточни", "назови", "повтори", "подскажи", "скажи"].iter().any(|w| last.starts_with(w)) && !last.contains("если")
+}
 
 /// Последнее предложение ответа.
 pub fn last_sentence(s: &str) -> &str {
@@ -186,6 +218,22 @@ impl Dialog {
         self.followups_blocked.store(true, Ordering::Release);
     }
 
+    /// Снова слушать без имени. `true` — до этого микрофон был закрыт.
+    pub fn allow_followups(&self) -> bool {
+        self.followups_blocked.swap(false, Ordering::AcqRel)
+    }
+
+    /// Колонка сама спросила, и человек ещё не ответил.
+    pub fn asked(&self) -> bool {
+        let st = self.st.lock().unwrap();
+        st.asked || expects_answer(&turn_answer(&st))
+    }
+
+    /// Уточняем у человека готовой фразой: в ответ модели она не попадает.
+    pub fn ask(&self) {
+        self.st.lock().unwrap().asked = true;
+    }
+
     pub fn followups_blocked(&self) -> bool {
         self.followups_blocked.load(Ordering::Acquire)
     }
@@ -243,14 +291,24 @@ impl Dialog {
         self.journal.update(st.turn, |t| t.model = model.into());
     }
 
+    pub(crate) fn mark_fragments(&self) {
+        let mut st = self.st.lock().unwrap();
+        st.fragments = true;
+        self.journal.update(st.turn, |t| t.fragments = true);
+    }
+
     fn next_turn(&self, st: &mut DState) {
         self.finish_turn_locked(st);
         st.turn = self.journal.new_turn(&self.route, &st.model);
-        self.journal.update(st.turn, |t| t.live = true);
+        self.journal.update(st.turn, |t| {
+            t.live = true;
+            t.fragments = st.fragments;
+        });
         st.dictation = false;
         st.turn_user.clear();
         st.turn_bot.clear();
         st.turn_note.clear();
+        st.asked = false;
         st.turn_bot_t0 = None;
         st.reply_audio = false;
         st.turn_complete = false;
@@ -305,6 +363,9 @@ impl Dialog {
 
     fn finish_turn_locked(&self, st: &mut DState) {
         if st.turn != 0 {
+            if let Some(row) = st.addressed.back_mut().filter(|row| row.journal == st.turn) {
+                row.seal(&st.turn_bot);
+            }
             self.journal.update(st.turn, |t| t.live = false);
             self.journal.remember(st.turn);
         }
@@ -330,6 +391,11 @@ impl Dialog {
     }
 
     fn finish_user_fragment(&self, st: &mut DState, now: Instant) {
+        self.record_user(st);
+        Self::resume_after_input(st, now);
+    }
+
+    fn record_user(&self, st: &DState) {
         let text = st.turn_user.trim().to_string();
         let clip = self.heard_pos().map(|(tape, to)| crate::heard::Clip { tape, from: st.heard_from.min(to), to });
         self.journal.update(st.turn, |t| {
@@ -339,7 +405,11 @@ impl Dialog {
                 t.heard_clip = Some(clip);
             }
         });
-        if st.muted && !st.dictation && st.muted_at.is_some_and(|m| now - m > Duration::from_millis(600)) {
+    }
+
+    fn resume_after_input(st: &mut DState, now: Instant) {
+        if st.muted && !st.dictation && st.muted_at.is_some_and(|m| now.saturating_duration_since(m) > Duration::from_millis(600)) {
+            st.wake_turn = None;
             st.muted = false; // человек договорил новую просьбу — следующий ответ уже слушаем
         }
     }
@@ -347,6 +417,9 @@ impl Dialog {
     /// Очередной кусочек расшифровки речи человека.
     pub fn on_user(&self, d: &str) {
         let mut st = self.st.lock().unwrap();
+        if st.reading_saved_answer && self.followups_blocked() {
+            return;
+        }
         let now = Instant::now();
         self.begin_user_fragment(&mut st, now);
         st.user_finalized = false;
@@ -375,7 +448,17 @@ impl Dialog {
 
     fn finish_transcript(&self, d: &str, streamed: bool) {
         let mut st = self.st.lock().unwrap();
+        if st.reading_saved_answer && self.followups_blocked() {
+            return;
+        }
         let now = Instant::now();
+        // Запоздалое подтверждение GPT-Live во время озвучки уже обработанной команды.
+        if streamed && st.reading_saved_answer && st.turn == 0 && !st.user_finalized
+            && crate::fastcmd::norm_text(d) == crate::fastcmd::norm_text(&st.turn_user)
+        {
+            st.user_finalized = true;
+            return;
+        }
         let correcting = streamed && st.turn != 0 && !st.user_finalized && !st.turn_user.is_empty();
         if !correcting {
             self.begin_user_fragment(&mut st, now);
@@ -499,6 +582,12 @@ impl Dialog {
         (st.turn, st.turn_user.trim().into(), st.user_end.map(|e| e.elapsed()).unwrap_or_default())
     }
 
+    /// Только сказанное моделью, без итогов инструментов: текст растёт с конца, пока реплика не сменится.
+    pub fn spoken(&self) -> (i64, String) {
+        let st = self.st.lock().unwrap();
+        (st.turn, st.turn_bot.clone())
+    }
+
     pub fn bot_turn_snapshot(&self) -> (i64, String) {
         let st = self.st.lock().unwrap();
         if st.turn == 0 {
@@ -543,6 +632,7 @@ impl Dialog {
     /// Не играть ответ модели (с этого момента и до новой реплики человека).
     pub fn mute(&self) {
         let mut st = self.st.lock().unwrap();
+        st.wake_turn = None;
         st.muted = true;
         st.muted_at = Some(Instant::now());
     }
@@ -555,7 +645,11 @@ impl Dialog {
     pub fn muted(&self) -> bool {
         self.st.lock().unwrap().muted
     }
-    pub fn unmute(&self){self.st.lock().unwrap().muted=false;}
+    pub fn unmute(&self) {
+        let mut st = self.st.lock().unwrap();
+        st.muted = false;
+        st.wake_turn = None;
+    }
 
     /// Пометить текущую реплику в журнале (быстрая команда, стоп).
     pub fn annotate(&self, route: &str, answer: &str) {
@@ -846,6 +940,34 @@ mod tests {
     }
 
     #[test]
+    fn only_a_real_question_keeps_the_microphone_open() {
+        for asks in ["На сколько поставить таймер?", "Нашёл две песни. Какую включить?", "Рассказать ещё одну историю?",
+            "Чем помочь?", "Не расслышал. Повтори, пожалуйста.", "Назови город.", "Продолжить? 🙂"] {
+            assert!(super::expects_answer(asks), "{asks}");
+        }
+        for done in ["", "Включил.", "Завтра минус два, снег.", "Знаешь, что смешно? Он так и не пришёл.", "Готово! Чем ещё помочь?",
+            "Поставил. Что-нибудь ещё?", "Есть ещё вопросы?", "Скажи, если понадоблюсь.", "Хорошо, молчу…"] {
+            assert!(!super::expects_answer(done), "{done}");
+        }
+
+        let d = Dialog::new(Arc::new(Journal::default()), "gemini", "live");
+        d.on_user("поставь таймер");
+        d.block_followups();
+        d.on_bot("На сколько");
+        assert!(!d.asked(), "ещё не договорил");
+        d.on_bot(" минут?");
+        assert!(d.asked() && d.allow_followups() && !d.allow_followups());
+        d.provider_turn_complete();
+        d.on_user("на пять");
+        assert!(!d.asked(), "человек ответил");
+        d.ask();
+        assert!(d.asked());
+        d.finish_for_readback();
+        d.on_user("на шесть");
+        assert!(!d.asked());
+    }
+
+    #[test]
     fn single_reply_waits_for_post_tool_speech_or_turn_complete() {
         let d = Dialog::new(Arc::new(Journal::default()), "gemini", "live");
         d.on_user("включи свет");
@@ -874,6 +996,7 @@ mod tests {
         d.on_user("какая погода");
         d.annotate("погода", "−2 градуса, снег 60%");
         d.finish_for_readback();
+        d.on_streamed_user_final("Какая погода?");
         d.on_bot("Минус два");
         d.on_bot(" градуса");
         d.finish_turn("");
@@ -883,6 +1006,22 @@ mod tests {
         d.on_bot("Ясно");
         d.finish_turn("");
         assert_eq!(j.history()[1].answer, "Ясно");
+    }
+
+    #[test]
+    fn closing_readback_ignores_later_transcript_and_reply() {
+        let j = Arc::new(Journal::default());
+        let d = Dialog::new(j.clone(), "GPT-Live", "m");
+        d.on_streamed_user_final("Джарвис, сколько времени на секундомере");
+        d.annotate("секундомер", "На секундомере 9 секунд.");
+        d.block_followups();
+        d.finish_for_readback();
+        d.on_user("Джарвис, сколько времени");
+        d.on_streamed_user_final("Сколько времени на секундомере?");
+        d.on_bot("Смотрю на секундомер.");
+        d.finish_turn("");
+        assert_eq!(j.items(10).len(), 1);
+        assert_eq!(j.history()[0].answer, "На секундомере 9 секунд.");
     }
 
     #[test]
@@ -1018,4 +1157,22 @@ mod tests {
         assert_ne!(turn2, turn3);
         assert!(d.tool_called_on_turn(turn3));
     }
+}
+
+mod addressed;
+
+#[test]
+fn fragments_are_local_to_the_reporting_session() {
+    let j=Arc::new(Journal::default());
+    let d=Dialog::new(j.clone(),"example","test");
+    d.mark_fragments();
+    d.on_user("one");
+    d.on_bot("two");
+    d.finish_turn("");
+    let other=Dialog::new(j.clone(),"example","test");
+    other.on_user("three");
+    other.finish_turn("");
+    let rows=j.history();
+    assert!(rows[0].fragments);
+    assert!(!rows[1].fragments);
 }

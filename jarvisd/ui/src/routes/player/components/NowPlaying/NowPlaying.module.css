@@ -101,6 +101,18 @@
   text-decoration: underline;
 }
 
+.replacementStatus {
+  font-size: 12px;
+  color: var(--fg3);
+}
+
+.suggestion {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
 .title,
 .artist {
   overflow: hidden;

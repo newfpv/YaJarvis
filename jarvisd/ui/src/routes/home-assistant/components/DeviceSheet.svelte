@@ -1,6 +1,6 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
-  import { formatNumber, isNumericSensor } from "./model.js";
+  import { canRoundSensor, formatNumber, isNumericSensor } from "./model.js";
   import {
     KINDS, KIND_LABEL, LIGHT_PRESETS, POWER, TYPED, catOf, details, domain, effectsOf,
     hasBrightness, hasColor, hasColorTemp, hasEffects, hexToRgb, iconOf, isOn,
@@ -41,12 +41,12 @@
   let on = $derived(e ? isOn(e) : false);
   let typed = $derived(TYPED.includes(d));
   let numericSensor = $derived(isNumericSensor(e));
-  let canRound = $derived(d === "sensor" && (numericSensor || Boolean(e?.round)));
+  let canRound = $derived(canRoundSensor(e));
   let unitSuffix = $derived(e?.attributes?.unit_of_measurement ? ` ${e.attributes.unit_of_measurement}` : "");
   let roundPreview = $derived.by(() => {
     if (!numericSensor) return "";
     const rounded = formatNumber(e.state, true);
-    const exact = formatNumber(e.state, false);
+    const exact = formatNumber(e.state, e.display_precision === 0);
     return rounded !== exact ? `В панели и голосом: ${rounded}${unitSuffix} вместо ${exact}${unitSuffix}` : "";
   });
   let bright = $state(0);

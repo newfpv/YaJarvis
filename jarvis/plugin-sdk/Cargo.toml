@@ -5,11 +5,17 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = { version = "0.22", optional = true }
+serde = { workspace = true, optional = true }
 serde_json.workspace = true
 tokio = { workspace = true, optional = true, features = ["io-std"] }
 
 [features]
-process = ["dep:tokio"]
+process = ["dep:tokio", "dep:serde", "dep:base64"]
+
+[[example]]
+name = "classic_stream_probe"
+required-features = ["process"]
 
 [[example]]
 name = "process_echo"

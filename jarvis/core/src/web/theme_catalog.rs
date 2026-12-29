@@ -1,5 +1,5 @@
 //! Онлайн-каталог тем: официальный индекс (`themes/index.json`) и репозитории сообщества GitHub с темой `yajarvis-theme`.
-use super::{App, Tree, bad, panel, reply};
+use super::{App, Tree, bad, panel::{self, ThemeOrigin}, reply};
 use crate::plugins::catalog::{github_api, github_web, valid_repo};
 use axum::{
     extract::{Query, State},
@@ -275,10 +275,10 @@ pub async fn catalog_install(State(app): State<App>, Tree(req): Tree<InstallThem
         if let Some(found) = items.iter().find(|it| it["id"].as_str() == Some(req.id.as_str())) {
             if let Some(repo) = found["repo"].as_str().filter(|r| valid_repo(r)) {
                 let branch = found["default_branch"].as_str().unwrap_or("main");
-                return install_from_github_repo(&app, repo, branch, found["name"].as_str().unwrap_or(&req.id), req.activate).await;
+                return install_from_github_repo(&app, repo, branch, found["name"].as_str().unwrap_or(&req.id), req.activate, ThemeOrigin::Owner).await;
             }
             let bytes = serde_json::to_vec(found).unwrap_or_default();
-            return match panel::install_theme_bytes(&app, &bytes, found["name"].as_str().unwrap_or(&req.id), req.activate) {
+            return match panel::install_theme_bytes(&app, &bytes, found["name"].as_str().unwrap_or(&req.id), req.activate, ThemeOrigin::Owner) {
                 Ok(resp) => reply(StatusCode::OK, resp),
                 Err(e) => bad(e),
             };
@@ -297,7 +297,7 @@ pub async fn catalog_install(State(app): State<App>, Tree(req): Tree<InstallThem
         req.default_branch.trim()
     };
     let fallback_name = repo.split('/').nth(1).unwrap_or(repo);
-    install_from_github_repo(&app, repo, branch, fallback_name, req.activate).await
+    install_from_github_repo(&app, repo, branch, fallback_name, req.activate, ThemeOrigin::Community).await
 }
 
 async fn install_from_github_repo(
@@ -306,6 +306,7 @@ async fn install_from_github_repo(
     branch: &str,
     fallback_name: &str,
     activate: bool,
+    origin: ThemeOrigin,
 ) -> Response {
     // Сначала пробуем релизный пакет jarvis-theme.zip
     let zip_url = format!(
@@ -319,7 +320,7 @@ async fn install_from_github_repo(
     .await
         && bytes.starts_with(b"PK\x03\x04")
     {
-        return match panel::install_theme_bytes(app, &bytes, fallback_name, activate) {
+        return match panel::install_theme_bytes(app, &bytes, fallback_name, activate, origin) {
             Ok(resp) => reply(StatusCode::OK, resp),
             Err(e) => bad(e),
         };
@@ -366,7 +367,7 @@ async fn install_from_github_repo(
         json_bytes
     };
 
-    match panel::install_theme_bytes(app, &merged, fallback_name, activate) {
+    match panel::install_theme_bytes(app, &merged, fallback_name, activate, origin) {
         Ok(resp) => reply(StatusCode::OK, resp),
         Err(e) => bad(e),
     }

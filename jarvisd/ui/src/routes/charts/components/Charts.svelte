@@ -12,7 +12,7 @@
     { key: "temp", title: "Температура", unit: "°C", subtitle: "процессор", decimals: 1, zeroIsMissing: true },
     { key: "mem", title: "Память занята", unit: "МБ" },
     { key: "wifi", title: "Сигнал Wi-Fi", unit: "дБм", subtitle: "ближе к нулю — лучше", zeroIsMissing: true },
-    { key: "disk", title: "Свободно на /data", unit: "МБ", subtitle: "меньше 5 МБ — обновления могут не встать" },
+    { key: "disk", title: "Хранилище свободно", unit: "МБ", subtitle: "меньше 5 МБ — обновления могут не встать" },
     { key: "me", title: "Сам Джарвис", unit: "%", subtitle: "сколько процессора колонки занимает Джарвис", scale: percentScale, skipFirst: true },
   ];
 

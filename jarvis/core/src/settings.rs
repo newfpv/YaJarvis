@@ -427,6 +427,8 @@ pub struct Profile {
     pub stt_engine: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub stt_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stt_vocabulary: String,
     pub volume: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eleven_volume_boost: Option<bool>,
@@ -838,6 +840,65 @@ pub fn batch_stt_model<'a>(engine: &str, configured: &'a str) -> &'a str {
         };
     }
     m
+}
+
+pub const STT_VOCAB_MAX_TERMS: usize = 100;
+pub const STT_VOCAB_MAX_TERM_CHARS: usize = 50;
+pub const STT_VOCAB_MAX_TOTAL_CHARS: usize = 1000;
+
+/// Разбирает пользовательский словарь редких слов для STT (через запятую, `;` или с новой строки;
+/// строки с `#` игнорируются). Очищает символы, которые отклоняет ElevenLabs (`<>{}[]\`),
+/// ограничивает до 5 слов и 50 символов на термин, до 100 терминов и 1000 символов всего.
+pub fn parse_stt_vocabulary(raw: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total_chars = 0usize;
+
+    'outer: for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        for seg in trimmed.split([',', ';']) {
+            if terms.len() >= STT_VOCAB_MAX_TERMS {
+                break 'outer;
+            }
+            let cleaned: String = seg
+                .chars()
+                .map(|c| {
+                    if matches!(c, '<' | '>' | '{' | '}' | '[' | ']' | '\\') {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let normalized = cleaned
+                .split_whitespace()
+                .take(5)
+                .collect::<Vec<_>>()
+                .join(" ");
+            if normalized.is_empty() {
+                continue;
+            }
+            let clipped = normalized
+                .chars()
+                .take(STT_VOCAB_MAX_TERM_CHARS)
+                .collect::<String>()
+                .trim_end()
+                .to_owned();
+            if clipped.is_empty() || !seen.insert(clipped.clone()) {
+                continue;
+            }
+            let term_chars = clipped.chars().count();
+            if total_chars + term_chars > STT_VOCAB_MAX_TOTAL_CHARS {
+                continue;
+            }
+            total_chars += term_chars;
+            terms.push(clipped);
+        }
+    }
+    terms
 }
 
 pub const DEFAULT_MUSIC_VOLUME: i64 = 50;
@@ -2449,5 +2510,46 @@ mod stt_model_tests {
         assert_eq!(m("gemini", ""), "gemini-3.5-transcribe");
         assert_eq!(m("gemini", "gemini-3.5-transcribe-live"), "gemini-3.5-transcribe");
         assert_eq!(m("gemini", " gemini-transcribe-1 "), "gemini-transcribe-1");
+    }
+
+    #[test]
+    fn parse_stt_vocabulary_cleans_dedups_and_caps() {
+        use super::{
+            Profile, STT_VOCAB_MAX_TERM_CHARS, STT_VOCAB_MAX_TERMS,
+            STT_VOCAB_MAX_TOTAL_CHARS, parse_stt_vocabulary,
+        };
+        assert!(parse_stt_vocabulary("  \n# comment\n , ; ").is_empty());
+        let parsed = parse_stt_vocabulary(
+            "# артисты\nWLED, Теппо;  WLED\n<My> {Mix} [v2] \\ one two three\nа, б, в",
+        );
+        assert_eq!(
+            parsed,
+            vec!["WLED", "Теппо", "My Mix v2 one two", "а", "б", "в"]
+        );
+
+        let long_term = "a".repeat(80);
+        let clipped = parse_stt_vocabulary(&long_term);
+        assert_eq!(clipped.len(), 1);
+        assert_eq!(clipped[0].chars().count(), STT_VOCAB_MAX_TERM_CHARS);
+
+        let many = (0..120)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert_eq!(parse_stt_vocabulary(&many).len(), STT_VOCAB_MAX_TERMS);
+
+        let total_cap_input = (0..30)
+            .map(|i| format!("{:02}{}", i, "x".repeat(43)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let capped = parse_stt_vocabulary(&total_cap_input);
+        assert_eq!(capped.len(), 22);
+        assert_eq!(capped.iter().map(|s| s.chars().count()).sum::<usize>(), 990);
+        assert!(
+            capped.iter().map(|s| s.chars().count()).sum::<usize>() <= STT_VOCAB_MAX_TOTAL_CHARS
+        );
+
+        let empty_profile = Profile::default();
+        assert!(!serde_json::to_string(&empty_profile).unwrap().contains("stt_vocabulary"));
     }
 }

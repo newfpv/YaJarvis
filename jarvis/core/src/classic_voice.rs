@@ -55,13 +55,16 @@ fn without_sound_tags(text:&str)->String{
     out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn gemini_stt_body(audio_b64:&str,language:&str)->Value{
+fn gemini_stt_body(audio_b64:&str,language:&str,keyterms:&[String])->Value{
     let language=language.trim();
-    let prompt=if language.is_empty(){
+    let mut prompt=if language.is_empty(){
         "Дословно расшифруй речь из этого аудио. Верни ТОЛЬКО расшифрованный текст без кавычек и пояснений.".to_string()
     }else{
         format!("Дословно расшифруй речь из этого аудио (подсказка языка: {language}, но сохраняй язык оригинала). Верни ТОЛЬКО расшифрованный текст без кавычек и пояснений.")
     };
+    if !keyterms.is_empty() {
+        prompt.push_str(&format!("\nУчитывай словарь редких слов, имён и терминов: {}.", keyterms.join(", ")));
+    }
     json!({
         "contents":[{
             "role":"user",
@@ -579,26 +582,37 @@ impl Classic {
         self.check_prompt_access()?;
         let stt=context.profile.effective_stt_engine();
         let wav_b64=B64.encode(wav(&pcm));
+        let keyterms=crate::settings::parse_stt_vocabulary(&context.profile.stt_vocabulary);
         let response=match stt {
             "openai"|"elevenlabs"=>{
                 let key=if stt=="openai"{&context.settings.openai_key}else{&context.settings.elevenlabs_key};
                 let model=crate::settings::batch_stt_model(stt,&context.profile.stt_model);
-                match context.host.provider(stt)?.request(stt,json!({"op":"stt","key":key,"model":model,"language":context.settings.language,"audio":wav_b64}),Duration::from_secs(45)).await {
+                let mut req=json!({"op":"stt","key":key,"model":model,"language":context.settings.language,"audio":wav_b64});
+                if !keyterms.is_empty() {
+                    req["keyterms"]=json!(keyterms);
+                }
+                match context.host.provider(stt)?.request(stt,req,Duration::from_secs(45)).await {
                     Ok(v) => v,
                     Err(e) => { let safe=self.record_failure(context, stt, crate::voice_error::Stage::Connect, &e); log::warn!("классический STT ({stt}): {safe}"); return Err(safe); }
                 }
             },
             "gemini"=>{
                 let model=crate::settings::batch_stt_model("gemini",&context.profile.stt_model);
-                let body=gemini_stt_body(&wav_b64,&context.settings.language);
+                let body=gemini_stt_body(&wav_b64,&context.settings.language,&keyterms);
                 match gemini_voice_request(&context.gemini(),"stt",model,body,Duration::from_secs(45)).await {
                     Ok(v) => v,
                     Err(e) => { let safe=self.record_failure(context, "gemini", crate::voice_error::Stage::Connect, &e); log::warn!("классический STT (gemini): {safe}"); return Err(safe); }
                 }
             },
-            id=>match context.host.plugin_stt(id,json!({"audio_b64":wav_b64,"format":"wav","rate":16000,"model":context.profile.stt_model,"language":context.settings.language})).await {
-                Ok(v) => v,
-                Err(e) => { let safe=self.record_failure(context, id, crate::voice_error::Stage::Connect, &e); log::warn!("классический STT ({id}): {safe}"); return Err(safe); }
+            id=>{
+                let mut req=json!({"audio_b64":wav_b64,"format":"wav","rate":16000,"model":context.profile.stt_model,"language":context.settings.language});
+                if !keyterms.is_empty() {
+                    req["keyterms"]=json!(keyterms);
+                }
+                match context.host.plugin_stt(id,req).await {
+                    Ok(v) => v,
+                    Err(e) => { let safe=self.record_failure(context, id, crate::voice_error::Stage::Connect, &e); log::warn!("классический STT ({id}): {safe}"); return Err(safe); }
+                }
             },
         };
         crate::lat::mark("STT готов");
@@ -2708,5 +2722,17 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         sess.close();
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gemini_stt_body_includes_vocabulary_only_when_non_empty() {
+        let plain = gemini_stt_body("AAAA", "ru", &[]);
+        let plain_prompt = plain["contents"][0]["parts"][0]["text"].as_str().unwrap();
+        assert!(!plain_prompt.contains("словарь редких слов"), "{plain_prompt}");
+
+        let terms = vec!["WLED".to_string(), "Теппо".to_string()];
+        let with_vocab = gemini_stt_body("AAAA", "ru", &terms);
+        let vocab_prompt = with_vocab["contents"][0]["parts"][0]["text"].as_str().unwrap();
+        assert!(vocab_prompt.contains("WLED, Теппо"), "{vocab_prompt}");
     }
 }

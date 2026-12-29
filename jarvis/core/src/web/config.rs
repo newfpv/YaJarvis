@@ -511,6 +511,14 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
     p.llm_plugin = p.llm_plugin.trim().into();
     p.live_delegate_plugin = p.live_delegate_plugin.trim().into();
     p.stt_model = p.stt_model.trim().into();
+    p.stt_vocabulary = p.stt_vocabulary.replace('\r', "").trim().into();
+    if p.stt_vocabulary.len() > 8192
+        || p.stt_vocabulary
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return bad("Словарь STT — до 8192 байт без управляющих символов");
+    }
     if p.stt_engine == "elevenlabs" && (p.stt_model.contains("realtime") || p.stt_model.ends_with("_live")) {
         p.stt_model = "scribe_v2".into(); // старая страница панели прислала realtime-модель (#60)
     }

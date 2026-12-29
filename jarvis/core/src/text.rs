@@ -299,6 +299,7 @@ impl Engine {
 
         let s = self.store.get();
         let p = s.active_profile();
+        let keyterms = crate::settings::parse_stt_vocabulary(&p.stt_vocabulary);
         let lang = language
             .map(str::trim)
             .filter(|v| !v.is_empty())
@@ -412,11 +413,11 @@ impl Engine {
                 }
                 SttProvider::OpenAi => {
                     let m = if is_primary && p.is_classic() { p.stt_model.as_str() } else { "" };
-                    ("openai", stt_cloud(&self.host, "openai", &s.openai_key, clean_b64, fmt, m, lang).await)
+                    ("openai", stt_cloud(&self.host, "openai", &s.openai_key, clean_b64, fmt, m, lang, &keyterms).await)
                 }
                 SttProvider::ElevenLabs => {
                     let m = if is_primary && p.is_classic() { p.stt_model.as_str() } else { "" };
-                    ("elevenlabs", stt_cloud(&self.host, "elevenlabs", &s.elevenlabs_key, clean_b64, fmt, m, lang).await)
+                    ("elevenlabs", stt_cloud(&self.host, "elevenlabs", &s.elevenlabs_key, clean_b64, fmt, m, lang, &keyterms).await)
                 }
                 SttProvider::Gemini => {
                     let configured = if is_primary && p.is_classic() {
@@ -426,22 +427,23 @@ impl Engine {
                     };
                     (
                         "gemini",
-                        stt_gemini(&self.host, &self.gemini_pool, &s, &gemini_keys, clean_b64, mime, lang, configured).await,
+                        stt_gemini(&self.host, &self.gemini_pool, &s, &gemini_keys, clean_b64, mime, lang, configured, &keyterms).await,
                     )
                 }
                 SttProvider::CustomPlugin(id) => {
+                    let mut req = json!({
+                        "audio_b64": clean_b64,
+                        "format": "wav",
+                        "rate": 16000,
+                        "model": p.stt_model,
+                        "language": lang.unwrap_or("")
+                    });
+                    if !keyterms.is_empty() {
+                        req["keyterms"] = json!(keyterms);
+                    }
                     let r = self
                         .host
-                        .plugin_stt(
-                            id,
-                            json!({
-                                "audio_b64": clean_b64,
-                                "format": "wav",
-                                "rate": 16000,
-                                "model": p.stt_model,
-                                "language": lang.unwrap_or("")
-                            }),
-                        )
+                        .plugin_stt(id, req)
                         .await
                         .and_then(|v| {
                             let text = v.as_str().or_else(|| v["text"].as_str()).unwrap_or("").trim();
@@ -483,22 +485,23 @@ async fn stt_cloud(
     format: &str,
     configured_model: &str,
     language: Option<&str>,
+    keyterms: &[String],
 ) -> Result<String, String> {
     let model = crate::settings::batch_stt_model(id, configured_model);
+    let mut req = json!({
+        "op": "stt",
+        "key": key,
+        "model": model,
+        "format": format,
+        "language": language.unwrap_or(""),
+        "audio": audio_b64
+    });
+    if !keyterms.is_empty() {
+        req["keyterms"] = json!(keyterms);
+    }
     let response = host
         .provider(id)?
-        .request(
-            id,
-            json!({
-                "op": "stt",
-                "key": key,
-                "model": model,
-                "format": format,
-                "language": language.unwrap_or(""),
-                "audio": audio_b64
-            }),
-            Duration::from_secs(45),
-        )
+        .request(id, req, Duration::from_secs(45))
         .await?;
     let text = response
         .as_str()
@@ -570,13 +573,17 @@ async fn stt_gemini(
     mime: &str,
     language: Option<&str>,
     configured_model: &str,
+    keyterms: &[String],
 ) -> Result<String, String> {
-    let prompt = match language {
+    let mut prompt = match language {
         Some(lang) => format!(
             "Дословно расшифруй речь из этого аудио (подсказка языка: {lang}, но сохраняй язык оригинала). Верни ТОЛЬКО расшифрованный текст без кавычек и пояснений."
         ),
         None => "Дословно расшифруй речь из этого аудио. Верни ТОЛЬКО расшифрованный текст без кавычек и пояснений.".into(),
     };
+    if !keyterms.is_empty() {
+        prompt.push_str(&format!("\nУчитывай словарь редких слов, имён и терминов: {}.", keyterms.join(", ")));
+    }
     let body = json!({
         "contents": [{
             "role": "user",

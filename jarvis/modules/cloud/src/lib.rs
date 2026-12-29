@@ -266,6 +266,16 @@ impl Provider {
                     // Иначе кашель и смех приходят текстом: «(кашляет)» (#401).
                     form = form.text("tag_audio_events", "false");
                 }
+                let keyterms = extract_stt_keyterms(params);
+                if !keyterms.is_empty() {
+                    if self.id == "elevenlabs" && !model.starts_with("scribe_v1") {
+                        for term in keyterms {
+                            form = form.text("keyterms", term);
+                        }
+                    } else if self.id == "openai" {
+                        form = form.text("prompt", openai_stt_prompt(&keyterms));
+                    }
+                }
                 client.post(self.base.join(path).unwrap()).multipart(form)
             }
             _ => return Err(format!("{} не поддерживает операцию {op}", self.id)),
@@ -1765,6 +1775,78 @@ mod gemini_tests {
     }
 }
 
+#[cfg(any(feature = "openai", feature = "elevenlabs"))]
+fn sanitize_stt_keyterms(raw: &[String]) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total_chars = 0usize;
+    for item in raw {
+        if terms.len() >= 100 {
+            break;
+        }
+        let cleaned: String = item
+            .chars()
+            .map(|c| {
+                if matches!(c, '<' | '>' | '{' | '}' | '[' | ']' | '\\') {
+                    ' '
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let normalized = cleaned
+            .split_whitespace()
+            .take(5)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let clipped = normalized
+            .chars()
+            .take(50)
+            .collect::<String>()
+            .trim_end()
+            .to_owned();
+        if clipped.is_empty() || !seen.insert(clipped.clone()) {
+            continue;
+        }
+        let n = clipped.chars().count();
+        if total_chars + n > 1000 {
+            continue;
+        }
+        total_chars += n;
+        terms.push(clipped);
+    }
+    terms
+}
+
+#[cfg(any(feature = "openai", feature = "elevenlabs"))]
+fn extract_stt_keyterms(params: &Value) -> Vec<String> {
+    let Some(arr) = params["keyterms"].as_array() else {
+        return Vec::new();
+    };
+    let raw: Vec<String> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(ToOwned::to_owned)
+        .collect();
+    sanitize_stt_keyterms(&raw)
+}
+
+#[cfg(any(feature = "openai", feature = "elevenlabs"))]
+fn openai_stt_prompt(terms: &[String]) -> String {
+    let mut out = String::new();
+    for term in terms {
+        let extra = term.chars().count() + if out.is_empty() { 0 } else { 2 };
+        if out.chars().count() + extra > 500 {
+            break;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(term);
+    }
+    out
+}
+
 #[cfg(all(test,feature="openai"))]
 mod tests {
     use super::*;
@@ -2149,5 +2231,109 @@ mod tests {
             assert!(rx.try_recv().is_err());
             server.await.unwrap();
         }
+    }
+
+    #[cfg(feature = "elevenlabs")]
+    #[tokio::test]
+    async fn elevenlabs_stt_forwards_keyterms_only_for_scribe_v2_and_newer() {
+        for (model, expect_keyterms) in [("scribe_v2", true), ("scribe_v1", false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut provider = Provider::new("elevenlabs").unwrap();
+            provider.base = format!("http://{addr}/").parse().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (mut req, mut buf) = (Vec::new(), [0u8; 4096]);
+                while !String::from_utf8_lossy(&req).trim_end().ends_with("--") {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                }
+                let text = String::from_utf8_lossy(&req);
+                if expect_keyterms {
+                    assert!(text.contains("name=\"keyterms\"\r\n\r\nWLED"), "{text}");
+                    assert!(text.contains("name=\"keyterms\"\r\n\r\nТеппо"), "{text}");
+                } else {
+                    assert!(!text.contains("name=\"keyterms\""), "{text}");
+                }
+                let resp = "{\"text\":\"ok\"}";
+                socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                            resp.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            });
+            let res = provider
+                .request(
+                    json!({
+                        "key": "test-key",
+                        "op": "stt",
+                        "model": model,
+                        "language": "ru",
+                        "keyterms": ["WLED", "Теппо", "WLED"],
+                        "audio": STANDARD.encode(b"WAVBYT")
+                    }),
+                    json!({}),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res["text"], "ok");
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn openai_stt_forwards_keyterms_as_prompt() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut provider = Provider::new("openai").unwrap();
+        provider.base = format!("http://{addr}/").parse().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let (mut req, mut buf) = (Vec::new(), [0u8; 4096]);
+            while !String::from_utf8_lossy(&req).trim_end().ends_with("--") {
+                let n = socket.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let text = String::from_utf8_lossy(&req);
+            assert!(text.contains("name=\"prompt\"\r\n\r\nWLED, Теппо"), "{text}");
+            let resp = "{\"text\":\"ok\"}";
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp}",
+                        resp.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        let res = provider
+            .request(
+                json!({
+                    "key": "test-key",
+                    "op": "stt",
+                    "model": "gpt-4o-mini-transcribe",
+                    "language": "ru",
+                    "keyterms": ["WLED", "Теппо"],
+                    "audio": STANDARD.encode(b"WAVBYT")
+                }),
+                json!({}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["text"], "ok");
+        server.await.unwrap();
     }
 }

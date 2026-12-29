@@ -22,6 +22,7 @@ export function createProfile(base, state) {
   profile.wake_words = profileWakeWords(profile);
   delete profile.wake_word;
   profile.stt_silence_s ||= 0.7;
+  profile.stt_vocabulary ??= "";
   profile.led = profile.led ? { ...profile.led, style: profile.led.style || "" } : { ...state.settings.led, style: "" };
   profile.led.brightness ||= 45;
   profile.volume ||= state.settings.volume || 40;
@@ -72,6 +73,7 @@ export function profilePayload(profile, models) {
     wake_words: profileWakeWords(profile),
     idle_s: models.idle || 8,
     stt_silence_s: models.sttSilence || 0.7,
+    stt_vocabulary: (profile.stt_vocabulary || "").trim(),
     effort: models.effort,
   };
   delete payload.wake_word;

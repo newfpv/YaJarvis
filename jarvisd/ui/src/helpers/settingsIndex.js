@@ -87,13 +87,15 @@ export const settingsIndex = [
   ["Характер", "@", "инструкция стиль", "Профиль"],
   ["Слова активации", "@", "имя ассистента джарвис", "Профиль"],
   ["Поиск в интернете", "@", "ассистент", "Модель"],
+  ["Кеш озвучки", "/storage", "очистить освободить место хранилище"],
+  ["Журналы", "/storage", "очистить освободить место логи хранилище"],
 ];
 
 const sectionNames = {
   "/speaker#alice": "Алиса и Джарвис", "/speaker#audio": "Звук", "/speaker#light": "Свет и часы", "/speaker#house": "Колонки дома",
   "/speaker#bluetooth": "Сеть", "/speaker#modes": "Режимы", "/speaker#wake": "Микрофоны", "/speaker#system": "Система",
   "/memory": "Память", "/connections": "Голос и ИИ", "/security": "Безопасность", "/security#updates": "Обновления",
-  "/security#backup": "Резервная копия", "/home-assistant": "Умный дом", "@": "Ассистент",
+  "/security#backup": "Резервная копия", "/home-assistant": "Умный дом", "/storage": "Хранилище", "@": "Ассистент",
 };
 
 const sectionName = (url) => sectionNames[url.split("?")[0]];

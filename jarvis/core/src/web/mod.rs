@@ -36,6 +36,7 @@ mod theme_catalog;
 mod plugins;
 mod remote_access;
 mod standalone;
+mod storage;
 mod system_sounds;
 pub(crate) use standalone::set_no_alice;
 pub mod state;
@@ -208,6 +209,8 @@ pub fn router(app: App) -> Router {
         .route("/api/update/install", post(update::install))
         .route("/api/update/upload", put(update::upload).layer(DefaultBodyLimit::max(jarvis_station::MAX_BINARY as usize)))
         .route("/api/stats", get(diagnostics::stats))
+        .route("/api/storage", get(storage::get))
+        .route("/api/storage/clear", post(storage::clear))
         .route("/api/logs", get(diagnostics::logs))
         .route("/api/logs/hardware", get(diagnostics::hardware))
         .route("/api/logs/report", get(diagnostics::report))

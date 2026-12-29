@@ -1811,6 +1811,11 @@ impl Host {
         p.rt.as_ref().filter(|rt| commands && rt.running())
     }
 
+    /// Подписи плагинов по id — без обхода диска.
+    pub fn plugin_names(&self) -> Vec<(String, String)> {
+        self.inner.lock().unwrap().plugins.iter().map(|(id, p)| (id.clone(), p.manifest.name.clone())).collect()
+    }
+
     pub fn scenario_targets(&self) -> Vec<Value> {
         self.inner.lock().unwrap().plugins.iter()
             .filter(|(_, p)| Self::scenario_target(p).is_some())

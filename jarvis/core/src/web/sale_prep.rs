@@ -68,7 +68,7 @@ pub(crate) struct SalePrepReport {
     pub errors: Vec<String>,
 }
 
-const PRESERVE_JARVIS_FILES: &[&str] = &[
+pub(crate) const PRESERVE_JARVIS_FILES: &[&str] = &[
     "jarvisd",
     "jarvis-supervisor",
     "jarvisd.sh",

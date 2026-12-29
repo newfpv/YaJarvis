@@ -10,6 +10,14 @@ const OLD_HEAD_MARKERS: &[&str] = &["# jarvis-dns: managed-head", "# jarvis-dns:
 const HOOK_MARKER: &str = "# jarvis-dns-filter";
 #[cfg(any(target_os = "linux", test))]
 const HOOK_ANCHOR: &str = "if change_file /etc/unbound/unbound.conf \"$ucf\"; then";
+/// Переключатель прошивки: с ним хук пишет в resolv.conf 127.0.0.1, без него — DNS роутера (так на Станции 2).
+const FIRMWARE_SWITCH: &str = "/data/unbound_enabled";
+/// Строка штатного хука с этим условием.
+const RESOLV_GATE: &str = "if [ -f /data/unbound_enabled ]; then";
+/// Пометка той же строки в нашем хуке: к условию прошивки добавлена наша метка.
+const RESOLV_TAG: &str = "# jarvis-dns-local";
+/// Наша метка в каталоге dns: пока она есть, имена ищет Unbound колонки, даже если прошивка его не включала.
+const LOCAL_MARK: &str = "local-resolver";
 #[cfg(target_os = "linux")]
 const UNBOUND_CONF: &str = "/etc/unbound/unbound.conf";
 #[cfg(target_os = "linux")]
@@ -1038,7 +1046,7 @@ fn find_tool(name: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-/// Имена колонки ищет её собственный Unbound. Если в resolv.conf стоит роутер, менять Unbound бесполезно.
+/// Имена колонки ищет её собственный Unbound. Если в resolv.conf стоит роутер, настройки Unbound ни на что не влияют.
 #[cfg(any(target_os = "linux", test))]
 fn resolves_locally(resolv: &str) -> bool {
     resolv.lines().any(|line| {
@@ -1056,7 +1064,122 @@ fn was_managed(hook: Option<&str>, head: &str, backup: bool, old_hooks: bool) ->
 #[cfg(target_os = "linux")]
 fn unbound_available() -> bool {
     std::path::Path::new(UNBOUND_CONF).is_file()
-        && std::fs::read_to_string("/etc/resolv.conf").is_ok_and(|text| resolves_locally(&text))
+        && (std::fs::read_to_string("/etc/resolv.conf").is_ok_and(|text| resolves_locally(&text)) || hook_can_switch())
+}
+
+/// Хук прошивки умеет перевести систему на Unbound колонки, даже если сейчас имена ищет роутер (Станция 2).
+#[cfg(target_os = "linux")]
+fn hook_can_switch() -> bool {
+    static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CAN.get_or_init(|| {
+        hook_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .is_some_and(|text| text.contains(RESOLV_GATE) || text.contains(RESOLV_TAG))
+    })
+}
+
+/// resolv.conf с другими серверами имён: домен, поиск и комментарии остаются на своих местах.
+#[cfg(any(target_os = "linux", test))]
+fn resolv_with(resolv: &str, servers: &[String]) -> String {
+    let names = || servers.iter().map(|s| format!("nameserver {s}"));
+    let mut out: Vec<String> = Vec::new();
+    let mut placed = false;
+    for line in resolv.lines() {
+        if line.split_whitespace().next() != Some("nameserver") {
+            out.push(line.to_string());
+        } else if !placed {
+            out.extend(names());
+            placed = true;
+        }
+    }
+    if !placed {
+        out.extend(names());
+    }
+    let mut text = out.join("\n");
+    text.push('\n');
+    text
+}
+
+#[cfg(target_os = "linux")]
+fn local_mark_path(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("dns").join(LOCAL_MARK)
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+enum ResolverStep {
+    Keep,
+    /// Имена должен искать Unbound колонки: ставим метку и пишем 127.0.0.1.
+    ToLocal,
+    /// Возвращаем серверы из DHCP: на Unbound систему переводили мы.
+    ToDhcp,
+}
+
+/// Что сделать с resolv.conf.
+/// local — имена уже ищет Unbound колонки; ours — стоит наша метка; firmware — свой Unbound включила сама прошивка;
+/// gated — в хуке есть условие с нашей меткой (без него метка ни на что не влияет); has_dhcp — серверы из DHCP известны.
+#[cfg(any(target_os = "linux", test))]
+fn resolver_step(mode: Mode, local: bool, ours: bool, firmware: bool, gated: bool, has_dhcp: bool) -> ResolverStep {
+    if mode == Mode::Auto {
+        return if ours && local && !firmware && has_dhcp { ResolverStep::ToDhcp } else { ResolverStep::Keep };
+    }
+    if gated && !local { ResolverStep::ToLocal } else { ResolverStep::Keep }
+}
+
+/// На части колонок (Станция 2) прошивка ищет имена на роутере мимо своего Unbound, и настройка DNS ни на что не влияла.
+/// Пока DNS задан в панели, систему на Unbound переводит наша метка: хук читает её при каждой аренде DHCP,
+/// а здесь то же делается сразу. В режиме «Автоматически» всё возвращается как было.
+/// answered — Unbound только что проверен и отвечает.
+#[cfg(target_os = "linux")]
+fn sync_resolver(
+    data_dir: &std::path::Path,
+    mode: Mode,
+    resolv: &str,
+    dhcp: &DhcpState,
+    verify: bool,
+    answered: bool,
+) -> Result<(), String> {
+    let resolv_path = std::path::Path::new("/etc/resolv.conf");
+    let mark = local_mark_path(data_dir);
+    let gated = mode != Mode::Auto
+        && hook_path().and_then(|path| std::fs::read_to_string(path).ok()).is_some_and(|text| text.contains(RESOLV_TAG));
+    let step = resolver_step(
+        mode,
+        resolves_locally(resolv),
+        mark.exists(),
+        std::path::Path::new(FIRMWARE_SWITCH).exists(),
+        gated,
+        !dhcp.servers.is_empty(),
+    );
+    if mode == Mode::Auto {
+        let _ = std::fs::remove_file(&mark);
+        if step == ResolverStep::ToDhcp {
+            write_system_file(resolv_path, resolv_with(resolv, &dhcp.servers).as_bytes(), 0o644)?;
+        }
+        return Ok(());
+    }
+    if !gated {
+        return Ok(());
+    }
+    if step == ResolverStep::ToLocal && !answered {
+        // При запуске ядра сети может ещё не быть: тогда систему переведёт хук при аренде DHCP.
+        let limit = std::time::Duration::from_secs(if verify { 12 } else { 3 });
+        if !local_resolves_within(limit) {
+            return if verify {
+                Err("Unbound колонки не отвечает, поэтому имена по-прежнему ищет роутер. Настройка не изменилась.".into())
+            } else {
+                Ok(())
+            };
+        }
+    }
+    if !mark.exists() {
+        let _ = std::fs::create_dir_all(data_dir.join("dns"));
+        atomic_write(&mark, b"1\n", 0o600)?;
+    }
+    if step == ResolverStep::ToLocal {
+        write_system_file(resolv_path, resolv_with(resolv, &["127.0.0.1".to_string()]).as_bytes(), 0o644)?;
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -1408,6 +1531,7 @@ fn patch_hook_text(stock: &str, exe: &str, data_dir: &str) -> Result<String, Str
     let qexe = shell_quote(exe);
     let qdata = shell_quote(data_dir);
     let gated = gated_hook_anchor();
+    let qmark = shell_quote(&format!("{}/dns/{LOCAL_MARK}", data_dir.trim_end_matches('/')));
     let snippet = format!(
         "{ind}{HOOK_MARKER}\n\
          {ind}_jarvis_dns_failed=\n\
@@ -1420,6 +1544,10 @@ fn patch_hook_text(stock: &str, exe: &str, data_dir: &str) -> Result<String, Str
         if i == pos {
             out.push_str(&snippet);
             out.push_str(&line.replacen(HOOK_ANCHOR, &gated, 1));
+        } else if line.trim() == RESOLV_GATE {
+            // К переключателю прошивки добавляем свою метку: саму прошивку и её файл не трогаем.
+            let ind: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+            out.push_str(&format!("{ind}if [ -f {FIRMWARE_SWITCH} ] || [ -f {qmark} ]; then {RESOLV_TAG}"));
         } else {
             out.push_str(line);
         }
@@ -1436,6 +1564,22 @@ fn unpatch_hook_text(text: &str) -> Option<String> {
     if !text.contains(HOOK_MARKER) {
         return Some(text.to_string());
     }
+    // Условие с нашей меткой возвращаем к строке прошивки.
+    let mut plain: String = text
+        .lines()
+        .map(|line| match line.trim_end().strip_suffix(RESOLV_TAG) {
+            Some(_) => {
+                let ind: String = line.chars().take_while(|c| *c == ' ' || *c == '\t').collect();
+                format!("{ind}{RESOLV_GATE}")
+            }
+            None => line.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.ends_with('\n') {
+        plain.push('\n');
+    }
+    let text = plain.as_str();
     let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<&str> = Vec::with_capacity(lines.len());
     let mut i = 0;
@@ -1729,6 +1873,7 @@ fn sync_unbound(data_dir: &std::path::Path, mode: Mode, entries: &[Entry], verif
     } else {
         install_patched_hook(data_dir, &exe)?;
     }
+    let mut answered = false;
     if target != current_conf {
         let write_res = write_system_file(conf_path, target.as_bytes(), 0o644);
         let installed = write_res.is_ok()
@@ -1742,7 +1887,8 @@ fn sync_unbound(data_dir: &std::path::Path, mode: Mode, entries: &[Entry], verif
             return Err(e);
         }
         // Свои серверы включаем, только если имена действительно находятся; иначе прежний конфиг.
-        if verify && mode == Mode::Custom && !local_resolves_within(std::time::Duration::from_secs(12)) {
+        answered = verify && mode == Mode::Custom && local_resolves_within(std::time::Duration::from_secs(12));
+        if verify && mode == Mode::Custom && !answered {
             let _ = write_system_file(conf_path, current_conf.as_bytes(), 0o644);
             let _ = reload_unbound();
             return Err(match entries.first().map(Entry::kind) {
@@ -1759,7 +1905,7 @@ fn sync_unbound(data_dir: &std::path::Path, mode: Mode, entries: &[Entry], verif
     if dhcp != read_dhcp_state(data_dir) {
         let _ = save_dhcp_state(data_dir, &dhcp);
     }
-    Ok(())
+    sync_resolver(data_dir, mode, &resolv, &dhcp, verify, answered)
 }
 
 // ---------- Android: netd текущей Wi-Fi сети ----------
@@ -2467,6 +2613,54 @@ forward-zone:
         assert!(patched.contains("'/data/x y'"));
         assert!(patch_hook_text("#!/bin/sh\necho no anchor\n", "/x", "/y").is_err());
         assert!(unpatch_hook_text("# jarvis-dns-filter\nif foo; then\n").is_none());
+    }
+
+    #[test]
+    fn hook_reads_our_mark_next_to_the_firmware_switch() {
+        // Станция 2: без переключателя прошивки хук пишет в resolv.conf роутер. Наш хук добавляет к условию свою метку.
+        let stock = "build_resolv_conf()\n{\n\tif [ -f /data/unbound_enabled ]; then\n\t\tservers=\"nameserver 127.0.0.1$NL\"\n\tfi\n\tprintf %s \"$uservers\" >> $ucf\n\tif change_file /etc/unbound/unbound.conf \"$ucf\"; then\n\t\treload\n\tfi\n}\n";
+        let patched = patch_hook_text(stock, "/opt/jarvis", "/data/opt/jarvisd").unwrap();
+        assert!(
+            patched.contains("\tif [ -f /data/unbound_enabled ] || [ -f '/data/opt/jarvisd/dns/local-resolver' ]; then # jarvis-dns-local\n"),
+            "{patched}"
+        );
+        assert!(!patched.lines().any(|l| l.trim() == RESOLV_GATE));
+        assert_eq!(patch_hook_text(&patched, "/other", "/other").unwrap(), patched);
+        assert_eq!(unpatch_hook_text(&patched).unwrap(), stock);
+        // Хук без переключателя (имена всегда ищет Unbound) остаётся как был.
+        let plain = "\tif change_file /etc/unbound/unbound.conf \"$ucf\"; then\n\t\treload\n\tfi\n";
+        assert!(!patch_hook_text(plain, "/opt/jarvis", "/data").unwrap().contains(RESOLV_TAG));
+    }
+
+    #[test]
+    fn resolv_conf_switches_between_router_and_local_unbound() {
+        let router = "# Generated by dhcpcd from wlan0.dhcp\ndomain lan\nnameserver 192.168.1.1\nnameserver fdab::1\n# tail\n";
+        let local = resolv_with(router, &["127.0.0.1".to_string()]);
+        assert_eq!(local, "# Generated by dhcpcd from wlan0.dhcp\ndomain lan\nnameserver 127.0.0.1\n# tail\n");
+        assert!(resolves_locally(&local) && !resolves_locally(router));
+        assert_eq!(resolv_with(&local, &["192.168.1.1".to_string(), "fdab::1".to_string()]), router);
+        assert_eq!(resolv_with("domain lan\n", &["127.0.0.1".to_string()]), "domain lan\nnameserver 127.0.0.1\n");
+    }
+
+    #[test]
+    fn resolver_moves_to_unbound_only_while_dns_is_set_in_the_panel() {
+        use ResolverStep::*;
+        // Станция 2: имена ищет роутер, хук с нашим условием уже стоит.
+        for mode in [Mode::Custom, Mode::Dhcp] {
+            assert_eq!(resolver_step(mode, false, false, false, true, true), ToLocal);
+            // Уже на Unbound (Мини 2 или повторное сохранение) — трогать нечего.
+            assert_eq!(resolver_step(mode, true, true, false, true, true), Keep);
+            // В хуке нет условия: метку никто не прочитает, систему не переводим.
+            assert_eq!(resolver_step(mode, false, false, false, false, true), Keep);
+        }
+        // «Автоматически»: возвращаем роутер, только если переводили мы.
+        assert_eq!(resolver_step(Mode::Auto, true, true, false, false, true), ToDhcp);
+        // Свой Unbound включила прошивка (Мини 2) — оставляем как есть.
+        assert_eq!(resolver_step(Mode::Auto, true, true, true, false, true), Keep);
+        assert_eq!(resolver_step(Mode::Auto, true, false, false, false, true), Keep);
+        // Серверы из DHCP неизвестны: лучше Unbound, чем пустой resolv.conf.
+        assert_eq!(resolver_step(Mode::Auto, true, true, false, false, false), Keep);
+        assert_eq!(resolver_step(Mode::Auto, false, true, false, false, true), Keep);
     }
 
     #[test]

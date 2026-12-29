@@ -93,6 +93,7 @@
   import { musicData } from "#state/player.js";
   import Lighting from "./Lighting/Lighting.svelte";
   import NightMode from "./NightMode/NightMode.svelte";
+  import { DNS_PROVIDERS, bestKind, findPreset, kindOf, kindsFor, presetValue, providerLabel } from "./dnsPresets.js";
 
   const controller = new AbortController();
   const { signal } = controller;
@@ -110,7 +111,21 @@
   let supportsBattery = $derived(state.speaker?.model_id === "mini3pro");
   let dnsBackend = $derived(state.dns?.backend || "none");
   let dnsDot = $derived(!!state.dns?.dot);
+  let dnsDoh = $derived(!!state.dns?.doh);
   let dnsMode = $derived(settings.dns_mode || "auto");
+  let dnsCaps = $derived({ dot: dnsDot, doh: dnsDoh });
+  let dnsKinds = $derived(kindsFor(dnsCaps));
+  // Готовый сервер считается выбранным, только пока действуют свои серверы.
+  let dnsPreset = $derived(dnsMode === "custom" ? findPreset(settings.dns_servers) : null);
+  let dnsProvider = $derived(DNS_PROVIDERS.find((p) => p.id === dnsPreset?.provider));
+  // Шифрование, выбранное раньше сервера: сохранится вместе с ним.
+  let dnsKindPick = $state("");
+  let dnsKind = $derived.by(() => {
+    const kind = dnsPreset?.kind || dnsKindPick || (dnsMode === "custom" && kindOf(settings.dns_servers)) || bestKind(dnsCaps);
+    return dnsKinds.some((k) => k.id === kind) ? kind : "plain";
+  });
+  // Режим и серверы применяются на колонке по очереди, поэтому второй выбор ждёт первого.
+  let dnsBusy = $derived(pending.has("dns_servers") || pending.has("dns_mode"));
   let battery = $state.raw(null);
   let readingBattery = $state(false);
   async function readBattery() {
@@ -292,6 +307,29 @@
     void save(key, () => ({ [key]: value }), message);
   }
 
+  function applyDnsPreset(select, providerId, kind, shown) {
+    const provider = DNS_PROVIDERS.find((p) => p.id === providerId);
+    const value = presetValue(providerId, kind);
+    if (!provider || !value) return;
+    void save("dns_servers", () => ({ dns_servers: value, dns_mode: "custom" }), `DNS: ${provider.title}`)
+      // Колонка могла отказать (сервер не ответил): список показывает то, что действует на самом деле.
+      .finally(() => { select.value = shown(); });
+  }
+
+  function pickDnsProvider(event) {
+    const select = event.currentTarget;
+    applyDnsPreset(select, select.value, dnsKind, () => dnsPreset?.provider || "");
+  }
+
+  function pickDnsKind(event) {
+    const select = event.currentTarget;
+    if (!dnsPreset) {
+      dnsKindPick = select.value;
+      return;
+    }
+    applyDnsPreset(select, dnsPreset.provider, select.value, () => dnsKind);
+  }
+
   function saveDnsMode(event) {
     const mode = event.currentTarget.value;
     if (mode === "custom" && !(settings.dns_servers || "").trim()) {
@@ -462,7 +500,7 @@
     {:else if dnsMode === "dhcp"}
       <small>Используется только DNS из DHCP/роутера, облачные серверы Яндекса убираются. Подходит для AdGuard Home по DHCP.</small>
     {:else if dnsMode === "custom"}
-      <small>Через запятую или пробел, до трёх адресов: 1.1.1.1, 8.8.8.8. {#if dnsDot}DoT: tls://1.1.1.1#cloudflare-dns.com.{/if} Локальные домены из DHCP идут через DNS из DHCP.</small>
+      <small>Через запятую или пробел, до трёх адресов одного вида: 1.1.1.1, 8.8.8.8. {#if dnsDot}DoT: tls://1.1.1.1#cloudflare-dns.com.{/if} {#if dnsDoh}DoH: https://cloudflare-dns.com/dns-query; для своего DoH-сервера добавьте его IP после #: https://dns.example/dns-query#203.0.113.1. Если DoH-сервер не ответит, колонка спросит DNS роутера или найдёт адрес сама, уже без шифрования.{/if} Локальные домены из DHCP идут через DNS из DHCP.</small>
     {:else}
       <small>Штатный DNS колонки: серверы из облака и DHCP, локальные домены работают как настроено сетью. Если на роутере свои правила DNS и какой-то сервис с колонки не открывается, выберите «Только DNS из DHCP».</small>
     {/if}
@@ -470,10 +508,39 @@
       <p class="err" role="alert">{state.dns.error}</p>
     {/if}
   </div>
+  {#if dnsBackend !== "none"}
+    <div class="f">
+      <label for="s-dns-preset">Готовые DNS-серверы</label>
+      <select id="s-dns-preset" value={dnsPreset?.provider || ""} disabled={dnsBusy} onchange={pickDnsProvider}>
+        {#if !dnsPreset}
+          <option value="">{dnsMode === "custom" ? "Свои серверы" : "Выбрать…"}</option>
+        {/if}
+        {#each DNS_PROVIDERS as provider (provider.id)}
+          <option value={provider.id}>{providerLabel(provider)}</option>
+        {/each}
+      </select>
+      {#if dnsProvider}
+        <small>{dnsProvider.note} Адреса: {dnsProvider.ips.join(", ")}.</small>
+      {:else}
+        <small>Выбор сразу сохранит серверы и включит «Свои серверы». Сначала колонка проверит, что сервер отвечает: это занимает до 20 секунд.</small>
+      {/if}
+    </div>
+    {#if dnsKinds.length > 1}
+      <div class="f">
+        <label for="s-dns-kind">Шифрование DNS</label>
+        <select id="s-dns-kind" value={dnsKind} disabled={dnsBusy} onchange={pickDnsKind}>
+          {#each dnsKinds as kind (kind.id)}
+            <option value={kind.id}>{kind.title}</option>
+          {/each}
+        </select>
+        <small>С шифрованием провайдер не видит, какие адреса запрашивает колонка, и не может подменить ответ. DoT надёжнее; DoH выручает, если DoT в вашей сети закрыт.{#if !dnsPreset}{" "}Действует для готовых серверов: применится, когда выберете сервер выше.{/if}</small>
+      </div>
+    {/if}
+  {/if}
   <div class="f">
     <label for="s-dns-servers">Свои DNS-серверы</label>
     <input id="s-dns-servers" type="text" value={settings.dns_servers || ""} disabled={pending.has("dns_servers") || dnsBackend === "none"}
-      placeholder={dnsDot ? "1.1.1.1 или tls://1.1.1.1#cloudflare-dns.com" : "1.1.1.1, 8.8.8.8"} autocomplete="off" spellcheck="false" onchange={(event) => saveText(event, "dns_servers")}>
+      placeholder={dnsDoh ? "1.1.1.1, tls://1.1.1.1#cloudflare-dns.com или https://cloudflare-dns.com/dns-query" : dnsDot ? "1.1.1.1 или tls://1.1.1.1#cloudflare-dns.com" : "1.1.1.1, 8.8.8.8"} autocomplete="off" spellcheck="false" onchange={(event) => saveText(event, "dns_servers")}>
   </div>
   <div class="f">
     <label for="wifi-ap">Другая сеть Wi-Fi</label>

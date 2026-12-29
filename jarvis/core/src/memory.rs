@@ -571,7 +571,7 @@ fn stream_archive<F: FnMut(ChatTurn) -> bool>(path: &std::path::Path, mut f: F) 
 
 impl Memory {
     pub fn load(path: PathBuf, enabled: Box<dyn Fn() -> bool + Send + Sync>, clock: Box<dyn Fn() -> Zoned + Send + Sync>) -> Arc<Memory> {
-        let mut st = St { d: std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(), ..Default::default() };
+        let mut st = St { d: read_chat(&path), ..Default::default() };
         let m = Memory { path, profiles: Mutex::default(), st: Mutex::default(), enabled, clock, summarize: Mutex::default(), rt: tokio::runtime::Handle::try_current().ok() };
         let mut dirty = false;
         st.d.next = st.d.next.max(1);
@@ -706,7 +706,7 @@ impl Memory {
                 let _ = serde_json::to_writer(&mut wr, t);
                 let _ = wr.write_all(b"\n");
             }
-            if wr.flush().is_ok() {
+            if wr.flush().is_ok() && wr.get_ref().sync_all().is_ok() {
                 let _ = std::fs::rename(&tmp, &p);
             }
         }
@@ -762,7 +762,7 @@ impl Memory {
             recent_q.push_back(t);
             true
         });
-        if wr.flush().is_ok() && std::fs::rename(&tmp, &p).is_ok() {
+        if wr.flush().is_ok() && wr.get_ref().sync_all().is_ok() && std::fs::rename(&tmp, &p).is_ok() {
             st.archive_len = kept;
             st.archive_first_ts = first_ts;
             st.chat_turns = chat_turns;
@@ -804,16 +804,13 @@ impl Memory {
         if let Ok(bytes) = std::fs::read(&self.path)
             && !bytes.is_empty()
         {
-            let _ = write_private(&self.path.with_extension("bak.json"), &bytes);
+            let _ = crate::settings::write_atomic(&self.path.with_extension("bak.json"), &bytes, 0o600);
         }
     }
 
     fn save(&self, st: &St) {
         let Ok(b) = serde_json::to_vec(&st.d) else { return };
-        let tmp = self.path.with_extension("json.tmp");
-        if write_private(&tmp, &b).is_ok() {
-            let _ = std::fs::rename(&tmp, &self.path);
-        }
+        let _ = crate::settings::write_atomic(&self.path, &b, 0o600);
     }
 
     /// Номер беседы для ChatGPT (один на все звонки).
@@ -1210,8 +1207,8 @@ impl Memory {
                         m.text = drop_lines(&m.text, t);
                     }
                 }
-                self.backup();
                 self.save(&st);
+                self.backup(); // забытое не должно вернуться из копии
                 return;
             }
             st.compacting = true;
@@ -1267,6 +1264,9 @@ impl Memory {
         }
         st.d.summary_at = now.timestamp().as_second();
         self.save(&st);
+        if terms.iter().any(|t| !t.is_empty()) {
+            self.backup(); // забытое не должно вернуться из копии
+        }
         log::info!("память: переписана по просьбе хозяина ({} правок)", edits.len());
     }
 
@@ -1417,6 +1417,7 @@ impl Memory {
         let mut st = self.st.lock().unwrap();
         st.reset();
         self.save(&st);
+        self.backup();
     }
 
     /// «Стереть память»: досье, летопись и архив.
@@ -1435,6 +1436,7 @@ impl Memory {
         st.forgets.clear();
         let _ = std::fs::remove_file(self.archive_path());
         self.save(&st);
+        let _ = std::fs::remove_file(self.path.with_extension("bak.json"));
     }
 
     /// Любая правка руками отменяет сжатие, которое шло в этот момент (оно повторится само).
@@ -1442,6 +1444,7 @@ impl Memory {
         st.epoch += 1;
         st.profile_rev += 1;
         self.save(st);
+        self.backup();
     }
 
     pub fn set_profile(&self, text: &str) -> Result<(), String> {
@@ -1469,6 +1472,7 @@ impl Memory {
         }
         st.epoch += 1;
         st.profile_rev += 1;
+        self.backup();
         Ok(())
     }
 
@@ -1590,12 +1594,15 @@ impl Memory {
     }
 }
 
-fn write_private(p: &std::path::Path, b: &[u8]) -> std::io::Result<()> {
-    let mut o = std::fs::OpenOptions::new();
-    o.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    o.open(p)?.write_all(b)
+/// Память с диска. Основной файл испорчен (колонку выдернули из розетки посреди записи) — берём копию:
+/// начать с пустой значит следующей же записью стереть всё, что Джарвис знал.
+fn read_chat(path: &std::path::Path) -> Saved {
+    let Ok(bytes) = std::fs::read(path) else { return Default::default() };
+    serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+        let copy = std::fs::read(path.with_extension("bak.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+        log::warn!("память: файл разговора повреждён ({e}), {}", if copy.is_some() { "восстановил из копии" } else { "копии нет, начинаю заново" });
+        copy.unwrap_or_default()
+    })
 }
 
 /// Инструкции для модели про память (в начало звонка).
@@ -1665,6 +1672,34 @@ mod tests {
         assert!(a.search("Динозавры", "").contains("Трицератопс"));
         assert!(m.scoped(None).context(KEEP_CHARS).contains("общий разговор"));
         assert!(!m.scoped(None).context(KEEP_CHARS).contains("Оладьи"));
+    }
+
+    /// Колонку выдернули из розетки: файл пустой, а память должна вернуться из копии.
+    #[test]
+    fn broken_chat_file_is_restored_from_the_copy() {
+        let dir = std::env::temp_dir().join(format!("jmem-broken-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = mem(&dir);
+        m.st.lock().unwrap().d.profile = "Любит острое".into();
+        m.add("привет", "и тебе");
+        let thread = m.thread();
+        m.backup();
+        drop(m);
+        std::fs::write(dir.join("chatgpt-chat.json"), b"").unwrap();
+        let m = mem(&dir);
+        assert_eq!(m.thread(), thread);
+        assert!(m.context(KEEP_CHARS).contains("Любит острое"));
+        // Удалили факт в панели, а потом стёрли всё: из копии ничего не возвращается.
+        m.set_profile("Любит чай").unwrap();
+        drop(m);
+        std::fs::write(dir.join("chatgpt-chat.json"), b"").unwrap();
+        let m = mem(&dir);
+        assert!(m.facts().contains("чай") && !m.facts().contains("острое"));
+        m.erase();
+        drop(m);
+        std::fs::write(dir.join("chatgpt-chat.json"), b"").unwrap();
+        assert!(mem(&dir).facts().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

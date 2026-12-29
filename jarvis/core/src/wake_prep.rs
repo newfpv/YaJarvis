@@ -105,12 +105,31 @@ async fn prepare_room(plugins: &Arc<crate::plugins::Host>, config: &Value, devic
     }
 }
 
+async fn summary_weather(plugins: &crate::plugins::Host) -> Option<String> {
+    use crate::plugins::bridge::{CallError, new_request_id};
+
+    for attempt in 1..=2 {
+        let result = plugins.call_plugin(
+            "alarm-summary", "weather", "get_weather", json!({"day": "today"}),
+            Duration::from_secs(12), &new_request_id("alarm-summary"), false,
+        ).await;
+        match result {
+            Ok(Value::String(answer)) if !answer.trim().is_empty() => {
+                crate::led::show_weather_text(&answer);
+                log::info!("сводка после будильника: погода получена, попытка {attempt}");
+                return Some(answer);
+            }
+            Err(CallError::NotFound(_)) => return None,
+            Err(error) => log::info!("сводка после будильника: погода, попытка {attempt}, {}", error.code()),
+            Ok(_) => log::info!("сводка после будильника: пустой ответ о погоде, попытка {attempt}"),
+        }
+    }
+    Some("Не удалось получить прогноз погоды.".into())
+}
+
 async fn say_summary(timers: Arc<Timers>, store: crate::settings::Store, plugins: Arc<crate::plugins::Host>,
     engine: Arc<crate::engine::Engine>) {
-    let weather = match plugins.command_outcome("какая сейчас погода", None).await {
-        crate::plugins::CommandOutcome::Handled(answer) if crate::led_scene::weather_from_text(&answer).is_some() => Some(answer),
-        _ => None,
-    };
+    let weather = summary_weather(&plugins).await;
     // Дать договорить «сигнал выключен»; новый сигнал сводку отменяет.
     for _ in 0..60 {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -119,7 +138,12 @@ async fn say_summary(timers: Arc<Timers>, store: crate::settings::Store, plugins
         }
         if !engine.talking() {
             let text = summary(&store.with(|s| s.now()), &timers.list(), weather.as_deref());
-            engine.say_text(&text);
+            // Озвучка синхронно ждёт голосовую сессию, которая работает на Tokio.
+            tokio::task::spawn_blocking(move || {
+                if !timers.is_ringing() {
+                    engine.say_text(&text);
+                }
+            });
             return;
         }
     }
@@ -209,6 +233,37 @@ mod tests {
             json!({"entity_id": "light.bed", "action": "turn_on"}),
             json!({"entity_id": "cover.blind", "action": "open_cover"}),
         ]);
+    }
+
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn summary_retries_weather_and_reports_unavailability() {
+        let dir = std::env::temp_dir().join(format!("jarvis-alarm-weather-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins/weather");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("plugin.json"), json!({
+            "id": "weather", "name": "Погода", "version": "1", "kind": "lua", "category": "info",
+            "main": "main.lua", "permissions": ["tools"],
+        }).to_string()).unwrap();
+        std::fs::write(plugin.join("main.lua"), r#"
+            local calls = 0
+            return {tools = {{name = "get_weather", description = "Погода",
+                parameters = {type = "object"},
+                handler = function(args)
+                    calls = calls + 1
+                    assert(args.day == "today")
+                    if calls ~= 2 then error("нет ответа (таймаут)") end
+                    return "Сейчас +2 градуса, без осадков."
+                end
+            }}}
+        "#).unwrap();
+        let host = crate::plugins::Host::new(dir.clone(), Default::default());
+        assert_eq!(summary_weather(&host).await, None);
+        host.load().await;
+        assert_eq!(summary_weather(&host).await.as_deref(), Some("Сейчас +2 градуса, без осадков."));
+        assert_eq!(summary_weather(&host).await.as_deref(), Some("Не удалось получить прогноз погоды."));
+        host.stop_all().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

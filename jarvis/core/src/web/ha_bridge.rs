@@ -320,7 +320,7 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
     impl Drop for RestoreVol {
         fn drop(&mut self) {
             if let Some(old) = self.0.take() {
-                let _ = crate::speakervol::set_alice_volume(old);
+                let _ = crate::speakervol::set_alice_volume_quiet(old);
             }
         }
     }
@@ -366,7 +366,7 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
         };
         let _vol_guard = if let Some(v) = target_vol {
             let old = crate::speakervol::speaker_volume();
-            let _ = crate::speakervol::set_alice_volume(v);
+            let _ = crate::speakervol::set_alice_volume_quiet(v);
             Some(RestoreVol(old))
         } else {
             None
@@ -684,6 +684,8 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
                 return bad(e.to_string());
             }
             app.engine.leds.configure(&app.store.led_for());
+            let store = app.store.clone();
+            let _ = tokio::task::spawn_blocking(move || crate::speakervol::night_cap(&store)).await;
             reply(StatusCode::OK, json!({"ok": true, "night_mode": enabled}))
         }
         "wake" => {

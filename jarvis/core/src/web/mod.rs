@@ -155,6 +155,7 @@ pub fn ok() -> Response {
 pub fn router(app: App) -> Router {
     let training = Router::new()
         .merge(training::routes())
+        .route("/api/train/wake/refine", post(wake_profiles::refine))
         .route("/api/train/wake/capture", post(wake_profiles::capture))
         .route("/api/train/wake/train", post(wake_profiles::train).layer(DefaultBodyLimit::max(crate::training_io::BODY_BYTES)))
         .route("/api/train/wake/test/{id}", post(wake_profiles::test))
@@ -329,6 +330,7 @@ pub fn router(app: App) -> Router {
                 .layer(DefaultBodyLimit::max(crate::sounds::ALARM_SOUND_MAX)),
         )
         .route("/api/timers/{id}/sound/test", post(standalone::alarm_item_sound_test))
+        .route("/api/timers/stopwatch", post(standalone::stopwatch))
         .route("/api/timers/snooze", post(standalone::timers_snooze))
         .route("/api/timers/dismiss", post(standalone::timers_dismiss))
         .route("/api/bluetooth", get(standalone::bt_get).post(standalone::bt_post))
@@ -500,9 +502,28 @@ async fn bind_listener_for(addr: &str, explicit: bool, reserved: bool) -> std::i
     }
 }
 
+fn sort_outputs_by_order(items: &mut [Value], order: &[String]) {
+    if order.is_empty() {
+        return;
+    }
+    let rank = |v: &Value| -> usize {
+        let id = v["id"].as_str().unwrap_or("");
+        order.iter().position(|x| x == id).unwrap_or(usize::MAX)
+    };
+    items.sort_by_key(rank);
+}
+
 fn merge_outputs_snapshot(house: &Value, virt: Option<&Value>) -> Value {
     let local_name = house["local_name"].as_str().unwrap_or("Колонка").to_string();
+    let local_model = house["model"].as_str().unwrap_or("unknown");
     let house_local_active = house["local_active"].as_bool().unwrap_or(true);
+    let output_order: Vec<String> = house["output_order"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect();
     let peers = house["peers"].as_array().cloned().unwrap_or_default();
     let stereo_side = house["stereo_side"].as_str().unwrap_or("off");
     let stereo_partner_id = house["stereo_partner_id"].as_str();
@@ -546,16 +567,18 @@ fn merge_outputs_snapshot(house: &Value, virt: Option<&Value>) -> Value {
         house_local_active
     };
 
-    let mut outputs = vec![json!({
+    let mut physical = vec![json!({
         "id": "station",
         "kind": "station",
         "group": "physical",
         "label": local_name,
         "sub": "эта колонка",
+        "model": local_model,
         "online": true,
         "active": local_active,
         "channel": local_channel,
     })];
+    let mut virtual_items = Vec::new();
     let mut active_ids = Vec::new();
     let mut active_names = Vec::new();
     let mut all_online_ids = vec!["station".to_string()];
@@ -584,13 +607,14 @@ fn merge_outputs_snapshot(house: &Value, virt: Option<&Value>) -> Value {
             ("right", true) => json!("L"),
             _ => Value::Null,
         };
-        outputs.push(json!({
+        physical.push(json!({
             "id": wire_id,
             "kind": "house",
             "house_id": id,
             "group": "physical",
             "label": name,
             "sub": "колонка в доме",
+            "model": p.get("model").cloned().unwrap_or(Value::Null),
             "online": online,
             "active": active,
             "channel": partner_channel,
@@ -613,12 +637,17 @@ fn merge_outputs_snapshot(house: &Value, virt: Option<&Value>) -> Value {
             active_ids.push(nid.to_string());
             active_names.push(label.clone());
         }
-        outputs.push((*n).clone());
-        if let Some(last) = outputs.last_mut().and_then(Value::as_object_mut) {
+        virtual_items.push((*n).clone());
+        if let Some(last) = virtual_items.last_mut().and_then(Value::as_object_mut) {
             last.insert("active".into(), json!(active));
             last.insert("group".into(), json!("virtual"));
         }
     }
+
+    sort_outputs_by_order(&mut physical, &output_order);
+    sort_outputs_by_order(&mut virtual_items, &output_order);
+    let mut outputs = physical;
+    outputs.extend(virtual_items);
 
     let online_count = all_online_ids.len();
     let all_active = online_count >= 2 && active_ids.len() == online_count;
@@ -651,6 +680,7 @@ fn merge_outputs_snapshot(house: &Value, virt: Option<&Value>) -> Value {
         "is_follower": is_follower,
         "lead_name": lead_name,
         "sync_volume": sync_volume,
+        "output_order": output_order,
         "can_stereo": can_stereo,
         "outputs": outputs,
     })
@@ -797,6 +827,15 @@ pub(crate) async fn apply_bridge_output_command(
     if v.get("leave_follower").and_then(Value::as_bool) == Some(true) {
         crate::multiroom::house::disconnect_current().await?;
         let house_after = crate::multiroom::house::physical_snapshot();
+        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref()));
+    }
+    if let Some(arr) = v.get("order").and_then(Value::as_array) {
+        let ids: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let house_after = crate::multiroom::house::set_output_order(&ids).await?;
         return Ok(merge_outputs_snapshot(&house_after, virt.as_ref()));
     }
     if let Some(enabled) = v.get("sync_volume").and_then(Value::as_bool) {
@@ -1002,5 +1041,41 @@ mod tests {
         let merged_none = merge_outputs_snapshot(&house, Some(&all_offline));
         assert_eq!(merged_none["has_virtual"], false);
         assert_eq!(merged_none["outputs"].as_array().unwrap().len(), 1);
+    }
+    #[test]
+    fn merge_outputs_snapshot_sorts_groups_and_preserves_models_and_icons() {
+        let house = json!({
+            "local_name": "Зал",
+            "model": "midi",
+            "local_active": true,
+            "output_order": ["house:p2", "station", "node:ph1"],
+            "active_peers": [],
+            "peers": [
+                { "id": "p1", "name": "Кухня", "model": "lite2", "online": true, "active": false },
+                { "id": "p2", "name": "Спальня", "model": "mini2", "online": true, "active": false }
+            ]
+        });
+        let virt = json!({
+            "active_local": true,
+            "active_node_ids": [],
+            "outputs": [
+                { "id": "node:pc1", "node_id": "pc1", "kind": "node", "group": "virtual", "label": "ПК", "icon": "pc", "online": true },
+                { "id": "node:ph1", "node_id": "ph1", "kind": "node", "group": "virtual", "label": "Телефон", "icon": "phone", "online": true }
+            ]
+        });
+        let merged = merge_outputs_snapshot(&house, Some(&virt));
+        let ids: Vec<&str> = merged["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["id"].as_str().unwrap())
+            .collect();
+        // Unlisted p1 goes to the end of physical; unlisted pc1 goes to the end of virtual.
+        assert_eq!(ids, vec!["house:p2", "station", "house:p1", "node:ph1", "node:pc1"]);
+        assert_eq!(merged["outputs"][0]["model"], "mini2");
+        assert_eq!(merged["outputs"][1]["model"], "midi");
+        assert_eq!(merged["outputs"][2]["model"], "lite2");
+        assert_eq!(merged["outputs"][3]["icon"], "phone");
+        assert_eq!(merged["outputs"][4]["icon"], "pc");
     }
 }

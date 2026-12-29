@@ -186,7 +186,37 @@ pub async fn train(
     if let Err(error) = tokio::fs::write(transfer.path(), &body).await {
         return bad(error.to_string());
     }
-    let trained = training_io::call(&app.plugins, "training.train", json!({"file":transfer.path()}), std::time::Duration::from_secs(180)).await;
+    save_trained(app, guard, phrase, "training.train", json!({"file":transfer.path()})).await
+}
+
+pub async fn refine(State(app): State<App>, Json(input): Json<Selection>) -> Response {
+    let Ok(guard) = app.wake_update.clone().try_lock_owned() else {
+        return bad("Идёт другая запись или обучение");
+    };
+    let (selected, sensitivity) = app.store.with(|s| (s.wake_profile.clone(), s.wake_sensitivity));
+    if selected.is_empty() || selected != input.id {
+        return bad("Активная фраза изменилась. Обновите страницу");
+    }
+    let data = app.data_dir.clone();
+    let phrase = match tokio::task::spawn_blocking(move || {
+        wake_profiles::get(&data, &selected).map(|(phrase, _)| phrase)
+    }).await {
+        Ok(Ok(phrase)) => phrase,
+        _ => return bad("Модель выбранной фразы не найдена"),
+    };
+    save_trained(app, guard, phrase, "training.refine", json!({
+        "profile_id": input.id, "sensitivity": sensitivity,
+    })).await
+}
+
+async fn save_trained(
+    app: App,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    phrase: String,
+    method: &str,
+    params: serde_json::Value,
+) -> Response {
+    let trained = training_io::call(&app.plugins, method, params, std::time::Duration::from_secs(180)).await;
     let head = match trained.and_then(|value| B64.decode(value.as_str().unwrap_or_default()).map_err(|error| error.to_string())) {
         Ok(head) => head,
         Err(error) => return bad(error),

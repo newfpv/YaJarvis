@@ -122,9 +122,8 @@
   }
 
   function changeSettings(changes, message = "Сохранено") {
-    const next = { off: !!settings.off, separate: !!settings.separate, provider, model: settings.model || "", ...changes };
     void run(async () => {
-      await api("PUT", "/api/settings", { memory: next });
+      await api("PUT", "/api/settings", { memory: changes });
       if (signal.aborted) return;
       await reload();
       await loadMemory();

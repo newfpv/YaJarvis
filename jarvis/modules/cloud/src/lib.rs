@@ -262,6 +262,10 @@ impl Provider {
                         language.to_string(),
                     );
                 }
+                if self.id == "elevenlabs" {
+                    // Иначе кашель и смех приходят текстом: «(кашляет)» (#401).
+                    form = form.text("tag_audio_events", "false");
+                }
                 client.post(self.base.join(path).unwrap()).multipart(form)
             }
             _ => return Err(format!("{} не поддерживает операцию {op}", self.id)),
@@ -1297,6 +1301,28 @@ mod tests {
         });
         let b64 = STANDARD.encode(b"OGGBYT");
         let res=provider.request(json!({"key":"test-key","op":"stt","model":"gpt-4o-mini-transcribe","format":"ogg","audio":b64}),json!({})).await.unwrap();
+        assert_eq!(res["text"],"привет");
+        server.await.unwrap();
+    }
+    #[cfg(feature = "elevenlabs")]
+    #[tokio::test]
+    async fn elevenlabs_does_not_describe_coughs(){
+        use tokio::io::{AsyncReadExt,AsyncWriteExt};
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();
+        let mut provider=Provider::new("elevenlabs").unwrap();provider.base=format!("http://{addr}/").parse().unwrap();
+        let server=tokio::spawn(async move {
+            let (mut socket,_)=listener.accept().await.unwrap();
+            let (mut req,mut buf)=(Vec::new(),[0u8;4096]);
+            while !String::from_utf8_lossy(&req).trim_end().ends_with("--") {
+                let n=socket.read(&mut buf).await.unwrap();
+                if n==0 { break; }
+                req.extend_from_slice(&buf[..n]);
+            }
+            let text=String::from_utf8_lossy(&req);
+            assert!(text.contains("name=\"tag_audio_events\"\r\n\r\nfalse"), "{text}");
+            socket.write_all("HTTP/1.1 200 OK\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"text\":\"привет\"}".as_bytes()).await.unwrap();
+        });
+        let res=provider.request(json!({"key":"test-key","op":"stt","model":"scribe_v2","language":"ru","audio":STANDARD.encode(b"WAVBYT")}),json!({})).await.unwrap();
         assert_eq!(res["text"],"привет");
         server.await.unwrap();
     }

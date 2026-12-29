@@ -39,6 +39,7 @@ pub struct Script {
     events: bool,
     status: Arc<Mutex<String>>,
     stopped: Arc<AtomicBool>,
+    ring: Arc<super::ring::Session>,
     audio: Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>,
     /// Закрывается, когда поток плагина завершился: после stop() таймеры уже ничего не пишут.
     exited: Mutex<Option<oneshot::Receiver<()>>>,
@@ -66,6 +67,7 @@ struct Vm {
     wall: Arc<Mutex<Instant>>,
     timers: api::Timers,
     callbacks: api::Callbacks,
+    ring: Arc<super::ring::Session>,
     audio: Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>,
 }
 
@@ -79,6 +81,7 @@ impl Vm {
         stopped: Arc<AtomicBool>,
         runtime: tokio::runtime::Handle,
         mailbox: mpsc::WeakSender<Request>,
+        ring: Arc<super::ring::Session>,
     ) -> mlua::Result<(Self, Capabilities)> {
         let root = dir.canonicalize().map_err(mlua::Error::external)?;
         let main = dir
@@ -133,6 +136,7 @@ impl Vm {
             wall.clone(),
             mailbox,
             callbacks.clone(),
+            ring.clone(),
         )?;
         api.set("settings", lua.to_value(&settings)?)?;
         api.set(
@@ -276,6 +280,7 @@ impl Vm {
             wall,
             timers,
             callbacks,
+            ring,
             audio: audio.clone(),
         };
         vm.lifecycle("init")?;
@@ -307,6 +312,7 @@ impl Vm {
         for (id, function) in api::due(&self.timers) {
             self.budget();
             if let Err(e) = function.call::<()>(()) {
+                self.ring.release();
                 self.timers.lock().unwrap().remove(&id);
                 log::info!("таймер Lua: {}", super::clip(&e.to_string(), 200));
             }
@@ -326,9 +332,13 @@ impl Vm {
         self.budget();
         let arg = match self.lua.to_value(&value) {
             Ok(v) => v,
-            Err(e) => return log::info!("колбэк Lua: {}", super::clip(&e.to_string(), 200)),
+            Err(e) => {
+                self.ring.release();
+                return log::info!("колбэк Lua: {}", super::clip(&e.to_string(), 200));
+            },
         };
         if let Err(e) = f.call::<()>(arg) {
+            self.ring.release();
             log::info!("колбэк Lua: {}", super::clip(&e.to_string(), 200));
         }
     }
@@ -426,6 +436,8 @@ impl Script {
         let (exit_tx, exited) = oneshot::channel::<()>();
         let status = Arc::new(Mutex::new(String::new()));
         let stopped = Arc::new(AtomicBool::new(false));
+        let lifetime = super::ring::Lifetime::new(m.permissions.iter().any(|p| p == super::ring::PERMISSION));
+        let ring = lifetime.0.clone();
         let (st, stop) = (status.clone(), stopped.clone());
         let host = Arc::downgrade(&host);
         let runtime = tokio::runtime::Handle::current();
@@ -433,7 +445,8 @@ impl Script {
             .name(format!("lua-{}", m.id))
             .stack_size(512 * 1024)
             .spawn(move || {
-                let _exit = exit_tx; // уходит последним, после vm: тогда stop() знает, что поток закончил
+                let _exit = exit_tx; // уходит последним, после vm и аренды кольца
+                let lifetime = lifetime;
                 let (vm, caps) = match Vm::open(
                     host,
                     &m,
@@ -443,6 +456,7 @@ impl Script {
                     stop.clone(),
                     runtime.clone(),
                     mailbox,
+                    lifetime.0.clone(),
                 ) {
                     Ok(v) => v,
                     Err(e) => {
@@ -475,11 +489,13 @@ impl Script {
                         }
                         Request::Configure(s) => {
                             if let Err(e) = vm.configure(s) {
+                                vm.ring.release();
                                 *st.lock().unwrap() = super::clip(&user_error(&e.to_string()), 200);
                             }
                         }
                         Request::Event(ev) => {
                             if let Err(e) = vm.event(ev) {
+                                vm.ring.release();
                                 log::debug!("on_event Lua: {}", super::clip(&e.to_string(), 200));
                             }
                         }
@@ -487,6 +503,7 @@ impl Script {
                         Request::Call(name, args, ctx, reply) => {
                             if !reply.is_closed() {
                                 let _ = reply.send(vm.call(&name, args, ctx).map_err(|e| {
+                                    vm.ring.release();
                                     let full = e.to_string();
                                     log::debug!("Lua {name}: {}", super::clip(&full, 600));
                                     user_error(&full)
@@ -514,6 +531,7 @@ impl Script {
             events: caps.events,
             status,
             stopped,
+            ring,
             audio: caps.audio,
             exited: Mutex::new(Some(exited)),
         }))
@@ -721,6 +739,7 @@ impl Script {
         }
     }
     pub async fn stop(&self) {
+        self.ring.close();
         self.stopped.store(true, Ordering::Relaxed);
         if let Some(audio) = &self.audio {
             audio.stop();
@@ -942,6 +961,128 @@ mod tests {
             assert_eq!(serde_json::from_str::<Value>(&response).unwrap(), expected);
             host.stop_all().await;
             std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rgb_ring_lua_actual_runtime_writes_and_restores_fake_sysfs() {
+        // GLOBAL is a production OnceLock. Exercise the actual runtime in a
+        // fresh test process, never replacing GLOBAL in concurrently run tests.
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "plugins::lua::tests::rgb_ring_lua_fake_sysfs_child", "--ignored", "--nocapture"])
+            .env("JARVIS_RGB_TEST_CHILD", "1")
+            .output().unwrap();
+        let out = String::from_utf8_lossy(&child.stdout);
+        let err = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success() && out.contains("1 passed"), "{out}\n{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "Runs only in the isolated child of the fake-sysfs integration test"]
+    async fn rgb_ring_lua_fake_sysfs_child() {
+        if std::env::var("JARVIS_RGB_TEST_CHILD").as_deref() != Ok("1") { return; }
+        let (led_dir, leds) = crate::led::plum_fixture();
+        leds.make_global();
+
+        let source = r#"local frame={{255,0,0},{0,255,0},{0,0,255}}
+            return {tools={
+                {name='rgb_start', description='x', parameters={type='object'},handler=function()
+                    assert(jarvis.led.capabilities().supported)
+                    return jarvis.led.set_rgb(frame,2000)
+                end},
+                {name='rgb_end', description='x', parameters={type='object'},handler=function()
+                    return jarvis.led.release()
+                end},
+                {name='rgb_error', description='x', parameters={type='object'},handler=function()
+                    assert(jarvis.led.set_rgb(frame,2000))
+                    error('fixture error')
+                end},
+            }}"#;
+        let (host, dir) = fixture(source, vec!["tools","led.rgb"]).await;
+        let read = |name: &str, attribute: &str| {
+            std::fs::read_to_string(led_dir.join(name).join(attribute)).unwrap()
+        };
+        let assert_active = || {
+            for (g, active) in ["red","green","blue"].iter().enumerate() {
+                for color in ["red","green","blue"] {
+                    let name = format!("plum:{color}:ring{}", g+1);
+                    assert_eq!(read(&name,"brightness").parse::<u32>().unwrap() > 0, color == *active);
+                }
+            }
+        };
+        let assert_restored = || {
+            for group in 1..=3 {
+                for color in ["red","green","blue"] {
+                    let name = format!("plum:{color}:ring{group}");
+                    assert_eq!(read(&name,"brightness").parse::<u32>().unwrap(), if color=="red" {23} else {0});
+                    assert_eq!(read(&name,"trigger"), if color=="red" {"[none] led_ring_fb"} else {"led_ring_fb"});
+                }
+            }
+            for name in ["plum:red:mute","plum:white:clock-a1","plum:sync:clock-0"] {
+                assert_eq!(read(name,"brightness"),"77");
+            }
+        };
+        let reset_fake_triggers = || {
+            // Sysfs reports the active trigger in brackets. Plain fixture files
+            // don't, so restore kernel-style text before another acquisition.
+            for group in 1..=3 {
+                for color in ["green","blue"] {
+                    std::fs::write(led_dir.join(format!("plum:{color}:ring{group}/trigger")), "none [led_ring_fb]").unwrap();
+                }
+            }
+        };
+        assert_eq!(host.call_tool("rgb_start","{}").await.as_deref(), Some("true"));
+        assert_active();
+        assert_eq!(host.call_tool("rgb_end","{}").await.as_deref(), Some("true"));
+        assert_restored();
+        reset_fake_triggers();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let err = host.call_tool("rgb_error","{}").await.unwrap();
+        assert!(err.contains("fixture error"), "{err}");
+        assert_restored();
+        reset_fake_triggers();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(host.call_tool("rgb_start","{}").await.as_deref(), Some("true"));
+        assert_active();
+        host.stop_all().await;
+        assert_restored();
+        crate::led::cleanup_plum_fixture(led_dir, leds);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn rgb_ring_lua_requires_permission_and_validates_frames() {
+        let source = r#"return {tools={{name='probe',description='x',parameters={type='object'},handler=function()
+            if not jarvis.led then return {permitted=false} end
+            local caps = jarvis.led.capabilities()
+            local invalid = {
+                {{0,0,0},{0,0,0}},
+                {{0,0,0},{0,0,0},{0,0,256}},
+                {{0,0,0},{0,0,0},{0,0,'2'}},
+                {{0,0,0},{0,0,0},{0,0,0.5}},
+                {{0,0,0},{0,0,0},{0,0,0,secret=1}},
+                {{0,0,0},{0,0,0},{0,0,0},[5]={0,0,0}},
+            }
+            for _,frame in ipairs(invalid) do
+                local ok, err=pcall(jarvis.led.set_rgb,frame,100)
+                assert(not ok and tostring(err):find('invalid_rgb_frame'))
+            end
+            local ok, err=pcall(jarvis.led.set_rgb,{{0,0,0},{0,0,0},{0,0,0}},2001)
+            assert(not ok and tostring(err):find('invalid_rgb_ttl'))
+            assert(type(caps.supported)=='boolean')
+            assert(jarvis.led.release()==false)
+            return {permitted=true, validated=true}
+        end}}}"#;
+        for allowed in [false,true] {
+            let permissions = if allowed {vec!["tools","led.rgb"]} else {vec!["tools","spectrum"]};
+            let (host, dir) = fixture(source, permissions).await;
+            let response = host.call_tool("probe","{}").await.unwrap();
+            let expected = if allowed {json!({"permitted":true,"validated":true})} else {json!({"permitted":false})};
+            assert_eq!(serde_json::from_str::<Value>(&response).unwrap(), expected);
+            host.stop_all().await;
+            let _ = std::fs::remove_dir_all(dir);
         }
     }
 
@@ -1612,7 +1753,7 @@ mod tests {
         let mut st_map = BTreeMap::new();
         st_map.insert("yandexhome", super::super::PluginState {
             official: true,
-            source: crate::DEFAULT_REPO.into(),
+            source: crate::PLUGINS_REPO.into(),
             ..Default::default()
         });
         std::fs::write(dir.join("plugins.json"), serde_json::to_vec(&st_map).unwrap()).unwrap();
@@ -2418,7 +2559,7 @@ mod tests {
                 "yandex-music": {
                     "enabled": true,
                     "official": true,
-                    "source": crate::DEFAULT_REPO,
+                    "source": crate::PLUGINS_REPO,
                     "installed_at": "2026-12-08T12:00:00Z"
                 }
             }))
@@ -2475,7 +2616,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("plugins.json"),
-            json!({"yandex-music": {"enabled": true, "official": true, "source": crate::DEFAULT_REPO, "installed_at": "2026-12-22T10:00:00Z"}}).to_string(),
+            json!({"yandex-music": {"enabled": true, "official": true, "source": crate::PLUGINS_REPO, "installed_at": "2026-12-22T10:00:00Z"}}).to_string(),
         )
         .unwrap();
         let host = Host::new(dir.clone(), Hooks::default());
@@ -2511,7 +2652,7 @@ mod tests {
                 "yandex-music": {
                     "enabled": true,
                     "official": true,
-                    "source": crate::DEFAULT_REPO,
+                    "source": crate::PLUGINS_REPO,
                     "installed_at": "2026-12-22T10:00:00Z"
                 }
             }))

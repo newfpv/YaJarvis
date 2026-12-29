@@ -421,6 +421,7 @@ fn main() {
     jlog::set_timezone(&store.with(|s| s.timezone.clone()));
     logkeep::start(&f.data);
     log::info!("--- запуск {} ---", version());
+    dmix::sync_low_latency_asound(&f.data, store.with(|s| s.modes.low_latency_dmix));
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .max_blocking_threads(8)

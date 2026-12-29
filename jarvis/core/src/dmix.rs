@@ -40,6 +40,127 @@ pub fn free_abandoned() {
 #[cfg(not(target_os = "linux"))]
 pub fn free_abandoned() {}
 
+/// Подготавливает низколатентный `/etc/asound.conf` для секций `type dmix`:
+/// уменьшает `period_size` (>= 960 -> 480, т.е. 5 мс @ 96 кГц / 10 мс @ 48 кГц)
+/// и `buffer_size` (>= 7680 -> 3840, т.е. 40 мс @ 96 кГц / 80 мс @ 48 кГц).
+/// Возвращает `None`, если конфиг уже низколатентный или не содержит подходящих `dmix`-блоков.
+pub fn low_latency_asound(conf: &str) -> Option<String> {
+    let mut out = String::with_capacity(conf.len());
+    let mut changed = false;
+    let mut depth: i32 = 0;
+    let mut dmix_depth: Option<i32> = None;
+
+    for line in conf.split_inclusive('\n') {
+        let trimmed = line.trim();
+        let mut rewritten = None;
+
+        if trimmed.starts_with("type ") && trimmed.split_whitespace().nth(1) == Some("dmix") && depth > 0 {
+            dmix_depth = Some(depth);
+        } else if dmix_depth.is_some() {
+            let mut parts = trimmed.split_whitespace();
+            if let (Some(key), Some(val_str), None) = (parts.next(), parts.next(), parts.next())
+                && let Ok(val) = val_str.parse::<u32>()
+            {
+                let target = match key {
+                    "period_size" if val >= 960 => Some(480u32),
+                    "buffer_size" if val >= 7680 => Some(3840u32),
+                    _ => None,
+                };
+                if let Some(next_val) = target {
+                    let indent_len = line.len() - line.trim_start().len();
+                    let ending = if line.ends_with("\r\n") {
+                        "\r\n"
+                    } else if line.ends_with('\n') {
+                        "\n"
+                    } else {
+                        ""
+                    };
+                    rewritten = Some(format!("{}{} {}{}", &line[..indent_len], key, next_val, ending));
+                    changed = true;
+                }
+            }
+        }
+
+        out.push_str(rewritten.as_deref().unwrap_or(line));
+
+        for ch in trimmed.chars() {
+            match ch {
+                '#' => break,
+                '{' => depth += 1,
+                '}' => {
+                    depth = (depth - 1).max(0);
+                    if dmix_depth.is_some_and(|d| depth < d) {
+                        dmix_depth = None;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    changed.then_some(out)
+}
+
+/// Синхронизирует bind-mount низколатентного `/etc/asound.conf` на Linux-станциях.
+/// При выключении снимает bind-mount и удаляет `<data_dir>/asound.conf.lowlat`.
+#[cfg(target_os = "linux")]
+pub fn sync_low_latency_asound(data_dir: &std::path::Path, enabled: bool) {
+    use std::process::Command;
+
+    const TARGET: &str = "/etc/asound.conf";
+    let lowlat_path = data_dir.join("asound.conf.lowlat");
+    let is_mounted = || {
+        std::fs::read_to_string("/proc/mounts")
+            .map(|m| m.contains(" /etc/asound.conf "))
+            .unwrap_or(false)
+    };
+
+    if !enabled {
+        if is_mounted() {
+            match Command::new("umount").arg(TARGET).status() {
+                Ok(st) if st.success() => {
+                    log::info!("звук: снят низколатентный bind-mount {TARGET}");
+                    free_abandoned();
+                }
+                Ok(st) => log::warn!("звук: umount {TARGET} завершился со статусом {st}"),
+                Err(e) => log::warn!("звук: не удалось выполнить umount {TARGET}: {e}"),
+            }
+        }
+        let _ = std::fs::remove_file(&lowlat_path);
+        return;
+    }
+
+    let Ok(current) = std::fs::read_to_string(TARGET) else {
+        return;
+    };
+    if is_mounted() && lowlat_path.exists() {
+        return;
+    }
+    let Some(patched) = low_latency_asound(&current) else {
+        return;
+    };
+    if let Err(e) = std::fs::write(&lowlat_path, patched) {
+        log::warn!("звук: не удалось записать {}: {e}", lowlat_path.display());
+        return;
+    }
+    match Command::new("mount")
+        .arg("--bind")
+        .arg(&lowlat_path)
+        .arg(TARGET)
+        .status()
+    {
+        Ok(st) if st.success() => {
+            log::info!("звук: включён низколатентный dmix ({} -> {TARGET})", lowlat_path.display());
+            free_abandoned();
+        }
+        Ok(st) => log::warn!("звук: mount --bind {TARGET} завершился со статусом {st}"),
+        Err(e) => log::warn!("звук: не удалось выполнить mount --bind {TARGET}: {e}"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn sync_low_latency_asound(_data_dir: &std::path::Path, _enabled: bool) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,5 +193,34 @@ mod tests {
         // Чужая память с другим ключом.
         assert!(abandoned(&format!("{HEAD}{}", KILLED.replace("      1024 ", "       777 ").replace("      1025 ", "       778 ")), NOW, |_| false).is_empty());
         assert!(abandoned(HEAD, NOW, |_| false).is_empty() && abandoned("", NOW, |_| false).is_empty());
+    }
+
+    #[test]
+    fn low_latency_asound_tunes_midi_dmix_and_preserves_other_blocks() {
+        let conf = r#"pcm.mixer {
+  type dmix
+  ipc_key 1024
+  slave {
+    pcm "hw:0,0"
+    channels 4
+    rate 96000
+    buffer_size 15360
+    period_size 1920
+  }
+}
+
+pcm.other {
+  type hw
+  buffer_size 15360
+  period_size 1920
+}
+"#;
+        let out = low_latency_asound(conf).expect("should rewrite dmix");
+        assert!(out.contains("    buffer_size 3840\n"));
+        assert!(out.contains("    period_size 480\n"));
+        // Блок вне type dmix не трогается.
+        assert!(out.contains("pcm.other {\n  type hw\n  buffer_size 15360\n  period_size 1920\n}"));
+        // Повторный вызов возвращает None (идемпотентность).
+        assert!(low_latency_asound(&out).is_none());
     }
 }

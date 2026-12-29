@@ -295,6 +295,9 @@ case "$1" in
 boot)
     [ -f "$D/disabled" ] && exit 0
     mkdir -p "$RUN"
+    if [ -f "$D/asound.conf.lowlat" ] && [ -f /etc/asound.conf ] && ! mounted /etc/asound.conf; then
+        mount --bind "$D/asound.conf.lowlat" /etc/asound.conf 2>>"$LOG" || true
+    fi
     # Автозапуск Джарвиса оказался позже Алисы: выключаем её сейчас, иначе флаг не действует.
     if [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && pidof maind >/dev/null 2>&1; then
         echo "$(date) no-alice: Алиса запустилась раньше Джарвиса — перезапускаю её без профиля" >>"$LOG"

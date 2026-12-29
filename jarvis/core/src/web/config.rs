@@ -409,6 +409,11 @@ pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response 
         let store = app.store.clone();
         tokio::task::spawn_blocking(move || crate::speakervol::night_cap(&store));
     }
+    if v.get("modes").is_some() {
+        let data_dir = app.data_dir.clone();
+        let low_lat = s.modes.low_latency_dmix;
+        tokio::task::spawn_blocking(move || crate::dmix::sync_low_latency_asound(&data_dir, low_lat));
+    }
     ok()
 }
 fn save_profile_in_store(

@@ -318,12 +318,13 @@ pub struct StationModes {
     pub lock_buttons: bool,
     pub offline_speech: bool,
     pub alice_confirmations: bool,
+    pub low_latency_dmix: bool,
 }
 
 impl Default for StationModes {
     fn default() -> Self {
         Self { clock:true, brightness:60, dnd:false, from:"23:00".into(),
-            to:"08:00".into(), clock_in_dnd:true, lock_buttons:false, offline_speech:false, alice_confirmations:false }
+            to:"08:00".into(), clock_in_dnd:true, lock_buttons:false, offline_speech:false, alice_confirmations:false, low_latency_dmix:false }
     }
 }
 

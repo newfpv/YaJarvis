@@ -207,9 +207,244 @@ impl Control {
     }
 }
 
+/// Optional cache-only observation metadata; no change to legacy Snapshot.
+/// Age is monotonic seconds since an actual confirmed observation, not GET time.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Observation {
+    pub id: String,
+    pub age_seconds: Option<u64>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Observations {
+    pub devices: Vec<Observation>,
+}
+impl Observations {
+    pub fn valid(&self) -> bool {
+        let mut ids = HashSet::new();
+        self.devices.len() <= MAX_DEVICES
+            && self.devices.iter().all(|d| {
+                id(&d.id)
+                    && ids.insert(&d.id)
+                    && d.age_seconds.is_none_or(|v| v <= 30 * 24 * 60 * 60)
+            })
+    }
+}
+/// Optional, explicitly declared provider measurement extension. No commands.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryCapabilities {
+    pub devices: Vec<String>,
+}
+impl TelemetryCapabilities {
+    pub fn valid(&self) -> bool {
+        let mut ids = HashSet::new();
+        self.devices.len() <= MAX_DEVICES && self.devices.iter().all(|d| id(d) && ids.insert(d))
+    }
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Metric {
+    Voltage,
+    ActiveCurrent,
+    ActivePower,
+    ReactivePower,
+    ApparentPower,
+    RmsVoltage,
+    RmsCurrent,
+    RmsPower,
+    Frequency,
+    PowerFactor,
+    CumulativeEnergyImported,
+    CumulativeEnergyExported,
+    PeriodicEnergyImported,
+    PeriodicEnergyExported,
+}
+impl Metric {
+    fn bounds(self) -> (&'static str, usize, i128, i128) {
+        const LIM: i128 = 1_i128 << 62;
+        match self {
+            Self::Voltage | Self::RmsVoltage => ("V", 3, -LIM, LIM),
+            Self::ActiveCurrent | Self::RmsCurrent => ("A", 3, -LIM, LIM),
+            Self::ActivePower | Self::RmsPower => ("W", 3, -LIM, LIM),
+            Self::ReactivePower => ("var", 3, -LIM, LIM),
+            Self::ApparentPower => ("VA", 3, -LIM, LIM),
+            Self::Frequency => ("Hz", 3, 0, 1_000_000),
+            Self::PowerFactor => ("%", 2, -10000, 10000),
+            _ => ("kWh", 6, 0, LIM),
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reading {
+    pub metric: Metric,
+    pub unit: String,
+    pub value: Option<String>,
+}
+impl Reading {
+    fn valid(&self) -> bool {
+        let (unit, decimals, min, max) = self.metric.bounds();
+        if self.unit != unit {
+            return false;
+        }
+        let Some(s) = &self.value else {
+            return true;
+        };
+        if s.is_empty() || s.len() > 24 || !s.is_ascii() {
+            return false;
+        }
+        let (negative, v) = s
+            .strip_prefix('-')
+            .map_or((false, s.as_str()), |v| (true, v));
+        let (whole, frac) = match v.split_once('.') {
+            Some((w, f)) if !f.is_empty() => (w, f),
+            Some(_) => return false,
+            None => (v, ""),
+        };
+        if whole.is_empty()
+            || (whole.len() > 1 && whole.starts_with('0'))
+            || !whole.bytes().all(|c| c.is_ascii_digit())
+            || frac.len() > decimals
+            || !frac.bytes().all(|c| c.is_ascii_digit())
+            || frac.ends_with('0')
+        {
+            return false;
+        }
+        let Ok(w) = whole.parse::<i128>() else {
+            return false;
+        };
+        let f = if frac.is_empty() {
+            0
+        } else {
+            match frac.parse::<i128>() {
+                Ok(n) => n,
+                Err(_) => return false,
+            }
+        };
+        let Some(raw) = w
+            .checked_mul(10_i128.pow(decimals as u32))
+            .and_then(|n| n.checked_add(f * 10_i128.pow((decimals - frac.len()) as u32)))
+        else {
+            return false;
+        };
+        if negative && raw == 0 {
+            return false;
+        }
+        let raw = if negative { -raw } else { raw };
+        (min..=max).contains(&raw)
+    }
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TelemetryStatus {
+    Ready,
+    Partial,
+    Unsupported,
+    Unavailable,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Telemetry {
+    pub id: String,
+    pub status: TelemetryStatus,
+    pub readings: Vec<Reading>,
+}
+impl Telemetry {
+    pub fn valid_for(&self, key: &str) -> bool {
+        let mut seen = HashSet::new();
+        if self.id != key
+            || !id(key)
+            || self.readings.len() > 14
+            || !self
+                .readings
+                .iter()
+                .all(|r| r.valid() && seen.insert(r.metric))
+        {
+            return false;
+        }
+        let count = self.readings.iter().filter(|r| r.value.is_some()).count();
+        match self.status {
+            TelemetryStatus::Ready => count > 0 && count == self.readings.len(),
+            // Some declared cluster lists may have failed; even every returned
+            // value can be valid in a partial response. Never invent absent values.
+            TelemetryStatus::Partial => count > 0,
+            TelemetryStatus::Unsupported => self.readings.is_empty(),
+            TelemetryStatus::Unavailable => count == 0,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optional_observations_are_bounded_and_typed() {
+        let good = serde_json::json!({"devices":[{"id":"lamp-1","age_seconds":42},{"id":"socket-1","age_seconds":null}]});
+        assert!(
+            serde_json::from_value::<Observations>(good.clone())
+                .unwrap()
+                .valid()
+        );
+        let mut bad = good.clone();
+        bad["devices"][0]["age_seconds"] = serde_json::json!(2592001);
+        assert!(!serde_json::from_value::<Observations>(bad).unwrap().valid());
+        let mut bad = good.clone();
+        bad["devices"][1]["id"] = serde_json::json!("lamp-1");
+        assert!(!serde_json::from_value::<Observations>(bad).unwrap().valid());
+        let mut bad = good;
+        bad["devices"][0]["age_seconds"] = serde_json::json!("1");
+        assert!(serde_json::from_value::<Observations>(bad).is_err());
+    }
+    #[test]
+    fn telemetry_strict_metric_units_status_and_numbers() {
+        let good = serde_json::json!({"id":"socket-1","status":"partial","readings":[{"metric":"voltage","unit":"V","value":"230.125"},{"metric":"active_current","unit":"A","value":"-1.234"},{"metric":"reactive_power","unit":"var","value":null}]});
+        let t: Telemetry = serde_json::from_value(good.clone()).unwrap();
+        assert!(t.valid_for("socket-1"));
+        assert!(!t.valid_for("socket-2"));
+        for (metric, unit, value) in [
+            ("voltage", "W", "230"),
+            ("frequency", "Hz", "1000.001"),
+            ("power_factor", "%", "100.1"),
+            ("cumulative_energy_imported", "kWh", "-1"),
+            ("voltage", "V", "1e2"),
+            ("voltage", "V", "00"),
+            ("voltage", "V", "1.000"),
+            ("voltage", "V", "-0"),
+            ("voltage", "V", "999999999999999999999999"),
+        ] {
+            let raw = serde_json::json!({"id":"socket-1","status":"ready","readings":[{"metric":metric,"unit":unit,"value":value}]});
+            assert!(
+                !serde_json::from_value::<Telemetry>(raw)
+                    .unwrap()
+                    .valid_for("socket-1")
+            );
+        }
+        let mut bad = good.clone();
+        bad["status"] = serde_json::json!("ready");
+        assert!(
+            !serde_json::from_value::<Telemetry>(bad)
+                .unwrap()
+                .valid_for("socket-1")
+        );
+        let mut bad = good.clone();
+        bad["readings"][1] = bad["readings"][0].clone();
+        assert!(
+            !serde_json::from_value::<Telemetry>(bad)
+                .unwrap()
+                .valid_for("socket-1")
+        );
+        let mut bad = good;
+        bad["on"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<Telemetry>(bad).is_err());
+        assert!(
+            !TelemetryCapabilities {
+                devices: vec!["socket-1".into(), "socket-1".into()]
+            }
+            .valid()
+        );
+    }
     #[test]
     fn no_unknown_commands_or_fields() {
         for raw in [

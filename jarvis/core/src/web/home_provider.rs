@@ -23,6 +23,21 @@ pub async fn control(
     }
 }
 
+// Empty typed body: explicit user request, existing auth and CSRF middleware.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryRequest {}
+pub async fn telemetry(
+    State(app): State<App>,
+    Path((provider, id)): Path<(String, String)>,
+    Json(_): Json<TelemetryRequest>,
+) -> Response {
+    match app.plugins.home_telemetry(&provider, &id).await {
+        Ok(result) => reply(StatusCode::OK, json!(result)),
+        Err(error) => bad(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,6 +111,17 @@ mod tests {
         let c = reqwest::Client::builder().no_proxy().build().unwrap();
         let list = format!("{base}/api/home/providers");
         let control = format!("{base}/api/home/providers/foo/devices/bar/control");
+        let telemetry = format!("{base}/api/home/providers/foo/devices/bar/telemetry");
+        assert_eq!(
+            c.post(&telemetry)
+                .header("x-jarvis", "1")
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
         assert_eq!(
             c.get(&list).send().await.unwrap().status(),
             StatusCode::UNAUTHORIZED
@@ -164,6 +190,38 @@ mod tests {
                 .header("cookie", &cookie)
                 .header("x-jarvis", "1")
                 .json(&cmd)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            c.post(&telemetry)
+                .header("cookie", &cookie)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            c.post(&telemetry)
+                .header("cookie", &cookie)
+                .header("x-jarvis", "1")
+                .json(&json!({"on":true}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            c.post(&telemetry)
+                .header("cookie", &cookie)
+                .header("x-jarvis", "1")
+                .json(&json!({}))
                 .send()
                 .await
                 .unwrap()

@@ -130,6 +130,15 @@ while True:
  elif m=='home.snapshot':
   if which=='snapshot-error':err='synthetic snapshot RPC failure'
   else:v={'locked':False,'devices':[card]}
+ elif m=='home.telemetry.capabilities':
+  if which=='telemetry-caps-error':err='synthetic capability RPC failure'
+  else:v={'devices':['lamp-1']}
+ elif m=='home.observations':
+  if which=='observations-error':err='synthetic observation RPC failure'
+  else:v={'devices':[{'id':'lamp-1','age_seconds':42}]}
+ elif m=='home.telemetry':
+  if which=='telemetry-error':err='synthetic telemetry RPC failure'
+  else:v={'id':'lamp-1','status':'ready','readings':[{'metric':'voltage','unit':'V','value':'230.125'}]}
  elif m=='home.control':
   with open('writes','a') as f:f.write('one\n')
   if which=='control-error':err='synthetic control RPC failure'
@@ -143,7 +152,7 @@ while True:
         let manifest = Manifest {
             id: "home-ring-test".into(), name: "Synthetic ring fixture".into(), version: "0.1.0".into(),
             kind: "rust".into(), api: 2, arch: arch().into(), main: "fixture".into(), category: "home".into(),
-            provides: vec!["home".into()], permissions: vec!["home".into(), PERMISSION.into()], ..Default::default()
+            provides: vec!["home".into(),"home-telemetry".into(),"home-observations".into()], permissions: vec!["home".into(),"home-telemetry".into(),"home-observations".into(), PERMISSION.into()], ..Default::default()
         };
         let process = Process::start(&manifest, &dir, Arc::downgrade(&host), Value::Null, Map::new()).await.unwrap();
         {
@@ -177,10 +186,23 @@ while True:
         assert!(!held(&ring), "control RPC error left its ring lease outstanding");
         assert_eq!(fs::read_to_string(dir.join("data/writes")).unwrap(), "one\n");
         assert!(held(&other.0));
+        for mode_name in ["telemetry-caps-error","observations-error"] {
+            fs::write(&mode,mode_name).unwrap();seed(&ring);
+            let list=host.home_providers().await;
+            assert_eq!(list["providers"][0]["devices"][0]["id"],"lamp-1");
+            assert!(!held(&ring),"optional list RPC failure left pinned ring lease");assert!(held(&other.0));
+        }
+        for mode_name in ["telemetry-caps-error","telemetry-error"] {
+            fs::write(&mode,mode_name).unwrap();seed(&ring);
+            assert!(host.home_telemetry("home-ring-test","lamp-1").await.is_err());
+            assert!(!held(&ring),"optional measurement RPC error left pinned ring lease");assert!(held(&other.0));
+        }
         fs::write(&mode, "good").unwrap();
         seed(&ring);
         assert_eq!(host.home_providers().await["providers"][0]["devices"][0]["id"], "lamp-1");
         assert!(held(&ring), "successful snapshot must not release its ring lease");
+        assert!(host.home_telemetry("home-ring-test","lamp-1").await.is_ok());
+        assert!(held(&ring),"successful telemetry must not release ring lease");
         assert!(host.home_control("home-ring-test", "lamp-1", jarvis_plugin_sdk::home::Command::Power { on: true }).await.unwrap().confirmed);
         assert!(held(&ring), "successful control must not release its ring lease");
         assert!(held(&other.0));

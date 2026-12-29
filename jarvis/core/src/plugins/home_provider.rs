@@ -1,6 +1,8 @@
 //! Only enabled, explicitly declared API2 process providers are callable.
 use super::{Host, Manifest, Runtime};
-use jarvis_plugin_sdk::home::{self, Command, Control, Snapshot};
+use jarvis_plugin_sdk::home::{
+    self, Command, Control, Observations, Snapshot, Telemetry, TelemetryCapabilities,
+};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -10,11 +12,31 @@ pub(super) fn declared(m: &Manifest) -> bool {
         && m.provides("home")
         && m.permissions.iter().any(|p| p == "home")
 }
+fn telemetry_declared(m: &Manifest) -> bool {
+    declared(m)
+        && m.provides("home-telemetry")
+        && m.permissions.iter().any(|p| p == "home-telemetry")
+}
+fn observations_declared(m: &Manifest) -> bool {
+    declared(m)
+        && m.provides("home-observations")
+        && m.permissions.iter().any(|p| p == "home-observations")
+}
 pub(super) fn validate_manifest(m: &Manifest) -> Result<(), String> {
     let provides = m.provides("home");
     let permission = m.permissions.iter().any(|p| p == "home");
     if (provides || permission) && !declared(m) {
         return Err("Провайдер дома требует Rust API 2, provides и permissions home.".into());
+    }
+    if (m.provides("home-telemetry") || m.permissions.iter().any(|p| p == "home-telemetry"))
+        && !telemetry_declared(m)
+    {
+        return Err("Измерения дома требуют заявленных home и home-telemetry API 2.".into());
+    }
+    if (m.provides("home-observations") || m.permissions.iter().any(|p| p == "home-observations"))
+        && !observations_declared(m)
+    {
+        return Err("Время наблюдения дома требует home и home-observations API 2.".into());
     }
     Ok(())
 }
@@ -41,6 +63,42 @@ async fn snapshot(
     }
     Ok(snap)
 }
+async fn telemetry_caps(
+    p: &jarvis_plugin_sdk::process::rpc::Peer,
+    ring: &super::ring::Session,
+) -> Result<TelemetryCapabilities, String> {
+    let raw = p
+        .call("home.telemetry.capabilities", json!({}), SNAPSHOT_DEADLINE)
+        .await
+        .map_err(|_| {
+            ring.release();
+            "Измерения недоступны."
+        })?;
+    let caps: TelemetryCapabilities =
+        serde_json::from_value(raw).map_err(|_| "Некорректный список измерений.")?;
+    if !caps.valid() {
+        return Err("Некорректный список измерений.".into());
+    }
+    Ok(caps)
+}
+async fn observations(
+    p: &jarvis_plugin_sdk::process::rpc::Peer,
+    ring: &super::ring::Session,
+) -> Result<Observations, String> {
+    let raw = p
+        .call("home.observations", json!({}), SNAPSHOT_DEADLINE)
+        .await
+        .map_err(|_| {
+            ring.release();
+            "Время наблюдения недоступно."
+        })?;
+    let data: Observations =
+        serde_json::from_value(raw).map_err(|_| "Некорректное время наблюдения.")?;
+    if !data.valid() {
+        return Err("Некорректное время наблюдения.".into());
+    }
+    Ok(data)
+}
 impl Host {
     pub async fn home_providers(&self) -> Value {
         let providers = {
@@ -56,6 +114,8 @@ impl Host {
                     (
                         id.clone(),
                         p.manifest.name.clone(),
+                        telemetry_declared(&p.manifest),
+                        observations_declared(&p.manifest),
                         match &p.rt {
                             Some(Runtime::Process(r)) => Some(r.clone()),
                             _ => None,
@@ -67,17 +127,80 @@ impl Host {
         if providers.len() > home::MAX_PROVIDERS {
             return json!({"providers":[],"error":"Слишком много провайдеров дома."});
         }
-        let results = futures_util::future::join_all(providers.into_iter().map(|(id, name, process)| async move {
-            let result = match process.and_then(|process| process.peer()) {
-                Some((peer, ring)) => snapshot(&peer, &ring).await.ok(),
-                None => None,
-            };
-            match result {
-                Some(data) => json!({"id":id,"name":name,"locked":data.locked,"devices":data.devices,"error":data.error}),
-                None => json!({"id":id,"name":name,"locked":false,"devices":[],"error":"Провайдер дома недоступен."}),
+        let results = futures_util::future::join_all(providers.into_iter().map(|(id,name,metering,observed,p)| async move {
+            let Some((peer,ring))=p.and_then(|p|p.peer()) else {return json!({"id":id,"name":name,"locked":false,"devices":[],"error":"Провайдер дома недоступен."});};
+            match snapshot(&peer,&ring).await {
+                Ok(s)=>{
+                    let mut out=json!({"id":id,"name":name,"locked":s.locked,"devices":s.devices,"error":s.error});
+                    // Both optional cache-only RPCs use the same pinned peer,
+                    // in parallel so opt-in metadata adds at most one short deadline.
+                    let (meter,obs)=tokio::join!(
+                        async {if metering&&!s.locked{telemetry_caps(&peer,&ring).await.ok()}else{None}},
+                        async {if observed&&!s.locked{observations(&peer,&ring).await.ok()}else{None}}
+                    );
+                    if metering&&!s.locked {
+                        let devices=meter.map(|caps|caps.devices.into_iter().filter(|key|s.devices.iter().any(|d|d.id==*key)).collect::<Vec<_>>()).unwrap_or_default();
+                        out["telemetry_devices"]=json!(devices);
+                    }
+                    if let Some(obs)=obs {
+                        // Never invent an observation and never return a foreign ID.
+                        let devices=obs.devices.into_iter().filter(|o|s.devices.iter().any(|d|d.id==o.id)).collect::<Vec<_>>();
+                        out["observations"]=json!(devices);
+                    }
+                    out
+                }
+                Err(_)=>json!({"id":id,"name":name,"locked":false,"devices":[],"error":"Провайдер дома недоступен."}),
             }
         })).await;
         json!({"providers":results})
+    }
+    pub async fn home_telemetry(&self, provider: &str, key: &str) -> Result<Telemetry, String> {
+        if !home::id(provider) || !home::id(key) {
+            return Err("Некорректный идентификатор устройства.".into());
+        }
+        let runtime = {
+            let g = self.inner.lock().unwrap();
+            let p = g.plugins.get(provider).ok_or("Провайдер дома не найден.")?;
+            if !telemetry_declared(&p.manifest) || !g.state.get(provider).is_some_and(|s| s.enabled)
+            {
+                return Err("Измерения провайдера не объявлены или выключены.".into());
+            }
+            match &p.rt {
+                Some(Runtime::Process(r)) => r.clone(),
+                _ => return Err("Провайдер дома недоступен.".into()),
+            }
+        };
+        let (peer, ring) = runtime.peer().ok_or("Провайдер дома недоступен.")?;
+        // Cache-only capability check, no snapshot refresh that could start
+        // a competing radio scan. Same pinned peer for discovery and read.
+        if !telemetry_caps(&peer, &ring)
+            .await?
+            .devices
+            .iter()
+            .any(|d| d == key)
+        {
+            return Err("Измерения не объявлены устройством.".into());
+        }
+        {
+            let g = self.inner.lock().unwrap();
+            if !g.plugins.get(provider).is_some_and(|p|telemetry_declared(&p.manifest)&&g.state.get(provider).is_some_and(|s|s.enabled)&&matches!(&p.rt,Some(Runtime::Process(r)) if std::sync::Arc::ptr_eq(r,&runtime))){return Err("Провайдер дома изменился.".into());}
+        }
+        if !peer.running() {
+            return Err("Провайдер дома перезапустился.".into());
+        }
+        let raw = peer
+            .call("home.telemetry", json!({"id":key}), CONTROL_DEADLINE)
+            .await
+            .map_err(|_| {
+                ring.release();
+                "Измерения недоступны. Повторите позже."
+            })?;
+        let telemetry: Telemetry =
+            serde_json::from_value(raw).map_err(|_| "Некорректный ответ измерений.")?;
+        if !telemetry.valid_for(key) {
+            return Err("Некорректный ответ измерений.".into());
+        }
+        Ok(telemetry)
     }
     pub async fn home_control(
         &self,
@@ -192,6 +315,12 @@ while True:
  m=r["method"]
  if m=="init":v={"api":2,"tools":[]}
  elif m=="home.snapshot":v={"locked":False,"devices":[card]}
+ elif m=="home.telemetry.capabilities":v={"devices":["lamp-1"]}
+ elif m=="home.observations":v={"devices":[{"id":"lamp-1","age_seconds":42},{"id":"not-in-snapshot","age_seconds":1}]}
+ elif m=="home.telemetry":
+  assert r["params"]=={"id":"lamp-1"}
+  pathlib.Path("meter_reads").write_text("one")
+  v={"id":"lamp-1","status":"ready","readings":[{"metric":"voltage","unit":"V","value":"230.125"}]}
  elif m=="home.control":
   p=r["params"];assert p["id"]=="lamp-1" and p["command"]["type"]=="power"
   pathlib.Path("writes").write_text("one")
@@ -214,12 +343,24 @@ while True:
             arch: arch().into(),
             main: "fixture".into(),
             category: "home".into(),
-            provides: vec!["home".into()],
-            permissions: vec!["home".into()],
+            provides: vec![
+                "home".into(),
+                "home-telemetry".into(),
+                "home-observations".into(),
+            ],
+            permissions: vec![
+                "home".into(),
+                "home-telemetry".into(),
+                "home-observations".into(),
+            ],
             ..Default::default()
         };
         assert_eq!(manifest.validate(), Ok(()));
-        assert!(super::super::access::declared(&manifest).iter().any(|entry| entry.id == "home" && entry.values.is_empty()));
+        assert!(
+            super::super::access::declared(&manifest)
+                .iter()
+                .any(|entry| entry.id == "home" && entry.values.is_empty())
+        );
         let p = super::super::process::Process::start(
             &manifest,
             &dir,
@@ -244,6 +385,16 @@ while True:
         }
         let list = host.home_providers().await;
         assert_eq!(list["providers"][0]["devices"][0]["id"], "lamp-1");
+        assert_eq!(list["providers"][0]["telemetry_devices"], json!(["lamp-1"]));
+        assert_eq!(
+            list["providers"][0]["observations"],
+            json!([{"id":"lamp-1","age_seconds":42}])
+        );
+        assert!(!dir.join("data/meter_reads").exists() && !dir.join("meter_reads").exists());
+        assert!(host.home_telemetry("home-test", "missing").await.is_err());
+        assert!(!dir.join("data/meter_reads").exists() && !dir.join("meter_reads").exists());
+        let t = host.home_telemetry("home-test", "lamp-1").await.unwrap();
+        assert_eq!(t.readings[0].value.as_deref(), Some("230.125"));
         assert!(
             host.home_control("home-test", "missing", Command::Power { on: true })
                 .await
@@ -278,6 +429,7 @@ while True:
                 .await
                 .is_err()
         );
+        assert!(host.home_telemetry("home-test", "lamp-1").await.is_err());
         assert_eq!(host.home_providers().await["providers"], json!([]));
         p.stop().await;
         fs::remove_dir_all(dir).unwrap();

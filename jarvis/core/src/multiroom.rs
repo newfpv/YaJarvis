@@ -961,14 +961,18 @@ impl PluginOutput {
             }
             return Ok(resp);
         }
+        let vol_target = output
+            .volume_lease
+            .as_ref()
+            .map(crate::speakervol::VolumeLease::target_pct);
         let mut resp = json!({
-            "active": slot.is_some(),
+            "active": true,
             "paced": paced,
             "pcm": B64.encode(local),
-            "volume_override": output.volume_lease.is_some(),
+            "volume_override": vol_target.is_some(),
         });
-        if let Some(lease) = &output.volume_lease {
-            resp["volume_target"] = json!(lease.target_pct());
+        if let Some(target) = vol_target {
+            resp["volume_target"] = json!(target);
         }
         if let Some(dev) = bt_device {
             resp["device"] = dev.into();

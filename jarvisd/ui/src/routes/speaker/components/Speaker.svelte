@@ -553,6 +553,9 @@
         value={settings[range.key] ?? range.min} format={range.format} disabled={pending.has(range.key)}
         onchange={(value) => saveRange(range, value)} />
       {#if range.hint}<small>{range.hint}</small>{/if}
+      {#if range.key === "mic_gain_db" && settings.standalone_no_alice && (settings.mic_gain_db ?? 0) > 12}
+        <small>Без Алисы звук уже усилен обработкой: больше +12 дБ обычно перегружает микрофон и мешает узнавать имя.</small>
+      {/if}
     </div>
   {/each}
   {#if !settings.standalone_no_alice}

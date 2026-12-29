@@ -487,6 +487,49 @@ static int open_ref_socket(const char *path) {
     return fd;
 }
 
+/* Файл сокета, созданный этим процессом. Чужой (его создал новый экземпляр) не удаляем:
+ * иначе старый jarvis-vqe, выходя позже нового, оставит новый без vqe.ctl. */
+typedef struct {
+    dev_t dev;
+    ino_t ino;
+    int set;
+} sock_id_t;
+
+static void sock_remember(const char *path, sock_id_t *id) {
+    struct stat sb;
+    id->set = path && *path && stat(path, &sb) == 0;
+    if (id->set) {
+        id->dev = sb.st_dev;
+        id->ino = sb.st_ino;
+    }
+}
+
+static int sock_is_ours(const char *path, const sock_id_t *id) {
+    struct stat sb;
+    return id->set && stat(path, &sb) == 0 && sb.st_dev == id->dev && sb.st_ino == id->ino;
+}
+
+static void sock_close(int fd, const char *path, const sock_id_t *id) {
+    if (fd < 0) return;
+    close(fd);
+    if (sock_is_ours(path, id)) unlink(path);
+}
+
+/* Файл сокета удалили, а процесс жив: открываем заново. Без vqe.ctl ядро считает, что
+ * jarvis-vqe нет, и выключает «Алису»/«Яндекс» и проверку микрофонов. Файл другого
+ * экземпляра не трогаем, чтобы два процесса не отнимали его друг у друга. */
+static int sock_restore(int fd, const char *path, sock_id_t *id,
+                        int (*open_fn)(const char *), const char *what) {
+    struct stat sb;
+    if (!path || !*path || stat(path, &sb) == 0 || errno != ENOENT) return fd;
+    int nfd = open_fn(path);
+    if (nfd < 0) return fd;
+    if (fd >= 0) close(fd);
+    sock_remember(path, id);
+    fprintf(stderr, "jarvis-vqe: %s пропал, открыл заново\n", what);
+    return nfd;
+}
+
 /* Очередь одного отправителя. */
 typedef struct {
     float ring[REF_RING_CAP];
@@ -2120,6 +2163,10 @@ int main(int argc, char **argv) {
     int multi_fd = open_dgram_dest(multi_sock_path, &multi_dst, &multi_len);
     int ctl_fd = open_ctl_socket(ctl_sock_path);
     int ref_fd = open_ref_socket(ref_sock_path);
+    sock_id_t ctl_id = {0}, ref_id = {0};
+    if (ctl_fd >= 0) sock_remember(ctl_sock_path, &ctl_id);
+    if (ref_fd >= 0) sock_remember(ref_sock_path, &ref_id);
+    uint64_t sock_check_ms = monotonic_ms();
     ref_ring_t *ref_ring = calloc(1, sizeof(ref_ring_t));
     if (!ref_ring) return 4;
     ref_pick_t ref_pick = {0};
@@ -2182,6 +2229,11 @@ int main(int argc, char **argv) {
 
     while (g_running) {
         poll_ctl(ctl_fd, &st);
+        if (monotonic_ms() - sock_check_ms >= 5000) {
+            sock_check_ms = monotonic_ms();
+            ctl_fd = sock_restore(ctl_fd, ctl_sock_path, &ctl_id, open_ctl_socket, "управляющий сокет");
+            ref_fd = sock_restore(ref_fd, ref_sock_path, &ref_id, open_ref_socket, "сокет звука для эхоподавления");
+        }
 
         snd_pcm_sframes_t got = alsa_readi(pcm, alsa_buf, chunk);
         if (got < 0) {
@@ -2470,14 +2522,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (ctl_fd >= 0) {
-        close(ctl_fd);
-        unlink(ctl_sock_path);
-    }
-    if (ref_fd >= 0) {
-        close(ref_fd);
-        if (ref_sock_path && *ref_sock_path) unlink(ref_sock_path);
-    }
+    sock_close(ctl_fd, ctl_sock_path, &ctl_id);
+    sock_close(ref_fd, ref_sock_path, &ref_id);
     if (mic_fd >= 0) close(mic_fd);
     if (raw_fd >= 0) close(raw_fd);
     if (multi_fd >= 0) close(multi_fd);

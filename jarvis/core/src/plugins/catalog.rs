@@ -392,19 +392,39 @@ async fn release_metadata(web_base: &str, repo: &str, tag: &str) -> Option<(Stri
     .ok()?
 }
 
+/// Все найденные репозитории, а не первая страница: плагин с малым числом звёзд пропадал из каталога,
+/// и панель вечно предлагала его обновить. Больше 500 не читаем.
+async fn search_all(api_base: &str, query: &str) -> Result<Vec<Value>, String> {
+    const PAGE: usize = 100;
+    let mut repos: Vec<Value> = Vec::new();
+    for page in 1..=5 {
+        let url = format!("{}/search/repositories?per_page={PAGE}&page={page}&{query}", api_base.trim_end_matches('/'));
+        let found = match crate::net::get_json(&url).await {
+            Ok(response) => response["items"].as_array().cloned().ok_or("GitHub не вернул список репозиториев")?,
+            // Первая страница уже есть: лучше неполный каталог, чем никакого.
+            Err(_) if page > 1 => break,
+            Err(error) => return Err(error),
+        };
+        let last = found.len() < PAGE;
+        for repo in found {
+            // Пока листаем, звёзды меняются, и репозиторий может попасть на две страницы.
+            if !repos.iter().any(|known| known["full_name"] == repo["full_name"]) {
+                repos.push(repo);
+            }
+        }
+        if last {
+            break;
+        }
+    }
+    Ok(repos)
+}
+
 async fn fetch_community_from(
     api_base: &str,
     web_base: &str,
     arch: &str,
 ) -> Result<Vec<Value>, String> {
-    let query = format!(
-        "{}/search/repositories?per_page=60&sort=stars&q=topic%3A{TOPIC}+fork%3Atrue",
-        api_base.trim_end_matches('/')
-    );
-    let response = crate::net::get_json(&query).await?;
-    let repos = response["items"]
-        .as_array()
-        .ok_or("GitHub не вернул список репозиториев")?;
+    let repos = search_all(api_base, &format!("sort=stars&q=topic%3A{TOPIC}+fork%3Atrue")).await?;
     let candidates: Vec<(String, Value)> = repos
         .iter()
         .filter_map(|repo| {
@@ -605,6 +625,29 @@ mod tests {
         assert_eq!(community_id("yajarvis-zapret"), "zapret");
         assert_eq!(community_id("jarvis-radio"), "radio");
         assert_eq!(community_id("MyPlugin"), "myplugin");
+    }
+
+    #[tokio::test]
+    async fn community_search_reads_every_page() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                // На второй странице повтор и ещё один плагин, третьей быть не должно.
+                let ids: Vec<usize> = if request.contains("&page=1&") { (0..100).collect() } else if request.contains("&page=2&") { vec![99, 100] } else { vec![7777] };
+                let body = json!({"items": ids.iter().map(|i| json!({"full_name": format!("a/p{i}")})).collect::<Vec<_>>()}).to_string();
+                let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        let repos = search_all(&base, "q=x").await.unwrap();
+        assert_eq!(repos.len(), 101);
+        assert_eq!(repos[100]["full_name"], "a/p100");
+        server.abort();
     }
 
     #[test]

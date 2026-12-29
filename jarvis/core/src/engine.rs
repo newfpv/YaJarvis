@@ -1227,6 +1227,12 @@ fn hides_answer_echo(barge_enabled: bool, answer_sounds: bool) -> bool {
     !barge_enabled && answer_sounds
 }
 
+/// Сколько молчать о той же неполадке. Ненастроенная колонка срабатывает и на телевизор:
+/// повторять «Джарвис не настроен» на каждое срабатывание незачем (#478).
+fn failure_notice_gap(kind: crate::voice_error::FailureKind) -> Duration {
+    Duration::from_secs(if kind == crate::voice_error::FailureKind::MissingConfig { 600 } else { 20 })
+}
+
 /// Копия звука с усилением db (с ограничением по краям шкалы).
 pub fn boost(pcm: &[i16], db: i64) -> Vec<i16> {
     if db <= 0 {
@@ -5192,7 +5198,7 @@ impl Engine {
         let mut last = self.last_error_notice.lock().unwrap();
         if let Some((prev_key, at)) = last.as_ref()
             && *prev_key == key
-            && now.saturating_duration_since(*at) < Duration::from_secs(20)
+            && now.saturating_duration_since(*at) < failure_notice_gap(failure.kind)
         {
             return false;
         }
@@ -5207,6 +5213,8 @@ impl Engine {
             return;
         }
         log::warn!("{}", failure.log_line());
+        // Мигаем всегда: видно, что колонка услышала, даже когда фразу она уже говорила.
+        self.leds.flash_error();
         if !self.should_announce_failure(&failure, Instant::now()) {
             return;
         }
@@ -5421,7 +5429,9 @@ impl Engine {
             "classic"
         } else {
             match p.engine.as_str() {
-                "" | "live" => "openai",
+                // Движок ещё не выбран: это не OpenAI, и фраза об ошибке должна говорить именно об этом (#478).
+                "" => "none",
+                "live" => "openai",
                 "eleven_realtime" => "elevenlabs",
                 id => id,
             }
@@ -8888,6 +8898,12 @@ mod tests {
         assert!(engine.should_announce_failure(&f, t0));
         assert!(!engine.should_announce_failure(&f, t0 + std::time::Duration::from_secs(5)));
         assert!(engine.should_announce_failure(&f, t0 + std::time::Duration::from_secs(21)));
+        // «Не настроен» повторяем не чаще раза в десять минут: колонка срабатывает и на телевизор.
+        let unset = crate::voice_error::classify("none", crate::voice_error::Stage::Config, "Выберите голосовой движок", None, false);
+        let t1 = t0 + std::time::Duration::from_secs(100);
+        assert!(engine.should_announce_failure(&unset, t1));
+        assert!(!engine.should_announce_failure(&unset, t1 + std::time::Duration::from_secs(300)));
+        assert!(engine.should_announce_failure(&unset, t1 + std::time::Duration::from_secs(601)));
         f.expected = true;
         assert!(!engine.should_announce_failure(&f, t0 + std::time::Duration::from_secs(50)));
         let _ = std::fs::remove_dir_all(dir);

@@ -336,6 +336,7 @@ pub async fn state(
         "speaker": {"model": model.name, "model_id": model.id, "battery_percent": hardware::battery_percent(model.id), "charger_connected": hardware::charger_connected(), "mic": app.engine.mic.online(), "mic_why": app.engine.mic.why(), "leds": app.engine.leds.available(),
                     "music_lighting": app.engine.leds.music_available(), "display_animation": app.engine.leds.display_available(),
                     "clock_display": app.engine.leds.clock_display_available(),
+                    "lamps": !app.engine.leds.lamps().is_empty(),
                     "led_patterns": app.engine.leds.system_patterns(),
                     "muted": app.engine.mic.is_muted(),
                     "barge_in_paused_until": app.engine.own_voice.paused(crate::own_voice::unix_now()),

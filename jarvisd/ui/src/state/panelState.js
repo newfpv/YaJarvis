@@ -195,5 +195,13 @@ export function readSidebar(state) {
     };
   });
   return { profiles, version: state.version, training: Boolean(state.settings.wake_training), updateAvailable: Boolean(state.update_available), menu: state.panel?.menu,
-    onboarded: Boolean(state.settings.onboarded) };
+    onboarded: Boolean(state.settings.onboarded),
+    // Что есть на этой колонке: по этому поиск и точки «новое» пропускают настройки, которых на ней нет.
+    has: {
+      dns: Boolean(state.dns?.backend) && state.dns.backend !== "none",
+      dnsCrypt: Boolean(state.dns?.dot || state.dns?.doh),
+      lamps: Boolean(state.speaker?.lamps),
+      display: Boolean(state.speaker?.display_animation),
+      clock: Boolean(state.speaker?.clock_display),
+    } };
 }

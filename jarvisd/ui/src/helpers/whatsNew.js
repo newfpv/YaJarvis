@@ -32,11 +32,15 @@ export function seenNow(seen, version, onboarded) {
 
 const sectionOf = (url) => url.split("?")[0];
 
-/** Подписи новых настроек раздела. */
-export function newLabels(index, seen, version, section) {
+/**
+ * Подписи новых настроек раздела. `has` — что умеет колонка: настройку, которой на этой модели нет
+ * (шестое поле записи), новой не считаем, иначе точка горела бы у раздела, где отметить нечего.
+ */
+export function newLabels(index, seen, version, section, has) {
   if (!seen?.last) return [];
   const opened = seen.opened?.[section];
   return index
+    .filter((entry) => !entry[5] || !has || has[entry[5]])
     .filter(([, url, , , since]) => since && sectionOf(url) === section && !newer(since, version)
       && (seen.base ? newer(since, seen.base) : !newer(version, since))
       && !(opened && !newer(since, opened)))
@@ -44,9 +48,9 @@ export function newLabels(index, seen, version, section) {
 }
 
 /** Разделы, в которых есть новое. */
-export function newSections(index, seen, version) {
+export function newSections(index, seen, version, has) {
   const sections = index.filter((entry) => entry[4]).map(([, url]) => sectionOf(url));
-  return new Set(sections.filter((section) => newLabels(index, seen, version, section).length));
+  return new Set(sections.filter((section) => newLabels(index, seen, version, section, has).length));
 }
 
 /** Раздел открыли: его настройки больше не новые. */

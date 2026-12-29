@@ -31,3 +31,13 @@ test("у каждой настройки есть название раздел�
     assert.ok(found?.section, label);
   }
 });
+
+test("настройку, которой на этой колонке нет, поиск не предлагает", () => {
+  const labels = (has) => findSettings("вид глазок", "/profiles/p1", has).map((s) => s.label);
+  assert.ok(labels({ display: true }).includes("Вид глазок"));
+  assert.ok(!labels({ display: false }).includes("Вид глазок"));
+  // Пока панель не знает, что умеет колонка, ничего не прячем.
+  assert.ok(labels(undefined).includes("Вид глазок"));
+  assert.ok(!findSettings("днс", "", { dns: false }).length);
+  assert.equal(findSettings("днс", "", { dns: true })[0].label, "DNS");
+});

@@ -80,7 +80,7 @@
   let lastEdited=$state("");
   $effect(()=>{if(page.startsWith("p:")&&page!=="p:new")lastEdited=page.slice(2)});
   let assistant=$derived(profiles.find(p=>p.id===lastEdited)||profiles.find(p=>p.active)||profiles[0]);
-  let found=$derived(findSettings(filter,assistant&&profilePath(assistant.id)));
+  let found=$derived(findSettings(filter,assistant&&profilePath(assistant.id),sidebar?.has));
   onMount(()=>{
     try {
       const saved=JSON.parse(localStorage.getItem(pinKey)||"[]");
@@ -127,7 +127,7 @@
   let seen=$state(null);
   let version=$derived(sidebar?.version || "");
   let onboarded=$derived(!!sidebar?.onboarded);
-  let fresh=$derived(newSections(settingsIndex,seen,version));
+  let fresh=$derived(newSections(settingsIndex,seen,version,sidebar?.has));
   function keepSeen(next){
     seen=next;
     try {localStorage.setItem(seenKey,JSON.stringify(next))}
@@ -149,7 +149,7 @@
     const section=selected;
     if(!section || !version)return;
     // Без untrack пометки пропали бы сразу: запись ниже меняет то, от чего они зависят.
-    const labels=untrack(()=>newLabels(settingsIndex,seen,version,section));
+    const labels=untrack(()=>newLabels(settingsIndex,seen,version,section,sidebar?.has));
     if(!labels.length)return;
     const stop=markNew(labels);
     untrack(()=>keepSeen(openSection(seen,section,version)));
@@ -299,7 +299,7 @@
     <div class="spacer"></div>
     <button class="navbtn" id="logout" type="button" onclick={logout}>{@html icon("logout")}Выйти</button>
   </aside>
-  {#if active}<QuickFind {profiles} training={sidebar?.training}/>{/if}
+  {#if active}<QuickFind {profiles} training={sidebar?.training} has={sidebar?.has}/>{/if}
   <nav class={["phone-dock", { "dock-hidden": dockHidden }]} aria-label="Быстрый доступ">
     <a href="/" class:on={page==="home"}>{@html icon("grid")}Главная</a>
     <a href="/player" class:on={page==="player"}>{@html icon("music")}Плеер</a>

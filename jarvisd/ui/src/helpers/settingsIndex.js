@@ -3,6 +3,8 @@
 // по ним страница находит строку, прокручивает к ней и подсвечивает.
 // Пятое поле — версия, в которой настройка появилась: после обновления панель отметит её как новую (#253).
 // Третье поле null — настройку не ищем (она на странице внутри раздела), только отмечаем.
+// Шестое поле — что должно быть у колонки, чтобы настройка вообще была на странице (ключ из sidebar.has):
+// без него поиск вёл бы в пустоту, а точка «новое» горела бы зря.
 import { matches } from "./preferences.js";
 
 export const settingsIndex = [
@@ -26,12 +28,13 @@ export const settingsIndex = [
   ["Цвет без обложки", "/speaker#light", "музыка"],
   ["Дисплей во время музыки", "/speaker#light", "экран"],
   ["Анимация во время разговора", "/speaker#light", "экран глаза"],
-  ["Вид глазок", "/speaker#light", "глаза экран"],
-  ["Редактор анимаций", "/speaker#light", "нарисовать экран человечек"],
+  ["Вид глазок", "/speaker#light", "глаза экран", "", undefined, "display"],
+  ["Редактор анимаций", "/speaker#light", "нарисовать экран человечек", "", undefined, "display"],
   ["Имя колонки", "/speaker#house", "переименовать назвать"],
   ["Объединить колонки", "/speaker#house", "дом звонки стереопара"],
   ["Локальный домен", "/speaker#bluetooth", ".local адрес панели"],
   ["Другая сеть Wi-Fi", "/speaker#bluetooth", "вайфай подключить"],
+  ["DNS", "/speaker#bluetooth", "днс сервер имён dhcp роутер", "", undefined, "dns"],
   ["Приём по Bluetooth", "/speaker#bluetooth", "блютуз"],
   ["Блокировка кнопок", "/speaker#modes", "дети"],
   ["Не беспокоить", "/speaker#modes", "тишина уведомления"],
@@ -89,9 +92,6 @@ export const settingsIndex = [
   ["Характер", "@", "инструкция стиль", "Профиль"],
   ["Слова активации", "@", "имя ассистента джарвис", "Профиль"],
   ["Поиск в интернете", "@", "ассистент", "Модель"],
-  ["Лампа по расписанию", "/speaker#light", "ночник вечером утром время", "", "0.11.10"],
-  ["Задняя подсветка", "/speaker#light", "подсветка сзади станция 3", "", "0.11.10"],
-  ["Называть по имени в начале ответа", "/people", null, "", "0.11.10"],
 ];
 
 const sectionNames = {
@@ -104,9 +104,15 @@ const sectionNames = {
 const sectionName = (url) => sectionNames[url.split("?")[0]];
 
 /** Настройки, подходящие под запрос. assistantUrl — страница ассистента по умолчанию. */
-export function findSettings(query, assistantUrl) {
+/** Есть ли настройка на этой колонке. `has` — что колонка умеет; пока это неизвестно, считаем, что есть. */
+export function availableOn(entry, has) {
+  return !entry[5] || !has || Boolean(has[entry[5]]);
+}
+
+export function findSettings(query, assistantUrl, has) {
   if (query.trim().length < 2) return [];
   return settingsIndex
+    .filter((entry) => availableOn(entry, has))
     .filter(([label, url, keys]) => keys !== null && (url !== "@" || assistantUrl) && matches(query, label, sectionName(url), keys))
     .map(([label, url, , tab]) => ({ label, tab, section: sectionName(url), url: url === "@" ? assistantUrl : url }))
     .slice(0, 12);

@@ -52,3 +52,19 @@ test("у новых настроек из списка панели версия
     if (since !== undefined) assert.ok(newer(since, "0.0.1"), label);
   }
 });
+
+test("настройка, которой на этой колонке нет, новой не считается", () => {
+  const byModel = [
+    ["Задняя подсветка", "/speaker#light", "", "", "0.11.10", "backlight"],
+    ["Шифрование DNS", "/speaker#bluetooth", "", "", "0.11.10", "dnsCrypt"],
+    ["Готовые DNS-серверы", "/speaker#bluetooth", "", "", "0.11.10", "dns"],
+  ];
+  const seen = seenNow(null, "0.11.10", true);
+  const fresh = (has) => [...newSections(byModel, seen, "0.11.10", has)].sort();
+  assert.deepEqual(fresh({ backlight: true, dns: true, dnsCrypt: true }), ["/speaker#bluetooth", "/speaker#light"]);
+  // Колонка без задней подсветки и без своего DNS: отмечать нечего, точек нет.
+  assert.deepEqual(fresh({ backlight: false, dns: false, dnsCrypt: false }), []);
+  assert.deepEqual(newLabels(byModel, seen, "0.11.10", "/speaker#bluetooth", { dns: true, dnsCrypt: false }), ["Готовые DNS-серверы"]);
+  // Пока панель не знает, что умеет колонка, ничего не прячем.
+  assert.deepEqual(fresh(undefined), ["/speaker#bluetooth", "/speaker#light"]);
+});

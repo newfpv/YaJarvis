@@ -214,12 +214,9 @@ pub async fn leds_mood(State(app): State<App>, Json(input): Json<MoodPreview>) -
 
 fn lamp_state(app: &App) -> Value {
     serde_json::json!({
-        "available": app.engine.leds.music_available(),
-        "lamp": app.engine.leds.lamp().map(|l| match l {
-            crate::led_scene::Lamp::Night => "night",
-            crate::led_scene::Lamp::Lava => "lava",
-            crate::led_scene::Lamp::Candle => "candle",
-        }),
+        "available": !app.engine.leds.lamps().is_empty(),
+        "lamps": app.engine.leds.lamps().iter().map(|l| l.id()).collect::<Vec<_>>(),
+        "lamp": app.engine.leds.lamp().map(|l| l.id()),
         "light_sensor": app.engine.leds.has_light_sensor(),
         "alice_owns_clock": crate::alice::alice_owns_clock(),
         "ambient": app.engine.leds.ambient_reading().map(|(lux, percent)| serde_json::json!({"lux":lux, "percent":percent})),
@@ -242,7 +239,7 @@ pub async fn leds_lamp(State(app): State<App>, Json(input): Json<Value>) -> Resp
         },
     };
     if !app.engine.leds.set_lamp(lamp) {
-        return bad("На этой колонке нет кольца подсветки");
+        return bad("На этой колонке такой лампы нет");
     }
     reply(StatusCode::OK, lamp_state(&app))
 }

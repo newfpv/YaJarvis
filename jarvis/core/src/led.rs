@@ -9,6 +9,7 @@ mod station2;
 #[path = "led_station3.rs"]
 mod station3;
 
+use crate::led_scene::Lamp;
 use crate::settings::{LedSettings, MusicLedMode};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -1029,6 +1030,7 @@ pub fn release_for_exit() {
     }
     // При остановке процесса затухание может ещё идти, хотя режим уже Off.
     if let Some(panel) = &mut st.station2 { panel.release(); }
+    if let Some(mini1) = &mut st.mini1 { mini1.release(); }
     // Замок не отпускаем: поток подсветки не должен успеть нарисовать ещё один кадр.
     std::mem::forget(st);
 }
@@ -1358,6 +1360,68 @@ impl St {
 
     fn supports_ring(&self) -> bool {
         self.midi.ring.is_some() || self.sysfs_ring()
+    }
+
+    /// Какие лампы показывает колонка. Без отдельного кольца (Мини 1, Мини 2, Лайт) — только лава-лампу:
+    /// «ночник» и «свеча» там чаще лампы умного дома (#230). У Станции 3 задняя подсветка своя.
+    fn lamps(&self) -> &'static [Lamp] {
+        let colours = || (0..3).all(|idx| self.chans.iter().any(|c| c.color_idx == idx))
+            && !self.chans.iter().any(|c| is_ambilight(&c.path));
+        if self.supports_ring() {
+            Lamp::ALL
+        } else if self.mini1.is_some() || colours() {
+            &[Lamp::Lava]
+        } else {
+            &[]
+        }
+    }
+
+    /// Лампа на колонке без фреймбуфера кольца.
+    fn paint_lamp(&mut self, now: Instant) {
+        let (own_ring, plum) = (self.sysfs_ring(), self.plum_ring());
+        let Some(lamp) = &mut self.lamp else { return };
+        let (ring, _) = lamp.frame(now);
+        // Громкость и свои сигналы прошивка рисует поверх, не спрашивая: раз в секунду пишем кадр заново.
+        if lamp.refresh(now) && !plum {
+            for c in &mut self.chans { c.last = -1; }
+            if self.idle_overlay.is_some() { self.take_triggers(); }
+        }
+        let ring = self.calibrate(ring);
+        // Здесь лампа слушается «Яркости кольца», а с ней и ночного режима.
+        let brightness = if own_ring { 1.0 } else { self.bright_k };
+        if let Some(mini1) = &mut self.mini1 {
+            let k = brightness * self.dim;
+            mini1.paint(std::array::from_fn(|i| {
+                ring[i * ring.len() / crate::mini1::PIXELS].map(|v| gamma_brightness(v * k, 255) as u8)
+            }));
+        }
+        if self.chans.is_empty() { return; }
+        if !plum && self.idle_overlay.is_none() {
+            self.begin_idle_overlay();
+            // Алиса могла не догасить свой кадр. Без лампы индикатор тёмный, таким его и вернём.
+            for (c, saved) in self.chans.iter().zip(self.idle_overlay.iter_mut().flatten()) {
+                if c.color_idx < 3 { *saved = 0; }
+            }
+        }
+        self.paint_sysfs_ring(&ring, brightness);
+    }
+
+    /// Кольцо понадобилось Алисе, пока горит лампа: гасим только то, что осталось от нас.
+    fn lend_ring(&mut self) {
+        if self.plum_ring() {
+            self.finish_idle_overlay();
+            return;
+        }
+        if let Some(mini1) = &mut self.mini1 { mini1.release(); }
+        // Снимок больше не нужен: возвращать его поверх кадра Алисы или под триггер ядра нельзя.
+        if self.idle_overlay.take().is_none() { return; }
+        for c in &mut self.chans {
+            if !c.trig.is_empty() || c.last > 0 && read_int(&c.path) == c.last {
+                write(&c.path, 0);
+            }
+            c.last = -1;
+        }
+        self.restore_triggers();
     }
 
     fn paint_sysfs_ring(&mut self, pixels: &[crate::led_midi::Rgb; crate::led_midi::RING], brightness: f64) {
@@ -2261,7 +2325,7 @@ impl St {
         }
         let now = Instant::now();
         if self.alice_owns_ring(now) || (self.plum_ring() && self.mode == Mode::Off && self.firmware_music) {
-            if self.plum_ring() { self.finish_idle_overlay(); }
+            if self.plum_ring() || self.lamp.is_some() { self.lend_ring(); }
             self.yield_midi_lights();
             if let Some(mini1) = &mut self.mini1 {
                 mini1.release();
@@ -2375,9 +2439,9 @@ impl St {
                         }
                     }
                 }
-            } else if self.sysfs_ring() && self.lamp.is_some() {
-                let (ring, _) = self.lamp.as_ref().unwrap().frame(now);
-                self.paint_sysfs_ring(&self.calibrate(ring), 1.0);
+            } else if self.lamp.is_some() {
+                // Микрофон выключен, и красное кольцо рисует прошивка.
+                if self.muted { self.lend_ring(); } else { self.paint_lamp(now); }
             } else {
                 if sound.is_none() { self.finish_idle_overlay(); }
                 if let Some(mini1) = &mut self.mini1 {
@@ -2667,7 +2731,7 @@ impl Leds {
                     let mut st = inner.st.lock().unwrap();
                     loop {
                         if st.stopped {
-                            if st.plum_ring() { st.finish_idle_overlay(); }
+                            if st.plum_ring() || st.lamp.is_some() { st.finish_idle_overlay(); }
                             st.restore_midi();
                             if let Some(mini1) = &mut st.mini1 { mini1.release(); }
                             if let Some(panel) = &mut st.station2 { panel.release(); }
@@ -2695,7 +2759,13 @@ impl Leds {
                             if station2_exit || clock_animation || st.dialogue_face().is_some() || scene || st.mood.is_some() || (!st.muted && st.midi.music_active()) || st.midi.fading() {
                                 st.frame();
                                 // Sysfs writes are per-channel, not a framebuffer commit.
-                                let wait = st.next_frame_wait(if st.plum_ring() { Duration::from_millis(32) } else { crate::music_meter::FRAME });
+                                let wait = st.next_frame_wait(if st.plum_ring() {
+                                    Duration::from_millis(32)
+                                } else if st.lamp.is_some() && !st.supports_ring() {
+                                    Duration::from_millis(50) // лава течёт медленно
+                                } else {
+                                    crate::music_meter::FRAME
+                                });
                                 let (guard, _) = inner.wake.wait_timeout(st, wait).unwrap();
                                 st = guard;
                                 continue;
@@ -3092,6 +3162,10 @@ impl Leds {
         st.backlight
     }
 
+    pub fn lamps(&self) -> &'static [Lamp] {
+        self.inner.st.lock().unwrap().lamps()
+    }
+
     pub fn lamp(&self) -> Option<crate::led_scene::Lamp> {
         self.inner.st.lock().unwrap().lamp.as_ref().map(|l| l.lamp)
     }
@@ -3427,15 +3501,20 @@ fn lamp_accusative(lamp: crate::led_scene::Lamp) -> &'static str {
     }
 }
 
-/// Есть кольцо для ночника и ламп (Миди).
-pub fn lamp_available() -> bool {
-    GLOBAL.get().and_then(std::sync::Weak::upgrade).is_some_and(|inner| inner.st.lock().unwrap().supports_ring())
+/// Какие лампы есть на этой колонке.
+pub fn lamps() -> &'static [Lamp] {
+    GLOBAL.get().and_then(std::sync::Weak::upgrade).map_or(&[], |inner| inner.st.lock().unwrap().lamps())
+}
+
+/// Просят лампу, которая есть на этой колонке. Остальное — умному дому.
+pub fn lamp_wanted(command: &str) -> bool {
+    crate::led_scene::lamp_command(command).is_some_and(|(lamp, _)| lamps().contains(&lamp))
 }
 
 /// Лампа для инструмента модели.
 pub fn set_lamp(lamp: Option<crate::led_scene::Lamp>) -> Result<(), &'static str> {
     let inner = GLOBAL.get().and_then(std::sync::Weak::upgrade).ok_or("подсветки нет")?;
-    if inner.set_lamp(lamp) { Ok(()) } else { Err("на этой колонке нет кольца подсветки") }
+    if inner.set_lamp(lamp) { Ok(()) } else { Err("на этой колонке такой лампы нет") }
 }
 
 /// Настроение для инструмента модели. Err — почему не показали.
@@ -3454,12 +3533,16 @@ pub fn moods_available() -> bool {
 
 impl Inner {
     fn lamp_voice(&self, command: &str) -> Option<String> {
-        let wanted = crate::led_scene::lamp_command(command)?;
-        // Без кольца показывать нечего: «ночник» здесь может быть лампой умного дома (#230).
-        if !self.st.lock().unwrap().supports_ring() {
-            return None;
-        }
-        let before = self.st.lock().unwrap().lamp.as_ref().map(|l| l.lamp);
+        let (lamp, on) = crate::led_scene::lamp_command(command)?;
+        let before = {
+            let st = self.st.lock().unwrap();
+            // Показывать нечего: «ночник» здесь может быть лампой умного дома (#230).
+            if !st.lamps().contains(&lamp) {
+                return None;
+            }
+            st.lamp.as_ref().map(|l| l.lamp)
+        };
+        let wanted = on.then_some(lamp);
         self.set_lamp(wanted);
         Some(match (wanted, before) {
             (Some(lamp), _) => format!("Включил {}.", lamp_accusative(lamp)),
@@ -3470,13 +3553,14 @@ impl Inner {
 
     fn set_lamp(&self, lamp: Option<crate::led_scene::Lamp>) -> bool {
         let mut st = self.st.lock().unwrap();
-        if !st.supports_ring() {
+        if lamp.map_or(st.lamps().is_empty(), |lamp| !st.lamps().contains(&lamp)) {
             return false;
         }
         if st.lamp.as_ref().map(|l| l.lamp) != lamp {
             st.lamp = lamp.map(crate::led_scene::LampShow::new);
-            if lamp.is_none() && st.mode == Mode::Off && !st.muted && st.sysfs_ring() {
+            if lamp.is_none() && st.mode == Mode::Off && !st.muted && st.midi.ring.is_none() {
                 st.finish_idle_overlay();
+                if let Some(mini1) = &mut st.mini1 { mini1.release(); }
             }
             match lamp {
                 Some(lamp) => log::info!("подсветка: {} включена", lamp.title()),
@@ -5150,6 +5234,113 @@ mod tests {
         assert_eq!(inner.lamp_voice("включи ночник").as_deref(), Some("Включил ночник."));
         assert_eq!(inner.lamp_voice("выключи ночник").as_deref(), Some("Выключил ночник."));
         assert_eq!(inner.lamp_voice("включи свет"), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Шесть цветных светодиодов, как у Мини 2 (без триггера) или у Лайт (кольцо ведёт ядро).
+    fn six_leds(name: &str, trigger: &str) -> (PathBuf, Vec<Chan>) {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", crate::settings::rand_hex(6)));
+        let chans = ["blue", "green", "red"].iter().flat_map(|color| (0..6).map(move |group| (*color, group))).map(|(color, group)| {
+            let folder = dir.join(format!("{name}-{color}-ring{}", group + 1));
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("brightness"), "0").unwrap();
+            std::fs::write(folder.join("trigger"), trigger).unwrap();
+            Chan { path: folder.join("brightness"), color: color.into(), color_idx: color_idx(color), max: 255, group, last: -1, trig: String::new() }
+        }).collect();
+        (dir, chans)
+    }
+
+    #[test]
+    fn lava_lamp_works_on_plain_leds_and_gives_way_to_alice() {
+        let (dir, chans) = six_leds("mini2", "[none] timer");
+        let mut st = state_with_clock(vec![]);
+        (st.chans, st.groups) = (chans, 6);
+        let inner = inner_of(st);
+        let lit = || {
+            let st = inner.st.lock().unwrap();
+            (0..6).filter(|g| st.chans.iter().any(|c| c.group == *g && read_int(&c.path) > 0)).count()
+        };
+        // «Ночник» и «свечу» здесь ищет умный дом.
+        assert_eq!(inner.lamp_voice("включи ночник"), None);
+        assert_eq!(inner.lamp_voice("выключи свечу"), None);
+        assert!(!inner.set_lamp(Some(Lamp::Night)));
+        assert_eq!(inner.lamp_voice("включи лава-лампу").as_deref(), Some("Включил лава-лампу."));
+        inner.st.lock().unwrap().frame();
+        assert_eq!(lit(), 6, "горят все светодиоды");
+        // Заговорила Алиса: её кадр остаётся, наш остаток гаснет.
+        let hers = {
+            let mut st = inner.st.lock().unwrap();
+            st.alice_active_until = Some(Instant::now() + Duration::from_secs(60));
+            let hers = st.chans[0].path.clone();
+            std::fs::write(&hers, "201").unwrap();
+            st.frame();
+            hers
+        };
+        assert_eq!((lit(), read_int(&hers)), (1, 201));
+        std::fs::write(&hers, "0").unwrap();
+        // Договорила — лампа горит дальше.
+        {
+            let mut st = inner.st.lock().unwrap();
+            st.alice_active_until = None;
+            st.frame();
+        }
+        assert_eq!(lit(), 6);
+        // Микрофон выключили, и красный свет рисует прошивка. Лампу гасят из панели — он остаётся.
+        {
+            let mut st = inner.st.lock().unwrap();
+            (st.muted, st.firmware) = (true, true);
+            st.frame();
+        }
+        assert_eq!(lit(), 0);
+        std::fs::write(&hers, "255").unwrap();
+        assert!(inner.set_lamp(None));
+        inner.st.lock().unwrap().frame();
+        assert_eq!(read_int(&hers), 255);
+        assert!(inner.set_lamp(Some(Lamp::Lava)));
+        {
+            let mut st = inner.st.lock().unwrap();
+            st.muted = false;
+            st.frame();
+        }
+        assert_eq!(inner.lamp_voice("выключи лава-лампу").as_deref(), Some("Выключил лава-лампу."));
+        assert_eq!(lit(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lava_lamp_returns_the_ring_to_the_kernel() {
+        let (dir, chans) = six_leds("micro", "none [led_ring_fb] timer");
+        let trigger = chans[0].path.with_file_name("trigger");
+        let mut st = state_with_clock(vec![]);
+        (st.chans, st.groups) = (chans, 6);
+        let inner = inner_of(st);
+        let state = || std::fs::read_to_string(&trigger).unwrap();
+        assert!(inner.set_lamp(Some(Lamp::Lava)));
+        inner.st.lock().unwrap().frame();
+        assert_eq!(state(), "none");
+        // Алиса рисует через ядро: на время её ответа триггер возвращаем, потом забираем снова.
+        let brightness = trigger.with_file_name("brightness");
+        {
+            let mut st = inner.st.lock().unwrap();
+            st.alice_active_until = Some(Instant::now() + Duration::from_secs(60));
+            st.frame();
+            assert_eq!(state(), "led_ring_fb");
+            std::fs::write(&trigger, "none [led_ring_fb] timer").unwrap();
+            // Пока кольцо у ядра, мы туда не пишем: ноль под триггером снял бы его насовсем.
+            std::fs::write(&brightness, "177").unwrap();
+            st.frame();
+            st.finish_idle_overlay();
+        }
+        assert_eq!((state().as_str(), read_int(&brightness)), ("none [led_ring_fb] timer", 177));
+        {
+            let mut st = inner.st.lock().unwrap();
+            st.alice_active_until = None;
+            st.frame();
+        }
+        assert_eq!(state(), "none");
+        assert!(inner.set_lamp(None));
+        assert_eq!(state(), "led_ring_fb");
+        assert!(inner.st.lock().unwrap().chans.iter().all(|c| read_int(&c.path) == 0));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -21,6 +21,23 @@ fn def(name: &str) -> Value {
     DEFS.get(name).cloned().unwrap_or(Value::Null)
 }
 
+fn lamp_ids(lamps: &[crate::led_scene::Lamp]) -> Vec<&'static str> {
+    lamps.iter().map(|lamp| lamp.id()).collect()
+}
+
+/// Лампы этой колонки. Про ночник и свечу модель не знает там, где их нет: иначе она не позовёт умный дом.
+fn lamp_def(lamps: &[crate::led_scene::Lamp]) -> Option<Value> {
+    if lamps.is_empty() { return None; }
+    let mut def = def("set_lamp");
+    if lamps != crate::led_scene::Lamp::ALL {
+        let ids: Vec<&str> = lamp_ids(lamps).into_iter().chain(["off"]).collect();
+        def["parameters"]["properties"]["lamp"]["enum"] = json!(ids);
+        let names: Vec<&str> = lamps.iter().map(|lamp| lamp.title()).collect();
+        def["description"] = json!(format!("Лампа на светодиодах самой колонки: {}. off — выключить. Ночник, свеча и другие лампы сюда не относятся.", names.join(", ")));
+    }
+    Some(def)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct MusicPlayRequest {
     pub query: String,
@@ -986,9 +1003,7 @@ impl Tools {
         if self.store.with(|s| s.led.enabled && s.led.moods) && crate::led::moods_available() {
             defs.push(def("show_mood"));
         }
-        if crate::led::lamp_available() {
-            defs.push(def("set_lamp"));
-        }
+        defs.extend(lamp_def(crate::led::lamps()));
         defs.extend(self.host.tools_except(skip_plugin));
         if self.has_token() && self.use_ch("yandex") && self.has_catalog().await {
             defs.push(def("smart_home"));
@@ -1001,7 +1016,7 @@ impl Tools {
     pub(crate) fn speaker_handles(&self, text: &str) -> bool {
         crate::multiroom::house::matches(text)
             || self.local_vacuum_room(text)
-            || crate::led_scene::lamp_command(text).is_some()
+            || crate::led::lamp_wanted(text)
             || crate::delayed::matches(text, &self.store.now())
             || crate::home::get().is_some_and(|h| crate::home::manage::matches(&h, text))
             || self.timers.as_ref().is_some_and(|tm| self.store.with(|s|
@@ -1103,7 +1118,7 @@ impl Tools {
                 "off" | "" => None,
                 other => match crate::led_scene::Lamp::parse(other) {
                     Some(lamp) => Some(lamp),
-                    None => return "Неизвестная лампа. Доступны: night, lava, candle, off.".into(),
+                    None => return format!("Неизвестная лампа. Доступны: {}, off.", lamp_ids(crate::led::lamps()).join(", ")),
                 },
             };
             return match crate::led::set_lamp(wanted) {
@@ -1883,6 +1898,16 @@ mod tests {
             wake,
             speaker: None,
         }
+    }
+
+    #[test]
+    fn model_knows_only_the_lamps_this_speaker_has() {
+        use crate::led_scene::Lamp;
+        assert!(lamp_def(&[]).is_none());
+        assert_eq!(lamp_def(Lamp::ALL).unwrap(), def("set_lamp"));
+        let lava = lamp_def(&[Lamp::Lava]).unwrap();
+        assert_eq!(lava["parameters"]["properties"]["lamp"]["enum"], json!(["lava", "off"]));
+        assert!(!lava["description"].as_str().unwrap().contains("candle"));
     }
 
     #[tokio::test]

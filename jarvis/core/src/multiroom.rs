@@ -827,6 +827,7 @@ pub(crate) struct PluginOutput {
     lead: Option<Lead>,
     eq: MusicEq,
     speaker: Option<Speaker>,
+    volume_lease: Option<crate::speakervol::VolumeLease>,
 }
 
 struct Speaker {
@@ -850,12 +851,23 @@ impl PluginOutput {
         result.map_err(|e| format!("Bluetooth: {e}"))
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn route(slot: &mut Option<Self>, request: Value) -> Result<Value, String> {
+        Self::route_with_volume(slot, request, false).await
+    }
+
+    pub(crate) async fn route_with_volume(
+        slot: &mut Option<Self>,
+        request: Value,
+        allow_volume_override: bool,
+    ) -> Result<Value, String> {
         use base64::{Engine, engine::general_purpose::STANDARD as B64};
         let raw = request["pcm"].as_str().filter(|s| s.len() <= 30720).ok_or("PCM")?;
         if request["first"] == true {
             *slot = None;
         }
+        let want_volume_override = request["independent_volume"].as_bool().unwrap_or(false);
+        let target_volume = request["output_volume"].as_i64().unwrap_or(100).clamp(0, 100);
         let mut local = Vec::new();
         let bt_device = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
         let mixer = bt_device.clone().filter(|pcm| crate::bluetooth::mix::mixes(pcm));
@@ -882,9 +894,14 @@ impl PluginOutput {
                 if drained { *slot = None; }
             }
             if mixer.is_some() {
-                return Ok(json!({"active": slot.is_some(), "paced": true, "pcm": ""}));
+                return Ok(json!({"active": slot.is_some(), "paced": true, "pcm": "", "volume_override": false}));
             }
-            let mut resp = json!({"active": slot.is_some(), "paced": true, "pcm": B64.encode(local)});
+            let mut resp = json!({
+                "active": slot.is_some(),
+                "paced": true,
+                "pcm": B64.encode(local),
+                "volume_override": slot.as_ref().is_some_and(|s| s.volume_lease.is_some()),
+            });
             if let Some(dev) = bt_device {
                 resp["device"] = dev.into();
             }
@@ -897,16 +914,28 @@ impl PluginOutput {
             // Buffer belongs to the old pair or transitioning between solo EQ and multiroom.
             *slot = None;
         }
+        let use_volume_override = allow_volume_override && want_volume_override;
         if slot.is_none() {
             if let Some(lead) = lead_now {
-                *slot = Some(Self { lead: Some(lead), eq: MusicEq::new(), speaker: None });
-            } else if mixer.is_some() || crate::mp3_stream::eq_active() {
-                *slot = Some(Self { lead: None, eq: MusicEq::new(), speaker: None });
+                *slot = Some(Self { lead: Some(lead), eq: MusicEq::new(), speaker: None, volume_lease: None });
+            } else if mixer.is_some() || crate::mp3_stream::eq_active() || use_volume_override {
+                *slot = Some(Self { lead: None, eq: MusicEq::new(), speaker: None, volume_lease: None });
             }
         }
         let Some(output) = slot else {
-            return Ok(bt_device.map_or(Value::Null, |dev| json!({"active": false, "device": dev})));
+            return Ok(bt_device.map_or_else(
+                || json!({"active": false, "volume_override": false}),
+                |dev| json!({"active": false, "device": dev, "volume_override": false}),
+            ));
         };
+        if use_volume_override {
+            match output.volume_lease.as_mut() {
+                Some(lease) => lease.set_target(target_volume),
+                None => output.volume_lease = Some(crate::speakervol::acquire_volume_override(target_volume)),
+            }
+        } else {
+            output.volume_lease = None;
+        }
         let mut bytes = B64.decode(raw).map_err(|_| "PCM")?;
         if bytes.len() < 4 || bytes.len() % 4 != 0 {
             return Err("PCM".into());
@@ -921,9 +950,26 @@ impl PluginOutput {
         };
         if let Some(device) = &mixer {
             if !local.is_empty() { output.play(device, &local).await?; }
-            return Ok(json!({"active": true, "paced": true, "pcm": ""}));
+            let mut resp = json!({
+                "active": true,
+                "paced": true,
+                "pcm": "",
+                "volume_override": output.volume_lease.is_some(),
+            });
+            if let Some(lease) = &output.volume_lease {
+                resp["volume_target"] = json!(lease.target_pct());
+            }
+            return Ok(resp);
         }
-        let mut resp = json!({"active": slot.is_some(), "paced": paced, "pcm": B64.encode(local)});
+        let mut resp = json!({
+            "active": slot.is_some(),
+            "paced": paced,
+            "pcm": B64.encode(local),
+            "volume_override": output.volume_lease.is_some(),
+        });
+        if let Some(lease) = &output.volume_lease {
+            resp["volume_target"] = json!(lease.target_pct());
+        }
         if let Some(dev) = bt_device {
             resp["device"] = dev.into();
         }

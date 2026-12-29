@@ -316,7 +316,7 @@ impl Host {
             "music.pcm" if m.provides("music") && has("music.pcm") => {
                 let slot = output_stream.ok_or("Канал music.pcm не инициализирован")?;
                 let mut stream = slot.lock().await;
-                crate::multiroom::PluginOutput::route(&mut stream, params).await
+                crate::multiroom::PluginOutput::route_with_volume(&mut stream, params, has("music.volume")).await
             }
             "music.state" | "music.play" | "music.related_end"
                 if m.provides("music") && has("music.pcm") =>
@@ -561,6 +561,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res["active"], false);
+        assert_eq!(res["volume_override"], false);
+        // Без права music.volume запрос independent_volume безопасно игнорируется.
+        let denied_vol = host
+            .plugin_rpc_with_pcm(
+                &allowed,
+                Some(&slot),
+                "music.pcm",
+                json!({"first": true, "pcm": "AAAA", "independent_volume": true, "output_volume": 100}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied_vol["volume_override"], false);
         assert!(host.plugin_rpc_with_pcm(&allowed, Some(&slot), "music.state", json!({"playing": false})).await.is_ok());
         assert_eq!(
             *events.lock().unwrap(),

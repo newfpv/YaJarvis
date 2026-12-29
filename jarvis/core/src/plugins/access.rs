@@ -81,6 +81,7 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "dialog.context" => ("dialog.context", Danger, "Ваши слова", "Получает текст ваших фраз и знает, узнала ли колонка ваш голос"),
         "dialog.complete" => ("dialog.complete", Info, "Ответ с задержкой", "Может вернуться с результатом позже"),
         "music.pcm" => ("music.pcm", Info, "Звук колонки", "Играет через колонку"),
+        "music.volume" => ("music.volume", Warn, "Независимая громкость потока", "Может временно менять общую громкость колонки на время своего аудиопотока и возвращает её после остановки"),
         _ => return None,
     })
 }

@@ -433,6 +433,109 @@ pub fn set_volume_percent_from_sync(pct: i64) -> Result<i64, String> {
     apply_volume_percent(pct)
 }
 
+#[derive(Default)]
+struct VolumeOverrideTracker {
+    leases: usize,
+    saved_pct: Option<i64>,
+    active_pct: i64,
+}
+
+impl VolumeOverrideTracker {
+    fn acquire(&mut self, current_pct: Option<i64>, target_pct: i64) -> Option<i64> {
+        let target = normalize_volume_percent(target_pct);
+        if self.leases == 0 {
+            self.saved_pct = current_pct;
+            self.leases = 1;
+            self.active_pct = target;
+            Some(target)
+        } else {
+            self.leases += 1;
+            if self.active_pct != target {
+                self.active_pct = target;
+                Some(target)
+            } else {
+                None
+            }
+        }
+    }
+
+    fn update(&mut self, target_pct: i64) -> Option<i64> {
+        let target = normalize_volume_percent(target_pct);
+        if self.leases == 0 || self.active_pct == target {
+            return None;
+        }
+        self.active_pct = target;
+        Some(target)
+    }
+
+    fn release(&mut self) -> Option<i64> {
+        if self.leases == 0 {
+            return None;
+        }
+        self.leases -= 1;
+        if self.leases == 0 {
+            self.saved_pct.take()
+        } else {
+            None
+        }
+    }
+}
+
+static PLUGIN_VOLUME_OVERRIDE: Mutex<VolumeOverrideTracker> = Mutex::new(VolumeOverrideTracker {
+    leases: 0,
+    saved_pct: None,
+    active_pct: 0,
+});
+
+/// RAII-аренда независимой громкости для аудиопотока плагина (`music.pcm` + право `music.volume`).
+/// При завершении потока, смене режима или падении процесса плагина автоматически возвращает
+/// исходную громкость колонки.
+pub struct VolumeLease {
+    target_pct: i64,
+}
+
+impl VolumeLease {
+    pub fn target_pct(&self) -> i64 {
+        self.target_pct
+    }
+
+    pub fn set_target(&mut self, target_pct: i64) {
+        let target = normalize_volume_percent(target_pct);
+        let apply = PLUGIN_VOLUME_OVERRIDE.lock().unwrap().update(target);
+        self.target_pct = target;
+        if let Some(pct) = apply
+            && let Err(err) = apply_volume_percent(pct)
+        {
+            log::warn!("music.volume: не удалось обновить громкость до {pct}%: {err}");
+        }
+    }
+}
+
+impl Drop for VolumeLease {
+    fn drop(&mut self) {
+        let restore = PLUGIN_VOLUME_OVERRIDE.lock().unwrap().release();
+        if let Some(pct) = restore
+            && let Err(err) = apply_volume_percent(pct)
+        {
+            log::warn!("music.volume: не удалось вернуть громкость {pct}%: {err}");
+        }
+    }
+}
+
+/// Захватить временное переопределение громкости колонки для потока плагина.
+/// Первый активный lease запоминает текущую громкость, последний — восстанавливает её.
+pub fn acquire_volume_override(target_pct: i64) -> VolumeLease {
+    let target = normalize_volume_percent(target_pct);
+    let current = speaker_percent();
+    let apply = PLUGIN_VOLUME_OVERRIDE.lock().unwrap().acquire(current, target);
+    if let Some(pct) = apply
+        && let Err(err) = apply_volume_percent(pct)
+    {
+        log::warn!("music.volume: не удалось выставить громкость {pct}%: {err}");
+    }
+    VolumeLease { target_pct: target }
+}
+
 fn apply_volume_percent(pct: i64) -> Result<i64, String> {
     let pct = normalize_volume_percent(pct);
     let level = pct as f64 / 10.0;
@@ -2766,5 +2869,20 @@ mod voice_step_tests {
         assert!(!proc_net_has_listener(&time_wait, 9875));
         assert!(!proc_net_has_listener(&other_port, 9875));
         assert!(!proc_net_has_listener(hdr, 9875));
+    }
+
+    #[test]
+    fn volume_override_tracker_saves_updates_and_restores_on_last_release() {
+        let mut tracker = VolumeOverrideTracker::default();
+        assert_eq!(tracker.acquire(Some(35), 100), Some(100));
+        // Второй lease сохраняет исходные 35% и меняет активный уровень на 80%.
+        assert_eq!(tracker.acquire(Some(100), 80), Some(80));
+        assert_eq!(tracker.update(80), None);
+        assert_eq!(tracker.update(97), Some(95));
+        // Первый release не восстанавливает громкость, пока жив второй lease.
+        assert_eq!(tracker.release(), None);
+        // Последний release возвращает исходные 35%.
+        assert_eq!(tracker.release(), Some(35));
+        assert_eq!(tracker.release(), None);
     }
 }

@@ -38,3 +38,12 @@ test("Dot, API и свой пайплайн скрывают выбор GPT-Live
     assert.equal(profilePayload(current, models).live_delegate_plugin, plugin.id);
   }
 });
+
+test("непрерывный разговор сохраняется только у Dot без ограничения одним ответом", () => {
+  const dot = { ...profile, chatgpt_dot: true, chatgpt_dot_id: "example", dot_continuous_dialog: true };
+  assert.equal(profilePayload(dot, models).dot_continuous_dialog, true);
+  for (const mode of [{ chatgpt_dot: false }, { chatgpt_dot_id: "" }, { engine: "classic" },
+    { engine: "gemini" }, { single_reply: true }]) {
+    assert.ok(!profilePayload({ ...dot, ...mode }, models).dot_continuous_dialog);
+  }
+});

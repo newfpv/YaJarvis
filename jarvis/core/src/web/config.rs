@@ -413,6 +413,7 @@ fn save_profile_in_store(
     data_dir: &std::path::Path,
     p: &mut Profile,
 ) -> Result<(), std::io::Error> {
+    p.dot_continuous_dialog = p.provider_managed();
     p.normalize_wake_words();
     p.wake_words = crate::wake_profiles::validate_wake_words(data_dir, &p.wake_words)
         .map_err(invalid)?;

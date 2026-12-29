@@ -108,6 +108,7 @@ struct DState {
     last_mic: Option<Instant>,
     last_speech: Option<Instant>,
     delegations: i32,
+    responses: std::collections::BTreeMap<String, Instant>,
     turn: i64,
     turn_user: String,
     recent: Vec<String>,
@@ -153,9 +154,16 @@ pub struct UserTurnSnapshot {
     pub has_recent_input: bool,
 }
 
+impl DState {
+    fn busy_at(&self, now: Instant) -> bool {
+        self.delegations > 0 || self.responses.values().any(|&until| now < until)
+    }
+}
+
 /// Учёт хода разговора; есть в сессии каждого движка.
 pub struct Dialog {
     pub(crate) deferred: crate::deferred::Inbox,
+    pub(crate) provider_managed: bool,
     journal: Arc<Journal>,
     route: String,
     plugin_opening: bool,
@@ -194,6 +202,7 @@ impl Dialog {
     pub fn new(journal: Arc<Journal>, route: &str, model: &str) -> Dialog {
         Dialog {
             deferred: Default::default(),
+            provider_managed: false,
             journal,
             route: route.into(),
             plugin_opening: false,
@@ -277,7 +286,7 @@ impl Dialog {
 
     /// Плагин просит закончить разговор (#236). Обычно даём договорить ответ, `now` обрывает сразу.
     pub fn close_by_plugin(&self, now: bool, sounding: bool) {
-        if now || (!sounding && self.is_turn_complete() && self.delegations() == 0) {
+        if now || (!sounding && self.is_turn_complete() && !self.busy()) {
             self.request_close();
         } else {
             self.request_close_after_reply();
@@ -456,7 +465,9 @@ impl Dialog {
         // sentences. Keep the pending recipient until the local handler commits.
         if st.dictation {
             st.turn_complete = false;
-        } else if st.turn == 0 || st.turn_complete || st.turn_bot_t0.is_some_and(|t| now - t > Duration::from_millis(1500)) {
+        } else if st.turn == 0 || st.turn_complete || (self.provider_managed && st.user_finalized)
+            || st.turn_bot_t0.is_some_and(|t| now - t > Duration::from_millis(1500))
+        {
             self.next_turn(st);
         }
         if st.turn_user.is_empty() {
@@ -534,7 +545,8 @@ impl Dialog {
             st.user_finalized = true;
             return;
         }
-        let correcting = streamed && st.turn != 0 && !st.user_finalized && !st.turn_user.is_empty();
+        let correcting = streamed && st.turn != 0 && !st.user_finalized && !st.turn_user.is_empty()
+            && !(self.provider_managed && st.turn_complete);
         if !correcting {
             self.begin_user_fragment(&mut st, now);
         }
@@ -638,6 +650,23 @@ impl Dialog {
         } else if delta < 0 && st.delegations == 0 && st.awaiting_tool_reply {
             st.tool_finished_at = Some(Instant::now());
         }
+    }
+
+    // Ответы могут пересекаться. Повторное событие не продлевает ожидание.
+    pub(crate) fn provider_response(&self, id: &str, timeout: Option<Duration>, now: Instant) {
+        let mut st = self.st.lock().unwrap();
+        st.responses.retain(|_, until| *until > now);
+        if let Some(wait) = timeout {
+            if st.responses.contains_key(id) { return; }
+            st.responses.insert(id.to_owned(), now + wait);
+        } else if st.responses.remove(id).is_none() {
+            return;
+        }
+        st.last_activity = st.last_activity.max(Some(now));
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.st.lock().unwrap().busy_at(Instant::now())
     }
 
     pub fn delegations(&self) -> i32 {
@@ -774,11 +803,11 @@ impl Dialog {
         let st = self.st.lock().unwrap();
         // Человек договорил, а модель ещё не начала отвечать: короткая «тишина» из
         // настроек (2 с) не должна закрывать разговор, пока Grok или Gemini думает.
-        if st.turn != 0 && !st.turn_complete && !st.turn_user.trim().is_empty() && turn_answer(&st).is_empty() {
+        if !self.provider_managed && st.turn != 0 && !st.turn_complete && !st.turn_user.trim().is_empty() && turn_answer(&st).is_empty() {
             idle_s = idle_s.max(REPLY_WAIT_S);
         }
         let bot = st.turn_bot.trim();
-        if !bot.is_empty() && !bot.contains('?') {
+        if !self.provider_managed && !bot.is_empty() && !bot.contains('?') {
             let last = last_sentence(bot).to_lowercase();
             if PROMISES.iter().any(|p| last.contains(p)) {
                 idle_s = idle_s.max(25.0);
@@ -792,8 +821,11 @@ impl Dialog {
             }
             (_, input) => input,
         };
-        st.delegations == 0
-            && st.last_activity.max(last_input).max(st.last_speech).is_none_or(|t| now.saturating_duration_since(t).as_secs_f64() > idle_s)
+        !st.busy_at(now)
+            && st.last_activity.max(last_input).max(st.last_speech).is_none_or(|t| {
+                let quiet = now.saturating_duration_since(t).as_secs_f64();
+                if self.provider_managed { quiet >= idle_s } else { quiet > idle_s }
+            })
     }
 
     /// Local microphone activity can arrive well before the provider's transcription.
@@ -1035,6 +1067,66 @@ mod tests {
         let (second, text, _) = dialog.utterance();
         assert_ne!(first, second);
         assert!(crate::fastcmd::is_stop(&text));
+    }
+
+    #[test]
+    fn continuous_dot_counts_quiet_time_only_after_activity() {
+        let mut d = Dialog::new(Default::default(), "test", "test");
+        d.provider_managed = true;
+        let sec = Duration::from_secs;
+        let start = Instant::now();
+        for turn in 0..=48 {
+            let at = start + sec(20 * turn);
+            d.confirmed_speech(at);
+            d.on_streamed_user_final(if turn % 2 == 0 { "включи свет" } else { "что дальше" });
+            d.on_bot("Готово");
+            d.heard_voice();
+            assert!(!d.idle_at(60.0, at + sec(20)));
+            assert!(!d.close_requested() && !d.close_after_reply_requested() && !d.followups_blocked());
+        }
+        assert_eq!(d.user_turns(), 49);
+        let last = start + sec(960);
+        assert!(!d.idle_at(60.0, last + sec(59)));
+        assert!(d.idle_at(60.0, last + sec(60)));
+        d.working(1);
+        assert!(!d.idle_at(60.0, last + sec(600)));
+        d.working(-1);
+        d.confirmed_speech(last + sec(601));
+        d.on_streamed_user_final("стоп");
+        assert_eq!(d.utterance().1, "стоп");
+        assert!(!d.idle_at(60.0, last + sec(660)));
+        assert!(d.idle_at(60.0, last + sec(661)));
+    }
+
+    #[test]
+    fn provider_wait_is_bounded_and_keeps_final_only_turns_separate() {
+        let mut d = Dialog::new(Default::default(), "test", "test");
+        d.provider_managed = true;
+        d.on_user("включи свет");
+        d.heard_voice();
+        d.provider_turn_complete();
+        let sec = Duration::from_secs;
+        let at = Instant::now();
+        let wait = Some(sec(60));
+        d.provider_response("a", wait, at);
+        d.on_streamed_user_final("стоп");
+        assert_eq!(d.user_turn_snapshot().recent, ["включи свет"]);
+        assert_eq!(d.utterance().1, "стоп");
+        d.provider_response("a", wait, at + sec(10));
+        d.provider_response("b", wait, at + sec(20));
+        d.provider_response("b", None, at + sec(30));
+        d.provider_response("b", None, at + sec(40));
+        assert!(!d.idle_at(2.0, at + sec(59)));
+        assert!(d.idle_at(25.0, at + sec(60)));
+        assert!(d.idle_at(60.0, at + sec(3600)));
+        // Запоздалый done не оживляет сессию. Новый ответ возвращает таймаут профиля.
+        d.provider_response("a", None, at + sec(3601));
+        assert!(d.idle_at(2.0, at + sec(3601)));
+        assert!(d.st.lock().unwrap().responses.is_empty());
+        d.provider_response("c", wait, at + sec(3602));
+        d.provider_response("c", None, at + sec(3603));
+        assert!(!d.idle_at(2.0, at + sec(3604)));
+        assert!(d.idle_at(2.0, at + sec(3605)));
     }
 
     #[test]

@@ -1237,6 +1237,11 @@ impl RtcVoice {
                             },
                             "input_audio_buffer.speech_started"|"session.input_audio.speech_started"=>emit(&services,&event_id,"speech_started",Value::Null).await,
                             "session.output_transcript.delta"|"output_transcript.delta"|"output_transcript.added"|"session.output_transcript.added"=>emit(&services,&event_id,"bot",text.into()).await,
+                            "response.created" | "response.done" if is_dot => {
+                                if let Some(id) = event["response"]["id"].as_str().filter(|id| !id.is_empty()) {
+                                    emit(&services, &event_id, kind, id.into()).await;
+                                }
+                            }
                             "delegation.created"|"session.delegation.created"=>{
                                 if is_dot { continue; }
                                 let Some((delegation, task)) = take_delegation(&event, &mut seen) else { continue; };

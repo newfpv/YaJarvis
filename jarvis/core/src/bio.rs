@@ -341,9 +341,10 @@ impl BioStore {
         self.prints.lock().unwrap().iter().any(|p| !p.embeddings.is_empty())
     }
 
-    /// Есть ли человек, чей голос выбирает ассистента.
-    pub fn picks_assistant(&self) -> bool {
-        self.prints.lock().unwrap().iter().any(|p| p.auto_assistant && !p.disabled && !p.embeddings.is_empty() && !p.profile_id.is_empty())
+    /// Может ли голос выбрать указанный профиль (None — любой).
+    pub fn picks_assistant(&self, profile: Option<&str>) -> bool {
+        self.prints.lock().unwrap().iter().any(|p| p.auto_assistant && !p.disabled && !p.embeddings.is_empty()
+            && !p.profile_id.is_empty() && profile.is_none_or(|id| id == p.profile_id))
     }
 
     /// Есть ли хоть один человек, которого сейчас реально узнаём по голосу.

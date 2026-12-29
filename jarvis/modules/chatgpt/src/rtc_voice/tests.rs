@@ -601,6 +601,18 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
             provider.request("voice.feed",json!({"id":"local-call","pcm":B64.encode(vec![0;6400])})).await.unwrap();
             let packet = audio_rx.recv().await.unwrap();
             assert_eq!(opus::Decoder::new().unwrap().decode(Some(&packet), false, 5760).unwrap().len(), 960);
+            let channel = channel_rx.recv().await.unwrap();
+            for kind in ["response.created", "response.created", "response.done", "response.done"] {
+                channel.send_text(&json!({"type":kind,"response":{"id":"r"}}).to_string()).await.unwrap();
+            }
+            channel.send_text(r#"{"type":"session.closed"}"#).await.unwrap();
+            // Транспорт сохраняет ID и порядок. Дубликаты отсекает ядро.
+            for kind in ["response.created", "response.created", "response.done", "response.done"] {
+                let event = event_rx.recv().await.unwrap();
+                assert_eq!(event["kind"], kind);
+                assert_eq!(event["value"], "r");
+            }
+            assert_eq!(event_rx.recv().await.unwrap()["kind"], "closed");
             provider.request("voice.close",json!({"id":"local-call"})).await.unwrap();
             server.await.unwrap();
             remote.close().await.unwrap();

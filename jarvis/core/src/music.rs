@@ -470,13 +470,22 @@ fn parse_music_response_state(out: &Value) -> Result<Option<Remote>, String> {
 
 fn confirms_playback(out: &Value, state: Option<&Remote>) -> bool {
     if let Some(state) = state {
-        return state.playing && !state.paused;
+        return !state.paused && (state.playing || state.active);
     }
     // Старые плееры возвращают запущенный трек без конверта state.
-    // Пустой ответ или только заголовок без ID не подтверждают воспроизведение.
+    // Пустой ответ не подтверждает воспроизведение, но допускаем либо ID, либо Title.
     let value = out.get("value").unwrap_or(&Value::Null);
     let track = value.get("track").unwrap_or(value);
-    !track_id(track).is_empty() && !track_title(track).is_empty()
+    !track_id(track).is_empty() || !track_title(track).is_empty()
+}
+
+fn unconfirmed_start_error(out: &Value) -> String {
+    out.get("value")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Плеер не подтвердил запуск".into())
 }
 
 fn voice_pause_ack(reply: &Value, track: &str) -> Option<Remote> {
@@ -1565,7 +1574,7 @@ impl Music {
                 "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "account_wave" | "queue_play"
             );
         if require_start_ack && err.is_none() && !confirms_playback(&out, state.as_ref()) {
-            return Err("Плеер не подтвердил запуск".into());
+            return Err(unconfirmed_start_error(&out));
         }
         if let Some(st) = state {
             let mut active = self.active_provider.lock().unwrap();
@@ -5256,14 +5265,25 @@ mod tests {
     }
 
     #[test]
-    fn strict_playback_ack_requires_active_output_or_a_complete_legacy_track() {
+    fn strict_playback_ack_allows_buffering_and_rejects_empty_or_paused() {
         let confirmed = |out: Value| confirms_playback(&out, parse_music_response_state(&out).unwrap().as_ref());
-        assert!(confirmed(json!({"value":{"track":{"ID":"fixture-1","Title":"Fixture track"}}})));
+        // Активный или буферизующийся плеер подтверждает старт.
         assert!(confirmed(json!({"state":{"playing":true}})));
+        assert!(confirmed(json!({"state":{"active":true,"playing":false,"paused":false}})));
+        // Старые плееры без state: достаточно непустого ID или Title.
+        assert!(confirmed(json!({"value":{"track":{"ID":"fixture-1","Title":"Fixture track"}}})));
+        assert!(confirmed(json!({"value":{"title":"Only title"}})));
+        assert!(confirmed(json!({"value":{"id":"only-id"}})));
+        // Неподтверждённый запуск: пауза, пустой ответ или неактивный state.
         assert!(!confirmed(json!({"value":null})));
-        assert!(!confirmed(json!({"value":{"title":"Only search metadata"}})));
-        assert!(!confirmed(json!({"value":{"id":"only-metadata"}})));
+        assert!(!confirmed(json!({"value":{}})));
+        assert!(!confirmed(json!({"state":{"active":false,"playing":false}})));
         assert!(!confirmed(json!({"state":{"playing":false,"paused":true},"value":{"id":"fixture-2","title":"Track"}})));
         assert!(!confirmed(json!({"state":{"playing":true,"paused":true}})));
+        assert_eq!(
+            unconfirmed_start_error(&json!({"value":"Ничего не найдено.","state":{"active":false,"playing":false}})),
+            "Ничего не найдено."
+        );
+        assert_eq!(unconfirmed_start_error(&json!({"value":null})), "Плеер не подтвердил запуск");
     }
 }

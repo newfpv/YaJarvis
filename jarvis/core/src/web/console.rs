@@ -681,21 +681,14 @@ pub async fn stream(Query(query): Query<HashMap<String, String>>) -> Response {
             st.sent_exit = true;
             return Ok(Some((Bytes::from(format_sse_exit(code)), st)));
         }
-        loop {
-            match tokio::time::timeout(PING_EVERY, st.rx.recv()).await {
-                Ok(Some(ConsoleEvent::Data(chunk))) => {
-                    return Ok(Some((Bytes::from(format_sse_data(&chunk)), st)));
-                }
-                Ok(Some(ConsoleEvent::Exit(code))) => {
-                    if !st.sent_exit {
-                        st.sent_exit = true;
-                        return Ok(Some((Bytes::from(format_sse_exit(code)), st)));
-                    }
-                    return Ok(None);
-                }
-                Ok(None) => return Ok(None),
-                Err(_) => return Ok(Some((Bytes::from_static(b": ping\n\n"), st))),
+        match tokio::time::timeout(PING_EVERY, st.rx.recv()).await {
+            Ok(Some(ConsoleEvent::Data(chunk))) => Ok(Some((Bytes::from(format_sse_data(&chunk)), st))),
+            Ok(Some(ConsoleEvent::Exit(code))) if !st.sent_exit => {
+                st.sent_exit = true;
+                Ok(Some((Bytes::from(format_sse_exit(code)), st)))
             }
+            Ok(Some(ConsoleEvent::Exit(_)) | None) => Ok(None),
+            Err(_) => Ok(Some((Bytes::from_static(b": ping\n\n"), st))),
         }
     }));
 

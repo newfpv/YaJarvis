@@ -5,6 +5,7 @@ pub mod access;
 pub mod catalog;
 mod notes;
 pub mod card;
+pub mod home_provider;
 pub mod realtime;
 pub mod types;
 pub mod widget;
@@ -681,6 +682,7 @@ impl Manifest {
             return Err("id плагина: латиница в нижнем регистре, цифры и дефис, 2–32 символа".into());
         }
         card::validate(&self.actions)?;
+        home_provider::validate_manifest(self)?;
         widget::validate(&self.widgets)?;
         validate_settings(&self.settings, 0)?;
         self.validate_realtime()?;

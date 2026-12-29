@@ -38,6 +38,13 @@ pub struct CaptureStats {
     pub converged: bool,
 }
 
+/// Positive local acoustic evidence that a confirmed onset is the speaker's echo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EchoEvidence {
+    Waveform,
+    SpectralTrajectory,
+}
+
 // When bypassing a filter keep both paths sample-aligned. Even a one-sample
 // mismatch colours consonants when the paths are mixed.
 fn delayed<const N: usize>(
@@ -113,6 +120,7 @@ pub struct VoiceProcessor {
     aec_running: bool,
     echo_tail_frames: u16,
     echo_frames: u32,
+    echo_probe: Option<crate::echo_coherence::RenderCoherence>,
 }
 
 impl Default for VoiceProcessor {
@@ -149,6 +157,7 @@ impl VoiceProcessor {
             aec_running: false,
             echo_tail_frames: 0,
             echo_frames: 0,
+            echo_probe: None,
         }
     }
 
@@ -173,6 +182,35 @@ impl VoiceProcessor {
     /// Сбрасывает очередь референса при новом потоке ответа, сохраняя сходимость AEC3.
     pub fn reset_playback(&mut self) {
         self.render_q.clear();
+        // Do not discard acoustic reference history on player generation
+        // changes: prior reply samples can still be in the room/ALSA/VQE
+        // delay line. The bounded probe advances every capture tick and old
+        // samples expire naturally; the next voice session owns a fresh VP.
+        // The AEC queue itself remains reset to prevent stale writes.
+    }
+
+    /// Only the foreground voice session awaiting local barge-in confirmation
+    /// needs residual-echo evidence. Other DSP consumers stay unchanged.
+    pub fn set_echo_probe(&mut self, enabled: bool) {
+        if enabled {
+            self.echo_probe.get_or_insert_with(Default::default);
+        } else {
+            self.echo_probe = None;
+        }
+    }
+
+    /// Called only on an otherwise-confirmed local interruption candidate.
+    /// No audio delay, no raw capture logging and no change to AEC/NS gains.
+    pub fn residual_echo_evidence(&mut self, delay_ms: i32, weak_cancellation: bool) -> Option<EchoEvidence> {
+        let dsp_delay_ms = (AEC_DELAY + OVERLAP_SIZE) as f32 * 1000.0 / SAMPLE_RATE_HZ as f32;
+        let probe = self.echo_probe.as_mut()?;
+        if probe.likely_echo(delay_ms, dsp_delay_ms) {
+            Some(EchoEvidence::Waveform)
+        } else if weak_cancellation && probe.likely_distorted_echo(delay_ms, dsp_delay_ms) {
+            Some(EchoEvidence::SpectralTrajectory)
+        } else {
+            None
+        }
     }
 
     /// Передаёт внешнюю оценку задержки тракта в AEC3 (в миллисекундах).
@@ -194,17 +232,7 @@ impl VoiceProcessor {
     }
 
     fn pop_render_frame(&mut self) -> Option<([f32; FRAME_SAMPLES], f32)> {
-        if self.render_q.len() < FRAME_SAMPLES {
-            return None;
-        }
-        let mut frame = [0.0f32; FRAME_SAMPLES];
-        let mut pow = 0.0f32;
-        for (dst, s) in frame.iter_mut().zip(self.render_q.drain(..FRAME_SAMPLES)) {
-            let v = f32::from(s);
-            pow += v * v;
-            *dst = v;
-        }
-        Some((frame, (pow / FRAME_SAMPLES as f32).sqrt()))
+        crate::render::take_render_frame(&mut self.render_q)
     }
 
     /// Обрабатывает очередной чанк с микрофона (любой длины), выдавая 0 или более 10 мс кадров в `out`.
@@ -232,7 +260,7 @@ impl VoiceProcessor {
                 self.hp_y = HPF_ALPHA * (self.hp_y + x - self.hp_last);
                 self.hp_last = x;
                 in_pow += self.hp_y * self.hp_y;
-                if self.hp_y.abs() >= 32700.0 {
+                if crate::render::capture_saturated(x, self.hp_y) {
                     saturated = true;
                 }
                 *dst = self.hp_y;
@@ -282,6 +310,21 @@ impl VoiceProcessor {
                 let s = f32::from(clamped);
                 out_pow += s * s;
                 out.push(clamped);
+            }
+            if let Some(probe) = self.echo_probe.as_mut() {
+                if active || playback_active {
+                    let mut capture = [0.; FRAME_SAMPLES];
+                    for (dst, sample) in capture.iter_mut().zip(&out[out.len() - FRAME_SAMPLES..]) {
+                        *dst = f32::from(*sample);
+                    }
+                    // Use the exact render tick consumed by AEC, not asynchronous
+                    // player writes. A missing reference tick advances the clock
+                    // with zeros so prior room echo stays searchable.
+                    let reference = render.map_or([0.; FRAME_SAMPLES], |(f, _)| f);
+                    probe.push(&reference, &capture);
+                } else {
+                    probe.clear();
+                }
             }
             out_pow_sum += out_pow / FRAME_SAMPLES as f32;
             frames_processed += 1;
@@ -339,6 +382,45 @@ impl VoiceProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_probe_keeps_delayed_actual_render_but_not_stale_veto_after_generation() {
+        let mut vp = VoiceProcessor::new();
+        vp.set_echo_probe(true);
+        let n = 8000;
+        let mut render = vec![0.; n];
+        let mut seed = 17u32;
+        for r in &mut render {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            *r = (seed >> 16) as i16 as f32 / 4.;
+        }
+        // 178ms modeled by actual 164ms AEC + 14ms DSP.
+        let lag = 178 * 16;
+        let mut capture = vec![0.; n];
+        for i in lag..n {
+            capture[i] = render[i - lag] * 0.22;
+        }
+        for (r, c) in render.chunks(160).zip(capture.chunks(160)) {
+            vp.echo_probe.as_mut().unwrap().push(r, c);
+        }
+        assert_eq!(vp.residual_echo_evidence(164, true), Some(EchoEvidence::Waveform));
+        vp.reset_playback(); // new generation, old physical echo still audible
+        assert_eq!(vp.residual_echo_evidence(164, true), Some(EchoEvidence::Waveform));
+        let zero = [0.; 160];
+        // Next near-end speaker changes the evidence immediately; preserving
+        // the bounded render history cannot inherit the prior veto.
+        for i in 0..11 {
+            let speech = (i * 160..(i + 1) * 160)
+                .map(|k| synth_voice(k, 137., 7.1, 450., 5))
+                .collect::<Vec<_>>();
+            vp.echo_probe.as_mut().unwrap().push(&zero, &speech);
+        }
+        assert_eq!(vp.residual_echo_evidence(164, true), None);
+        // A truly disabled probe/session releases both reference and PCM.
+        vp.set_echo_probe(false);
+        vp.set_echo_probe(true);
+        assert_eq!(vp.residual_echo_evidence(164, true), None);
+    }
 
     fn synth_voice(i: usize, base_hz: f32, env_hz: f32, amp: f32, seed: u32) -> f32 {
         let t = i as f32 / SAMPLE_RATE_HZ as f32;

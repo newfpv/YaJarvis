@@ -1,4 +1,4 @@
-//! Telink zbhci поверх UART: так прошивка Яндекса говорит со своим Zigbee-модулем (Telink B91, /dev/ttyS2).
+//! Telink zbhci поверх UART: так прошивка Яндекса говорит со своим Zigbee-модулем (Telink B91, /dev/ttyS2 на Миди, /dev/ttyS3 на Станции 2).
 //! Кадр: 0x55 | тип BE16 | длина BE16 | crc8 (xor заголовка и данных) | данные | 0xAA.
 //! На каждую команду модуль отвечает подтверждением 0x8000 [тип BE16][статус][0], потом — ответом и событиями.
 
@@ -227,7 +227,8 @@ pub mod serial {
     }
 
     impl Serial {
-        pub fn open(path: &str) -> std::io::Result<Self> {
+        /// `flow` — модуль подключён с линиями RTS/CTS.
+        pub fn open(path: &str, flow: bool) -> std::io::Result<Self> {
             let f = OpenOptions::new().read(true).write(true).custom_flags(libc::O_NOCTTY).open(path)?;
             unsafe {
                 let fd = f.as_raw_fd();
@@ -240,6 +241,9 @@ pub mod serial {
                 libc::cfsetospeed(&mut t, libc::B115200);
                 t.c_cflag |= libc::CLOCAL | libc::CREAD;
                 t.c_cflag &= !(libc::CRTSCTS | libc::CSTOPB | libc::PARENB);
+                if flow {
+                    t.c_cflag |= libc::CRTSCTS;
+                }
                 t.c_cc[libc::VMIN] = 0;
                 t.c_cc[libc::VTIME] = 2;
                 if libc::tcsetattr(fd, libc::TCSANOW, &t) != 0 {

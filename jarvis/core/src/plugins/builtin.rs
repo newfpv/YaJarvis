@@ -203,6 +203,14 @@ impl Builtin {
         })
     }
 
+    /// Речь по мере готовности (Gemini): куски PCM 24 кГц.
+    pub async fn speak(&self, params: Value, timeout: Duration, sound: impl FnMut(Vec<u8>) + Send) -> Result<(), String> {
+        let Self::Cloud(cloud) = self else { return Err("Провайдер не отдаёт речь потоком".into()) };
+        let network = (cloud.services)("network".into(), Value::Null).await?;
+        tokio::time::timeout(timeout, cloud.provider.speak(params, network, sound)).await
+            .map_err(|_| "Провайдер не ответил вовремя".to_string())?
+    }
+
     /// Gracefully shut down active voice calls and drop cached HTTP clients.
     pub fn stop(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {

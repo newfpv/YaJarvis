@@ -297,6 +297,17 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
 }
 
 impl Session for PluginVoice {
+    fn speech_onset(&self) {
+        if self.first_audio.load(Ordering::Acquire) {
+            self.interrupted.store(true, Ordering::Release);
+            if let Some(n) = self.provider.lock().unwrap().clone() {
+                let p = json!({"id": self.id});
+                self.rt.spawn(async move {
+                    let _ = n.request("realtime.interrupt", p, Duration::from_millis(500)).await;
+                });
+            }
+        }
+    }
     fn interrupted(&self) -> bool {
         self.interrupted.swap(false, Ordering::AcqRel)
     }

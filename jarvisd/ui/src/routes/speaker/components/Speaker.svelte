@@ -20,7 +20,7 @@
     ["UTC", "UTC"],
   ];
 
-  const languages = [["ru", "Русский"], ["en", "English"], ["uk", "Українська"], ["", "Определять самому"]];
+  const languages = [["ru", "Русский"], ["en", "English"], ["uk", "Українська"], ["kk", "Қазақша"], ["", "Определять самому"]];
   const services = [
     ["alice", "Алиса", "Команды умного дома Яндекса выполняет Алиса", () => true],
     ["yandexmusic", "Яндекс Музыка", "Музыку включает Алиса. Выключено — YouTube", () => true],
@@ -132,7 +132,8 @@
   let modes = $derived(settings.modes || {});
   let vqe = $state.raw(null);
   function patchMode(key,value) {
-    return save("modes",()=>({modes:{...state.settings.modes,[key]:value}}),"Настройки сохранены");
+    // Только изменённое: остальное с тех пор могли поменять голосом.
+    return save("modes."+key,()=>({modes:{[key]:value}}),"Настройки сохранены");
   }
   async function checkMics() {
     try { vqe = await api("GET","/api/hw/vqe",undefined,{signal}); }
@@ -156,7 +157,6 @@
   }
 
   function enqueue(key, write) {
-    if (pending.has(key)) return writes;
     pending.add(key);
     const operation = writes.then(write).catch((error) => {
       if (!signal.aborted) toast(error.message, true);
@@ -170,7 +170,9 @@
       const changes = getChanges();
       await api("PUT", "/api/settings", changes);
       const next = { ...settings, ...changes };
-      if (changes.home_use) next.home_use = { ...settings.home_use, ...changes.home_use };
+      for (const part of ["home_use", "modes", "night"]) {
+        if (changes[part]) next[part] = { ...settings[part], ...changes[part] };
+      }
       state = { ...state, settings: next };
       await refresh();
       if (!signal.aborted) toast(typeof message === "function" ? message(changes) : message);
@@ -283,7 +285,7 @@
   }
 
   function saveNight(key, value) {
-    return save("night." + key, () => ({ night: { ...night, [key]: value } }), ({ night }) =>
+    return save("night." + key, () => ({ night: { [key]: value } }), () =>
       night.enabled ? `Ночной режим: ${night.from}–${night.to}` : "Ночной режим выключен");
   }
 </script>
@@ -451,6 +453,12 @@
   {@render toggle("Перебивать голосом", "voice_barge_in", settings.voice_barge_in !== false,
     (value) => saveToggle("voice_barge_in", value, "Джарвиса можно перебить голосом", "Перебивание голосом выключено"),
     "Начните говорить во время ответа — Джарвис замолчит и выслушает. Выключите, если Gemini обрывает сам себя.")}
+  {@render toggle("Не отвечать, когда говорят о нём", "ignore_mentions", settings.ignore_mentions !== false,
+    (value) => saveToggle("ignore_mentions", value, "Джарвис не вмешивается, когда говорят о нём", "Джарвис отвечает на любое упоминание"),
+    "Имя прозвучало в чужом разговоре («Джарвис вчера не понял») — колонка промолчит.")}
+  {@render toggle("Отвечать шёпотом на шёпот", "whisper_reply", settings.whisper_reply !== false,
+    (value) => saveToggle("whisper_reply", value, "На шёпот Джарвис ответит шёпотом", "Джарвис всегда отвечает в голос"),
+    "Позовите и спросите шёпотом. Шепчет голос Gemini, у остальных — свой голос, но совсем тихо.")}
   {@render toggle("Звук окончания", "end_chime", settings.end_chime === true,
     (value) => saveToggle("end_chime", value, "Звук окончания включён", "Звук окончания выключен"),
     "Короткий нисходящий сигнал, когда Джарвис перестал слушать после ответа.")}
@@ -606,7 +614,7 @@
 {/snippet}
 
 {#snippet modeSwitch(key,title,help)}
-  {@render toggle(title,"modes",!!modes[key],v=>patchMode(key,v),help)}
+  {@render toggle(title,"modes."+key,!!modes[key],v=>patchMode(key,v),help)}
 {/snippet}
 
 {#snippet modeFields()}

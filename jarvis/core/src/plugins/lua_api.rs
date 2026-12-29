@@ -194,6 +194,35 @@ fn resolve_http_client(
     *g = Some((route, client.clone()));
     Ok(client)
 }
+// Do not accept sparse arrays, extra keys, strings or floating-point values.
+fn parse_rgb_table(zones: Table) -> mlua::Result<[[u8; 3]; 3]> {
+    fn index(key: mlua::Value) -> mlua::Result<usize> {
+        match key {
+            mlua::Value::Integer(i @ 1..=3) => Ok(i as usize - 1),
+            _ => Err(fail("invalid_rgb_frame")),
+        }
+    }
+    let mut result = [[0; 3]; 3];
+    let mut seen = [false; 3];
+    for pair in zones.pairs::<mlua::Value, mlua::Value>() {
+        let (key, value) = pair?;
+        let i = index(key)?;
+        let mlua::Value::Table(rgb) = value else { return Err(fail("invalid_rgb_frame")); };
+        let mut channels = [false; 3];
+        for pair in rgb.pairs::<mlua::Value, mlua::Value>() {
+            let (key, value) = pair?;
+            let j = index(key)?;
+            let mlua::Value::Integer(v) = value else { return Err(fail("invalid_rgb_frame")); };
+            result[i][j] = u8::try_from(v).map_err(|_| fail("invalid_rgb_frame"))?;
+            channels[j] = true;
+        }
+        if !channels.into_iter().all(|v| v) { return Err(fail("invalid_rgb_frame")); }
+        seen[i] = true;
+    }
+    if !seen.into_iter().all(|v| v) { return Err(fail("invalid_rgb_frame")); }
+    Ok(result)
+}
+
 /// Поставить колбэк в очередь ожидания ответа. Номера общие для всех видов асинхронных вызовов.
 fn wait_for(callbacks: &Callbacks, callback: Function) -> mlua::Result<u64> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -384,6 +413,7 @@ pub fn install(
     wall: Arc<Mutex<Instant>>,
     mailbox: mpsc::WeakSender<super::Request>,
     callbacks: Callbacks,
+    ring: Arc<super::super::ring::Session>,
 ) -> mlua::Result<(Timers, Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>)> {
     api.set(
         "now",
@@ -553,7 +583,9 @@ pub fn install(
     }
     let timers: Timers = Arc::default();
     // Подсветке под музыку нужно ~30 кадров в секунду, остальным хватит 10.
-    let min_period = if m.permissions.iter().any(|p| p == "spectrum") { 33 } else { 100 };
+    let min_period = if m.permissions.iter().any(|p| p == "spectrum") { 33 }
+        else if m.permissions.iter().any(|p| p == super::super::ring::PERMISSION) { crate::led::MIN_TTL_MS }
+        else { 100 };
     if m.permissions.iter().any(|p| p == "timers") {
         let table = lua.create_table()?;
         let next = Arc::new(std::sync::atomic::AtomicU64::new(1));
@@ -705,6 +737,25 @@ pub fn install(
                 }
             })?,
         )?;
+    }
+    if m.permissions.iter().any(|p| p == super::super::ring::PERMISSION) {
+        let table = lua.create_table()?;
+        let discover = ring.clone();
+        table.set("capabilities", lua.create_function(move |lua, ()| {
+            lua.to_value(&discover.call("led.rgb.capabilities", Value::Null).map_err(fail)?)
+        })?)?;
+        let set = ring.clone();
+        table.set("set_rgb", lua.create_function(move |_, (zones, ttl_ms): (Table, mlua::Value)| {
+            let frame = parse_rgb_table(zones)?;
+            let mlua::Value::Integer(ttl_ms) = ttl_ms else { return Err(fail("invalid_rgb_ttl")); };
+            set.call("led.rgb.set", json!({"zones":frame,"ttl_ms":ttl_ms})).map_err(fail)?;
+            Ok(true)
+        })?)?;
+        table.set("release", lua.create_function(move |_, ()| {
+            ring.call("led.rgb.release", Value::Null).map_err(fail)
+                .map(|v| v.as_bool().unwrap_or(false))
+        })?)?;
+        api.set("led", table)?;
     }
     if m.permissions.iter().any(|p| p == "spectrum") {
         let table = lua.create_table()?;

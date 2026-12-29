@@ -104,6 +104,7 @@ pub async fn volume(State(app): State<App>, body: axum::body::Bytes) -> Response
     };
     let button = input["button"] == true;
     match tokio::task::spawn_blocking(move || {
+        crate::speakervol::note_user_volume_change();
         let previous = if button { crate::speakervol::speaker_percent() } else { None };
         crate::speakervol::set_volume_percent(percent).map(|pct| (pct, pct - previous.unwrap_or(pct)))
     })

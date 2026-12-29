@@ -416,6 +416,8 @@ impl Updater {
             let result = async {
                 let mut response = net::direct()
                     .get(&candidate.url)
+                    // Ядро весит 11 МБ, общей минуты медленному интернету не хватает.
+                    .timeout(std::time::Duration::from_secs(900))
                     .send()
                     .await
                     .map_err(|e| net::short(&e))?
@@ -622,6 +624,7 @@ impl Updater {
         let host = self.host.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(800)).await;
+            crate::home::save_now();
             let _ = tokio::time::timeout(Duration::from_secs(5), host.stop_all()).await;
             crate::led::release_for_exit();
             std::process::exit(0);

@@ -258,6 +258,17 @@ impl Host {
         method: &str,
         params: Value,
     ) -> Result<Value, String> {
+        self.plugin_rpc_with_runtime(m, output_stream, None, method, params).await
+    }
+
+    pub(super) async fn plugin_rpc_with_runtime(
+        &self,
+        m: &Manifest,
+        output_stream: Option<&Arc<tokio::sync::Mutex<Option<crate::multiroom::PluginOutput>>>>,
+        ring: Option<&super::ring::Session>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
         let has = |p: &str| m.permissions.iter().any(|x| x == p);
         match method {
             "plugins.list" if has("plugins") => Ok(json!(self.plugin_directory(&m.id))),
@@ -270,6 +281,11 @@ impl Host {
                     .await)
             }
             "music.spectrum" if has("spectrum") => Ok(crate::plugin_feed::snapshot()),
+            "led.rgb.capabilities" | "led.rgb.set" | "led.rgb.release"
+                if has(super::ring::PERMISSION) =>
+            {
+                ring.ok_or("led.rgb requires a live plugin runtime")?.call(method, params)
+            }
             "music.pcm" if m.provides("music") && has("music.pcm") => {
                 let slot = output_stream.ok_or("Канал music.pcm не инициализирован")?;
                 let mut stream = slot.lock().await;
@@ -336,6 +352,19 @@ mod tests {
         assert_eq!(clamp_timeout(Some(10)), MIN_TIMEOUT);
         assert_eq!(clamp_timeout(Some(600_000)), MAX_TIMEOUT);
         assert_eq!(clamp_timeout(None), DEFAULT_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn rgb_ring_rpc_rejects_an_unbound_caller_even_with_permission() {
+        let dir = std::env::temp_dir().join(format!("jarvis-rgb-perm-{}", crate::settings::rand_hex(6)));
+        let host = Host::new(dir.clone(), super::super::Hooks::default());
+        let ring = super::super::ring::Lifetime::new(true);
+        let mut m = Manifest { id:"rgb-probe".into(),kind:"rust".into(),api:2,..Default::default() };
+        assert!(host.plugin_rpc_with_runtime(&m,None,Some(&ring.0),"led.rgb.capabilities",Value::Null).await.is_err());
+        m.permissions.push("led.rgb".into());
+        assert!(host.plugin_rpc(&m,"led.rgb.capabilities",Value::Null).await.is_err());
+        assert!(host.plugin_rpc_with_runtime(&m,None,Some(&ring.0),"led.rgb.capabilities",Value::Null).await.is_ok());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

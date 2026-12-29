@@ -24,7 +24,7 @@ test("у каждой настройки есть название раздел�
     seen.add(url + label);
     // Настройку со страницы внутри раздела поиск не предлагает: ему некуда вести.
     if (keys === null) {
-      assert.ok(!findSettings(label, "/profiles/p1").some((s) => s.label === label), label);
+      assert.ok(!findSettings(label, "/profiles/p1").some((s) => s.label === label && s.url === url), label);
       continue;
     }
     const found = findSettings(label, "/profiles/p1").find((s) => s.label === label);

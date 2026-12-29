@@ -95,6 +95,19 @@ pub trait Session: Send + Sync {
 /// Сколько ждать первый ответ модели после реплики человека, даже если в профиле
 /// тишина короче.
 const REPLY_WAIT_S: f64 = 8.0;
+/// Столько после возврата инструмента звук и конец хода — ещё хвост того, что модель сказала перед ним:
+/// ответ на его итог раньше начаться не успевает.
+const TOOL_TAIL: Duration = Duration::from_millis(400);
+
+/// Модель ответила на итог инструмента (голосом или концом хода): больше его ответа не ждём.
+/// Пока инструмент работает и сразу за его возвратом это ещё фраза перед ним («сейчас поищу»).
+/// Мини 2, 29.12: после «ищу информацию» разговор закрылся, едва поиск вернулся.
+fn tool_reply_arrived(st: &mut DState) {
+    if st.delegations == 0 && st.tool_finished_at.is_none_or(|at| at.elapsed() >= TOOL_TAIL) {
+        st.awaiting_tool_reply = false;
+        st.tool_finished_at = None;
+    }
+}
 
 #[derive(Default)]
 struct DState {
@@ -570,10 +583,7 @@ impl Dialog {
         // Keep the text visible to the command handler until the next input arrives.
         let mut st = self.st.lock().unwrap();
         st.turn_complete = true;
-        if st.delegations == 0 {
-            st.awaiting_tool_reply = false;
-            st.tool_finished_at = None;
-        }
+        tool_reply_arrived(&mut st);
     }
 
     /// A fast local answer is already journalled. Its TTS transcript may be
@@ -611,8 +621,7 @@ impl Dialog {
         if self.plugin_opening && st.last_mic.is_none() { return; }
         st.last_activity = Some(Instant::now());
         st.reply_audio = true;
-        st.awaiting_tool_reply = false;
-        st.tool_finished_at = None;
+        tool_reply_arrived(&mut st);
         if st.turn != 0
             && !st.turn_user.is_empty()
             && let Some(end) = st.user_end
@@ -654,6 +663,13 @@ impl Dialog {
         // arrives before speech onset. Do not block forever on missing audio.
         st.turn_complete || st.turn==0 || st.turn_user.is_empty() || st.reply_audio
             || st.user_end.is_none_or(|t| t.elapsed() >= Duration::from_secs_f64(REPLY_WAIT_S))
+    }
+
+    /// Для тестов: инструмент вернулся столько времени назад.
+    #[cfg(test)]
+    fn tool_finished_ago(&self, ago: Duration) {
+        let mut st = self.st.lock().unwrap();
+        st.tool_finished_at = st.tool_finished_at.map(|at| at.checked_sub(ago).unwrap_or(at));
     }
 
     pub fn awaiting_tool_reply(&self) -> bool {
@@ -979,6 +995,10 @@ mod tests {
         d.working(-1);
         assert!(d.ready_for_summary(true));
         assert!(!d.ready_for_summary(false));
+        // Звук сразу за возвратом инструмента — ещё хвост фразы перед ним.
+        d.heard_voice();
+        assert!(!d.ready_for_summary(false));
+        d.tool_finished_ago(TOOL_TAIL);
         d.heard_voice();
         assert!(d.ready_for_summary(false));
         d.provider_turn_complete();
@@ -1154,13 +1174,49 @@ mod tests {
         d.working(-1);
         assert!(d.awaiting_tool_reply());
 
+        d.tool_finished_ago(TOOL_TAIL);
         d.heard_voice();
         assert!(!d.awaiting_tool_reply());
 
         d.working(1);
         d.working(-1);
         assert!(d.awaiting_tool_reply());
+        d.tool_finished_ago(TOOL_TAIL);
         d.provider_turn_complete();
+        assert!(!d.awaiting_tool_reply());
+    }
+
+    #[test]
+    fn a_phrase_spoken_before_the_tool_is_not_its_reply() {
+        let d = Dialog::new(Arc::new(Journal::default()), "gemini", "live");
+        d.on_user("найди в интернете");
+        // «Ищу информацию» ещё звучит, а поиск уже идёт, и модель закрыла свой ход.
+        d.working(1);
+        d.heard_voice();
+        d.provider_turn_complete();
+        assert!(d.awaiting_tool_reply(), "поиск ещё идёт");
+        // Поиск вернулся: ждём, что модель расскажет найденное, а не закрываем разговор.
+        d.working(-1);
+        assert!(d.awaiting_tool_reply(), "ответ по итогу поиска ещё не прозвучал");
+        d.tool_finished_ago(TOOL_TAIL);
+        d.heard_voice();
+        assert!(!d.awaiting_tool_reply());
+    }
+
+    #[test]
+    fn the_tail_of_a_phrase_after_a_quick_tool_is_not_its_reply() {
+        let d = Dialog::new(Arc::new(Journal::default()), "gemini", "live");
+        d.on_user("поставь таймер на пять минут");
+        // «Ставлю» ещё идёт из сети, а таймер уже поставлен: хвост фразы и конец хода перед
+        // инструментом приходят после его возврата.
+        d.working(1);
+        d.working(-1);
+        d.heard_voice();
+        d.provider_turn_complete();
+        assert!(d.awaiting_tool_reply(), "«Поставил таймер» ещё не прозвучало");
+        // Ответ на итог инструмента начинается позже.
+        d.tool_finished_ago(TOOL_TAIL);
+        d.heard_voice();
         assert!(!d.awaiting_tool_reply());
     }
 

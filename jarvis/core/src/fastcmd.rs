@@ -522,6 +522,69 @@ pub fn has_name(text: &str) -> bool {
     name_pos(&n.split_whitespace().collect::<Vec<_>>()).is_some()
 }
 
+/// Есть ли имя в расшифровке, пусть и с ошибкой: «насть», «на стя», «Nastya». Спорное считаем именем:
+/// ответить телевизору не так обидно, как промолчать хозяину.
+pub fn heard_name(text: &str, phrase: &str) -> bool {
+    let (text, name) = (norm_text(text), norm_text(phrase));
+    let mut words: Vec<&str> = text.split_whitespace().collect();
+    if name == norm_text(crate::wake_profiles::DEFAULT_PHRASE) {
+        // Прогноз погоды по телевизору — частая причина срабатывания.
+        words.retain(|w| !matches!(*w, "жара" | "жары" | "жаре" | "жару" | "жарой")
+            && !["жарк", "жарит", "жарю", "жарен", "дарвин"].iter().any(|hot| w.starts_with(hot)));
+        return has_name(&words.join(" "));
+    }
+    let parts = name.split_whitespace().count();
+    let whole = name.replace(' ', "");
+    let slack = match whole.chars().count() {
+        0..=3 => 0,
+        4..=6 => 1,
+        7..=9 => 2,
+        _ => 3,
+    };
+    // Имя могли записать другими буквами: «Фрайдей» и «Friday». Тогда сравниваем звучание и согласные.
+    let letters = |s: &str| (s.chars().any(|c| ('а'..='я').contains(&c)), s.chars().any(|c| c.is_ascii_alphabetic()));
+    let (sounds, bones) = (latin(&whole), consonants(&latin(&whole)));
+    let like = |said: &str| {
+        if letters(said) == letters(&whole) {
+            return edit_distance(said, &whole) <= slack;
+        }
+        let said = latin(said);
+        edit_distance(&said, &sounds) <= slack + 1 || bones.len() > 1 && consonants(&said) == bones
+    };
+    (parts.saturating_sub(1).max(1)..=parts + 1).any(|size| {
+        words.windows(size).map(<[&str]>::concat).any(|said| {
+            // Разорванное имя («на стя») должно сойтись целиком, иначе именем станет «на сто».
+            if size > parts { said == whole || latin(&said) == sounds } else { like(&said) }
+        })
+    })
+}
+
+fn consonants(sounds: &str) -> String {
+    sounds.chars().filter(|c| !"aeiouy".contains(*c)).collect()
+}
+
+/// Как слово звучит, латиницей.
+fn latin(word: &str) -> String {
+    const LETTERS: [&str; 32] = [
+        "a", "b", "v", "g", "d", "e", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p", "r", "s", "t", "u", "f", "h", "ts",
+        "ch", "sh", "sh", "", "y", "", "e", "yu", "ya",
+    ];
+    let word = word.replace("дж", "j").replace("ch", "ч").replace("ph", "f")
+        .replace("ce", "se").replace("ci", "si").replace("cy", "sy");
+    word.chars().fold(String::new(), |mut out, c| {
+        match (c as usize).checked_sub('а' as usize).and_then(|i| LETTERS.get(i)) {
+            Some(sound) => out.push_str(sound),
+            None => match c {
+                'c' | 'q' => out.push('k'),
+                'x' => out.push_str("ks"),
+                'w' => out.push('v'),
+                _ => out.push(c),
+            },
+        }
+        out
+    })
+}
+
 /// Та же фраза, но имя записано как «джарвис»: быстрые команды знают только правильное написание.
 pub fn canon_name(text: &str) -> String {
     let n = norm_text(text);
@@ -901,6 +964,35 @@ pub fn wake_confusion(text: &str) -> bool {
     let n = norm_text(text);
     matches!(n.split_whitespace().next(), Some("жара" | "жарюсь" | "жарится" | "жарю"))
         && !n.split_whitespace().any(|w| matches!(w, "джарвис" | "jarvis"))
+}
+
+#[test]
+fn misspelled_name_is_still_the_name() {
+    for (text, phrase) in [
+        ("Настя, включи свет", "Настя"), ("Насть, а сколько времени?", "Настя"), ("На стя, включи свет", "Настя"),
+        ("Включи свет, Настя", "Настя"), ("Nastya, turn on the light", "Настя"), ("Alexa, привет", "Алекса"),
+        ("Joy, погода", "Джой"), ("Фрайдей, включи свет", "Friday"), ("Чарлис, включи свет", "Джарвис"),
+        ("Jarvis, turn on the light", "Джарвис"), ("Дарвис.", "Джарвис"), ("Эй, друг, привет", "Эй друг"),
+        ("Окей, компьютор, привет", "Окей компьютер"), ("Пятницу позови", "Пятница"),
+        ("OK, компьютер, включи свет", "Окей компьютер"), ("Hey, друг", "Эй друг"), ("Фридей, погода", "Friday"),
+        ("Кортана, привет", "Cortana"), ("Cortana", "Кортана"), ("Макс, свет", "Max"), ("Чаппи, привет", "Chappie"),
+        ("Вейдер, выключи", "Vader"), ("Майк, включи свет", "Mike"), ("Джо, привет", "Joe"), ("Элис, погода", "Alice"),
+        ("Жарови, включи свет", "Джарвис"), ("Джарвис, жарко сегодня?", "Джарвис"),
+    ] {
+        assert!(heard_name(text, phrase), "{text} / {phrase}");
+    }
+    for (text, phrase) in [
+        ("Часть вторая, на стене висит портрет", "Настя"), ("Он пришёл домой в восемь вечера", "Настя"),
+        ("Настоящий детектив", "Настя"), ("Наступило утро", "Настя"), ("The next morning", "Настя"),
+        ("Добрый вечер, в эфире новости", "Джарвис"), ("Сервис закрыт", "Алекса"), ("Он ушёл домой", "Friday"),
+        ("Старый друг лучше новых двух", "Эй друг"), ("", "Настя"), ("...", "Настя"), ("", ""),
+        ("Это на сто процентов правда", "Настя"), ("Нас ты не обманешь", "Настя"), ("Алексей пришёл домой", "Алекса"),
+        ("Он придёт завтра", "Friday"), ("Приди домой", "Friday"), ("Фредди любит фрукты", "Friday"),
+        ("Мама мыла раму", "Max"), ("Да", "Я"), ("Жара в Москве продлится до выходных", "Джарвис"),
+        ("Сегодня жарко", "Джарвис"), ("Теория Дарвина", "Джарвис"),
+    ] {
+        assert!(!heard_name(text, phrase), "{text} / {phrase}");
+    }
 }
 
 #[test]

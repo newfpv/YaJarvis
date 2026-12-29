@@ -1296,6 +1296,17 @@ mod tests {
         assert_eq!(effective_link(tls, Chrome), tls);
     }
 
+    /// pcs и vcn разбирает плагин VPN: ядро должно донести ссылку до него без изменений (#413).
+    #[test]
+    fn subscription_keeps_certificate_parameters_of_a_link() {
+        use crate::settings::SubscriptionFingerprint::Chrome;
+        let link = "vless://00112233-4455-6677-8899-aabbccddeeff@vpn1.example.org:443?security=tls&sni=a.example.org&pcs=AB:CD:EF&vcn=b.example.org,c.example.org#Berlin";
+        for body in [link.to_string(), STANDARD.encode(link)] {
+            assert_eq!(parse_body(body.as_bytes()).unwrap().links, [link]);
+        }
+        assert_eq!(effective_link(link, Chrome), link);
+    }
+
     #[test]
     fn parses_plain_and_base64_subscriptions_with_dedup_and_other_schemes() {
         let plain = "\

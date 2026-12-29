@@ -392,7 +392,13 @@ async fn connection(
             Ok(io) => { health.lock().unwrap().record("setup_ok"); io }
             Err(e) => {
                 health.lock().unwrap().record("setup_failed");
-                log_dial_error(&format!("сбой подключения: {e}"));
+                // Та же подсказка, что при проверке узла: в журнале видят именно эту строку (#413).
+                let hint = if e.to_string().contains("certificate_name_mismatch") && config.verify_names.is_empty() && config.pinned_sha256.is_empty() {
+                    format!(". {NAME_MISMATCH_HINT}")
+                } else {
+                    String::new()
+                };
+                log_dial_error(&format!("сбой подключения: {e}{hint}"));
                 let _ = protocol::socks_reply(&mut socket, 5).await;
                 return Err(e);
             }

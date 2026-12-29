@@ -2827,7 +2827,7 @@ mod tests {
                     "category": "media",
                     "main": "main.lua",
                     "provides": ["music"],
-                    "permissions": ["tools"]
+                    "permissions": ["tools", "dialog.start", "dialog.prompt", "dialog.tools"]
                 })
                 .to_string(),
             )
@@ -2881,6 +2881,21 @@ mod tests {
         let play_def = defs.iter().find(|d| d["name"] == "play_music").expect("play_music must be registered");
         assert!(play_def["parameters"]["properties"]["source"].is_object());
         assert!(defs.iter().any(|d| d["name"] == "music_control"));
+
+        // Плеер выбирает источник сам. Инициатор недоступен и по явному id.
+        use crate::plugins::dialog_access::{PromptAccess, PromptOptions};
+        host.set_dialog_start_allowed("alpha", true).unwrap();
+        host.set_dialog_prompt_allowed("alpha", true).unwrap();
+        host.set_dialog_tools_allowed("alpha", true).unwrap();
+        let access = PromptAccess::new(&host, "alpha", PromptOptions { memory: false, tools: true });
+        let scoped = tools.for_prompt(access);
+        let defs = scoped.definitions().await;
+        let play = defs.iter().find(|d| d["name"] == "play_music").unwrap().to_string();
+        assert!(!play.contains("Alpha Music") && play.contains("Beta VK Music"));
+        let refused = scoped.call("play_music", r#"{"query":"Jazz","source":"alpha"}"#).await;
+        assert!(refused.contains("не найден"), "{refused}");
+        assert!(music.active_provider_id().is_none());
+        assert_eq!(host.music_providers().len(), 2);
 
         let res_beta = tools
             .call("play_music", r#"{"query":"Кукушка","source":"beta"}"#)

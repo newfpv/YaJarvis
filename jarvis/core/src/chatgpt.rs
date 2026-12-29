@@ -338,6 +338,7 @@ impl ChatGptSession {
                 break;
             }
         }
+        if let Some(access) = &self.prompt_access { access.close(); }
         self.out_tx.lock().unwrap().take(); // канал голоса закрывается — движок поймёт, что разговор оборвался
         SESSIONS.lock().unwrap().remove(&self.id);
         let _ = n.request("voice.close", json!({"id": self.id}), Duration::from_secs(1)).await;
@@ -1075,6 +1076,54 @@ mod tests {
         SESSIONS.lock().unwrap().remove(&s.id);
         s.cancel();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "lua")]
+    #[test]
+    fn subscription_prompt_delegates_only_with_permission_and_a_spoken_reply() {
+        use super::*;
+        use crate::plugins::dialog_access::PromptOptions;
+        // Цикл подключения не запускаем. Вручную имитируем обратный вызов GPT-Live.
+        let offline = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("jarvis-brain-{}", new_id()));
+            let path = dir.join("plugins/talker");
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("main.lua"), "return {}").unwrap();
+            std::fs::write(path.join("plugin.json"), json!({
+                "id":"talker", "name":"Talker", "kind":"lua", "category":"fun", "main":"main.lua",
+                "permissions":["dialog.start","dialog.prompt","dialog.tools"]
+            }).to_string()).unwrap();
+            let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+            host.load().await;
+            host.set_dialog_start_allowed("talker", true).unwrap();
+            host.set_dialog_prompt_allowed("talker", true).unwrap();
+            host.set_dialog_tools_allowed("talker", true).unwrap();
+            let proxy = crate::vpn::Proxy::new(crate::settings::Store::open(dir.join("settings.json")).unwrap());
+            let open = |tools| ChatGptSession::open_with_prompt(
+                offline.handle(), host.clone(), PromptAccess::new(&host, "talker", PromptOptions { memory: false, tools }),
+                "cove".into(), "Отвечай кратко".into(), Some(Brain::Subscription(Arc::new(|_| Box::pin(async {
+                    Ok(BrainReply { text: "Проверил".into(), close_dialog: false })
+                })))), proxy.clone(),
+            );
+            assert!(open(false).brain.is_none());
+            let s = open(true);
+            assert!(s.brain.is_some() && s.memory.is_none());
+            SESSIONS.lock().unwrap().insert(s.id.clone(), Arc::downgrade(&s));
+            let ask = || brain_request(json!({"id":s.id, "task":"Узнай погоду"}));
+            assert_ne!(ask().await.unwrap(), "Проверил");
+            s.dialog.confirmed_speech(Instant::now());
+            s.dialog.on_user_final("Да, узнай");
+            s.dialog.heard_input(Instant::now());
+            assert_eq!(ask().await.unwrap(), "Проверил");
+            host.set_dialog_tools_allowed("talker", false).unwrap();
+            assert!(ask().await.is_err());
+            SESSIONS.lock().unwrap().remove(&s.id);
+            s.cancel();
+            host.stop_all().await;
+            let _ = std::fs::remove_dir_all(dir);
+        });
     }
 
     fn with_session(name: &str, check: impl FnOnce(&super::ChatGptSession)) {

@@ -423,6 +423,13 @@ impl Tools {
         self.prompt_access().is_some_and(|a| !a.options().tools || a.revoked())
     }
 
+    async fn music_call(&self, request: crate::plugins::BoxFut<String>) -> String {
+        match self.prompt_access() {
+            Some(access) => access.music(request).await,
+            None => request.await,
+        }
+    }
+
     pub fn enter_voice_session(&self, ctx: VoiceSessionContext) -> VoiceSessionGuard {
         *self.last_stop_denied.lock().unwrap() = None;
         *self.session_ctx.lock().unwrap() = Some(ctx);
@@ -947,7 +954,10 @@ impl Tools {
         for (available,name) in [(xiaomi,"xiaomi_home"),(smartlife,"smart_life")] {
             if available{defs.push(def(name));}
         }
-        let music_providers = self.host.music_providers();
+        let mut music_providers = self.host.music_providers();
+        if let Some(access) = self.prompt_access() {
+            music_providers.retain(|p| p.id != access.plugin());
+        }
         let has_music = !music_providers.is_empty();
         let only_youtube = music_providers.len() == 1 && music_providers[0].id == "youtube";
         let standalone = self.store.with(|s| s.standalone_no_alice);
@@ -1385,7 +1395,7 @@ impl Tools {
                 .as_ref()
                 .map(|ctx| (ctx.user_turn)().text));
             let normalized = normalize_play_music_query(&q, user_text.as_deref());
-            if normalized != q
+            if self.prompt_access.is_none() && normalized != q
                 && let Some(u) = user_text.as_deref()
             {
                 log::info!(
@@ -1407,7 +1417,9 @@ impl Tools {
                 && let Some(user) = user_text.as_deref()
                 && let Some(drop_source) = guessed_music(&self.host.music_providers(), &normalized, user)
             {
-                log::info!("play_music: попросили просто музыку, а модель передала «{normalized}» — включаю основной источник");
+                if self.prompt_access.is_none() {
+                    log::info!("play_music: попросили просто музыку, а модель передала «{normalized}» — включаю основной источник");
+                }
                 normalized = "музыка".into();
                 if drop_source {
                     source = None;
@@ -1436,9 +1448,9 @@ impl Tools {
             if queue
                 && let Some(mq) = &self.music_queue
             {
-                return mq(req).await;
+                return self.music_call(mq(req)).await;
             }
-            return m(req).await;
+            return self.music_call(m(req)).await;
         }
         if name == "music_control"
             && let Some(m) = &self.music_ctl
@@ -1454,7 +1466,7 @@ impl Tools {
                 .as_ref()
                 .map(|ctx| (ctx.user_turn)().text);
             let normalized = normalize_music_control_command(&c, user_text.as_deref());
-            if normalized != c
+            if self.prompt_access.is_none() && normalized != c
                 && let Some(u) = user_text.as_deref()
             {
                 log::info!(
@@ -1462,7 +1474,7 @@ impl Tools {
                     crate::plugins::clip(u, 80)
                 );
             }
-            return m(normalized).await;
+            return self.music_call(m(normalized)).await;
         }
         if matches!(name, "recall_conversation" | "edit_memory")
             && let Some(m) = self.memory.as_ref().filter(|m| m.enabled()) {
@@ -1553,13 +1565,12 @@ impl Tools {
                 || snap.since_last_user_chunk > Duration::from_secs(15)
                 || fastcmd::has_stop_negation(&snap.text)
             {
-                log::info!(
-                    "end_conversation отклонён (turn={}, turns={}, complete={}, text=«{}»)",
-                    snap.turn_id,
-                    snap.user_turns,
-                    snap.turn_complete,
-                    crate::plugins::clip(&snap.text, 120)
-                );
+                if self.prompt_access.is_none() {
+                    log::info!(
+                        "end_conversation отклонён (turn={}, turns={}, complete={}, text=«{}»)",
+                        snap.turn_id, snap.user_turns, snap.turn_complete, crate::plugins::clip(&snap.text, 120)
+                    );
+                }
                 return DENIED.into();
             }
             let approved = if fastcmd::has_user_stop_intent(&snap.text) {
@@ -1580,26 +1591,27 @@ impl Tools {
                         false
                     }
                     Err(e) => {
-                        log::warn!("end_conversation: проверка реплики не удалась ({e}) — отклоняю");
+                        log::warn!("end_conversation: проверка реплики не удалась ({}) — отклоняю",
+                            crate::llm::prompt_error(e, self.prompt_access.is_some()));
                         false
                     }
                 }
             } else {
                 false
             };
+            if self.prompt_denied() { return "Разрешение на разговор отозвано.".into(); }
             if approved {
-                log::info!(
-                    "end_conversation подтверждён по реплике пользователя: «{}»",
-                    crate::plugins::clip(&snap.text, 120)
-                );
+                if self.prompt_access.is_none() {
+                    log::info!("end_conversation подтверждён по реплике пользователя: «{}»", crate::plugins::clip(&snap.text, 120));
+                }
                 ctx.stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
                 (ctx.stop_session)();
                 return "Разговор остановлен по просьбе пользователя. Молчи.".into();
             }
-            log::info!(
-                "end_conversation отклонён: реплика пользователя «{}» не содержит просьбы остановиться",
-                crate::plugins::clip(&snap.text, 120)
-            );
+            if self.prompt_access.is_none() {
+                log::info!("end_conversation отклонён: реплика пользователя «{}» не содержит просьбы остановиться",
+                    crate::plugins::clip(&snap.text, 120));
+            }
             return DENIED.into();
         }
         if name == "review_current_wake" {
@@ -1714,7 +1726,7 @@ impl Tools {
                         sched_args["kind"]=json!("alarm");
                     }
                 }
-                if normalize_schedule_args(&mut sched_args, user_text.as_deref()) {
+                if normalize_schedule_args(&mut sched_args, user_text.as_deref()) && self.prompt_access.is_none() {
                     log::info!(
                         "schedule: перенаправляю ошибочный set_timer → set_alarm (фраза: «{}»)",
                         crate::plugins::clip(user_text.as_deref().unwrap_or(""), 80)
@@ -1803,7 +1815,7 @@ impl Tools {
             return match tokio::task::spawn_blocking(move || crate::alice::text(&c2, !alice_responds)).await.unwrap_or_else(|e| Err(e.to_string())) {
                 Err(e) => format!("Алиса недоступна: {e}"),
                 Ok(()) => {
-                    log::info!("инструмент: «{cmd}» → Алисе");
+                    if self.prompt_access.is_none() { log::info!("инструмент: «{cmd}» → Алисе"); }
                     if alice_responds {
                         "Команда передана. Алиса ответит своим голосом. Не утверждай, что команда выполнена.".into()
                     } else {

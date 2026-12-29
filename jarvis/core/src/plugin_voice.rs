@@ -253,6 +253,7 @@ impl PluginVoice {
                 break;
             }
         }
+        if let Some(access) = &self.prompt_access { access.close(); }
         self.output.lock().unwrap().tx.take();
         SESSIONS.lock().unwrap().remove(&self.id);
         let mut closing = json!({"id": self.id});

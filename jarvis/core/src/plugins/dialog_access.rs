@@ -5,6 +5,12 @@ use serde_json::Value;
 use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+tokio::task_local! {
+    // Плеер выбирает исполнителя уже внутри вызова, в том числе по настройкам
+    // и очереди. Ограничение относится только к этому запросу, не ко всему плееру.
+    pub(super) static SKIP_MUSIC_PROVIDER: String;
+}
+
 /// Дополнительные возможности одного разговора с инструкциями плагина.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -41,6 +47,10 @@ impl PromptAccess {
 
     pub(crate) fn options(&self) -> PromptOptions { self.options }
     pub(crate) fn plugin(&self) -> &str { &self.plugin }
+
+    pub(crate) async fn music(&self, request: super::BoxFut<String>) -> String {
+        SKIP_MUSIC_PROVIDER.scope(self.plugin.clone(), request).await
+    }
 
     /// Запрос инструмента может пережить голосовую сессию.
     pub(crate) fn close(&self) { self.closed.store(true, Ordering::SeqCst); }
@@ -114,6 +124,7 @@ impl Host {
     }
 
     /// Отдельное согласие на инструкции для голосового разговора.
+    #[cfg(test)]
     pub fn dialog_prompt_allowed(&self, id: &str) -> bool {
         self.dialog_prompt_options_allowed(id, PromptOptions::default())
     }

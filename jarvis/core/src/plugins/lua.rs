@@ -2706,6 +2706,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn volume_events_only_for_plugins_that_ask() {
+        let src = r#"
+            local log = {}
+            return {
+                on_event = function(ev) table.insert(log, ev.type .. ':' .. tostring(ev.percent or '') .. ':' .. tostring(ev.max)) end,
+                tools = {{
+                    name = 'get_log', description = 'read', parameters = {type='object', properties={}},
+                    handler = function() return table.concat(log, ',') end,
+                }}
+            }
+        "#;
+        let volume = json!({"type": "speaker.volume", "ts": 1, "percent": 100, "max": true});
+        let dialog = json!({"type": "dialog.ended", "ts": 2, "profile": "p1", "engine": "classic", "reason": "stop"});
+        for (permissions, want) in [
+            (vec!["tools", "events"], "dialog.ended::nil"),
+            (vec!["tools", "events", "speaker.volume"], "speaker.volume:100:true,dialog.ended::nil"),
+        ] {
+            let (host, dir) = fixture(src, permissions).await;
+            host.emit_event(volume.clone());
+            host.emit_event(dialog.clone());
+            assert_eq!(host.call_tool("get_log", "{}").await.unwrap(), want);
+            host.stop_all().await;
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Пример из plugins/examples/lua-loud говорит фразу только на максимуме.
+    #[tokio::test]
+    async fn loud_example_speaks_at_full_volume() {
+        let dir = std::env::temp_dir().join(format!("jarvis-lua-loud-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins/lua-loud");
+        std::fs::create_dir_all(&plugin).unwrap();
+        let mut manifest: Value = serde_json::from_str(include_str!("../../../../plugins/examples/lua-loud/plugin.json")).unwrap();
+        manifest.as_object_mut().unwrap().remove("min_core");
+        std::fs::write(plugin.join("plugin.json"), manifest.to_string()).unwrap();
+        std::fs::write(plugin.join("main.lua"), include_str!("../../../../plugins/examples/lua-loud/main.lua")).unwrap();
+        let said = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = said.clone();
+        let host = Host::new(dir.clone(), Hooks { say: Box::new(move |text| log.lock().unwrap().push(text)), ..Default::default() });
+        host.load().await;
+        assert_eq!(host.list()[0]["running"], true, "{:?}", host.list());
+        host.emit_event(json!({"type": "dialog.ended", "ts": 1, "profile": "p1", "engine": "classic", "reason": "stop"}));
+        host.emit_event(json!({"type": "speaker.volume", "ts": 2, "percent": 90, "max": false}));
+        host.emit_event(json!({"type": "speaker.volume", "ts": 3, "percent": 100, "max": true}));
+        for _ in 0..100 {
+            if !said.lock().unwrap().is_empty() { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(*said.lock().unwrap(), ["Ты там это, не оглохни смотри."]);
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn music_lua_plugins_validate_provides_and_route_multiple_sources() {
         let dir = std::env::temp_dir().join(format!("jarvis-lua-music-{}", crate::settings::rand_hex(6)));
         std::fs::create_dir_all(dir.join("plugins/bad-music")).unwrap();

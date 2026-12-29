@@ -85,6 +85,7 @@
   import VoiceGlobal from "./VoiceGlobal.svelte";
   import Rooms from "./Rooms.svelte";
   import SystemSounds from "./SystemSounds.svelte";
+  import HearingWizard from "./HearingWizard.svelte";
   import BluetoothCard from "./BluetoothCard/BluetoothCard.svelte";
   import { untilText } from "#helpers/clock.js";
   import { api, toast } from "#helpers/core.js";
@@ -555,6 +556,9 @@
       {#if range.hint}<small>{range.hint}</small>{/if}
     </div>
   {/each}
+  {#if state.speaker?.wake_model}
+    <HearingWizard {settings} {save} {pending} />
+  {/if}
   {#if !settings.standalone_no_alice}
     {@render toggle("Лучше слышать имя рядом с Алисой", "alice_wake_channels", !!settings.alice_wake_channels,
       (value) => saveToggle("alice_wake_channels", value, "Имя ищется в тех же каналах, что и у Алисы", "Имя ищется только в основном канале"),

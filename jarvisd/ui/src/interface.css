@@ -350,6 +350,8 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
 .chat-profile .tg-who b::after,.who.selectable h1::after{content:"";display:inline-block;width:6px;height:6px;margin:0 0 4px 10px;transform:rotate(45deg);border:solid var(--fg2);border-width:0 1.5px 1.5px 0}
 .who.selectable{position:relative;width:fit-content;max-width:100%}
 .who .profile-picker{position:absolute;inset:0;z-index:2;border:0;background:none;cursor:pointer;border-radius:12px;width:100%}
+/* Список людей невидим, но нажимается. В разметке стиль не писать: правила безопасности панели его не применят, и имя будет видно дважды. */
+.who select.profile-picker{opacity:0}
 .app .side .nav .open-preferences{display:none}
 /* Настройка, найденная поиском. */
 #view .found {outline:2px solid var(--acc);outline-offset:4px;border-radius:8px}

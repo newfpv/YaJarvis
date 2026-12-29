@@ -268,7 +268,7 @@
 {:else}
   {@const color = (person.name.length % 6) + 1}
   <header class="ph who selectable">
-    <select class="profile-picker" style="opacity:0" aria-label="Выбрать человека" value={person.id} onchange={(event) => { const v = event.currentTarget.value; if (v === "__new") void goto(personHref("new")); else if (v !== person.id) void goto(personHref(v)); }}>
+    <select class="profile-picker" aria-label="Выбрать человека" value={person.id} onchange={(event) => { const v = event.currentTarget.value; if (v === "__new") void goto(personHref("new")); else if (v !== person.id) void goto(personHref(v)); }}>
       {#each people as p (p.id)}<option value={p.id}>{p.name}</option>{/each}
       <option value="__new">Новый человек</option>
     </select>

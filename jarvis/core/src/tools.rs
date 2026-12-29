@@ -1091,6 +1091,8 @@ impl Tools {
 
     /// Модель зовёт инструмент раньше, чем в расшифровке нашлось имя: ждём вместе с её ответом.
     async fn called(&self) -> bool {
+        // Просьба из чата, Telegram или по времени: имя ищут не в ней.
+        if ASKED.try_with(|_| ()).is_ok() { return true; }
         let called = self.session_ctx.lock().unwrap().as_ref().and_then(|c| c.called.clone());
         let Some(called) = called else { return true };
         for _ in 0..100 {
@@ -2048,8 +2050,12 @@ mod tests {
             let _guard = tools.enter_voice_session(ctx);
             let args = r#"{"lamp":"фонарь"}"#;
             assert!(tokio::time::timeout(Duration::from_millis(120), tools.call("set_lamp", args)).await.is_err(), "имя ещё ищут");
+            // Отложенная просьба и чат тем временем работают.
+            let chat = || ASKED.scope(String::new(), tools.call("set_lamp", args));
+            assert!(!tokio::time::timeout(Duration::from_millis(120), chat()).await.unwrap().contains("послышалось"));
             called.set(named).unwrap();
             assert_eq!(tools.call("set_lamp", args).await.contains("послышалось"), !named);
+            assert!(!chat().await.contains("послышалось"));
         }
         let _ = std::fs::remove_dir_all(dir);
     }

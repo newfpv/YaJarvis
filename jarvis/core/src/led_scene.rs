@@ -215,12 +215,23 @@ pub struct LampShow {
     start: Instant,
     refreshed: Instant,
     ring: Option<Arc<LedPattern>>,
+    /// До этих пор кольцо у Алисы.
+    lent: Option<Instant>,
 }
 
 impl LampShow {
     pub fn new(lamp: Lamp) -> Self {
         let now = Instant::now();
-        Self { lamp, start: now, refreshed: now, ring: system_pattern(&format!("ring/{}", lamp.file())) }
+        Self { lamp, start: now, refreshed: now, ring: system_pattern(&format!("ring/{}", lamp.file())), lent: None }
+    }
+
+    /// Кольцо понадобилось Алисе на `time`. `None` — она закончила.
+    pub fn lend(&mut self, time: Option<Duration>, now: Instant) {
+        self.lent = time.map(|time| (now + time).max(self.lent.unwrap_or(now)));
+    }
+
+    pub fn lent(&self, now: Instant) -> bool {
+        self.lent.is_some_and(|until| now < until)
     }
 
     /// Прошла секунда с прошлого раза.

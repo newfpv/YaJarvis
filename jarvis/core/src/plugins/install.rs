@@ -1239,6 +1239,27 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn package_update_preserves_private_plugin_files_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("jarvis-update-private-{}",crate::settings::rand_hex(8)));
+        let old=root.join("old");
+        let next=root.join("next");
+        let backup=root.join("backup");
+        std::fs::create_dir_all(old.join("data/private")).unwrap();
+        std::fs::set_permissions(old.join("data/private"),std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(old.join("data/private/state.enc"),b"synthetic-restored").unwrap();
+        std::fs::set_permissions(old.join("data/private/state.enc"),std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::create_dir_all(next.join("data/private")).unwrap();
+        std::fs::write(next.join("data/private/state.enc"),b"package-default").unwrap();
+        replace_package(&next,&old,&backup).unwrap();
+        assert_eq!(std::fs::read(old.join("data/private/state.enc")).unwrap(),b"synthetic-restored");
+        assert_eq!(std::fs::metadata(old.join("data/private")).unwrap().permissions().mode() & 0o777,0o700);
+        assert_eq!(std::fs::metadata(old.join("data/private/state.enc")).unwrap().permissions().mode() & 0o777,0o600);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn checksums_cover_every_catalog_plugin() {
         let index: serde_json::Value = serde_json::from_str(include_str!("../../../../plugins/index.json")).unwrap();

@@ -369,6 +369,34 @@ impl NightSettings {
     }
 }
 
+/// Ночник по расписанию (0.11.10+): загорается в `from`, гаснет в `to`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LampSchedule {
+    pub enabled: bool,
+    /// `night`, `lava` или `candle`.
+    pub lamp: String,
+    pub from: String,
+    pub to: String,
+}
+
+impl Default for LampSchedule {
+    fn default() -> Self {
+        LampSchedule { enabled: false, lamp: "night".into(), from: "22:00".into(), to: "07:00".into() }
+    }
+}
+
+impl LampSchedule {
+    /// Внутри ли окна сейчас. None — расписание выключено или время не задано.
+    pub fn inside(&self, now: &jiff::Zoned) -> Option<bool> {
+        if !self.enabled { return None; }
+        let (Some(a), Some(b)) = (hhmm(&self.from), hhmm(&self.to)) else { return None };
+        if a == b { return None; }
+        let mins = i64::from(now.hour()) * 60 + i64::from(now.minute());
+        Some(if a < b { (a..b).contains(&mins) } else { mins >= a || mins < b })
+    }
+}
+
 pub fn hhmm(v: &str) -> Option<i64> {
     let (h, m) = v.trim().split_once(':')?;
     let (h, m): (i64, i64) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
@@ -1097,6 +1125,7 @@ pub struct Settings {
     pub language: String,
     pub radio_off: bool,
     pub night: NightSettings,
+    pub lamp_schedule: LampSchedule,
     pub modes: StationModes,
 
     pub train_mode: bool,
@@ -1260,6 +1289,7 @@ impl Default for Settings {
             language: "ru".into(),
             radio_off: false,
             night: NightSettings::default(),
+            lamp_schedule: LampSchedule::default(),
             modes: StationModes::default(),
             train_mode: false,
             train_voice_review: false,
@@ -2180,6 +2210,18 @@ mod tests {
     fn night_window() {
         assert_eq!(hhmm("23:05"), Some(23 * 60 + 5));
         assert_eq!(hhmm("24:00"), None);
+    }
+
+    #[test]
+    fn lamp_schedule_window_crosses_midnight() {
+        let at = |h, m| jiff::civil::date(2026, 12, 29).at(h, m, 0, 0).to_zoned(jiff::tz::TimeZone::UTC).unwrap();
+        let mut l = LampSchedule::default();
+        assert_eq!(l.inside(&at(23, 0)), None);
+        l.enabled = true;
+        assert_eq!([at(21, 59), at(22, 0), at(3, 0), at(6, 59), at(7, 0)].map(|t| l.inside(&t)),
+            [Some(false), Some(true), Some(true), Some(true), Some(false)]);
+        l.to = "22:00".into();
+        assert_eq!(l.inside(&at(23, 0)), None);
     }
 
     #[test]

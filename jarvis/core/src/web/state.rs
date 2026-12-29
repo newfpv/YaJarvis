@@ -348,7 +348,7 @@ pub async fn state(
                      "context": &s.context,
                      "timezone": s.timezone, "volume": s.volume, "music_volume": s.music_volume, "alice_duck": s.alice_duck, "alice_duck_db": s.alice_duck_db, "lan_only": s.lan_only, "backup_include_sensitive": s.backup_include_sensitive, "home_via": s.home_via,
                      "home_use": s.home_use_state(), "speaker_room": s.speaker_room, "double_tap_scene": &s.double_tap_scene, "alarm_prep": &s.alarm_prep, "local_domain": &s.local_domain, "dns_servers": &s.dns_servers, "dns_mode": crate::dns::Mode::effective(&s.dns_mode, &s.dns_servers).as_str(), "led": s.led, "train_mode": s.train_mode,
-                     "language": s.language, "night": night, "modes": s.modes, "dnd_now": s.dnd(), "night_now": s.is_night(), "radio": !s.radio_off,
+                     "language": s.language, "night": night, "lamp_schedule": &s.lamp_schedule, "modes": s.modes, "dnd_now": s.dnd(), "night_now": s.is_night(), "radio": !s.radio_off,
                      "standalone_no_alice": s.standalone_no_alice, "zigbee_enabled": s.zigbee_enabled, "native_timers": s.native_timers,
                      "alarm_button_only": s.alarm_button_only, "alarm_repeat": s.alarm_repeat, "reminder_repeat": s.reminder_repeat, "maintenance": s.maintenance, "watchdog": s.watchdog, "music_source": s.music_source,
                      "offline_home_commands": s.offline_home_commands,

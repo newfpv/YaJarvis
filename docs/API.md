@@ -119,6 +119,8 @@ curl -b jarvis.cookie -X PUT -H 'X-Jarvis: 1' -H 'Content-Type: application/json
   -d '{"music_source":"youtube"}' http://192.168.1.50:8080/api/settings
 ```
 
+Ночник по расписанию (`0.11.10+`): `{"lamp_schedule": {"enabled": true, "lamp": "night", "from": "22:00", "to": "07:00"}}`. `lamp` — `night`, `lava` или `candle` (какие есть на колонке, видно в `GET /api/leds/lamp`). Как и у `night`, меняются только переданные поля. Лампа загорается в `from` и гаснет в `to`; если её выключить или сменить посреди окна, расписание до следующей границы её не трогает. После перезапуска ядра внутри окна лампа загорится снова.
+
 `POST /api/speaker/volume` ставит громкость: `{"percent": 40}`.
 
 ### Разговор и музыка

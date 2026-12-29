@@ -85,6 +85,8 @@
   let aliceAnimations = $state(led.alice_animations !== false);
   let withAlice = $derived(!S.settings.standalone_no_alice);
   let lamp = $state(null);
+  const plan = S.settings.lamp_schedule || {};
+  let lampPlan = $state({ enabled: !!plan.enabled, lamp: plan.lamp || "night", from: plan.from || "22:00", to: plan.to || "07:00" });
   let ownLamps = $state([]);
   let lampsKnown = false;
   let lightSensor = $state(null);
@@ -154,6 +156,35 @@
     }
   }
 
+  /** Расписание ночника: шлём только изменённое, остальное ядро оставит как было. */
+  async function changePlan(patch) {
+    if (saving) return;
+    saving = "lamp_schedule";
+    try {
+      await api("PUT", "/api/settings", { lamp_schedule: patch }, { signal });
+      if (signal.aborted) return;
+      lampPlan = { ...lampPlan, ...patch };
+      await reload();
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      saving = "";
+    }
+  }
+
+  function enablePlan(enabled) {
+    // На Мини есть только лава-лампа: ночника по умолчанию там нет.
+    const own = ownLamps.some(([id]) => id === lampPlan.lamp);
+    void changePlan(enabled && !own ? { enabled, lamp: ownLamps[0][0] } : { enabled });
+  }
+
+  function changePlanTime(event, key) {
+    const input = event.currentTarget;
+    const value = input.value;
+    input.value = lampPlan[key];
+    if (value) void changePlan({ [key]: value });
+  }
+
   async function preview(mode) {
     if (saving) return;
     saving = "preview";
@@ -192,6 +223,32 @@
       <SettingSelect id="led-lamp" label="Ночник и лампы" value={lamp || ""} options={[["", "Выключен"], ...ownLamps]}
         disabled={!!saving} onchange={(id) => setLamp(id || null)} />
     </div>
+  {/if}
+  {#if ownLamps.length}
+    <div class="f">
+      <label for="led-lamp-plan">Лампа по расписанию</label>
+      <SettingSelect id="led-lamp-plan" label="Лампа по расписанию" value={lampPlan.enabled} disabled={!!saving} onchange={enablePlan} />
+      <small>Загорается вечером и гаснет утром, в течение минуты после заданного времени. Если ночью выключить лампу или сменить её, до утра расписание её не трогает. Но после перезапуска Джарвиса она загорится снова.</small>
+    </div>
+    {#if lampPlan.enabled}
+      {#if ownLamps.length > 1}
+        <div class="f">
+          <label for="led-lamp-plan-lamp">Какую лампу</label>
+          <SettingSelect id="led-lamp-plan-lamp" label="Лампа по расписанию" options={ownLamps} value={lampPlan.lamp}
+            disabled={!!saving} onchange={(id) => changePlan({ lamp: id })} />
+        </div>
+      {/if}
+      <div class="f">
+        <label for="led-lamp-plan-from">Время</label>
+        <span class="ctl">
+          <input type="time" id="led-lamp-plan-from" aria-label="Включать в" value={lampPlan.from} disabled={!!saving}
+            onchange={(event) => changePlanTime(event, "from")}>
+          <span>–</span>
+          <input type="time" aria-label="Выключать в" value={lampPlan.to} disabled={!!saving}
+            onchange={(event) => changePlanTime(event, "to")}>
+        </span>
+      </div>
+    {/if}
   {/if}
 {/snippet}
 

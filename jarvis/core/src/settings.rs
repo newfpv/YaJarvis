@@ -1677,6 +1677,8 @@ struct Hot {
     dialog_profile: RwLock<Option<String>>,
     /// Кто сейчас говорит в этом разговоре (по голосу), для личной памяти и подсказок модели.
     dialog_speaker: RwLock<Option<crate::bio::SpeakerMatch>>,
+    /// Характер человека, который действует в открытом разговоре (id), или пусто.
+    dialog_character: RwLock<String>,
     /// Идёт голосовой разговор по слову активации: в режиме «по людям» неузнанный голос = гость без памяти.
     dialog_voice_active: AtomicBool,
 }
@@ -1705,6 +1707,7 @@ impl Hot {
             tz: RwLock::new(Self::parse_tz(&s.timezone)),
             dialog_profile: RwLock::new(None),
             dialog_speaker: RwLock::new(None),
+            dialog_character: RwLock::new(String::new()),
             dialog_voice_active: AtomicBool::new(false),
         }
     }
@@ -1839,6 +1842,14 @@ impl Store {
 
     pub fn dialog_speaker(&self) -> Option<crate::bio::SpeakerMatch> {
         self.hot.dialog_speaker.read().unwrap().clone()
+    }
+
+    pub fn set_dialog_character(&self, character: String) {
+        *self.hot.dialog_character.write().unwrap() = character;
+    }
+
+    pub fn dialog_character(&self) -> String {
+        self.hot.dialog_character.read().unwrap().clone()
     }
 
     pub fn voice_volume(&self) -> i64 {

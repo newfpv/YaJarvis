@@ -373,6 +373,24 @@ impl BioStore {
         self.prints.lock().unwrap().iter().any(|p| p.character == prompt_id)
     }
 
+    /// Характеры, выбранные у людей.
+    pub fn characters(&self) -> std::collections::BTreeSet<String> {
+        self.prints.lock().unwrap().iter().filter(|p| !p.character.is_empty()).map(|p| p.character.clone()).collect()
+    }
+
+    /// Характер получил другой id: общий убрали из библиотеки дома, а у нас осталась личная копия.
+    pub fn rename_character(&self, old: &str, new: &str) -> Result<(), String> {
+        let mut current = self.prints.lock().unwrap();
+        if !current.iter().any(|p| p.character == old) {
+            return Ok(());
+        }
+        let mut next = current.clone();
+        for person in next.iter_mut().filter(|p| p.character == old) {
+            person.character = new.to_string();
+        }
+        self.commit(&mut current, next)
+    }
+
     /// Есть ли хоть один человек, которого сейчас реально узнаём по голосу.
     pub fn has_recognizable(&self) -> bool {
         self.prints.lock().unwrap().iter().any(|p| !p.disabled && !p.embeddings.is_empty())
@@ -1071,6 +1089,12 @@ mod tests {
         let again = BioStore::open(&dir);
         assert_eq!(again.list_view()["voiceprints"][1]["character"], "c1a2b3c4d");
         assert!(again.picks_character() && again.uses_character("c1a2b3c4d") && !again.uses_character("bro"));
+        // Общий характер убрали из библиотеки дома: у человека остаётся личная копия под новым id.
+        assert_eq!(again.characters().into_iter().collect::<Vec<_>>(), ["c1a2b3c4d"]);
+        again.rename_character("c1a2b3c4d", "local-1").unwrap();
+        again.rename_character("нет-такого", "local-2").unwrap();
+        assert!(again.uses_character("local-1") && !again.uses_character("c1a2b3c4d") && !again.uses_character("local-2"));
+        again.rename_character("local-1", "c1a2b3c4d").unwrap();
         let (found, _) = st.hear(&voice(&[0.1, 0.8, 0.591_6]), 0.75);
         let found = found.unwrap();
         assert_eq!(found.character, "c1a2b3c4d");

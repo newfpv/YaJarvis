@@ -104,6 +104,12 @@
     });
   }
 
+  function pickCharacter(event) {
+    const select = event.currentTarget;
+    // Колонка могла отказать (характер удалили в другой вкладке): список показывает то, что действует.
+    void setCharacter(select.value).finally(() => { select.value = person?.character || ""; });
+  }
+
   function setCharacter(value) {
     if (!person) return Promise.resolve();
     return run("character", async () => {
@@ -330,7 +336,7 @@
         </div>
         <div class="f">
           <label for="person-character">Характер {@html tip("Каким характером отвечать этому человеку, когда колонка уверенно узнала его голос. Работает с любым словом активации, и с «Алиса» тоже. Ассистент, его голос и ключи остаются те же. Если голос узнан неточно или говорит гость, отвечает характер ассистента.")}</label>
-          <select id="person-character" value={person.character || ""} disabled={!!busy || person.recognize === false} onchange={(event) => setCharacter(event.currentTarget.value)}>
+          <select id="person-character" value={person.character || ""} disabled={!!busy || person.recognize === false} onchange={pickCharacter}>
             <option value="">Как у ассистента</option>
             {#each characters as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
             {#if !knownCharacter}<option value={person.character}>Характер удалён, отвечает характер ассистента</option>{/if}

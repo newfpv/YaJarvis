@@ -137,6 +137,7 @@ fn replica(app: &App, h: &Home, id: &str) -> io::Result<Replica> {
     let share = h.share.clone().filter(|s| s.peer.id == id).ok_or_else(invalid)?;
     Ok(Replica {
         store: app.store.clone(),
+        people: app.bio.clone(),
         memory: app.engine.tools.memory.clone(),
         dir: app.data_dir.clone(),
         side: usize::from(h.me.id.as_str() > id),

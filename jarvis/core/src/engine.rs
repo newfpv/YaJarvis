@@ -178,12 +178,11 @@ impl ConversationProfile {
     /// иначе вместо характера ассистента ответил бы стандартный.
     fn use_character(&mut self, s: &Settings, matched: Option<&crate::bio::SpeakerMatch>) -> bool {
         let Some(m) = matched else { return false };
-        if self.started || !m.confident || m.character.is_empty() || m.character == self.current.prompt
-            || !s.prompts.iter().any(|p| p.id == m.character)
-        {
+        let character = person_character(s, m, &self.current.prompt);
+        if self.started || character.is_empty() {
             return false;
         }
-        self.current.prompt.clone_from(&m.character);
+        self.current.prompt = character.to_string();
         true
     }
 
@@ -191,6 +190,30 @@ impl ConversationProfile {
         self.started = true;
         self.current.clone()
     }
+}
+
+/// Характер, которым этому человеку ответят вместо характера ассистента (id), или пусто:
+/// голос узнан неуверенно, характер не выбран, удалён или совпадает с характером ассистента.
+fn person_character<'a>(s: &Settings, m: &'a crate::bio::SpeakerMatch, assistant_prompt: &str) -> &'a str {
+    if m.confident && !m.character.is_empty() && m.character != assistant_prompt && s.prompts.iter().any(|p| p.id == m.character) {
+        &m.character
+    } else {
+        ""
+    }
+}
+
+/// Нужен ли новый разговор после повторного оклика. С личной памятью важен сам человек,
+/// без неё — только то, что ему отвечают иначе: `applied` — характер человека, который действует
+/// в разговоре, `wanted` — который нужен тому, кто окликнул сейчас.
+fn repeat_wake_restarts(
+    found: Option<&crate::bio::SpeakerMatch>,
+    current: Option<&crate::bio::SpeakerMatch>,
+    people_memory: bool,
+    applied: &str,
+    wanted: &str,
+) -> bool {
+    let Some(m) = found.filter(|m| m.confident) else { return false };
+    (people_memory && current.is_none_or(|c| c.id != m.id)) || wanted != applied
 }
 
 /// Разрешать ли биометрии сменить ассистента в начале разговора.
@@ -3204,14 +3227,11 @@ impl Engine {
             let threshold = crate::bio::profile_threshold(&s, &target_id);
             let (found, _) = e.bio.hear(&a, threshold);
             let current = e.store.dialog_speaker();
-            let changed = match (&found, &current) {
-                (Some(m), Some(c)) => m.confident && m.id != c.id,
-                (Some(m), None) => m.confident,
-                _ => false,
-            };
-            // Без личной памяти новый разговор нужен, только если этому человеку отвечают иначе.
-            let changed = changed && (s.memory.people
-                || found.as_ref().map(|m| m.character.as_str()) != current.as_ref().map(|c| c.character.as_str()).or(Some("")));
+            // Сравниваем с характером, который в разговоре действует на самом деле: в начале голос мог быть
+            // узнан неуверенно, а характер — удалён, и тогда записанный человек ни о чём не говорит.
+            let assistant = s.profiles.iter().find(|p| p.id == target_id).map_or("", |p| p.prompt.as_str());
+            let wanted = found.as_ref().map_or("", |m| person_character(&s, m, assistant));
+            let changed = repeat_wake_restarts(found.as_ref(), current.as_ref(), s.memory.people, &e.store.dialog_character(), wanted);
             if changed {
                 let m = found.unwrap();
                 log::info!("биометрия: теперь говорит «{}» (сходство {:.2}) — начинаю новый разговор", m.name, m.score);
@@ -5584,7 +5604,9 @@ impl Engine {
             }
         }
         // Характер человека не меняет ассистента, поэтому действует с любым словом: и с «Алиса», и с личным.
-        if recognize && opening.is_none() && profile.use_character(&s, matched.as_ref()) {
+        let by_person = recognize && opening.is_none() && profile.use_character(&s, matched.as_ref());
+        self.store.set_dialog_character(if by_person { profile.current.prompt.clone() } else { String::new() });
+        if by_person {
             log::info!("биометрия: отвечает характер, выбранный у человека");
         }
         let p = profile.start();
@@ -8933,7 +8955,7 @@ mod tests {
 
     #[test]
     fn person_character_replaces_only_the_character_of_the_talk() {
-        use super::{ConversationProfile, Profile, Settings};
+        use super::{ConversationProfile, Profile, Settings, person_character, repeat_wake_restarts};
         let mut s = Settings::default();
         s.prompts.push(crate::settings::Prompt { id: "c0000kid1".into(), name: "Для детей".into(), text: "Ты добрый сказочник.".into() });
         s.profiles = vec![
@@ -8969,6 +8991,30 @@ mod tests {
         let mut dialog = ConversationProfile::new(main);
         dialog.start();
         assert!(!dialog.use_character(&s, Some(&kid)));
+
+        // Повторный оклик без личной памяти: новый разговор нужен, только если отвечать надо иначе.
+        let unsure = crate::bio::SpeakerMatch { confident: false, ..kid.clone() };
+        let dad = crate::bio::SpeakerMatch { id: "vp2".into(), name: "Папа".into(), character: String::new(), ..kid.clone() };
+        let twin = crate::bio::SpeakerMatch { id: "vp3".into(), ..kid.clone() };
+        fn wanted<'a>(s: &Settings, m: &'a crate::bio::SpeakerMatch) -> &'a str {
+            person_character(s, m, "jarvis")
+        }
+        assert_eq!((wanted(&s, &kid), wanted(&s, &dad), wanted(&s, &unsure)), ("c0000kid1", "", ""));
+        // В начале Машу узнали неуверенно, её характер не включился; теперь узнали уверенно.
+        assert!(repeat_wake_restarts(Some(&kid), Some(&unsure), false, "", wanted(&s, &kid)));
+        // Другой ребёнок с тем же характером, а действует характер ассистента.
+        assert!(repeat_wake_restarts(Some(&twin), Some(&unsure), false, "", wanted(&s, &twin)));
+        // Тот же характер уже действует, или отвечать по-прежнему должен ассистент — разговор продолжается.
+        assert!(!repeat_wake_restarts(Some(&twin), Some(&kid), false, "c0000kid1", wanted(&s, &twin)));
+        assert!(!repeat_wake_restarts(Some(&dad), Some(&unsure), false, "", wanted(&s, &dad)));
+        assert!(repeat_wake_restarts(Some(&dad), Some(&kid), false, "c0000kid1", wanted(&s, &dad)));
+        // Неуверенный голос и гость ничего не меняют.
+        assert!(!repeat_wake_restarts(Some(&unsure), Some(&kid), true, "c0000kid1", wanted(&s, &unsure)));
+        assert!(!repeat_wake_restarts(None, Some(&kid), true, "c0000kid1", ""));
+        // С личной памятью другой человек — всегда новый разговор, тот же — нет.
+        assert!(repeat_wake_restarts(Some(&dad), Some(&twin), true, "", wanted(&s, &dad)));
+        assert!(repeat_wake_restarts(Some(&dad), None, true, "", wanted(&s, &dad)));
+        assert!(!repeat_wake_restarts(Some(&kid), Some(&kid), true, "c0000kid1", wanted(&s, &kid)));
     }
 
     #[test]

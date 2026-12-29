@@ -3,12 +3,12 @@
   import ProviderDevice from "./ProviderDevice.svelte";
   import { deviceKey } from "./provider-model.js";
 
-  let { providers, error, loading, busy, notices, control, reload } = $props();
+  let { providers, error, loading, busy, queued = [], confirmations = {}, observationTimes = {}, notices, control, reload } = $props();
 </script>
 
 {#if providers.length || error}
   <div class="providers">
-    {#if error}<div class="banner" role="alert"><span>Не удалось обновить локальные устройства: {error}</span><button type="button" class="btn ghost sm" disabled={loading || !!busy} onclick={reload}>Повторить</button></div>{/if}
+    {#if error}<div class="banner" role="alert"><span>Не удалось обновить локальные устройства: {error}</span><button type="button" class="btn ghost sm" disabled={loading || !!busy || queued.length > 0} onclick={reload}>Повторить</button></div>{/if}
     {#each providers as p (p.id)}
       <section class="provider" aria-label={p.name}>
         <header class="provider-head">
@@ -24,13 +24,13 @@
           <div class="grid">
             {#each p.devices as device (device.id)}
               {@const key = deviceKey(p.id, device.id)}
-              <ProviderDevice {device} locked={p.locked} unavailable={!!(error || p.error)} busy={!!busy} active={busy === key}
+              <ProviderDevice {device} providerId={p.id} telemetryAvailable={Array.isArray(p.telemetry_devices) && p.telemetry_devices.includes(device.id)} locked={p.locked} unavailable={!!(error || p.error)} busy={busy === key || queued.includes(key)} active={busy === key} queued={queued.includes(key)} confirmedAt={confirmations[key] || 0} observedAt={observationTimes[key] ?? null}
                 notice={notices[key]} control={(cmd) => control(p.id, device.id, cmd)} />
             {/each}
           </div>
         {:else if !p.locked && !p.error}
           <p class="provider-note">Нет доступных устройств. Подключите устройство в настройках плагина или обновите список.</p>
-          <button type="button" class="btn sm ghost" disabled={loading || !!busy} onclick={reload}>{@html svg("refresh", "ti")} Обновить список</button>
+          <button type="button" class="btn sm ghost" disabled={loading || !!busy || queued.length > 0} onclick={reload}>{@html svg("refresh", "ti")} Обновить список</button>
         {/if}
       </section>
     {/each}

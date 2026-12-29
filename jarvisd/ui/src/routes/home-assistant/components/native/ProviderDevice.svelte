@@ -1,8 +1,10 @@
 <script>
+  import { untrack } from "svelte";
   import { svg } from "../model.js";
-  import { asRgb, stateLabel, kelvin } from "./provider-model.js";
+  import ProviderTelemetry from "./ProviderTelemetry.svelte";
+  import { asRgb, stateLabel, kelvin, observeState, observedTime } from "./provider-model.js";
 
-  let { device, locked = false, unavailable = false, busy = false, active = false, notice = null, control } = $props();
+  let { device, providerId = "", telemetryAvailable = false, locked = false, unavailable = false, busy = false, active = false, queued = false, confirmedAt = 0, observedAt = null, notice = null, control } = $props();
   const PALETTE = [
     ["#fff4dd", "Тёплый белый"], ["#f0f7ff", "Холодный белый"], ["#ffb35a", "Янтарный"],
     ["#ff4545", "Красный"], ["#ff7b99", "Розовый"], ["#c568e8", "Сиреневый"],
@@ -15,29 +17,46 @@
   const detailsId = $props.id();
   let caps = $derived(device.capabilities || {});
   let state = $derived(device.state || {});
-  let rgb = $derived(asRgb(state.rgb));
+  let rgb = $derived(ready ? asRgb(state.rgb) : null);
   let ready = $derived(!locked && !unavailable && device.status === "ready");
-  let disabled = $derived(!ready || busy);
+  let canWrite = $derived(!locked && !unavailable && ["ready", "stale"].includes(device.status));
+  let disabled = $derived(!canWrite || busy);
   let dimDraft = $state(null);
   let tempDraft = $state(null);
-  let dim = $derived(dimDraft ?? state.brightness ?? 50);
+  let dim = $derived(dimDraft ?? (ready ? state.brightness : null) ?? observed.brightness?.value ?? 50);
   let tempBounds = $derived(caps.temperature_mired || null);
-  let temp = $derived(tempDraft ?? state.temperature_mired ?? (tempBounds ? Math.round((tempBounds[0] + tempBounds[1]) / 2) : 0));
+  let temp = $derived(tempDraft ?? (ready ? state.temperature_mired : null) ?? observed.temperature_mired?.value ?? (tempBounds ? Math.round((tempBounds[0] + tempBounds[1]) / 2) : 0));
   let running = $derived(device.effect?.running === true);
+  // Component lifetime is the exact mounted provider/card identity. Never seed this
+  // memory from stale/unreachable data or persist it across missing cards/reloads.
+  let observed = $state.raw({});
+  let identity = "", wasReady = false, lastConfirmation = 0;
+  $effect(() => {
+    const nextIdentity = JSON.stringify([providerId, device.id, device.name, device.kind]);
+    const usable = ready && !running;
+    const force = nextIdentity !== identity || !wasReady || confirmedAt !== lastConfirmation;
+    const prior = nextIdentity !== identity ? {} : untrack(() => observed);
+    const freshControl = confirmedAt > 0 && confirmedAt !== lastConfirmation ? confirmedAt : null;
+    const at = Number.isFinite(observedAt) ? Math.max(observedAt, freshControl ?? 0) : freshControl;
+    if (usable) observed = observeState(prior, state, at, force, Number.isFinite(observedAt));
+    else if (nextIdentity !== identity) observed = {};
+    identity = nextIdentity; wasReady = usable; lastConfirmation = confirmedAt;
+  });
+  const last = (field) => observed[field];
 
   function commitDim(ev) {
     const percent = Number(ev.currentTarget.value);
     dimDraft = null;
-    if (!disabled && percent !== state.brightness) void control({ type: "brightness", percent });
+    if (!disabled && (!ready || percent !== state.brightness)) void control({ type: "brightness", percent });
   }
   function commitTemp(ev) {
     const mired = Number(ev.currentTarget.value);
     tempDraft = null;
-    if (!disabled && mired !== state.temperature_mired) void control({ type: "temperature", mired });
+    if (!disabled && (!ready || mired !== state.temperature_mired)) void control({ type: "temperature", mired });
   }
 </script>
 
-<article class="card" class:lit={ready && state.on === true} aria-busy={active}>
+<article class="card" class:lit={ready && state.on === true} aria-busy={active || queued}>
   <div class="top">
     <span class="bubble">{@html svg(device.kind === "socket" ? "plug" : "bulb")}</span>
     {#if caps.power}
@@ -64,7 +83,10 @@
     <p class="state-line">{stateLabel(device, locked, unavailable)}</p>
   {/if}
 
-  {#if active}<p class="processing" role="status">Отправляем команду…</p>{/if}
+  {#if ready && state.on != null && last("on")}<p class="last-observed">{Number.isFinite(last("on").at) ? "Подтверждено: " + observedTime(last("on").at) : "Время подтверждения неизвестно"}</p>
+  {:else if last("on")}<p class="last-observed">Последнее: {last("on").value ? "Вкл." : "Выкл."} · {Number.isFinite(last("on").at) ? observedTime(last("on").at) : "время неизвестно"}</p>{/if}
+  {#if active}<p class="processing" role="status">Отправляем команду…</p>
+  {:else if queued}<p class="processing" role="status">Команда в очереди…</p>{/if}
   {#if notice && !(running && notice.scene && !notice.error)}<p class:fail={notice.error} class="notice" role={notice.error ? "alert" : "status"}>{notice.message}</p>{/if}
 
   {#if running}
@@ -77,7 +99,7 @@
   {#if expanded}
   {#if caps.brightness}
     <label class="field">
-      <span class="label"><span>Яркость</span><strong>{dimDraft != null || state.brightness != null ? `${dim}%` : "—"}</strong></span>
+      <span class="label"><span>Яркость</span><strong>{dimDraft != null || (ready && state.brightness != null) ? `${dim}%` : last("brightness") ? `Последнее: ${last("brightness").value}%` : "—"}</strong></span>
       <input type="range" min="1" max="100" value={dim} disabled={disabled} aria-label={"Яркость: " + device.name}
         oninput={(ev) => dimDraft = Number(ev.currentTarget.value)} onchange={commitDim} onblur={() => dimDraft = null}>
     </label>
@@ -85,7 +107,7 @@
 
   {#if caps.rgb}
     <div class="field">
-      <div class="label"><span>Цвет</span><strong>{rgb ? rgb.toUpperCase() : "—"}</strong></div>
+      <div class="label"><span>Цвет</span><strong>{rgb ? rgb.toUpperCase() : last("rgb") ? `Последнее: ${last("rgb").value.toUpperCase()}` : "—"}</strong></div>
       <div class="palette" role="group" aria-label={"Палитра: " + device.name}>
         {#each PALETTE as [hex, name] (hex)}
           <button type="button" class="color-tile" class:selected={rgb === hex} data-swatch={hex}
@@ -103,7 +125,7 @@
 
   {#if tempBounds}
     <label class="field">
-      <span class="label"><span>Температура белого</span><strong>{tempDraft != null || state.temperature_mired != null ? kelvin(temp) : "—"}</strong></span>
+      <span class="label"><span>Температура белого</span><strong>{tempDraft != null || (ready && state.temperature_mired != null) ? kelvin(temp) : last("temperature_mired") ? `Последнее: ${kelvin(last("temperature_mired").value)}` : "—"}</strong></span>
       <input type="range" min={tempBounds[0]} max={tempBounds[1]} value={temp} disabled={disabled} aria-label={"Температура белого: " + device.name}
         oninput={(ev) => tempDraft = Number(ev.currentTarget.value)} onchange={commitTemp} onblur={() => tempDraft = null}>
       <span class="extents"><span>Холоднее</span><span>Теплее</span></span>
@@ -124,6 +146,9 @@
     </div>
   {/if}
 
+  {#if telemetryAvailable}
+    <ProviderTelemetry {providerId} deviceId={device.id} name={device.name} disabled={busy || locked} unavailable={locked || unavailable} />
+  {/if}
   <div class="foot">
     <span>{ready && !(running && state.on == null) ? "Состояние от устройства" : "Состояние не подтверждено"}</span>
     <button type="button" class="btn ghost sm" disabled={locked || busy} onclick={() => control({ type: "refresh" })}>{@html svg("refresh", "ti")} Обновить</button>
@@ -142,6 +167,7 @@
   .expand span { overflow-wrap: anywhere; min-width: 0; }
   .expand svg { flex: none; color: var(--fg3); }
   .expand .rotated { transform: rotate(180deg); }
+  .last-observed { margin: 0; font-size: 11px; color: var(--fg3); overflow-wrap: anywhere; }
   .state-line { margin: 0; font-size: 12px; color: var(--fg2); }
   .bubble { flex: none; display: grid; place-items: center; width: 36px; height: 36px; border-radius: 11px; background: var(--raise); color: var(--fg3); }
   .lit .bubble { background: var(--acc-soft); color: var(--acc-ink); }

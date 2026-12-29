@@ -7,7 +7,7 @@
   import Devices from "./Devices.svelte";
   import Scenarios from "./Scenarios.svelte";
   import ProviderDevices from "./ProviderDevices.svelte";
-  import { deviceKey, replaceDevice } from "./provider-model.js";
+  import { deviceKey, replaceDevice, observationTime, observeState } from "./provider-model.js";
 
   // Одна страница: всё в одном списке, настройки — под шестерёнкой (?view=settings).
   let view = $derived(page.url.searchParams.get("view") === "settings" ? "settings" : "list");
@@ -22,6 +22,12 @@
   let providerLoaded = false;
   let providerLoading = $state(false);
   let providerBusy = $state("");
+  let providerQueue = $state.raw([]);
+  let providerConfirmations = $state.raw({});
+  let providerObservationTimes = $state.raw({});
+  let providerDisposed = false;
+  let providerControlRequest = null;
+  const QUEUE_LIMIT = 8;
   let providerNotices = $state.raw({});
   let providerRequest = null;
   let providerSequence = 0;
@@ -35,7 +41,7 @@
   }
 
   async function loadProviders() {
-    if (providerRequest || providerBusy || view === "settings") return;
+    if (providerRequest || providerBusy || providerQueue.length || view === "settings") return;
     const request = new AbortController();
     const seq = ++providerSequence;
     providerRequest = request;
@@ -43,19 +49,21 @@
     try {
       const result = await api("GET", "/api/home/providers", undefined, { signal: request.signal });
       if (request.signal.aborted || seq !== providerSequence) return;
-      if (result.error) throw new Error(result.error);
       if (!Array.isArray(result.providers)) throw new Error("Некорректный список устройств");
       providers = result.providers;
       providerLoaded = true;
       providerError = "";
       // An accepted scene is no longer pending once its provider reports completion.
-      const next = { ...providerNotices };
+      const next = {};
+      const times = {}; const observations = {}; const receipt = Date.now();
       for (const p of providers) for (const card of p.devices) {
         const key = deviceKey(p.id, card.id);
-        const notice = next[key];
-        if (notice && !notice.error && (notice.scene ? card.effect?.running === false : card.status === "ready")) delete next[key];
+        const notice = providerNotices[key];
+        if (notice && (notice.error || !(notice.scene ? card.effect?.running === false : card.status === "ready"))) next[key] = notice;
+        if (providerConfirmations[key]) times[key] = providerConfirmations[key];
+        const at = observationTime(p.observations, card.id, receipt); if (at !== null) observations[key] = at;
       }
-      providerNotices = next;
+      providerNotices = next; providerConfirmations = times; providerObservationTimes = observations;
     } catch (e) {
       if (request.signal.aborted || seq !== providerSequence) return;
       // An older host has no provider route; preserve its original home UI.
@@ -69,30 +77,51 @@
     }
   }
 
-  async function controlProvider(providerId, deviceId, command) {
-    if (providerBusy) return;
+  function controlProvider(providerId, deviceId, command) {
     const provider = providers.find((p) => p.id === providerId);
-    if (!provider || provider.locked || !provider.devices.some((d) => d.id === deviceId)) return;
+    if (providerDisposed || !provider || provider.locked || !provider.devices.some((d) => d.id === deviceId)) return;
     const key = deviceKey(providerId, deviceId);
+    if (providerBusy === key || providerQueue.some((item) => item.key === key)) return;
+    if (providerQueue.length + (providerBusy ? 1 : 0) >= QUEUE_LIMIT) {
+      providerNotices = { ...providerNotices, [key]: { error: true, message: "Очередь команд занята. Повторите вручную." } };
+      return;
+    }
+    providerNotices = { ...providerNotices, [key]: null };
+    providerQueue = [...providerQueue, { providerId, deviceId, key, command }];
+    void drainProviderQueue();
+  }
+
+  async function drainProviderQueue() {
+    if (providerDisposed || providerBusy || !providerQueue.length) return;
+    const { providerId, deviceId, key, command } = providerQueue[0];
+    providerQueue = providerQueue.slice(1);
+    const provider = providers.find((p) => p.id === providerId);
+    if (!provider || provider.locked || !provider.devices.some((d) => d.id === deviceId)) {
+      providerNotices = { ...providerNotices, [key]: { error: true, message: "Устройство больше недоступно. Команда не отправлена." } };
+      void drainProviderQueue(); return;
+    }
     cancelProviderRead();
     providerBusy = key;
-    providerNotices = { ...providerNotices, [key]: null };
+    const request = new AbortController(); providerControlRequest = request;
     try {
-      const result = await api("POST", `/api/home/providers/${encodeURIComponent(providerId)}/devices/${encodeURIComponent(deviceId)}/control`, command);
+      const result = await api("POST", `/api/home/providers/${encodeURIComponent(providerId)}/devices/${encodeURIComponent(deviceId)}/control`, command, { signal: request.signal });
+      if (providerDisposed || request.signal.aborted) return;
       if (typeof result.confirmed !== "boolean") throw new Error("Состояние не подтверждено сервером");
-      // Use only server readback, not the submitted slider value or target color.
+      // Do not copy submitted values, or promote unconfirmed stale data to current.
       const acceptedScene = command.type === "effect_start";
-      const card = result.confirmed || acceptedScene ? result.device : { ...result.device,
-        state: provider.devices.find((d) => d.id === deviceId).state, status: "stale" };
+      const card = result.confirmed || acceptedScene ? result.device : { ...result.device, status: "stale" };
       providers = replaceDevice(providers, providerId, deviceId, card);
+      if (result.confirmed && card.status === "ready" && Object.keys(observeState({}, card.state, Date.now())).length) providerConfirmations = { ...providerConfirmations, [key]: Date.now() };
       if (!result.confirmed) {
         providerNotices = { ...providerNotices, [key]: { error: false, scene: acceptedScene, message: acceptedScene
           ? "Схема принята. Можно выбрать другую или остановить." : "Подтверждения пока нет. Обновите состояние устройства." } };
       }
     } catch (e) {
-      providerNotices = { ...providerNotices, [key]: { error: true, message: e.message } };
+      if (!providerDisposed && !request.signal.aborted) providerNotices = { ...providerNotices, [key]: { error: true, message: e.message } };
     } finally {
+      if (providerControlRequest === request) providerControlRequest = null;
       providerBusy = "";
+      void drainProviderQueue();
     }
   }
 
@@ -119,6 +148,7 @@
     return () => {
       clearInterval(timer);
       clearInterval(providerTimer);
+      providerDisposed = true; providerQueue = []; providerControlRequest?.abort();
       cancelProviderRead();
     };
   });
@@ -184,7 +214,7 @@
   {#if data && (zigbee.available || devices.length)}
     <div class="own"><Devices {data} reload={load} /></div>
   {/if}
-  <ProviderDevices {providers} error={providerError} loading={providerLoading} busy={providerBusy} notices={providerNotices} control={controlProvider} reload={loadProviders} />
+  <ProviderDevices {providers} error={providerError} loading={providerLoading} busy={providerBusy} queued={providerQueue.map((item) => item.key)} confirmations={providerConfirmations} observationTimes={providerObservationTimes} notices={providerNotices} control={controlProvider} reload={loadProviders} />
 {/snippet}
 
 {#snippet settingsExtra()}

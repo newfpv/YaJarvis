@@ -4,8 +4,8 @@ use super::{App, bad, ok, reply};
 use axum::{
     Json,
     body::{Body, Bytes},
-    extract::{Query, State},
-    http::{StatusCode, header},
+    extract::{Query, Request, State},
+    http::{HeaderMap, StatusCode, header},
     response::Response,
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -631,6 +631,9 @@ pub async fn create(State(app): State<App>, body: Option<Json<CreateReq>>) -> Re
 }
 
 struct StreamState {
+    app: App,
+    headers: HeaderMap,
+    https: bool,
     session: Arc<ConsoleSession>,
     conn_id: u64,
     sent_open: bool,
@@ -648,7 +651,11 @@ impl Drop for StreamState {
     }
 }
 
-pub async fn stream(Query(query): Query<HashMap<String, String>>) -> Response {
+pub async fn stream(
+    State(app): State<App>,
+    Query(query): Query<HashMap<String, String>>,
+    req: Request,
+) -> Response {
     let Some(id) = query.get("id").map(String::as_str).filter(|s| !s.is_empty()) else {
         return bad("Не передан id сессии");
     };
@@ -658,6 +665,9 @@ pub async fn stream(Query(query): Query<HashMap<String, String>>) -> Response {
 
     let (conn_id, backlog, exited, rx) = session.snapshot_and_attach();
     let state = StreamState {
+        app,
+        headers: req.headers().clone(),
+        https: super::tls::is_https(&req),
         session,
         conn_id,
         sent_open: false,
@@ -668,6 +678,9 @@ pub async fn stream(Query(query): Query<HashMap<String, String>>) -> Response {
     };
 
     let body = Body::from_stream(try_unfold(state, |mut st| async move {
+        if !super::auth::logged_in(&st.app, &st.headers, st.https) {
+            return Ok(None);
+        }
         if !st.sent_open {
             st.sent_open = true;
             return Ok::<_, Infallible>(Some((Bytes::from_static(b": open\n\n"), st)));
@@ -682,7 +695,11 @@ pub async fn stream(Query(query): Query<HashMap<String, String>>) -> Response {
             return Ok(Some((Bytes::from(format_sse_exit(code)), st)));
         }
         loop {
-            match tokio::time::timeout(PING_EVERY, st.rx.recv()).await {
+            let event = tokio::time::timeout(PING_EVERY, st.rx.recv()).await;
+            if !super::auth::logged_in(&st.app, &st.headers, st.https) {
+                return Ok(None);
+            }
+            match event {
                 Ok(Some(ConsoleEvent::Data(chunk))) => {
                     return Ok(Some((Bytes::from(format_sse_data(&chunk)), st)));
                 }

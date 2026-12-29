@@ -1188,6 +1188,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn panel_logout_revokes_only_its_session_and_preserves_bridge_bearer() {
+        let (app, dir) = test_app();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = super::super::router(app);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+                .unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let password = "test panel password";
+        let credential = |response: &reqwest::Response| {
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            response.headers()[reqwest::header::SET_COOKIE]
+                .to_str().unwrap().split(';').next().unwrap().to_owned()
+        };
+        let request = |method, path, cookie: &str| {
+            client.request(method, format!("{base}{path}"))
+                .header("X-Jarvis", "1")
+                .header(reqwest::header::COOKIE, cookie)
+        };
+
+        let setup = request(reqwest::Method::POST, "/api/setup", "")
+            .json(&json!({"password": password})).send().await.unwrap();
+        let original = credential(&setup);
+        let supplied = "jarvis_session=test-pre-login-value";
+        let rejected = request(reqwest::Method::GET, "/api/state", supplied).send().await.unwrap();
+        assert_eq!(rejected.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let second = credential(&request(reqwest::Method::POST, "/api/login", supplied)
+            .json(&json!({"password": password})).send().await.unwrap());
+        assert_ne!(second, supplied);
+        let rejected = request(reqwest::Method::GET, "/api/state", supplied).send().await.unwrap();
+        assert_eq!(rejected.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let login = request(reqwest::Method::POST, "/api/login", &original)
+            .json(&json!({"password": password})).send().await.unwrap();
+        let first = credential(&login);
+        assert_ne!(first, original);
+        let stale = request(reqwest::Method::GET, "/api/state", &original).send().await.unwrap();
+        assert_eq!(stale.status(), reqwest::StatusCode::UNAUTHORIZED);
+        let authorized = request(reqwest::Method::GET, "/api/state", &first).send().await.unwrap();
+        assert_eq!(authorized.status(), reqwest::StatusCode::OK);
+
+        let logout = request(reqwest::Method::POST, "/api/logout", &first).send().await.unwrap();
+        assert_eq!(logout.status(), reqwest::StatusCode::OK);
+        assert!(logout.headers()[reqwest::header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
+        for path in ["/api/state", "/api/ha/status"] {
+            let response = request(reqwest::Method::GET, path, &first).send().await.unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED, "{path}");
+            let response = request(reqwest::Method::GET, path, &second).send().await.unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK, "{path}");
+        }
+        let bridge = client.get(format!("{base}/api/ha/status"))
+            .bearer_auth("bridge-secret-token-1234").send().await.unwrap();
+        assert_eq!(bridge.status(), reqwest::StatusCode::OK);
+
+        let third = credential(&request(reqwest::Method::POST, "/api/login", "")
+            .json(&json!({"password": password})).send().await.unwrap());
+        let changed = request(reqwest::Method::PUT, "/api/password", &second)
+            .json(&json!({"old": password, "new": "new test password"})).send().await.unwrap();
+        let current = credential(&changed);
+        for old in [first, second, third] {
+            let response = request(reqwest::Method::GET, "/api/state", &old).send().await.unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+        }
+        let response = request(reqwest::Method::GET, "/api/state", &current).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn password_writes_report_success_even_when_session_creation_fails() {
+        let (app, dir) = test_app();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = super::super::router(app);
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+                .unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = |method, path| client.request(method, format!("{base}{path}")).header("X-Jarvis", "1");
+        let current = "first test panel password";
+        let new = "another test panel password";
+        let pending = dir.join(super::super::auth::SESSIONS_FILE).with_extension("write");
+        std::fs::create_dir(&pending).unwrap();
+
+        let setup = request(reqwest::Method::POST, "/api/setup")
+            .json(&json!({"password": current})).send().await.unwrap();
+        assert_eq!(setup.status(), reqwest::StatusCode::OK);
+        let body: Value = setup.json().await.unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["login_required"], true);
+        assert_eq!(body["setup"], false);
+        std::fs::remove_dir(&pending).unwrap();
+
+        let login = request(reqwest::Method::POST, "/api/login")
+            .json(&json!({"password": current})).send().await.unwrap();
+        assert_eq!(login.status(), reqwest::StatusCode::OK);
+        let cookie = login.headers()[reqwest::header::SET_COOKIE]
+            .to_str().unwrap().split(';').next().unwrap();
+        std::fs::create_dir(&pending).unwrap();
+        let changed = request(reqwest::Method::PUT, "/api/password")
+            .header(reqwest::header::COOKIE, cookie)
+            .json(&json!({"old": current, "new": new})).send().await.unwrap();
+        assert_eq!(changed.status(), reqwest::StatusCode::OK);
+        assert!(changed.headers()[reqwest::header::SET_COOKIE].to_str().unwrap().contains("Max-Age=0"));
+        let body: Value = changed.json().await.unwrap();
+        assert_eq!(body["login_required"], true);
+
+        let stale = request(reqwest::Method::GET, "/api/state")
+            .header(reqwest::header::COOKIE, cookie).send().await.unwrap();
+        assert_eq!(stale.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        std::fs::remove_dir(&pending).unwrap();
+        let login = request(reqwest::Method::POST, "/api/login")
+            .json(&json!({"password": new})).send().await.unwrap();
+        assert_eq!(login.status(), reqwest::StatusCode::OK);
+        assert!(login.headers().contains_key(reqwest::header::SET_COOKIE));
+
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn bridge_requires_bearer_enforces_lan_and_handles_status_and_night() {
         let (app, dir) = test_app();
         let router = super::super::router(app.clone());

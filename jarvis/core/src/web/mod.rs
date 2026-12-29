@@ -82,6 +82,7 @@ pub struct Web {
     pub(crate) ha_announce_lock: Arc<tokio::sync::Mutex<()>>,
     wake_update:Arc<tokio::sync::Mutex<()>>,
     pub(crate) sale_prep_lock: Arc<tokio::sync::Mutex<()>>,
+    sessions: auth::Sessions,
     fails: Mutex<HashMap<IpAddr, auth::Fail>>,
     reset_at: Mutex<Option<Instant>>,
 }
@@ -110,12 +111,14 @@ impl Web {
             sale_prep_lock: sale_prep_lock.clone(),
         };
         let wifi_setup = crate::wifi_ap::WifiSetupManager::new(engine.clone(), mdns.clone(), maintenance);
+        let sessions = auth::Sessions::open(&data_dir);
         Arc::new(Web {
             store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater, wifi_setup, mdns, tls,
             ha_announce_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             ha_announce_lock: Arc::default(),
             wake_update: Arc::default(),
             sale_prep_lock,
+            sessions,
             started: Instant::now(), fails: Mutex::default(), reset_at: Mutex::default(),
         })
     }

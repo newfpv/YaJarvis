@@ -1227,6 +1227,13 @@ fn hides_answer_echo(barge_enabled: bool, answer_sounds: bool) -> bool {
     !barge_enabled && answer_sounds
 }
 
+/// Голое «дальше» без музыки (и без паузы) — «продолжай рассказ», а не следующий трек:
+/// музыкальный плагин ответил бы «Очередь закончилась» и оборвал разговор (#461).
+/// Первая же фраза «Джарвис, дальше» — команда: её ждут Алиса и плагины.
+fn bare_next_stays_in_talk(cmd: &str, turns: usize, music_playing: bool, music_paused: bool) -> bool {
+    turns > 1 && !music_playing && !music_paused && fastcmd::norm_text(cmd) == "дальше"
+}
+
 /// Копия звука с усилением db (с ограничением по краям шкалы).
 pub fn boost(pcm: &[i16], db: i64) -> Vec<i16> {
     if db <= 0 {
@@ -6599,6 +6606,8 @@ impl Engine {
         if crate::multiroom::house::matches(&cmd) {
             quiet();
             if let Some(answer)=self.rt.block_on(crate::multiroom::house::command_with_transcript(&cmd, text)){
+                // Пустой ответ: просьба ушла Алисе, она ответит сама.
+                if answer.is_empty() { note("колонки", crate::multiroom::house::ASKED_ALICE); return HandleResult::Done; }
                 note("колонки",&answer);
                 if answer.ends_with('?') { return HandleResult::Clarify(answer); }
                 return HandleResult::DoneSay(answer);
@@ -6731,6 +6740,12 @@ impl Engine {
         if fastcmd::youtube_request(&cmd)
             || (crate::music::parse_play_intent(&cmd).is_some()
                 && self.host.has_music_provider())
+        {
+            return HandleResult::Pass;
+        }
+        // Раньше плеера: у давно остановленного плагина «дальше» включило бы трек посреди рассказа.
+        if !self.music.state().proposal
+            && bare_next_stays_in_talk(&cmd, x.dialog().user_turns(), self.music_playing(), self.music.paused_recently())
         {
             return HandleResult::Pass;
         }
@@ -6961,6 +6976,20 @@ impl Engine {
             return;
         }
         (self.say_hook())(text.to_string());
+    }
+
+    /// Алису попросили включить музыку: если за отведённое время тихо, говорим об этом.
+    /// Молчим, если за это время начался другой разговор, сказали «стоп» или музыка заиграла сама.
+    pub async fn watch_alice_start(self: Arc<Self>) {
+        let epoch = self.speech_epoch.load(Ordering::SeqCst);
+        let t0 = Instant::now();
+        if self.music.wait_alice_start(crate::music::ALICE_START_WAIT).await {
+            log::info!("музыка: Алиса заиграла через {:.1} с", t0.elapsed().as_secs_f64());
+            return;
+        }
+        log::info!("музыка: просьба ушла Алисе, за {} с она не заиграла", crate::music::ALICE_START_WAIT.as_secs());
+        if self.talking() || self.music.playing() || self.speech_epoch.load(Ordering::SeqCst) != epoch { return; }
+        let _ = tokio::task::spawn_blocking(move || self.say_text(crate::music::ALICE_NOT_PLAYING)).await;
     }
 
     pub async fn offer_next(self: Arc<Self>, id: String) {
@@ -8741,6 +8770,15 @@ mod tests {
             assert!(detector.observe(&quiet_speech, true, 0));
         }
         assert!(!detector.observe(&background, true, 0));
+    }
+
+    #[test]
+    fn bare_next_without_music_continues_the_talk() {
+        assert!(super::bare_next_stays_in_talk("Дальше.", 2, false, false));
+        assert!(!super::bare_next_stays_in_talk("Дальше.", 1, false, false), "разговора ещё не было — это команда");
+        assert!(!super::bare_next_stays_in_talk("Дальше.", 2, true, false), "при музыке — следующий трек");
+        assert!(!super::bare_next_stays_in_talk("дальше", 2, false, true), "на паузе — тоже про музыку");
+        assert!(!super::bare_next_stays_in_talk("следующий трек", 2, false, false));
     }
 
     #[test]

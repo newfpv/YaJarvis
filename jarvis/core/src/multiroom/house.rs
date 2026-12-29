@@ -1537,7 +1537,7 @@ async fn start_at_destination(app: &App, text: &str) -> ResultMsg<String> {
     let query = music_query(text);
     if query.is_empty() {
         if !music.state().playing { music.start_default(host).await?; }
-        return Ok("Музыка включена.".into());
+        return Ok(MUSIC_ON.into());
     }
     let source = (query == "моя волна").then_some("yandex-music");
     let reply = music.play_with_source(host, query, source, false).await;
@@ -1632,6 +1632,25 @@ pub(crate) async fn detach_follower_to_local() -> bool {
 
 pub(crate) async fn start_from_panel(app: &App) -> ResultMsg<()> {
     app.engine.music.start_default(&app.plugins).await
+}
+
+const MUSIC_ON: &str = "Музыка включена.";
+
+/// Пометка в журнале и ответ в переписке, когда просьба ушла Алисе.
+pub const ASKED_ALICE: &str = "Попросил Алису включить музыку.";
+
+/// «Включи музыку». Если музыку включает Алиса, на просьбу голосом ответ пустой: Алиса слышит её как
+/// свою команду и отвечает сама. Разговор на это время не держим, а если музыка так и не заиграла,
+/// говорим об этом отдельно (#159).
+async fn start_by_request(app: &App, aloud: bool) -> ResultMsg<String> {
+    if !app.engine.music.start_default_as(&app.plugins, aloud).await? {
+        return Ok(MUSIC_ON.into());
+    }
+    if !aloud {
+        return Ok(ASKED_ALICE.into());
+    }
+    tokio::spawn(app.engine.clone().watch_alice_start());
+    Ok(String::new())
 }
 
 async fn play_at(app: &App, p: &Peer, together: bool, query: &str) -> ResultMsg<String> {
@@ -3014,7 +3033,17 @@ pub async fn command(text: &str) -> Option<String> {
     command_with_transcript(text, text).await
 }
 
+/// Просьба голосом. Пустой ответ — говорить нечего: просьбу выполняет и отвечает на неё Алиса.
 pub async fn command_with_transcript(text: &str, raw: &str) -> Option<String> {
+    run_command(text, raw, true).await
+}
+
+/// Та же просьба из переписки: вслух на колонке ничего не звучит.
+pub async fn typed_command(text: &str, raw: &str) -> Option<String> {
+    run_command(text, raw, false).await
+}
+
+async fn run_command(text: &str, raw: &str, aloud: bool) -> Option<String> {
     if let Some(cmd)=voice::local(&voice::clean(text)) {
         return Some(voice::apply(&app()?,cmd).await.unwrap_or_else(|e|e));
     }
@@ -3025,7 +3054,7 @@ pub async fn command_with_transcript(text: &str, raw: &str) -> Option<String> {
             return Some(BUSY.into());
         }
         let result = if source.is_empty() {
-            start_from_panel(&app).await
+            start_by_request(&app, aloud).await
         } else {
             let query = match source {
                 "youtube" => "Популярные музыкальные хиты",
@@ -3033,9 +3062,9 @@ pub async fn command_with_transcript(text: &str, raw: &str) -> Option<String> {
                 _ => "Музыка",
             };
             app.engine.music.transport_with_source(&app.plugins, Some(source), "play",
-                json!({"query":query,"autoplay":true})).await
+                json!({"query":query,"autoplay":true})).await.map(|_| MUSIC_ON.to_string())
         };
-        return Some(result.map(|_| "Музыка включена.".to_string()).unwrap_or_else(|e| e));
+        return Some(result.unwrap_or_else(|e| e));
     }
     let plan = plan?;
     let (p, op, t) = match plan {

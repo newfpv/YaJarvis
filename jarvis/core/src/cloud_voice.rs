@@ -344,6 +344,7 @@ impl Voice {
                 }
             }
             run.output.lock().unwrap().take();
+            if let Some(access) = &run.prompt_access { access.close(); }
             run.cancelled.store(true, Ordering::SeqCst);
         });
         me
@@ -2445,6 +2446,7 @@ impl Session for Voice {
         self.commands.try_send(text.to_string()).map_err(|e| e.to_string())
     }
     fn close(&self) {
+        if let Some(access) = &self.prompt_access { access.close(); }
         self.cancelled.store(true, Ordering::SeqCst);
         self.close.notify_one();
     }

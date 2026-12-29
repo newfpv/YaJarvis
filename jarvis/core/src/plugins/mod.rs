@@ -2438,7 +2438,7 @@ impl Host {
     pub fn provider(&self, cap: &str) -> Result<Runtime, String> {
         self.provider_named(cap).map(|(_,runtime)|runtime)
     }
-    fn provider_named(&self,cap:&str)->Result<(String,Runtime),String> {
+    pub(crate) fn provider_named(&self,cap:&str)->Result<(String,Runtime),String> {
         if modules::is_embedded(cap) {
             return Ok((cap.to_owned(), self.builtin_provider(cap)?));
         }

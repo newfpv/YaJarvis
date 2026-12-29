@@ -1583,7 +1583,10 @@ impl Session for Classic {
     fn submit_result(&self,delivery:crate::deferred::Delivery)->Result<(),String>{
         self.say.try_send(Speech::Result(delivery)).map_err(|e|e.to_string())
     }
-    fn close(&self){self.closed.store(true,Ordering::SeqCst);self.stop.notify_one();}
+    fn close(&self){
+        if let Some(access) = &self.prompt_access { access.close(); }
+        self.closed.store(true,Ordering::SeqCst);self.stop.notify_one();
+    }
     fn dialog(&self)->&Dialog{&self.dialog}
     fn speech_onset(&self){if !self.closed.load(Ordering::SeqCst){self.onset.notify_one();}}
     fn interrupted(&self)->bool{self.interrupted.swap(false,Ordering::SeqCst)}

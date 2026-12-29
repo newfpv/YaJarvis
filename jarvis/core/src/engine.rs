@@ -124,8 +124,12 @@ impl PluginOpening {
     }
 
     fn supports_options(&self, p: &Profile) -> bool {
+        // Выбранный движок получает инструкции целиком. Не отдаём досье
+        // самому инициатору, даже если он совмещает обе роли.
+        let provider = if p.is_classic() { p.effective_llm_engine() } else { &p.engine };
         // Делегат GPT-Live получает задачу без набора инструментов Джарвиса.
-        (!self.options.tools || p.live_delegate().is_none())
+        (!self.options.memory || provider != self.plugin)
+            && (!self.options.tools || p.live_delegate().is_none())
             && (self.prompt.is_none() || Self::supports_prompt(p))
     }
 }
@@ -10457,7 +10461,6 @@ end}"#).unwrap();
 
     #[test]
     fn plugin_prompt_is_separate_from_the_opening() {
-
         let opening = super::PluginOpening {
             plugin: "talker".into(),
             text: "Как прошёл день?".into(),
@@ -10470,6 +10473,37 @@ end}"#).unwrap();
         assert!(context.contains(&serde_json::to_string(opening.prompt.as_ref().unwrap()).unwrap()));
         assert_eq!(opening.text, "Как прошёл день?");
         assert!(!context.contains("talker"));
+    }
+
+    #[test]
+    fn plugin_prompt_options_are_independent_and_check_the_selected_provider() {
+        let mut p = super::Profile { mode: "live".into(), engine: "talker".into(), ..Default::default() };
+        let mut opening = super::PluginOpening {
+            plugin: "talker".into(), text: "Чай или кофе?".into(), prompt: Some("Шути".into()),
+            options: Default::default(),
+        };
+        let facts = "Любит чай\nСорт — \"Эрл Грей\"";
+        assert!(opening.supports_options(&p));
+        assert!(!opening.prompt_instructions(facts).contains("Любит чай"));
+        opening.options.memory = true;
+        assert!(!opening.supports_options(&p)); // инициатор сам принимает инструкции
+        p.engine = "chatgpt".into();
+        p.live_delegate_plugin = "writer".into();
+        assert!(opening.supports_options(&p));
+        assert!(opening.prompt_instructions(facts).contains(&serde_json::to_string(facts).unwrap()));
+        assert_eq!(opening.text, "Чай или кофе?");
+        opening.options.tools = true;
+        assert!(!opening.supports_options(&p));
+        p.live_delegate_plugin.clear();
+        assert!(opening.supports_options(&p));
+        p.mode = "classic".into();
+        p.tts_engine = "openai".into();
+        p.llm_engine = "talker".into();
+        assert!(!opening.supports_options(&p));
+        p.llm_engine = "writer".into();
+        assert!(opening.supports_options(&p));
+        opening.options.memory = false;
+        assert!(!opening.prompt_instructions(facts).contains("Любит чай"));
     }
 
     #[cfg(all(unix, feature = "lua"))]
@@ -10554,7 +10588,7 @@ end}"#).unwrap();
         std::fs::write(plugin.join("main.lua"), "return {}").unwrap();
         std::fs::write(plugin.join("plugin.json"), serde_json::json!({
             "id":"talker", "name":"Talker", "version":"1", "category":"fun",
-            "kind":"lua", "main":"main.lua", "permissions":["dialog.start", "dialog.prompt"]
+            "kind":"lua", "main":"main.lua", "permissions":["dialog.start", "dialog.prompt", "dialog.memory", "dialog.tools"]
         }).to_string()).unwrap();
         let e = new_test_engine(&dir);
         e.host.load().await;
@@ -10620,8 +10654,13 @@ end}"#).unwrap();
         e.cancel_revoked_plugin_dialog("talker");
         assert!(e.dialog_active()); // обычный разговор не использует инструкции
         e.host.set_dialog_prompt_allowed("talker", true).unwrap();
-        e.st.lock().unwrap().plugin_prompt = Some(Default::default());
-        e.host.set_dialog_prompt_allowed("talker", false).unwrap();
+        e.host.set_dialog_memory_allowed("talker", true).unwrap();
+        e.host.set_dialog_tools_allowed("talker", true).unwrap();
+        e.st.lock().unwrap().plugin_prompt = Some(super::PromptOptions { memory: false, tools: true });
+        e.host.set_dialog_memory_allowed("talker", false).unwrap();
+        e.cancel_revoked_plugin_dialog("talker");
+        assert!(e.dialog_active()); // разговор не запрашивал память
+        e.host.set_dialog_tools_allowed("talker", false).unwrap();
         e.cancel_revoked_plugin_dialog("talker");
         assert!(!e.dialog_active() && e.st.lock().unwrap().aborted);
         assert_ne!(e.speech_generation(), epoch);

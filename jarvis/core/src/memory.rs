@@ -2125,6 +2125,38 @@ mod tests {
     }
 
     #[test]
+    fn dialog_facts_respect_profile_and_never_include_chat_or_summary() {
+        let dir = std::env::temp_dir().join(format!("jmem-dialog-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = mem(&dir);
+        m.set_profile("Любит чай\nЕздит на велосипеде").unwrap();
+        m.set_summary("Обсуждали отпуск").unwrap();
+        m.add("Открой окно", "Готово");
+        m.scoped(Some("a")).set_profile("Любит кофе").unwrap();
+        let mut s = crate::settings::Settings::default();
+        s.context.include_profile = true;
+        s.memory.off = false;
+        s.memory.people = false;
+        s.memory.separate = false;
+        assert_eq!(m.dialog_facts(&s, "a"), "- Любит чай\n- Ездит на велосипеде");
+        s.context.memory_chars = "- Любит чай".chars().count() as u32;
+        assert_eq!(m.dialog_facts(&s, "a"), "- Любит чай");
+        s.context.memory_chars = 0;
+        s.memory.separate = true;
+        assert_eq!(m.dialog_facts(&s, "a"), "- Любит кофе");
+        assert!(m.dialog_facts(&s, "b").is_empty() && m.dialog_facts(&s, "").is_empty());
+        s.memory.people = true;
+        assert!(m.dialog_facts(&s, "a").is_empty());
+        s.memory.people = false;
+        s.memory.off = true;
+        assert!(m.dialog_facts(&s, "a").is_empty());
+        s.memory.off = false;
+        s.context.include_profile = false;
+        assert!(m.dialog_facts(&s, "a").is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn profile_scopes_keep_shared_chat_and_separate_history_after_restart() {
         let dir = std::env::temp_dir().join(format!("jmem-profiles-{}", crate::chatgpt::new_id()));
         std::fs::create_dir_all(&dir).unwrap();

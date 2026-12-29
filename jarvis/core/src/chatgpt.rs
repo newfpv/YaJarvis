@@ -243,6 +243,7 @@ impl ChatGptSession {
     }
 
     fn cancel(&self) {
+        if let Some(access) = &self.prompt_access { access.close(); }
         self.cancelled.store(true, Ordering::SeqCst);
         self.wake.notify_one();
     }

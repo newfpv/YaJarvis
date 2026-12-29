@@ -459,7 +459,8 @@ fn info(store: &settings::Store) -> Value {
     store.with(|s| {
         let p = s.active_profile();
         json!({"city": s.city, "timezone": s.timezone, "room": s.speaker_room, "language": s.language,
-               "model": hardware::station_model().id, "assistant": p.name, "dialog_prompt": true, "dialog_rephrase": true, "dialog_cancel_announcement": true})
+               "model": hardware::station_model().id, "assistant": p.name, "dialog_prompt": true, "dialog_prompt_options": true,
+               "dialog_rephrase": true, "dialog_cancel_announcement": true})
     })
 }
 

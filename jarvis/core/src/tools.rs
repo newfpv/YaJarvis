@@ -521,15 +521,26 @@ impl Tools {
         (context, definitions)
     }
 
+    // Встроенный инструмент тоже может обращаться к плагину-инициатору,
+    // например если тот предоставляет сервис умного дома под другим именем.
+    fn provider(&self, cap: &str) -> Result<crate::plugins::Runtime, String> {
+        let (id, provider) = self.host.provider_named(cap)?;
+        if self.prompt_access().is_some_and(|a| a.plugin() == id) {
+            return Err("Сервис инициатора недоступен в этом разговоре.".into());
+        }
+        Ok(provider)
+    }
+
     /// Запрос к плагину, который даёт возможность cap.
     pub async fn service(&self, cap: &str, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
-        let n = self.host.provider(cap)?;
+        let n = self.provider(cap)?;
+        if self.prompt_denied() { return Err("Разрешение на разговор отозвано.".into()); }
         n.request(method, params, timeout).await
     }
 
     /// Галочка «через что управлять домом» и плагин на месте.
     pub fn use_ch(&self, ch: &str) -> bool {
-        if ch == "yandex" && self.host.provider("yandexhome").is_err() {
+        if ch == "yandex" && self.provider("yandexhome").is_err() {
             return false;
         }
         self.store.with(|s| s.use_home(ch))
@@ -540,7 +551,7 @@ impl Tools {
             "homeassistant" | "xiaomi" | "smartlife" => ch,
             _ => return false,
         };
-        self.store.with(|s| s.home_connected(ch)) && self.host.provider(cap).is_ok()
+        self.store.with(|s| s.home_connected(ch)) && self.provider(cap).is_ok()
     }
 
     /// Подключён хотя бы один умный дом: команду есть кому выполнить.
@@ -729,7 +740,7 @@ impl Tools {
         self.store.with(|s| {
             if !s.use_home("homeassistant") { return None; }
             vacuum::room_request(text, &s.home_assistant)
-        }).filter(|_| self.host.provider("homeassistant").is_ok())
+        }).filter(|_| self.provider("homeassistant").is_ok())
     }
 
     pub(crate) fn local_vacuum_room(&self, text: &str) -> bool {
@@ -1414,6 +1425,7 @@ impl Tools {
             } else {
                 None
             };
+            if self.prompt_denied() { return "Разрешение на разговор отозвано.".into(); }
             let req = MusicPlayRequest {
                 query: normalized,
                 shorts,
@@ -1663,6 +1675,7 @@ impl Tools {
                     return "Ничего не менял. События остались как были.".into();
                 }
             }
+            if self.prompt_denied() { return "Разрешение на разговор отозвано.".into(); }
             if field("action") == "set_default_alarm_music" {
                 return match &self.set_default_alarm_music {
                     Some(f) => f().await,
@@ -1714,6 +1727,7 @@ impl Tools {
                     crate::timers::DismissMode::Both
                 };
                 normalize_timer_shift(&mut sched_args, user_text.as_deref(), &now);
+                if self.prompt_denied() { return "Разрешение на разговор отозвано.".into(); }
                 let reply = tm.handle_tool_with(&sched_args, &now, default_dismiss);
                 // «Хорошо, напомню» — и разговор закрывается; текст напоминания озвучится в фоне
                 if field("action") == "set_reminder" && reply.starts_with("Напомню ") {
@@ -2122,6 +2136,70 @@ mod tests {
             wake,
             speaker: None,
         }
+    }
+
+    #[tokio::test]
+    #[cfg(feature = "lua")]
+    async fn prompt_tools_filter_both_definitions_and_calls_until_revocation() {
+        use crate::plugins::dialog_access::PromptOptions;
+        let dir = std::env::temp_dir().join(format!("jarvis-prompt-tools-{}", crate::settings::rand_hex(6)));
+        for (id, name) in [("starter", "own_tool"), ("reader", "read_sensor"), ("voice", "voice_tool")] {
+            let path = dir.join("plugins").join(id);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("plugin.json"), json!({
+                "id":id, "name":id, "kind":"lua", "category":"fun", "main":"main.lua",
+                "permissions":["tools", "dialog.start", "dialog.prompt", "dialog.tools"]
+            }).to_string()).unwrap();
+            let source = r#"local function tool(name)
+                return {name=name, description='x', parameters={type='object', properties={}},
+                    handler=function() return 'ID' end}
+            end
+            return {tools={tool('NAME'), tool('common_tool')}}"#;
+            std::fs::write(path.join("main.lua"), source.replace("ID", id).replace("NAME", name)).unwrap();
+        }
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        store.update::<std::io::Error>(|s| { s.context.dynamic_via_tool = true; Ok(()) }).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        host.set_dialog_start_allowed("starter", true).unwrap();
+        host.set_dialog_prompt_allowed("starter", true).unwrap();
+        host.set_dialog_tools_allowed("starter", true).unwrap();
+        let mut normal = Tools::new(host.clone(), store);
+        normal.set_default_alarm_music = Some(Arc::new(|| panic!("отозванный вызов дошёл до будильника")));
+        let options = PromptOptions { memory: false, tools: true };
+        let access = PromptAccess::new(&host, "starter", options);
+        let tools = normal.for_prompt(access.clone());
+        let defs = tools.definitions_except(Some("voice")).await;
+        let has = |name: &str| defs.iter().any(|d| d["name"] == name);
+        assert!(has("read_sensor") && has("get_speaker_volume") && has("common_tool"));
+        assert!(!has("own_tool") && !has("voice_tool") && !has("recall_conversation") && !has("edit_memory"));
+        let context = defs.iter().find(|d| d["name"] == "get_context").unwrap();
+        assert_eq!(context["parameters"]["properties"]["section"]["enum"], json!(["time", "home", "all"]));
+        assert_eq!(normal.call("own_tool", "{}").await, "starter");
+        assert_eq!(tools.call("read_sensor", "{}").await, "reader");
+        assert_eq!(tools.call_except("common_tool", "{}", Some("voice")).await, "reader");
+        for name in ["own_tool", "voice_tool"] {
+            assert_eq!(tools.call_except(name, "{}", Some("voice")).await, "Нет такого инструмента.");
+        }
+        for name in ["recall_conversation", "edit_memory"] {
+            assert!(tools.call(name, "{}").await.contains("недоступен"));
+        }
+        assert!(tools.call("get_context", r#"{"section":"memory"}"#).await.contains("недоступен"));
+        assert!(tools.call("get_context", r#"{"section":"all"}"#).await.starts_with("Сейчас "));
+        let _session = normal.enter_voice_session(test_voice_ctx(Arc::new(|| {}), None));
+        let pending = tools.call("schedule", r#"{"action":"set_default_alarm_music"}"#);
+        tokio::pin!(pending);
+        assert!(tokio::time::timeout(Duration::from_millis(5), &mut pending).await.is_err());
+        host.set_dialog_tools_allowed("starter", false).unwrap();
+        assert!(pending.await.contains("отозвано"));
+        assert!(tools.definitions().await.is_empty());
+        assert!(tools.call("read_sensor", "{}").await.contains("недоступен"));
+        host.set_dialog_tools_allowed("starter", true).unwrap();
+        access.close();
+        assert!(tools.definitions().await.is_empty());
+        assert_eq!(normal.call("read_sensor", "{}").await, "reader");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

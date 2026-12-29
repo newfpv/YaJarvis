@@ -171,7 +171,7 @@
             <SettingSelect id="plugin-dialog-memory" label="Разрешить использование памяти"
               value={!!installed.dialog_memory_allowed} onchange={(next) => setDialogAccess("memory", next)}
               disabled={changingDialogAccess || ((!installed.enabled || !installed.dialog_start_allowed || !installed.dialog_prompt_allowed) && !installed.dialog_memory_allowed)} />
-            <small>Модель сможет использовать сохранённые факты из памяти. История разговоров и изменение памяти недоступны. Плагин не получает записи памяти.</small>
+            <small>Выбранная модель получит сохранённые факты о собеседнике без истории разговоров. Плагин не сможет читать или менять память через этот вызов.</small>
           </div>
         {/if}
         {#if has("dialog.start") && has("dialog.tools")}

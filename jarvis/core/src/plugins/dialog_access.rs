@@ -3,6 +3,7 @@ use super::{Host, Manifest};
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Дополнительные возможности одного разговора с инструкциями плагина.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -30,18 +31,23 @@ pub(crate) struct PromptAccess {
     host: Weak<Host>,
     plugin: String,
     options: PromptOptions,
+    closed: Arc<AtomicBool>,
 }
 
 impl PromptAccess {
     pub(crate) fn new(host: &Arc<Host>, plugin: &str, options: PromptOptions) -> Self {
-        Self { host: Arc::downgrade(host), plugin: plugin.into(), options }
+        Self { host: Arc::downgrade(host), plugin: plugin.into(), options, closed: Arc::default() }
     }
 
     pub(crate) fn options(&self) -> PromptOptions { self.options }
     pub(crate) fn plugin(&self) -> &str { &self.plugin }
 
+    /// Запрос инструмента может пережить голосовую сессию.
+    pub(crate) fn close(&self) { self.closed.store(true, Ordering::SeqCst); }
+
     pub(crate) fn revoked(&self) -> bool {
-        !self.host.upgrade().is_some_and(|host| host.dialog_prompt_options_allowed(&self.plugin, self.options))
+        self.closed.load(Ordering::SeqCst)
+            || !self.host.upgrade().is_some_and(|host| host.dialog_prompt_options_allowed(&self.plugin, self.options))
     }
 }
 
@@ -101,7 +107,6 @@ impl Host {
         }
         state.dialog_start_allowed = allowed;
         if !allowed {
-            state.dialog_prompt_allowed = false;
             state.dialog_memory_allowed = false;
             state.dialog_tools_allowed = false;
         }
@@ -237,6 +242,10 @@ mod tests {
         assert!(!tools_access.revoked() && host.dialog_prompt_options_allowed("talker", both));
         assert_eq!(memory_access.options(), memory);
         assert_eq!(memory_access.plugin(), "talker");
+        let old_session = PromptAccess::new(&host, "talker", both);
+        let pending = old_session.clone();
+        old_session.close();
+        assert!(pending.revoked() && !tools_access.revoked());
         host.set_dialog_memory_allowed("talker", false).unwrap();
         assert!(memory_access.revoked() && !tools_access.revoked());
         host.set_dialog_memory_allowed("talker", true).unwrap();
@@ -258,8 +267,13 @@ mod tests {
         assert!(host.dialog_prompt_options_allowed("talker", both));
         host.set_dialog_start_allowed("talker", false).unwrap();
         assert!(!host.dialog_prompt_allowed("talker"));
-        host.set_dialog_prompt_allowed("talker", false).unwrap();
         host.set_dialog_start_allowed("talker", true).unwrap();
+        assert!(host.dialog_prompt_allowed("talker")); // старое согласие на стиль сохраняется
+        assert!(!host.dialog_prompt_options_allowed("talker", memory));
+        assert!(!host.dialog_prompt_options_allowed("talker", tools));
+        host.set_dialog_memory_allowed("talker", true).unwrap();
+        host.set_dialog_tools_allowed("talker", true).unwrap();
+        host.set_dialog_prompt_allowed("talker", false).unwrap();
         host.set_dialog_prompt_allowed("talker", true).unwrap();
         assert!(!host.dialog_prompt_options_allowed("talker", memory));
         assert!(!host.dialog_prompt_options_allowed("talker", tools));

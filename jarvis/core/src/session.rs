@@ -1,6 +1,8 @@
 //! Общее для всех голосовых движков: что движок разговора делает с сессией, и учёт хода разговора —
 //! реплики в журнале, тишина, заглушение ответа.
 
+pub(crate) mod gpt;
+
 use crate::journal::Journal;
 use std::{
     sync::{
@@ -59,6 +61,8 @@ pub trait Session: Send + Sync {
     fn cut_output(&self, _out: &Receiver<Vec<i16>>, _frame: &mut Result<Vec<i16>, std::sync::mpsc::RecvTimeoutError>) -> bool {
         false
     }
+    /// Перебивание пришло, пока плеер открывался для уже извлечённого кадра.
+    fn cut_pending(&self) -> bool { false }
     /// Модель сама услышала, что её перебили (сбрасывается при чтении).
     fn interrupted(&self) -> bool {
         false
@@ -67,6 +71,8 @@ pub trait Session: Send + Sync {
     fn voice_barge_in(&self) -> bool {
         true
     }
+    /// Придерживать эхо ответа до подтверждения встречной речи, в том числе в начале ответа.
+    fn guard_reply_echo(&self) -> bool { false }
     /// Не тратить однократное срабатывание на звук активации и начальное эхо.
     fn needs_settled_playback(&self) -> bool {
         false
@@ -81,7 +87,10 @@ pub trait Session: Send + Sync {
     fn speech_onset_over_music(&self) {
         self.speech_onset();
     }
-    fn wake_interrupt(&self) { self.dialog().mute(); }
+    fn wake_interrupt(&self) {
+        if self.guard_reply_echo() { self.speech_onset(); }
+        self.dialog().mute();
+    }
     // Observations only. Never drive mute or cancellation from these lossy samples.
     fn input_state(&self, _active: bool, _muted: bool, _gated: bool) {}
     fn playback(&self, _event: &'static str) {}

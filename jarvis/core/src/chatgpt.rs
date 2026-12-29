@@ -128,7 +128,7 @@ pub struct ChatGptSession {
     provider: Mutex<Option<Runtime>>,
     started: Mutex<Option<Receiver<Result<(), String>>>>,
     cancelled: AtomicBool,
-    interrupted: AtomicBool,
+    playout: Mutex<crate::session::gpt::GptPlayout>,
     wake: tokio::sync::Notify,
     done: (Mutex<bool>, Condvar),
     created:Instant,
@@ -210,7 +210,7 @@ impl ChatGptSession {
             provider: Mutex::default(),
             started: Mutex::new(Some(srx)),
             cancelled: AtomicBool::new(false),
-            interrupted: AtomicBool::new(false),
+            playout: Mutex::default(),
             wake: tokio::sync::Notify::new(),
             done: (Mutex::new(false), Condvar::new()),
             created:Instant::now(),first_audio:AtomicBool::new(false),turn:Mutex::default(),last_input:Mutex::default(),
@@ -416,8 +416,13 @@ impl ChatGptSession {
 }
 
 impl Session for ChatGptSession {
-    fn interrupted(&self) -> bool {
-        self.interrupted.swap(false, Ordering::AcqRel)
+    fn guard_reply_echo(&self) -> bool { true }
+    fn cut_pending(&self) -> bool { self.playout.lock().unwrap().cut_pending() }
+    fn speech_onset(&self) { self.playout.lock().unwrap().interrupt(); }
+    fn speech_onset_over_music(&self) {}
+    fn playback(&self, event: &'static str) { self.playout.lock().unwrap().playback(event); }
+    fn cut_output(&self, out: &Receiver<Vec<i16>>, frame: &mut Result<Vec<i16>, std::sync::mpsc::RecvTimeoutError>) -> bool {
+        self.playout.lock().unwrap().consume(out, frame)
     }
     fn feed(&self, pcm: &[i16]) {
         self.queue(pcm, MIC_GAIN_MAX);
@@ -489,11 +494,10 @@ pub fn module_voice_event(p: Value) {
             // must also delimit replies when the previous final never arrived.
             *s.turn.lock().unwrap() = TurnTiming::default();
             s.dialog.confirmed_speech(Instant::now());
-            if s.first_audio.load(Ordering::Acquire) {
-                s.interrupted.store(true, Ordering::Release);
-            }
+            s.playout.lock().unwrap().interrupt();
         }
         "user" => {
+            if !text.trim().is_empty() { s.playout.lock().unwrap().user_transcript(); }
             let finished = p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true);
             {
                 let mut turn = s.turn.lock().unwrap();
@@ -568,13 +572,15 @@ pub fn module_voice_event(p: Value) {
         },
         "closed" => s.cancel(),
         "audio" => {
+            let epoch = s.playout.lock().unwrap().epoch();
             let Ok(data) = B64.decode(text) else { return };
             if data.len() % 2 != 0 {
                 return;
             }
             let pcm = data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
             if let Some(tx) = s.out_tx.lock().unwrap().as_ref()
-                && let Err(std::sync::mpsc::TrySendError::Full(_)) = tx.try_send(pcm)
+                && let Err(std::sync::mpsc::TrySendError::Full(_)) = s.playout.lock().unwrap()
+                    .send(tx, epoch, pcm, s.rate(), None, Instant::now())
                 && s.output_overflow.fetch_add(1, Ordering::Relaxed) == 0
             {
                 log::warn!("ChatGPT: переполнена очередь от голосового модуля к плееру");

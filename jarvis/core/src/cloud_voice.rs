@@ -140,6 +140,7 @@ pub struct Voice {
     close: tokio::sync::Notify,
     interrupted: AtomicBool,
     gemini_audio: Mutex<GeminiAudio>,
+    gpt: Mutex<crate::session::gpt::GptPlayout>,
     last_failure: Mutex<Option<VoiceFailure>>,
     mic_level: Mutex<MicLevel>,
     prompt_access: Option<PromptAccess>,
@@ -315,6 +316,7 @@ impl Voice {
             close: tokio::sync::Notify::new(),
             interrupted: AtomicBool::new(false),
             gemini_audio: Mutex::default(),
+            gpt: Mutex::default(),
             last_failure: Mutex::new(None),
             mic_level: Default::default(),
             prompt_access,
@@ -1120,11 +1122,10 @@ impl Voice {
                         gemini_turn_grounded = false;
                         gemini_turn_interrupted = false;
                     }
-                    if kind == "input_audio_buffer.speech_started" {
+                    if self.speech_started(kind) {
                         diag.speech_started += 1;
-                        self.dialog.confirmed_speech(std::time::Instant::now());
                     }
-                    if should_interrupt_on_event(kind, speaking, &event) {
+                    if self.id != "openai" && should_interrupt_on_event(kind, speaking, &event) {
                         if self.prompt_access.is_none() {
                             log::info!("{}: сервер оборвал ответ ({})", self.id, if kind.is_empty() { "interrupted" } else { kind });
                         }
@@ -1149,6 +1150,11 @@ impl Voice {
                             | "conversation.item.input_audio_transcription.completed"
                     ) {
                         diag.transcripts += 1;
+                        if self.id == "openai" && ["delta", "transcript"].iter()
+                            .any(|key| event[*key].as_str().is_some_and(|text| !text.trim().is_empty()))
+                        {
+                            self.gpt.lock().unwrap().user_transcript();
+                        }
                         if kind.ends_with("completed") {
                             self.dialog.on_user_final(event["transcript"].as_str().unwrap_or(""));
                             self.dialog.unmute();
@@ -1161,7 +1167,7 @@ impl Voice {
                     }
                     if ["session.output_audio.delta", "response.audio.delta", "response.output_audio.delta"].contains(&kind) {
                         diag.audio_chunks += 1;
-                        self.audio(event["delta"].as_str().unwrap_or("")).await?;
+                        self.audio_chunk(event["delta"].as_str().unwrap_or(""), event["response_id"].as_str()).await?;
                         speaking = true;
                     }
                     if let Some(content) = event.get("serverContent") {
@@ -1391,11 +1397,30 @@ impl Voice {
         }
     }
 
+    fn speech_started(&self, kind: &str) -> bool {
+        if kind != "input_audio_buffer.speech_started"
+            && !(self.id == "openai" && kind == "session.input_audio.speech_started")
+        {
+            return false;
+        }
+        self.dialog.confirmed_speech(std::time::Instant::now());
+        if self.id == "openai" {
+            // В GPT-Live следующее response.created не обязано относиться к речи.
+            self.gpt.lock().unwrap().interrupt();
+        }
+        true
+    }
+
     fn finish_gemini_audio(&self) -> bool {
         std::mem::take(&mut *self.gemini_audio.lock().unwrap()) == GeminiAudio::Discarding
     }
 
     async fn audio(&self, data: &str) -> Result<(), String> {
+        self.audio_chunk(data, None).await
+    }
+
+    async fn audio_chunk(&self, data: &str, response: Option<&str>) -> Result<(), String> {
+        let epoch = (self.id == "openai").then(|| self.gpt.lock().unwrap().epoch());
         if self.cancelled.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -1409,9 +1434,10 @@ impl Voice {
         if bytes.is_empty() {
             return Ok(());
         }
-        self.dialog.heard_voice();
+        if epoch.is_none() { self.dialog.heard_voice(); }
         let output = self.output.lock().unwrap().clone();
         if let Some(output) = output {
+            let mut heard = false;
             for bytes in bytes.chunks(2400) {
                 let mut pcm = bytes
                     .chunks_exact(2)
@@ -1424,7 +1450,21 @@ impl Voice {
                     }
                     // Синхронизируем проверку и отправку с потоком микрофона.
                     // После сброса очереди ни один старый фрагмент не должен запустить плеер.
-                    let sent = if self.id == "gemini" {
+                    let sent = if let Some(epoch) = epoch {
+                        let sent = self.gpt.lock().unwrap().send(
+                            &output, epoch, pcm, self.rate(), response, std::time::Instant::now(),
+                        );
+                        match sent {
+                            Ok(sent) => {
+                                if sent && !heard {
+                                    self.dialog.heard_voice();
+                                    heard = true;
+                                }
+                                break;
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else if self.id == "gemini" {
                         let mut state = self.gemini_audio.lock().unwrap();
                         if *state == GeminiAudio::Discarding {
                             return Ok(());
@@ -1932,6 +1972,7 @@ mod tests {
             close: tokio::sync::Notify::new(),
             interrupted: AtomicBool::new(false),
             gemini_audio: Mutex::default(),
+            gpt: Mutex::default(),
             last_failure: Mutex::default(),
             mic_level: Default::default(),
             prompt_access: Some(access),
@@ -2103,6 +2144,7 @@ mod tests {
             close: tokio::sync::Notify::new(),
             interrupted: AtomicBool::new(false),
             gemini_audio: Mutex::default(),
+            gpt: Mutex::default(),
             last_failure: Mutex::default(),
             mic_level: Default::default(),
             prompt_access: None,
@@ -2205,8 +2247,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_onset_does_not_stop_other_providers() {
+    async fn gpt_barge_in_accepts_both_speech_events_without_draining_the_next_reply() {
+        for event in ["input_audio_buffer.speech_started", "session.input_audio.speech_started"] {
+            let voice = test_voice("openai");
+            let out = voice.take_audio().unwrap();
+            assert!(voice.guard_reply_echo() && !voice.needs_settled_playback());
+            assert!(voice.speech_started(event));
+            let mut frame = Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+            assert!(!voice.cut_output(&out, &mut frame));
+            let chunk = |level: i16| B64.encode(level.to_le_bytes().repeat(320));
+            voice.audio_chunk(&chunk(1200), Some("old")).await.unwrap();
+            frame = Ok(out.try_recv().unwrap());
+            assert!(voice.speech_started(event));
+            voice.audio_chunk(&chunk(1800), Some("new")).await.unwrap();
+            voice.audio_chunk(&chunk(1200), Some("old")).await.unwrap();
+            assert!(voice.cut_output(&out, &mut frame));
+            assert!(frame.is_err() && !voice.dialog.muted());
+            assert_eq!(out.try_recv().unwrap(), vec![1800; 320]);
+            assert!(out.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn gpt_barge_in_cuts_playout_and_fences_late_audio() {
         let voice = test_voice("openai");
+        let out = voice.take_audio().unwrap();
+        let audio = B64.encode([1, 12].repeat(320));
+        voice.speech_onset(); // До начала ответа прерывать нечего.
+        let mut frame = Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+        assert!(!voice.cut_output(&out, &mut frame));
+        voice.audio(&audio).await.unwrap();
+        frame = Ok(out.try_recv().unwrap());
+        assert!(!voice.cut_output(&out, &mut frame));
+        voice.playback("active_est");
+        // Канал уже пуст, но динамик ещё воспроизводит ответ.
+        voice.speech_onset();
+        frame = Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+        assert!(voice.cut_pending());
+        assert!(voice.cut_output(&out, &mut frame));
+        assert!(!voice.cut_pending());
+        assert!(!voice.dialog.muted());
+        voice.audio(&audio).await.unwrap();
+        assert!(out.try_recv().is_err(), "хвост прерванного ответа вернулся в очередь");
+        voice.gpt.lock().unwrap().user_transcript();
+        voice.audio(&B64.encode([0; 6400])).await.unwrap();
+        voice.audio(&audio).await.unwrap();
+        assert_eq!(out.try_recv().unwrap(), vec![3073; 320]);
+    }
+
+    #[tokio::test]
+    async fn local_onset_does_not_stop_other_providers() {
+        let voice = test_voice("grok");
         voice.audio(&B64.encode([1, 0])).await.unwrap();
         voice.speech_onset();
         assert!(!voice.interrupted());
@@ -2444,10 +2535,24 @@ impl Session for Voice {
     fn dialog(&self) -> &Dialog {
         &self.dialog
     }
+    fn guard_reply_echo(&self) -> bool { self.id == "openai" }
+    fn cut_pending(&self) -> bool {
+        self.id == "openai" && self.gpt.lock().unwrap().cut_pending()
+    }
+    fn playback(&self, event: &'static str) {
+        if self.id == "openai" { self.gpt.lock().unwrap().playback(event); }
+    }
+    fn cut_output(&self, out: &Receiver<Vec<i16>>, frame: &mut Result<Vec<i16>, std::sync::mpsc::RecvTimeoutError>) -> bool {
+        self.id == "openai" && self.gpt.lock().unwrap().consume(out, frame)
+    }
     fn needs_settled_playback(&self) -> bool {
         self.id == "gemini"
     }
     fn speech_onset(&self) {
+        if self.id == "openai" {
+            self.gpt.lock().unwrap().interrupt();
+            return;
+        }
         if self.id != "gemini" {
             return;
         }

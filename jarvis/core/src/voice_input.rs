@@ -195,7 +195,6 @@ impl Default for DoubleTalkDetector {
 impl DoubleTalkDetector {
     pub(super) const KEEP: usize = RATE * 240 / 1000;
 
-    #[cfg(test)]
     pub(super) fn is_triggered(&self) -> bool {
         self.triggered
     }

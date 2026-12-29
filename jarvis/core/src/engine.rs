@@ -1083,6 +1083,25 @@ fn feed_over_reply(session: &dyn Session, pcm: &[i16], boost_db: i64, scrap: Opt
     }
 }
 
+// До локального подтверждения передаём тишину в темпе микрофона. Иначе даже
+// отвергнутое по референсу эхо может прервать ответ через серверный VAD.
+// Начало встречной фразы возвращаем ровно один раз и без усиления Gemini.
+fn feed_gpt_over_reply(
+    session: &dyn Session, held: &mut voice_input::Withheld, pcm: &[i16], boost_db: i64,
+    confirmed: bool, coherent: bool,
+) {
+    if coherent {
+        held.clear();
+        feed_silence(session, pcm.len());
+    } else if confirmed {
+        feed_voice(session, &held.take(), boost_db);
+        feed_voice(session, pcm, boost_db);
+    } else {
+        held.push(pcm);
+        feed_silence(session, pcm.len());
+    }
+}
+
 fn feed_silence(session: &dyn Session, samples: usize) {
     static ZERO: [i16; RATE / 4] = [0; RATE / 4];
     if samples == 0 {
@@ -2637,7 +2656,10 @@ impl Engine {
                             }
                         }
                     }
-                    let playback_active = muted_input || playing_voice;
+                    // Плеер может оставаться открытым весь разговор, а RTC присылает
+                    // тишину между ответами. Не тратим срабатывание на сам вопрос.
+                    let guard_gpt = live.as_ref().is_some_and(|s| s.guard_reply_echo());
+                    let playback_active = muted_input || (playing_voice && !guard_gpt);
                     let barge_enabled = e.voice_barge_in()
                         && live.as_ref().is_some_and(|session| session.voice_barge_in());
                     let closing = live.as_ref().is_some_and(|session| {
@@ -2725,7 +2747,8 @@ impl Engine {
                                 // если эхо само летит обратно через VQE (ERLE < 6 дБ), тоже не режем ответ локально.
                                 let music = e.music_playing();
                                 let leaking = double_talk.echo_leaking(proc_stats);
-                                let local = live.needs_settled_playback() && !music && !leaking;
+                                let guard = guard_gpt && !music;
+                                let local = (live.needs_settled_playback() || guard) && !music && !leaking;
                                 let human = e.human_speaking();
                                 let gained;
                                 let detect = if local {
@@ -2741,6 +2764,7 @@ impl Engine {
                                 };
                                 let gain = if local { detector_boost(boost_db.min(12), live.mic_gain()) } else { 1.0 };
                                 let gate = if music { 0.0 } else { own_voice.gate(own_scale(), local, human) * gain };
+                                let mut coherent = false;
                                 if double_talk.observe_over(detect, gate, human, proc_stats) {
                                     let weak_cancellation = !proc_stats.converged
                                         || !proc_stats.erle_db.is_finite()
@@ -2751,6 +2775,7 @@ impl Engine {
                                     {
                                         let spectral = evidence == jarvis_dsp::echo::EchoEvidence::SpectralTrajectory;
                                         let veto_count = double_talk.reject_coherent_echo(spectral);
+                                        coherent = true;
                                         if let Some(vp) = voice_proc.as_mut() {
                                             vp.distrust_firmware();
                                         }
@@ -2795,7 +2820,9 @@ impl Engine {
                                 }
                                 // The detector can interrupt playback, but waiting for it
                                 // must not erase the first consonant of a short command.
-                                if barge_gain_until.is_some_and(|end| Instant::now() < end) {
+                                if guard {
+                                    feed_gpt_over_reply(&*live, &mut withheld, &clean, boost_db, double_talk.is_triggered(), coherent);
+                                } else if barge_gain_until.is_some_and(|end| Instant::now() < end) {
                                     // Фраза подтверждена: дальше она идёт с полным усилением.
                                     feed_voice(&*live, &clean, barge_gain(boost_db, barge_gain_until, live.mic_gain()));
                                 } else if live.needs_settled_playback() && (leaking || double_talk.is_residual_echo(proc_stats)) {
@@ -5780,13 +5807,15 @@ impl Engine {
                     None => {}
                 }
             }
-            let mut received = match name.ready() {
-                Some(pcm) => Ok(pcm),
-                None if closed => {
-                    std::thread::sleep(Duration::from_millis(20));
-                    Err(RecvTimeoutError::Disconnected)
-                }
-                None => out.recv_timeout(Duration::from_millis(20)),
+            // Кадр из буфера обращения уже учтён при первом чтении канала.
+            let held = name.ready();
+            let mut received = if held.is_some() {
+                Err(RecvTimeoutError::Timeout)
+            } else if closed {
+                std::thread::sleep(Duration::from_millis(20));
+                Err(RecvTimeoutError::Disconnected)
+            } else {
+                out.recv_timeout(Duration::from_millis(20))
             };
             // Придержанный ответ дослушиваем и после того, как движок закрылся.
             if (name.pending() || closed && speaking) && matches!(received, Err(RecvTimeoutError::Disconnected)) {
@@ -5795,6 +5824,7 @@ impl Engine {
             }
             // Отменённое убираем из очереди раньше, чем его заберёт шёпот: счёт кусков идёт по очереди.
             let cut = x.cut_output(&out, &mut received);
+            if !cut && let Some(pcm) = held { received = Ok(pcm); }
             let cut_whisper = cut && whisper.take().is_some();
             let received = match (whisper.as_mut(), received) {
                 (Some(reply), Ok(pcm)) => {
@@ -5836,7 +5866,7 @@ impl Engine {
                 self.leds.set(Mode::Listening);
                 events.listening("interrupt", None, None);
             };
-            if cut && (speaking || cut_whisper || name.waiting() || self.player.playing() || !self.player.lag().is_zero()) {
+            if cut && (speaking || cut_whisper || name.waiting() || name.pending() || self.player.playing() || !self.player.lag().is_zero()) {
                 name.held.clear();
                 name.answer = None;
                 interrupt(&mut speaking, &mut events);
@@ -5929,6 +5959,9 @@ impl Engine {
                         // Перебивание закрывает плеер. Для помеченного ответа открываем его с первого куска,
                         // даже тихого: пороги речи и эха при этом прежние.
                         let start = resume_output(&self.player, &*x, is_loud, speaking);
+                        // Открытие аудиоустройства может занять дольше одного кадра.
+                        // Отменённый кадр не пишем, границу заберёт cut_output.
+                        if x.cut_pending() { continue; }
                         // Only the subscription RTC clock emits silence while idle.
                         // Other providers can deliver a whole sentence in a burst.
                         let written = if let Err(e) = start {
@@ -8942,6 +8975,20 @@ mod tests {
     }
 
     #[test]
+    fn gpt_waits_for_near_speech_and_returns_its_onset_only_once() {
+        use super::{feed_gpt_over_reply, voice_input::Withheld};
+        let session = SpySession::new(std::time::Instant::now());
+        let mut held = Withheld::default();
+        feed_gpt_over_reply(&*session, &mut held, &[980; 160], 0, false, false);
+        feed_gpt_over_reply(&*session, &mut held, &[970; 160], 0, false, true);
+        assert_eq!(session.all_samples(), vec![0; 320]);
+        feed_gpt_over_reply(&*session, &mut held, &[401; 160], 0, false, false);
+        feed_gpt_over_reply(&*session, &mut held, &[402; 160], 0, true, false);
+        feed_gpt_over_reply(&*session, &mut held, &[403; 160], 0, true, false);
+        assert_eq!(session.all_samples(), [vec![0; 480], vec![401; 160], vec![402; 160], vec![403; 160]].concat());
+    }
+
+    #[test]
     fn cached_wake_reply_preserves_hold_without_resending_wake_preroll() {
         let opening_at = std::time::Instant::now();
         let preroll: Vec<i16> = (0..super::RATE * 3).map(|i| (i % 97) as i16 + 1000).collect();
@@ -9744,6 +9791,37 @@ mod tests {
         assert!(!super::reply_settled(Some(t), end, t + Duration::from_millis(200)));
         assert!(super::reply_settled(Some(t), end, t + Duration::from_secs(1)));
         assert!(!super::reply_settled(Some(t), end, t + Duration::from_secs(4)));
+    }
+
+    #[test]
+    fn gpt_can_interrupt_at_the_start_when_firmware_has_already_removed_echo() {
+        use super::{VoiceProcessor, voice_input::{DoubleTalkDetector, Withheld}};
+        let session = SpySession::new(std::time::Instant::now());
+        let mut vp = VoiceProcessor::new();
+        vp.trust_firmware(true);
+        vp.set_echo_probe(true);
+        let mut det = DoubleTalkDetector::default();
+        let mut clean = Vec::new();
+        let mut held = Withheld::default();
+        let mut hit = None;
+        for frame in 0..35 {
+            let wave = |hz: f32| -> Vec<i16> {
+                (0..160).map(|i| {
+                    let phase = (frame * 160 + i) as f32 * hz * std::f32::consts::TAU / 16000.0;
+                    (2100.0 * (phase.sin() + 0.5 * (2.0 * phase).sin())) as i16
+                }).collect()
+            };
+            vp.feed_render(&wave(197.0));
+            let mic = if frame >= 10 { wave(129.0) } else { vec![0; 160] };
+            let stats = vp.process_capture(&mic, &mut clean, true);
+            if det.observe_over(&clean, 220.0, false, stats) {
+                assert!(vp.residual_echo_evidence(stats.delay_ms, true).is_none());
+                hit = Some(frame);
+            }
+            super::feed_gpt_over_reply(&*session, &mut held, &clean, 0, det.is_triggered(), false);
+        }
+        assert!(hit.is_some_and(|n| (10..35).contains(&n)));
+        assert!(super::loud(&session.all_samples()));
     }
 
     #[test]

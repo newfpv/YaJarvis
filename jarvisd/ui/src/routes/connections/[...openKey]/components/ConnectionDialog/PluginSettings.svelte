@@ -1,4 +1,5 @@
 <script>
+  import PluginChecklist from "./PluginChecklist.svelte";
   import SettingRange from "#components/SettingRange.svelte";
   import SettingSelect from "#components/SettingSelect.svelte";
   import { ask } from "#helpers/ask.js";
@@ -158,7 +159,7 @@
 
   let changes = $derived(Object.fromEntries(visible.flatMap((field) => {
     const { key, type } = field;
-    if (!Object.hasOwn(draft, key)) return [];
+    if (Array.isArray(field.checklist) || !Object.hasOwn(draft, key)) return [];
     const value = settingValue(type, draft[key]);
     const initial = settingValue(type, initialValue(field));
     if (isCollection(type)) {
@@ -167,9 +168,11 @@
     return Object.is(value, initial) ? [] : [[key, value]];
   })));
 
-  async function save() {
-    if (saving || !Object.keys(changes).length) return;
-    const values = $state.snapshot(changes);
+  async function save(checklistKey) {
+    const values = checklistKey
+      ? { [checklistKey]: cloneValue(draft[checklistKey]) }
+      : $state.snapshot(changes);
+    if (saving || !Object.keys(values).length) return;
     let saved = false;
     saving = true;
     try {
@@ -280,18 +283,33 @@
   {/if}
 {/snippet}
 
+{#snippet checklistField(field)}
+  <PluginChecklist
+    {field}
+    rows={draft[field.key] || []}
+    {saving}
+    onchange={(rows) => { draft[field.key] = rows; }}
+    onsave={() => save(field.key)}
+  />
+{/snippet}
+
 {#snippet inlineField(field)}
   {@const id = "pl-setting-" + field.key}
   <div class="f" class:wide={field.type === "textarea" || isCollection(field.type)}>
-    <label for={id}>{field.label || field.key}{neededFor(field, draft) ? " *" : ""}</label>
-    {#if field.type === "bool"}
-      <SettingSelect {id} label={field.label || field.key} value={!!draft[field.key]}
-        onchange={(next) => { draft[field.key] = next; }} />
-    {:else if isCollection(field.type)}
-      <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
-        onchange={(next) => { draft[field.key] = next; }} />
+    {#if Array.isArray(field.checklist)}
+      <strong>{field.label || field.key}</strong>
+      {@render checklistField(field)}
     {:else}
-      {@render fieldControl(field, id)}
+      <label for={id}>{field.label || field.key}{neededFor(field, draft) ? " *" : ""}</label>
+      {#if field.type === "bool"}
+        <SettingSelect {id} label={field.label || field.key} value={!!draft[field.key]}
+          onchange={(next) => { draft[field.key] = next; }} />
+      {:else if isCollection(field.type)}
+        <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
+          onchange={(next) => { draft[field.key] = next; }} />
+      {:else}
+        {@render fieldControl(field, id)}
+      {/if}
     {/if}
     {#if field.hint}<small>{field.hint}</small>{/if}
   </div>
@@ -303,7 +321,9 @@
   {#snippet label()}
     {field.label || field.key}{neededFor(field, draft) ? " *" : ""}
   {/snippet}
-  {#if field.type === "bool"}
+  {#if Array.isArray(field.checklist)}
+    <div class="f wide"><strong>{@render label()}</strong>{@render checklistField(field)}</div>
+  {:else if field.type === "bool"}
     <div class="f">
       <label class="sw"><input type="checkbox" data-k={field.key} data-type={field.type} bind:checked={draft[field.key]}><span class="tr"></span>{@render label()}</label>
       {#if field.hint}<small class="muted">{field.hint}</small>{/if}
@@ -360,7 +380,7 @@
         {#if Object.keys(changes).length}
           <div class="f">
             <label for="pl-save">Есть несохранённые изменения</label>
-            <button id="pl-save" class="btn primary save" type="button" data-pl-save={installed.id} disabled={saving} onclick={save}>Сохранить</button>
+            <button id="pl-save" class="btn primary save" type="button" data-pl-save={installed.id} disabled={saving} onclick={() => save()}>Сохранить</button>
           </div>
         {/if}
       </div>
@@ -411,8 +431,10 @@
         </details>
       {/each}
     </div>
-    <div class="row"><span class="spacer"></span><button class="btn primary save" type="button"
-      data-pl-save={installed.id} disabled={saving || !Object.keys(changes).length} onclick={save}>Сохранить</button></div>
+    {#if Object.keys(changes).length || !visible.some((field) => Array.isArray(field.checklist))}
+      <div class="row"><span class="spacer"></span><button class="btn primary save" type="button"
+        data-pl-save={installed.id} disabled={saving || !Object.keys(changes).length} onclick={() => save()}>Сохранить</button></div>
+    {/if}
   {/if}
   {#if live.error}<p class="note bad" role="status">{live.error}</p>{/if}
   {#if services.length}

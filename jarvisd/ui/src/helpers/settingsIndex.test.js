@@ -19,9 +19,14 @@ test("пустой запрос ничего не добавляет, настр
 
 test("у каждой настройки есть название раздела, повторов нет", () => {
   const seen = new Set();
-  for (const [label, url] of settingsIndex) {
+  for (const [label, url, keys] of settingsIndex) {
     assert.ok(!seen.has(url + label), label);
     seen.add(url + label);
+    // Настройку со страницы внутри раздела поиск не предлагает: ему некуда вести.
+    if (keys === null) {
+      assert.ok(!findSettings(label, "/profiles/p1").some((s) => s.label === label), label);
+      continue;
+    }
     const found = findSettings(label, "/profiles/p1").find((s) => s.label === label);
     assert.ok(found?.section, label);
   }

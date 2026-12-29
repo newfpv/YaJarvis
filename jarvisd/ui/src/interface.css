@@ -353,6 +353,8 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
 .app .side .nav .open-preferences{display:none}
 /* Настройка, найденная поиском. */
 #view .found {outline:2px solid var(--acc);outline-offset:4px;border-radius:8px}
+/* Настройка, которая появилась в этой версии. */
+#view [data-new]::after {content:"новое";margin-left:8px;padding:1px 7px;border-radius:999px;background:var(--acc-soft);color:var(--acc-ink);font-size:11px;font-weight:600;white-space:nowrap}
 @media(min-width:861px){
   .app .side .nav .open-preferences{display:flex}
   .app .side .nav .nav-sep{margin:14px 12px}

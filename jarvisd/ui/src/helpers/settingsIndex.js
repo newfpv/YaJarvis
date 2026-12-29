@@ -1,6 +1,8 @@
 // Отдельные настройки для поиска по панели: [подпись на странице, где она, другие слова].
 // «@» — страница ассистента по умолчанию, четвёртое поле — её вкладка. Подписи должны совпадать с подписями на экране:
 // по ним страница находит строку, прокручивает к ней и подсвечивает.
+// Пятое поле — версия, в которой настройка появилась: после обновления панель отметит её как новую (#253).
+// Третье поле null — настройку не ищем (она на странице внутри раздела), только отмечаем.
 import { matches } from "./preferences.js";
 
 export const settingsIndex = [
@@ -87,13 +89,16 @@ export const settingsIndex = [
   ["Характер", "@", "инструкция стиль", "Профиль"],
   ["Слова активации", "@", "имя ассистента джарвис", "Профиль"],
   ["Поиск в интернете", "@", "ассистент", "Модель"],
+  ["Лампа по расписанию", "/speaker#light", "ночник вечером утром время", "", "0.11.10"],
+  ["Задняя подсветка", "/speaker#light", "подсветка сзади станция 3", "", "0.11.10"],
+  ["Называть по имени в начале ответа", "/people", null, "", "0.11.10"],
 ];
 
 const sectionNames = {
   "/speaker#alice": "Алиса и Джарвис", "/speaker#audio": "Звук", "/speaker#light": "Свет и часы", "/speaker#house": "Колонки дома",
   "/speaker#bluetooth": "Сеть", "/speaker#modes": "Режимы", "/speaker#wake": "Микрофоны", "/speaker#system": "Система",
   "/memory": "Память", "/connections": "Голос и ИИ", "/security": "Безопасность", "/security#updates": "Обновления",
-  "/security#backup": "Резервная копия", "/home-assistant": "Умный дом", "@": "Ассистент",
+  "/security#backup": "Резервная копия", "/home-assistant": "Умный дом", "/people": "Люди", "@": "Ассистент",
 };
 
 const sectionName = (url) => sectionNames[url.split("?")[0]];
@@ -102,7 +107,7 @@ const sectionName = (url) => sectionNames[url.split("?")[0]];
 export function findSettings(query, assistantUrl) {
   if (query.trim().length < 2) return [];
   return settingsIndex
-    .filter(([label, url, keys]) => (url !== "@" || assistantUrl) && matches(query, label, sectionName(url), keys))
+    .filter(([label, url, keys]) => keys !== null && (url !== "@" || assistantUrl) && matches(query, label, sectionName(url), keys))
     .map(([label, url, , tab]) => ({ label, tab, section: sectionName(url), url: url === "@" ? assistantUrl : url }))
     .slice(0, 12);
 }

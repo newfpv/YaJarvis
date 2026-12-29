@@ -51,7 +51,12 @@ impl From<crate::settings::MusicDisplayStyle> for PluginDisplayMode {
             crate::settings::MusicDisplayStyle::Eyes => Self::Eyes,
             crate::settings::MusicDisplayStyle::Elapsed => Self::Elapsed,
             crate::settings::MusicDisplayStyle::Remaining => Self::Remaining,
-            crate::settings::MusicDisplayStyle::Off => Self::Off,
+            crate::settings::MusicDisplayStyle::Off
+            | crate::settings::MusicDisplayStyle::OrionSpectrum
+            | crate::settings::MusicDisplayStyle::OrionColumns
+            | crate::settings::MusicDisplayStyle::OrionMirror
+            | crate::settings::MusicDisplayStyle::OrionPulse
+            | crate::settings::MusicDisplayStyle::OrionWave => Self::Off,
         }
     }
 }
@@ -81,6 +86,9 @@ pub struct Remote {
     pub active: bool,
     pub paused: bool,
     pub proposal: bool,
+    /// Плагин отдаёт звук ядру (`music.pcm`) и приглушается по `volume`: пауза под голос не нужна.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mixed: bool,
     pub personal_search: bool,
     pub repeat: bool,
     pub cur: Value,
@@ -178,6 +186,8 @@ pub struct Music {
     start_lock: tokio::sync::Mutex<()>,
     paused_at: Mutex<Option<Instant>>,
     active_provider: Mutex<Option<String>>,
+    /// Кого и когда остановили, чтобы заиграл другой.
+    left: Mutex<Option<(String, Instant)>>,
     transport_seq: AtomicU64,
     voice_pause: Mutex<Option<VoicePauseToken>>,
     data_dir: OnceLock<PathBuf>,
@@ -205,6 +215,7 @@ impl Default for Music {
             start_lock: tokio::sync::Mutex::new(()),
             paused_at: Mutex::default(),
             active_provider: Mutex::default(),
+            left: Mutex::default(),
             transport_seq: AtomicU64::new(0),
             voice_pause: Mutex::default(),
             data_dir: OnceLock::new(),
@@ -712,7 +723,10 @@ impl Music {
         let target = host.music_provider(&provider_id)?;
         // Independent processes may hold the PCM device. In-process streams use
         // the normal mixer and ducking, so never pause them for a conversation.
-        if provider_id == "youtube" || !matches!(&target.runtime, crate::plugins::Runtime::Process(_)) {
+        // On Bluetooth the mixer is ours (bluetooth::mix).
+        if provider_id == "youtube" || !matches!(&target.runtime, crate::plugins::Runtime::Process(_))
+            || self.state.lock().unwrap().mixed
+        {
             return None;
         }
         let track = {
@@ -993,6 +1007,7 @@ impl Music {
         op: &str,
         args: Value,
     ) -> Result<(), String> {
+        let removed_like = op == "like" && args["liked"] == false;
         if source.is_none()
             && self.use_alice()
             && matches!(op, "pause" | "resume" | "next" | "prev" | "stop" | "seek" | "related" | "like" | "dislike")
@@ -1003,7 +1018,7 @@ impl Music {
             if !matches!(op, "like" | "dislike") {
                 self.bump_transport_seq();
             }
-            crate::led::transport_event(op);
+            if !removed_like { crate::led::transport_event(op); }
             self.alice_control(op, &args).await?;
             tokio::time::sleep(Duration::from_millis(300)).await;
             return Ok(());
@@ -1279,13 +1294,36 @@ impl Music {
         self.event_from("youtube", name, data);
     }
 
-    pub fn event_from(&self, provider_id: &str, name: &str, data: Value) {
+    fn leave(&self, id: &str) {
+        *self.left.lock().unwrap() = Some((id.to_owned(), Instant::now()));
+    }
+
+    /// Остановленный источник ещё секунду-другую докладывает «играю»: это не новый запуск, `None`.
+    /// Докладывает и дальше — «стоп» его не остановил. Того, кто его сменил, он всё равно не вытеснит: `Some(false)`.
+    fn may_displace(&self, id: &str, playing: bool) -> Option<bool> {
+        let mut left = self.left.lock().unwrap();
+        let Some((_, at)) = left.as_ref().filter(|(was, _)| was == id) else { return Some(true) };
+        if playing && at.elapsed() < Duration::from_secs(5) {
+            return None;
+        }
+        *left = None;
+        Some(!playing)
+    }
+
+    /// Возвращает источник, который играл, пока `provider_id` не заиграл сам: его надо остановить.
+    pub fn event_from(&self, provider_id: &str, name: &str, data: Value) -> Option<String> {
         match name {
             "music.state" => {
                 if let Ok(st) = serde_json::from_value::<Remote>(data) {
+                    let may_displace = self.may_displace(provider_id, st.playing)?;
                     let mut active = self.active_provider.lock().unwrap();
                     if self.idle_report(active.as_deref(), provider_id, &st) {
-                        return;
+                        return None;
+                    }
+                    let displaced = active.clone()
+                        .filter(|id| may_displace && id != provider_id && st.playing && self.state.lock().unwrap().playing);
+                    if let Some(id) = &displaced {
+                        self.leave(id);
                     }
                     if st.active || st.playing {
                         *active = Some(provider_id.to_owned());
@@ -1309,6 +1347,7 @@ impl Music {
                         self.record_recent(provider_id, None, &st.cur);
                     }
                     self.set_remote(st);
+                    return displaced;
                 }
             }
             "exit" => {
@@ -1323,6 +1362,7 @@ impl Music {
             }
             _ => {}
         }
+        None
     }
 
     pub async fn call_provider(
@@ -1379,6 +1419,9 @@ impl Music {
         if bump_seq {
             self.bump_transport_seq();
         }
+        if switch_active || matches!(op, "resume" | "next" | "prev" | "related" | "queue_play") {
+            self.left.lock().unwrap().take_if(|(id, _)| *id == target.id);
+        }
         if op == "resume" {
             // «Алиса, продолжи» / «играй» / кнопка: её плеер может продолжить и свой трек —
             // его старт в ближайшие секунды побочный, гасим его, а не нашу музыку (#63)
@@ -1413,6 +1456,7 @@ impl Music {
                 && prev_id != target.id
             {
                 if let Some(prev) = host.music_provider(&prev_id) {
+                    self.leave(&prev_id);
                     let _ = tokio::time::timeout(
                         Duration::from_secs(3),
                         prev.runtime.request(
@@ -1428,6 +1472,7 @@ impl Music {
             }
         }
         let swipe = matches!(op, "next" | "prev" | "related" | "queue_play");
+        let removed_like = op == "like" && args["liked"] == false;
         if swipe { crate::led::transport_event(op); }
         let mut cancel = self.cancel.subscribe();
         let (timeout, cancellable) = call_timeout_secs(op);
@@ -1497,7 +1542,7 @@ impl Music {
         if let Some(err) = err {
             return Err(err);
         }
-        if !swipe { crate::led::transport_event(op); }
+        if !swipe && !removed_like { crate::led::transport_event(op); }
         let val = out.get("value").cloned().unwrap_or(Value::Null);
         let should_record = switch_active
             || matches!(op, "next" | "related" | "prev");
@@ -1547,6 +1592,7 @@ impl Music {
         if let Some(prev) = prev.filter(|p| p != provider_id)
             && let Some(old) = host.music_provider(&prev)
         {
+            self.leave(&prev);
             let _ = tokio::time::timeout(
                 Duration::from_secs(3),
                 old.runtime.request("music", json!({"op": "stop", "args": Value::Null}), Duration::from_secs(3)),
@@ -4196,6 +4242,30 @@ mod tests {
         m.event_from("youtube", "exit", Value::Null);
         assert!(!m.state().active);
         assert_eq!(m.active_provider_id(), None);
+    }
+
+    /// #424: Spotify включили с телефона, пока играла Яндекс Музыка, и звучали обе.
+    #[test]
+    fn source_started_by_itself_stops_the_playing_one() {
+        let m = Music::default();
+        let playing = |on: bool| json!({"active": true, "playing": on, "paused": !on});
+        assert_eq!(m.event_from("yandex-music", "music.state", playing(true)), None);
+        assert_eq!(m.event_from("spotify", "music.state", playing(true)).as_deref(), Some("yandex-music"));
+        assert_eq!(m.event_from("spotify", "music.state", playing(true)), None);
+        // Яндекс ещё не остановился: Spotify от его доклада не замолкает.
+        assert_eq!(m.event_from("yandex-music", "music.state", playing(true)), None);
+        assert_eq!(m.active_provider_id().as_deref(), Some("spotify"));
+        // Остановился, а потом его снова включили.
+        assert_eq!(m.event_from("yandex-music", "music.state", playing(false)), None);
+        assert_eq!(m.event_from("yandex-music", "music.state", playing(true)).as_deref(), Some("spotify"));
+        // «Стоп» не помог, и Spotify играет дальше: Яндекс от этого не замолкает, а Spotify останавливаем снова.
+        m.left.lock().unwrap().as_mut().unwrap().1 = Instant::now().checked_sub(Duration::from_secs(6)).unwrap();
+        assert_eq!(m.event_from("spotify", "music.state", playing(true)), None);
+        assert_eq!(m.event_from("yandex-music", "music.state", playing(true)).as_deref(), Some("spotify"));
+        // Играющему на паузе уступать нечего.
+        let m = Music::default();
+        m.event_from("yandex-music", "music.state", playing(false));
+        assert_eq!(m.event_from("spotify", "music.state", playing(true)), None);
     }
 
     #[test]

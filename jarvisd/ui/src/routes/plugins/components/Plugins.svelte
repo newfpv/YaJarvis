@@ -1,38 +1,26 @@
 <script>
   // «Плагины»: каталог (без id) или страница установленного плагина (с id).
-  // Окно остаётся только для предупреждения о неофициальных плагинах.
   import { onMount } from "svelte";
   import { goto } from "$app/navigation";
-  import { bindConnections, closeConnectionDialog, connShowInline, getService } from "#state/connections.js";
+  import { bindConnections, connShowInline, getService } from "#state/connections.js";
   import { speaker } from "#state/panelState.js";
-  import PluginWarning from "../../connections/[...openKey]/components/ConnectionDialog/PluginWarning.svelte";
   import Catalog from "./Catalog.svelte";
   import PluginPage from "./PluginPage.svelte";
 
   let { id = "" } = $props();
-  let modal = $state();
   let catalog = $state.raw(null);
   let inline = $state.raw(null);
-  let warning = $state.raw(null);
-  let phase = $state("hidden");
 
-  onMount(() => bindConnections(modal,
+  onMount(() => bindConnections(null,
     (next) => {
       catalog = next;
       if (id && inline?.item?.x?.inst?.id !== id) connShowInline(id);
     },
-    (next) => {
-      if (!next) warning = null;
-      else if (next.warning) warning = next.warning;
-      else if (next.item) {
-        warning = null;
-        inline = next;
-      }
-    },
-    (next) => { phase = next; },
+    (next) => { if (next?.item) inline = next; },
+    () => {},
     "",
     {
-      warningOnly: true,
+      pageOnly: true,
       onUploaded: (uploaded) => goto("/plugins/" + encodeURIComponent(uploaded.id)),
     },
   ));
@@ -54,11 +42,3 @@
 {:else}
   <Catalog {catalog} />
 {/if}
-
-<div class="modal" class:hidden={phase === "hidden" || !warning} class:in={phase === "in"} class:out={phase === "out"}
-  role="dialog" aria-modal="true" bind:this={modal}>
-  <div class="modal-bg" role="presentation" data-close onclick={closeConnectionDialog}></div>
-  <div class="modal-card cn-card" id="cn-card">
-    {#if warning}<PluginWarning {warning} close={closeConnectionDialog} />{/if}
-  </div>
-</div>

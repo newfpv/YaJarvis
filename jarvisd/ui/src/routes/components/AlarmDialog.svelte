@@ -234,7 +234,7 @@
   dialog.alarm-editor {
     position:fixed;inset:0;margin:auto;padding:0;width:min(430px,calc(100vw - 24px));
     max-width:none;max-height:calc(100dvh - 24px);overflow:auto;overscroll-behavior:contain;
-    color:var(--fg);background:var(--card);border:1px solid #ffffff1a;border-radius:24px;
+    color:var(--fg);background:var(--card);border:1px solid color-mix(in srgb,var(--fg) 11%,transparent);border-radius:24px;
     box-shadow:0 20px 85px #0008;scrollbar-width:none;
   }
   dialog::backdrop {background:#08080d99;backdrop-filter:blur(8px)}
@@ -246,7 +246,7 @@
     align-self:flex-start;display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;
     border:0;border-radius:12px;color:var(--fg2);background:none;cursor:pointer;
   }
-  .close:hover {color:var(--fg);background:#ffffff0d}
+  .close:hover {color:var(--fg);background:color-mix(in srgb,var(--fg) 6%,transparent)}
   .close :global(.ic) {width:18px;height:18px}
   p {margin:0;overflow-wrap:anywhere}
   .gone {color:var(--ink2);font-weight:600}
@@ -255,17 +255,17 @@
   .clock input {
     width:auto;min-width:0;max-width:100%;height:auto;min-height:0;padding:2px 8px;border:0;background:none;color:var(--fg);text-align:center;
     font:750 clamp(52px,17vw,68px)/1.2 var(--sans);letter-spacing:-.03em;font-variant-numeric:tabular-nums;
-    border-radius:16px;color-scheme:dark;
+    border-radius:16px;color-scheme:inherit;
   }
   .clock input::-webkit-calendar-picker-indicator {display:none}
-  .clock input:hover {background:#ffffff08}
+  .clock input:hover {background:color-mix(in srgb,var(--fg) 4%,transparent)}
   .clock span {color:var(--acc-ink);font:600 13px/1.4 var(--sans)}
   .shifts,.presets {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin-top:-6px}
   .shifts button,.presets button {
     min-height:32px;padding:0 4px;border:0;border-radius:99px;white-space:nowrap;background:none;color:var(--fg2);
     font:600 12.5px var(--sans);cursor:pointer;box-shadow:inset 0 0 0 1px var(--line2);
   }
-  .shifts button:hover,.presets button:hover {color:var(--fg);background:#ffffff08}
+  .shifts button:hover,.presets button:hover {color:var(--fg);background:color-mix(in srgb,var(--fg) 4%,transparent)}
   .presets button[aria-pressed=true] {color:var(--acc-ink);box-shadow:inset 0 0 0 1px #ff8c4366;background:var(--acc-soft)}
   .days {display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:6px}
   .days button {

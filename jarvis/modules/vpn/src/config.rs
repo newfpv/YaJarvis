@@ -1038,7 +1038,7 @@ impl Config {
             let tokens: Vec<&str> = alpn_raw
                 .split(',')
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && *s != "h3")
                 .collect();
             if tokens.is_empty() || !tokens.iter().all(|t| matches!(*t, "h2" | "http/1.1")) {
                 return Err("Rust VPN поддерживает только ALPN h2 и http/1.1".into());

@@ -36,6 +36,10 @@ fn led(l: &mut crate::settings::LedSettings) -> Result<(), std::io::Error> {
 }
 
 fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
+    patch_settings_for(s, v, crate::hardware::station_model().id)
+}
+
+fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), std::io::Error> {
     let input = v
         .as_object()
         .ok_or_else(|| invalid("Нужен объект настроек"))?;
@@ -43,6 +47,9 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "wake_enabled",
         "wake_interrupt",
         "voice_barge_in",
+        "ignore_mentions",
+        "keep_assistant",
+        "whisper_reply",
         "end_chime",
         "wake_reply_enabled",
         "wake_reply_instant",
@@ -51,14 +58,18 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "wake_check",
         "vpn",
         "vpn_auto_switch",
+        "chatgpt_voice_transport",
         "wake_sensitivity",
         "mic_boost_db",
         "mic_gain_db",
+        "echo_raw_mic",
+        "alice_wake_channels",
         "smart_volume",
         "smart_speaker_volume",
         "music_eq",
         "room_eq",
         "memory",
+        "context",
         "follow_up_s",
         "city",
         "timezone",
@@ -73,6 +84,8 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "double_tap_scene",
         "alarm_prep",
         "local_domain",
+        "dns_servers",
+        "dns_mode",
         "dev_mode",
         "language",
         "led",
@@ -90,10 +103,9 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         "reminder_repeat",
         "maintenance",
         "watchdog",
+        "backup_include_sensitive",
         "music_source",
         "offline_home_commands",
-        "bio_enabled",
-        "bio_auto_profile",
         "bio_thresholds",
         "counteractivation_enabled",
         "gemini_voice_likes",
@@ -115,7 +127,18 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
         if v.is_null() {
             return Err(invalid(format!("Пустое значение: {k}")));
         }
-        if k == "zigbee_enabled" {
+        if k == "dns_servers" {
+            let text = v
+                .as_str()
+                .ok_or_else(|| invalid("DNS-серверы должны быть строкой"))?;
+            out[k] = json!(crate::dns::normalize_text(text).map_err(invalid)?);
+        } else if k == "dns_mode" {
+            let mode = v.as_str().ok_or_else(|| invalid("Режим DNS должен быть строкой"))?.trim().to_ascii_lowercase();
+            if !["", "auto", "dhcp", "custom"].contains(&mode.as_str()) {
+                return Err(invalid("Неизвестный режим DNS"));
+            }
+            out[k] = json!(mode);
+        } else if k == "zigbee_enabled" {
             let on = v
                 .as_bool()
                 .ok_or_else(|| invalid("zigbee_enabled должен быть true/false"))?;
@@ -167,6 +190,12 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
                     return Err(invalid("Неизвестное сетевое подключение"));
                 }
                 out[k][name] = on.clone();
+            }
+        } else if ["modes", "night", "memory", "alarm_prep"].contains(&k.as_str()) && v.is_object() && out[k].is_object() {
+            // Меняем только присланное. Вкладка, открытая с утра, иначе вернула бы всё, что с тех пор
+            // поменяли голосом: «не беспокоить», ночной режим, яркость часов.
+            for (name, value) in v.as_object().into_iter().flatten() {
+                out[k][name] = value.clone();
             }
         } else if k == "led" {
             let obj = v.as_object().ok_or_else(|| invalid("Ожидался объект led"))?;
@@ -225,6 +254,9 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
             if let Some(value) = obj.get("music_display") {
                 let value: crate::settings::MusicDisplayStyle = serde_json::from_value(value.clone())
                     .map_err(|_| invalid("Неизвестный режим дисплея"))?;
+                if !value.supported_on(model) {
+                    return Err(invalid("Этот режим дисплея доступен только на Станции 3"));
+                }
                 out[k]["music_display"] = json!(value);
                 updated = true;
             }
@@ -235,9 +267,17 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
             out[k] = v.clone();
         }
     }
+    // Старый клиент шлёт только dns_servers: непустые серверы включают режим custom.
+    if input.contains_key("dns_servers") && !input.contains_key("dns_mode") {
+        let custom = out["dns_servers"].as_str().is_some_and(|s| !s.is_empty());
+        out["dns_mode"] = json!(if custom { "custom" } else { "auto" });
+    }
+    if touches_dns(v) && out["dns_mode"] == "custom" && out["dns_servers"].as_str().unwrap_or_default().is_empty() {
+        return Err(invalid("Укажите хотя бы один DNS-сервер"));
+    }
     let mut next: Settings = serde_json::from_value(out)?;
     timezone(&next.timezone)?;
-    if !["", "ru", "en", "uk"].contains(&next.language.as_str()) {
+    if !["", "ru", "en", "uk", "kk"].contains(&next.language.as_str()) {
         return Err(invalid("Неизвестный язык"));
     }
     if !["voice", "alice"].contains(&next.wake_reply_sound.as_str()) {
@@ -266,6 +306,9 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     next.room_eq = next.room_eq.map(|v|v.clamp(-6,0));
     next.music_eq = next.music_eq.map(|d| d.clamp(-12, 12));
     next.train_limit_mb = next.train_limit_mb.clamp(1, MAX_TRAIN_LIMIT_MB);
+    if next.context.memory_chars != 0 && !(500..=30_000).contains(&next.context.memory_chars) {
+        return Err(invalid("Лимит памяти — 0 (стандарт) или от 500 до 30000 символов"));
+    }
     if next.gemini_voice_likes.len() > 100 {
         return Err(invalid("Слишком много понравившихся голосов (больше 100)"));
     }
@@ -316,7 +359,34 @@ fn patch_settings(s: &mut Settings, v: &Value) -> Result<(), std::io::Error> {
     *s = next;
     Ok(())
 }
+fn touches_dns(v: &Value) -> bool {
+    v.get("dns_servers").is_some() || v.get("dns_mode").is_some()
+}
+
+/// DNS применяется до записи настроек: если сеть его не приняла, настройка остаётся прежней.
+/// Unbound при этом перезапускается, поэтому работаем в отдельном потоке и без замка настроек.
+async fn apply_dns(app: &App, v: &Value) -> Result<(), String> {
+    let mut next = app.store.get();
+    patch_settings(&mut next, v).map_err(|e| e.to_string())?;
+    let data_dir = app.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let mode = crate::dns::Mode::effective(&next.dns_mode, &next.dns_servers);
+        let entries = crate::dns::servers(&next.dns_servers);
+        if mode == crate::dns::Mode::Custom {
+            crate::dns::answers(&entries)?;
+        }
+        crate::dns::apply(&data_dir, mode, &entries)
+    })
+    .await
+    .map_err(|_| "внутренняя ошибка".to_string())?
+}
+
 pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response {
+    if touches_dns(&v)
+        && let Err(e) = apply_dns(&app, &v).await
+    {
+        return bad(e);
+    }
     if let Err(e) = app.store.update(|s| patch_settings(s, &v)) {
         return bad(e.to_string());
     }
@@ -380,6 +450,26 @@ fn save_profile_in_store(
         s.profiles.push(p.clone());
     }
     Ok(())
+}
+
+pub async fn bind_wake_word(State(app): State<App>, Json(input): Json<HashMap<String, String>>) -> Response {
+    let (Some(profile), Some(word)) = (input.get("profile"), input.get("word")) else {
+        return bad("Выберите ассистента и слово");
+    };
+    if !app.plugins.wake_training() {
+        return bad("Включите плагин «Обучение слова»");
+    }
+    let result = app.store.update(|s| {
+        let mut p = s.profiles.iter().find(|p| p.id == *profile)
+            .ok_or_else(|| invalid("Ассистент не найден"))?.clone();
+        p.wake_words.push(format!("profile:{word}"));
+        save_profile_in_store(s, &app.data_dir, &mut p)
+    });
+    if let Err(e) = result {
+        return bad(e.to_string());
+    }
+    app.engine.listener.request_reload();
+    ok()
 }
 
 pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Response {
@@ -493,6 +583,14 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
         }
     } else {
         p.gemini_agent_id.clear();
+    }
+    if let Err(e) = app.plugins.profile_options(&p) {
+        // Allow unrelated edits to an existing profile while its provider is unavailable.
+        let unchanged = app.store.with(|s| s.profiles.iter().any(|old| !p.id.is_empty()
+            && old.id == p.id && old.engine == p.engine && old.mode == p.mode
+            && old.live_model == p.live_model && old.voice == p.voice
+            && old.realtime_options == p.realtime_options && old.web_search == p.web_search));
+        if !unchanged { return bad(e); }
     }
     let result = app.store.update(|s| save_profile_in_store(s, &app.data_dir, &mut p));
     match result {
@@ -645,6 +743,20 @@ mod tests {
     }
 
     #[test]
+    fn chatgpt_voice_transport_defaults_to_auto_and_can_be_changed() {
+        use crate::settings::ChatGptVoiceTransport::{Auto, Tcp, Udp};
+
+        let mut settings: Settings = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(settings.chatgpt_voice_transport, Auto);
+        for (mode, expected) in [("tcp", Tcp), ("udp", Udp), ("auto", Auto)] {
+            patch_settings(&mut settings, &json!({"chatgpt_voice_transport": mode})).unwrap();
+            assert_eq!(settings.chatgpt_voice_transport, expected);
+        }
+        assert!(patch_settings(&mut settings, &json!({"chatgpt_voice_transport": "quic"})).is_err());
+        assert_eq!(settings.chatgpt_voice_transport, Auto);
+    }
+
+    #[test]
     fn fallback_points_only_to_another_existing_assistant() {
         let dir = std::env::temp_dir();
         let mut s = Settings::default();
@@ -670,6 +782,18 @@ mod tests {
             assert!(patch_settings(&mut s, &json!({"double_tap_scene": bad})).is_err(), "{bad}");
         }
         assert_eq!(s.double_tap_scene, "scene.evening");
+    }
+
+    /// Вкладка открыта с утра, а «не беспокоить» включили голосом: смена яркости часов его не выключает.
+    #[test]
+    fn one_mode_does_not_roll_back_the_others() {
+        let mut s = Settings::default();
+        s.modes.dnd = true;
+        s.night.enabled = true;
+        patch_settings(&mut s, &json!({"modes": {"brightness": 40}, "night": {"bright": 20}, "memory": {"separate": true}})).unwrap();
+        assert!(s.modes.dnd && s.night.enabled && s.memory.separate);
+        assert_eq!((s.modes.brightness, s.night.bright), (40, 20));
+        assert!(patch_settings(&mut s, &json!({"modes": 5})).is_err());
     }
 
     #[test]
@@ -700,6 +824,54 @@ mod tests {
         patch_settings(&mut s, &json!({"zigbee_enabled": true, "volume": 55})).unwrap();
         assert!(s.zigbee_enabled);
         assert_eq!(s.volume, 55);
+    }
+
+    #[test]
+    fn orion_tuning_rejects_foreign_style() {
+        let mut s = Settings::default();
+        for model in ["midi", "mini3pro", "station2", "unknown"] {
+            let patch = json!({"led":{"music_display":"orion_wave"}});
+            assert!(patch_settings_for(&mut s, &patch, model).is_err());
+            assert_eq!(json!(s.led.music_display), "bars");
+        }
+    }
+
+    #[test]
+    fn orion_eq_settings_round_trip_without_changing_ring() {
+        let mut s = Settings::default();
+        let ring = s.led.music;
+        for style in ["orion_spectrum", "orion_columns", "orion_mirror", "orion_pulse", "orion_wave", "elapsed", "off"] {
+            patch_settings_for(&mut s, &json!({"led":{"music_display": style}}), "station3").unwrap();
+            assert_eq!(json!(s.led.music_display), style);
+            assert_eq!(s.led.music, ring);
+        }
+        assert!(patch_settings(&mut s, &json!({"led":{"music_display":"orion_unknown"}})).is_err());
+        assert_eq!(json!(s.led.music_display), "off");
+    }
+
+    #[test]
+    fn wake_switches_are_on_until_switched_off() {
+        let on = |s: &Settings| [s.ignore_mentions, s.whisper_reply, s.keep_assistant];
+        for old in ["{}", r#"{"wake_enabled":true}"#] {
+            let s: Settings = serde_json::from_str(old).unwrap();
+            assert_eq!(on(&s), [true; 3], "{old}");
+        }
+        let mut s = Settings::default();
+        assert_eq!(on(&s), [true; 3]);
+        patch_settings(&mut s, &json!({"ignore_mentions": false, "whisper_reply": false, "keep_assistant": false})).unwrap();
+        let s: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(on(&s), [false; 3], "выбор переживает перезапуск");
+    }
+
+    #[test]
+    fn microphone_experiments_are_off_until_switched_on() {
+        let on = |s: &Settings| [s.echo_raw_mic, s.alice_wake_channels];
+        let mut s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(on(&s), [false; 2]);
+        assert_eq!(on(&Settings::default()), [false; 2]);
+        patch_settings(&mut s, &json!({"echo_raw_mic": true, "alice_wake_channels": true})).unwrap();
+        let s: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(on(&s), [true; 2]);
     }
 
     #[test]

@@ -1202,10 +1202,10 @@ pub fn handle_dhcp_packet(pkt: &[u8], leases: &mut HashMap<[u8; 6], u8>) -> Opti
     } else {
         let seed = mac.iter().fold(0usize, |acc, &b| acc.wrapping_mul(31).wrapping_add(b as usize));
         let start = (seed % 41) + 10;
+        // Свободных адресов нет — молчим: дубль сломал бы сеть тому, кто настраивает колонку.
         let oct = (0..41)
             .map(|off| ((start - 10 + off) % 41 + 10) as u8)
-            .find(|o| !leases.values().any(|v| v == o))
-            .unwrap_or(start as u8);
+            .find(|o| !leases.values().any(|v| v == o))?;
         leases.insert(mac, oct);
         oct
     };
@@ -1476,6 +1476,7 @@ async fn portal_status_handler(State(mgr): State<Arc<WifiSetupManager>>) -> Json
 }
 
 async fn portal_rescan_handler(State(mgr): State<Arc<WifiSetupManager>>) -> Json<Value> {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut rescanned = false;
     #[cfg(target_os = "linux")]
     {

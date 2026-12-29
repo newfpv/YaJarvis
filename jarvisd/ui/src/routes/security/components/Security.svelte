@@ -1,6 +1,7 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
   import { page } from "$app/state";
+  import { ask } from "#helpers/ask.js";
   import { settingFor } from "#helpers/preferences.js";
   let current = $derived(settingFor(page.url));
   import { act, api, icon } from "#helpers/core.js";
@@ -31,7 +32,7 @@
 
   async function changeService(check) {
     if (serviceBusy) return;
-    if (!confirm(serviceWarning(check))) return;
+    if (!await ask(serviceWarning(check))) return;
     serviceBusy = check.id;
     try {
       await act(null, async () => {
@@ -56,7 +57,7 @@
   }
 
   async function changeAccess(allowedOnlyFromLan) {
-    if (!allowedOnlyFromLan && !confirm("Разрешить вход в настройки не только из домашней сети?")) {
+    if (!allowedOnlyFromLan && !await ask("Разрешить вход в настройки не только из домашней сети?")) {
       return;
     }
     changingAccess = true;

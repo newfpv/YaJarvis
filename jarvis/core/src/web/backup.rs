@@ -50,6 +50,7 @@ fn collect_root_files(data_dir: &Path, out: &mut BTreeSet<String>) {
         }
     }
     walk_dir(&data_dir.join("profile-memory"), "profile-memory", out);
+    walk_dir(&data_dir.join("panel"), "panel", out);
     let pd = data_dir.join("plugins-data");
     if let Ok(entries) = fs::read_dir(pd) {
         for entry in entries.flatten() {
@@ -124,6 +125,128 @@ fn collect_plugin_files(data_dir: &Path, out: &mut BTreeSet<String>) {
     }
 }
 
+/// Данные плагина, где лежат входы и ключи, но это не JSON: вычистить их нельзя, поэтому копия без ключей их пропускает.
+fn is_plugin_payload(rel: &str) -> bool {
+    rel.starts_with("plugins/") && !rel.ends_with(".json") && !rel.ends_with(".lua") && crate::secrets::is_secret_payload(rel)
+}
+
+/// Описание плагина: поле `key` в нём называет настройку, секретов там не бывает.
+fn is_manifest(rel: &str) -> bool {
+    rel.starts_with("plugins/") && rel.split('/').count() == 3 && rel.ends_with("/plugin.json")
+}
+
+/// JSON, которым владеет ядро и который на диске хранится зашифрованным.
+fn is_core_secret_file(rel: &str) -> bool {
+    matches!(rel, "settings.json" | "plugins.json")
+        || (rel.starts_with("plugins-data/") && rel.ends_with(".json"))
+}
+
+fn is_sensitive_json(rel: &str) -> bool {
+    is_core_secret_file(rel)
+        || (rel.starts_with("plugins/") && rel.ends_with(".json"))
+        || rel == "chatgpt-chat.json"
+}
+
+/// Подготовить файл для архива: плагинные не-JSON данные и нечитаемые чувствительные JSON
+/// пропускаются, из остальных JSON вычищаются секреты.
+fn redact_for_backup(rel: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
+    if is_plugin_payload(rel) {
+        log::info!("бэкап: {rel} пропущен: в нём ключи плагина");
+        return None;
+    }
+    if !rel.ends_with(".json") || is_manifest(rel) {
+        return Some(bytes);
+    }
+    let mut value: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            if is_sensitive_json(rel) {
+                log::warn!("бэкап: {rel} пропущен: не JSON ({error})");
+                return None;
+            }
+            return Some(bytes);
+        }
+    };
+    crate::secrets::redact_json(&mut value);
+    serde_json::to_vec(&value).ok()
+}
+
+/// Подготовить файл для архива с включённой галкой: секреты остаются открытым текстом
+/// (как в старых копиях), а зашифрованные данные ядра расшифровываются.
+fn include_for_backup(data_dir: &Path, rel: &str, bytes: Vec<u8>) -> Result<Option<Vec<u8>>, String> {
+    if is_manifest(rel) || !rel.ends_with(".json") {
+        return Ok(Some(bytes));
+    }
+    let mut value: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            if is_sensitive_json(rel) {
+                log::warn!("бэкап: {rel} пропущен: не JSON ({error})");
+                return Ok(None);
+            }
+            return Ok(Some(bytes));
+        }
+    };
+    match crate::secrets::SecretBox::open_existing(data_dir).map_err(|e| e.to_string())? {
+        Some(secrets) => {
+            let failed = secrets.decrypt_json(&mut value);
+            if failed > 0 {
+                return Err(format!("Бэкап с ключами не создан: {failed} секретов в {rel} не расшифровано"));
+            }
+        }
+        None if crate::secrets::has_encrypted(&value) => {
+            return Err(format!("Бэкап с ключами не создан: нет secrets.key для {rel}"));
+        }
+        None => {}
+    }
+    serde_json::to_vec(&value).map(Some).map_err(|e| e.to_string())
+}
+
+/// Подготовить файл из архива к записи: если ключи в архив не включали, секреты из него
+/// не импортируются, вместо них остаются значения с этой колонки; данные ядра снова шифруются.
+fn prepare_restore_file(
+    data_dir: &Path,
+    rel: &str,
+    bytes: &[u8],
+    import_secrets: bool,
+) -> Result<Option<Vec<u8>>, String> {
+    if is_plugin_payload(rel) {
+        return Ok(if import_secrets { Some(bytes.to_vec()) } else { None });
+    }
+    if !rel.ends_with(".json") || is_manifest(rel) {
+        return Ok(Some(bytes.to_vec()));
+    }
+    let mut incoming: Value = match serde_json::from_slice(bytes) {
+        Ok(value) => value,
+        Err(_) if is_sensitive_json(rel) => {
+            log::warn!("восстановление: {rel} пропущен: не JSON");
+            return Ok(None);
+        }
+        Err(error) => return Err(format!("{rel}: {error}")),
+    };
+    let local = crate::secrets::read_decrypted(data_dir, &data_dir.join(rel)).unwrap_or(Value::Null);
+    if import_secrets {
+        crate::secrets::keep_local_when_secrets_empty(&local, &mut incoming);
+    } else {
+        crate::secrets::preserve_secrets(&local, &mut incoming);
+    }
+    if rel == "settings.json" {
+        crate::secrets::keep_local_backup_setting(&local, &mut incoming);
+    }
+    if is_core_secret_file(rel) {
+        let secrets = crate::secrets::SecretBox::open(data_dir).map_err(|e| e.to_string())?;
+        if import_secrets {
+            let failed = secrets.decrypt_json(&mut incoming);
+            if failed > 0 {
+                log::warn!("восстановление: {failed} чужих шифров в {rel} отброшено");
+            }
+        }
+        secrets.encrypt_json(&mut incoming);
+        return serde_json::to_vec_pretty(&incoming).map(Some).map_err(|e| e.to_string());
+    }
+    serde_json::to_vec_pretty(&incoming).map(Some).map_err(|e| e.to_string())
+}
+
 pub(crate) fn build_backup_archive(
     data_dir: &Path,
     plugins: Vec<BackupPlugin>,
@@ -131,6 +254,7 @@ pub(crate) fn build_backup_archive(
     model: &str,
     arch: &str,
     created_at: &str,
+    include_secrets: bool,
 ) -> Result<Vec<u8>, String> {
     let mut paths = BTreeSet::new();
     collect_root_files(data_dir, &mut paths);
@@ -155,6 +279,12 @@ pub(crate) fn build_backup_archive(
         if bytes.len() > MAX_SINGLE_FILE {
             return Err(format!("Файл {rel} слишком большой для бэкапа"));
         }
+        let prepared = if include_secrets {
+            include_for_backup(data_dir, &rel, bytes)?
+        } else {
+            redact_for_backup(&rel, bytes)
+        };
+        let Some(bytes) = prepared else { continue };
         total = total
             .checked_add(bytes.len() as u64)
             .ok_or_else(|| "Превышен размер бэкапа".to_string())?;
@@ -178,6 +308,7 @@ pub(crate) fn build_backup_archive(
         arch: arch.into(),
         files: manifest_files,
         plugins,
+        secrets_included: include_secrets,
     };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
 
@@ -298,8 +429,17 @@ pub(crate) fn apply_verified_backup(
     let marker = if pending.is_empty() { None } else {
         Some(serde_json::to_vec_pretty(&pending).map_err(|e| e.to_string())?)
     };
-    let mut changes: Vec<_> = files.iter().map(|(name, data)| (name.as_str(), Some(data.as_slice()))).collect();
-    changes.push((RESTORE_PLUGINS_FILE, marker.as_deref()));
+    let mut prepared: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+    for (name, data) in files {
+        if let Some(bytes) = prepare_restore_file(data_dir, name, data, manifest.secrets_included)? {
+            prepared.push((name.clone(), Some(bytes)));
+        }
+    }
+    prepared.push((RESTORE_PLUGINS_FILE.to_string(), marker));
+    let changes: Vec<(&str, Option<&[u8]>)> = prepared
+        .iter()
+        .map(|(name, data)| (name.as_str(), data.as_deref()))
+        .collect();
     transaction::apply(data_dir, &changes).map_err(|e| e.to_string())?;
 
     Ok(RestoreReport {
@@ -323,9 +463,10 @@ pub async fn download(State(app): State<App>) -> Response {
     let arch = jarvis_station::arch().to_string();
     let created_at = jiff::Timestamp::now().to_string();
     let date = app.store.now().strftime("%Y-%m-%d").to_string();
+    let include_secrets = app.store.get().backup_include_sensitive;
 
     let result = tokio::task::spawn_blocking(move || {
-        build_backup_archive(&data_dir, plugins, crate::version(), &model, &arch, &created_at)
+        build_backup_archive(&data_dir, plugins, crate::version(), &model, &arch, &created_at, include_secrets)
     })
     .await
     .map_err(|e| e.to_string())
@@ -433,20 +574,20 @@ mod tests {
 
         fs::write(
             src.join("settings.json"),
-            r#"{"active":"default","city":"Москва","vol_scale":2,"place_moved":true}"#,
+            r#"{"active":"default","city":"Москва","vol_scale":2,"place_moved":true,"openai_key":"sk-backup-secret"}"#,
         )
         .unwrap();
         fs::write(
             src.join("plugins.json"),
-            r#"{"weather":{"enabled":true},"youtube":{"enabled":true},"chatgpt":{"enabled":true}}"#,
+            r#"{"weather":{"enabled":true,"settings":{"token":"plugin-backup-secret"}},"youtube":{"enabled":true},"chatgpt":{"enabled":true}}"#,
         )
         .unwrap();
         fs::write(src.join("chatgpt-chat.json"), r#"{"profile":"Имя"}"#).unwrap();
         fs::write(src.join("chatgpt-chat-archive.jsonl"), "{\"user\":\"hi\",\"bot\":\"ok\"}\n").unwrap();
-        fs::write(src.join("plugins-data/weather.json"), r#"{"last":"sunny"}"#).unwrap();
+        fs::write(src.join("plugins-data/weather.json"), r#"{"last":"sunny","token":"lua-backup-secret"}"#).unwrap();
         fs::write(
             src.join("plugins/weather/plugin.json"),
-            r#"{"id":"weather","name":"Погода","version":"1.1.0","kind":"lua","main":"main.lua","category":"info"}"#,
+            r#"{"id":"weather","name":"Погода","version":"1.1.0","kind":"lua","main":"main.lua","category":"info","settings":[{"key":"token","type":"secret"}]}"#,
         )
         .unwrap();
         fs::write(src.join("plugins/weather/main.lua"), "return {}").unwrap();
@@ -457,6 +598,11 @@ mod tests {
         .unwrap();
         fs::write(src.join("plugins/youtube/youtube"), b"ELF-BINARY").unwrap();
         fs::write(src.join("plugins/youtube/data/cookies.txt"), "cookie=abc").unwrap();
+        fs::write(
+            src.join("plugins/youtube/data/account.json"),
+            r#"{"name":"me","access_token":"yt-backup-secret"}"#,
+        )
+        .unwrap();
         fs::write(src.join("plugins/training/data/wake-profiles/abc.bin"), b"MODEL").unwrap();
         fs::write(src.join("plugins/training/data/pos_001.wav"), b"RIFF-AUDIO").unwrap();
 
@@ -470,6 +616,7 @@ mod tests {
                     official: true,
                     version: "1.1.0".into(),
                     enabled: true,
+                    access: None,
                 },
                 BackupPlugin {
                     id: "youtube".into(),
@@ -478,16 +625,49 @@ mod tests {
                     official: true,
                     version: "1.0.0".into(),
                     enabled: true,
+                    access: None,
                 },
             ],
             "0.10.15",
             "lite",
             "arm64",
             "2026-11-22T12:00:00Z",
+            false,
         )
         .unwrap();
 
-        fs::create_dir_all(&dst).unwrap();
+        // В архиве нет открытых секретов ни из настроек, ни из плагинов.
+        let (manifest, verified) = parse_and_verify_backup(&archive).unwrap();
+        assert!(!manifest.secrets_included);
+        let unpacked: String = verified
+            .iter()
+            .map(|(name, bytes)| format!("{name}:{}", String::from_utf8_lossy(bytes)))
+            .collect();
+        for secret in [
+            "sk-backup-secret",
+            "plugin-backup-secret",
+            "lua-backup-secret",
+            "yt-backup-secret",
+            "cookie=abc",
+        ] {
+            assert!(!unpacked.contains(secret), "секрет попал в архив: {secret}");
+        }
+
+        // На колонке уже есть свои секреты: после восстановления остаются они.
+        fs::create_dir_all(dst.join("plugins-data")).unwrap();
+        fs::create_dir_all(dst.join("plugins/youtube/data")).unwrap();
+        fs::write(dst.join("plugins/youtube/data/cookies.txt"), "local-cookie=1").unwrap();
+        fs::write(
+            dst.join("settings.json"),
+            r#"{"city":"Старый","openai_key":"local-key","session_key":"local-session","backup_include_sensitive":true}"#,
+        )
+        .unwrap();
+        fs::write(
+            dst.join("plugins.json"),
+            r#"{"weather":{"enabled":true,"settings":{"token":"local-plugin-secret"}}}"#,
+        )
+        .unwrap();
+        fs::write(dst.join("plugins-data/weather.json"), r#"{"token":"local-lua-secret"}"#).unwrap();
         let report = apply_backup_archive(&dst, &archive).unwrap();
         assert_eq!(report.app_version, "0.10.15");
         assert_eq!(report.pending_plugins, vec!["youtube".to_string()]);
@@ -495,18 +675,182 @@ mod tests {
         assert!(dst.join("chatgpt-chat.json").is_file());
         assert!(dst.join("plugins/weather/main.lua").is_file());
         assert!(dst.join("plugins-data/weather.json").is_file());
-        assert!(dst.join("plugins/youtube/data/cookies.txt").is_file());
+        assert!(dst.join("plugins/youtube/data/account.json").is_file());
+        // ELF, аудио и cookies в бэкап не попали, а локальные cookies остались.
+        assert_eq!(fs::read_to_string(dst.join("plugins/youtube/data/cookies.txt")).unwrap(), "local-cookie=1");
+        // Обученные слова в копии есть всегда, а описание плагина не портится.
+        assert!(unpacked.contains("MODEL"));
         assert!(dst.join("plugins/training/data/wake-profiles/abc.bin").is_file());
-        // Native ELF binary and training audio .wav must NOT be included.
+        let weather_manifest = fs::read_to_string(dst.join("plugins/weather/plugin.json")).unwrap();
+        assert!(weather_manifest.contains(r#""key":"token""#), "{weather_manifest}");
         assert!(!dst.join("plugins/youtube/youtube").exists());
         assert!(!dst.join("plugins/training/data/pos_001.wav").exists());
+        // Настройки на диске зашифрованы, секреты — локальные, остальное — из бэкапа.
+        let settings = crate::secrets::read_decrypted(&dst, &dst.join("settings.json")).unwrap();
+        assert_eq!(settings["city"], "Москва");
+        assert_eq!(settings["openai_key"], "local-key");
+        assert_eq!(settings["session_key"], "local-session");
+        assert_eq!(settings["backup_include_sensitive"], true);
+        let raw_settings = fs::read_to_string(dst.join("settings.json")).unwrap();
+        assert!(!raw_settings.contains("local-key") && !raw_settings.contains("local-session"));
+        let pjson = crate::secrets::read_decrypted(&dst, &dst.join("plugins.json")).unwrap();
         // Embedded chatgpt state stripped from plugins.json.
-        let pjson: Value = serde_json::from_slice(&fs::read(dst.join("plugins.json")).unwrap()).unwrap();
         assert!(pjson.get("chatgpt").is_none());
         assert_eq!(pjson["youtube"]["enabled"], true);
+        assert_eq!(pjson["weather"]["settings"]["token"], "local-plugin-secret");
+        let raw_plugins = fs::read_to_string(dst.join("plugins.json")).unwrap();
+        assert!(!raw_plugins.contains("local-plugin-secret"));
+        let weather = crate::secrets::read_decrypted(&dst, &dst.join("plugins-data/weather.json")).unwrap();
+        assert_eq!(weather["last"], "sunny");
+        assert_eq!(weather["token"], "local-lua-secret");
+        let raw_weather = fs::read_to_string(dst.join("plugins-data/weather.json")).unwrap();
+        assert!(!raw_weather.contains("local-lua-secret"));
+        let account: Value = serde_json::from_slice(&fs::read(dst.join("plugins/youtube/data/account.json")).unwrap()).unwrap();
+        assert_eq!(account["name"], "me");
+        assert_eq!(account["access_token"], "");
 
         let _ = fs::remove_dir_all(src);
         let _ = fs::remove_dir_all(dst);
+    }
+
+    #[test]
+    fn backup_with_secrets_includes_keys_and_restores_them_encrypted() {
+        let src = std::env::temp_dir().join(format!("jarvis-bk-sec-src-{}", rand_hex(6)));
+        let dst = std::env::temp_dir().join(format!("jarvis-bk-sec-dst-{}", rand_hex(6)));
+        fs::create_dir_all(src.join("plugins-data")).unwrap();
+        fs::create_dir_all(src.join("plugins/youtube/data")).unwrap();
+        // Исходные данные лежат на диске зашифрованными, как в рабочей колонке.
+        crate::secrets::write_encrypted(
+            &src,
+            &src.join("settings.json"),
+            &serde_json::json!({"active":"default","city":"Москва","openai_key":"sk-include-secret","backup_include_sensitive":false}),
+            false,
+        )
+        .unwrap();
+        crate::secrets::write_encrypted(
+            &src,
+            &src.join("plugins.json"),
+            &serde_json::json!({"youtube":{"enabled":true,"settings":{"token":"plugin-include-secret"}}}),
+            false,
+        )
+        .unwrap();
+        crate::secrets::write_encrypted(
+            &src,
+            &src.join("plugins-data/weather.json"),
+            &serde_json::json!({"last":"sunny","token":"lua-include-secret"}),
+            true,
+        )
+        .unwrap();
+        fs::write(
+            src.join("plugins/youtube/plugin.json"),
+            r#"{"id":"youtube","name":"YouTube","version":"1.0.0","kind":"rust","main":"youtube","category":"media"}"#,
+        )
+        .unwrap();
+        fs::write(
+            src.join("plugins/youtube/data/account.json"),
+            r#"{"name":"me","access_token":"yt-include-secret"}"#,
+        )
+        .unwrap();
+        fs::write(src.join("plugins/youtube/data/cookies.txt"), "cookie=abc").unwrap();
+
+        let archive = build_backup_archive(
+            &src,
+            vec![],
+            "0.10.15",
+            "lite",
+            "arm64",
+            "2026-11-22T12:00:00Z",
+            true,
+        )
+        .unwrap();
+        let (manifest, verified) = parse_and_verify_backup(&archive).unwrap();
+        assert!(manifest.secrets_included);
+        let unpacked: String = verified
+            .iter()
+            .map(|(name, bytes)| format!("{name}:{}", String::from_utf8_lossy(bytes)))
+            .collect();
+        for secret in [
+            "sk-include-secret",
+            "plugin-include-secret",
+            "lua-include-secret",
+            "yt-include-secret",
+            "cookie=abc",
+        ] {
+            assert!(unpacked.contains(secret), "секрета нет в архиве с включённой опцией: {secret}");
+        }
+
+        // Восстанавливаем на колонку с другим secrets.key и своими секретами:
+        // ключи приходят из архива и шифруются ключом этой колонки.
+        fs::create_dir_all(dst.join("plugins-data")).unwrap();
+        crate::secrets::write_encrypted(
+            &dst,
+            &dst.join("settings.json"),
+            &serde_json::json!({"city":"Старый","openai_key":"local-key","backup_include_sensitive":true}),
+            false,
+        )
+        .unwrap();
+        crate::secrets::write_encrypted(
+            &dst,
+            &dst.join("plugins.json"),
+            &serde_json::json!({"youtube":{"settings":{"token":"local-plugin-secret"}}}),
+            false,
+        )
+        .unwrap();
+        crate::secrets::write_encrypted(
+            &dst,
+            &dst.join("plugins-data/weather.json"),
+            &serde_json::json!({"token":"local-lua-secret"}),
+            true,
+        )
+        .unwrap();
+        apply_backup_archive(&dst, &archive).unwrap();
+        let settings = crate::secrets::read_decrypted(&dst, &dst.join("settings.json")).unwrap();
+        assert_eq!(settings["city"], "Москва");
+        assert_eq!(settings["openai_key"], "sk-include-secret");
+        assert_eq!(settings["backup_include_sensitive"], true);
+        let raw_settings = fs::read_to_string(dst.join("settings.json")).unwrap();
+        assert!(!raw_settings.contains("sk-include-secret"));
+        let pjson = crate::secrets::read_decrypted(&dst, &dst.join("plugins.json")).unwrap();
+        assert_eq!(pjson["youtube"]["settings"]["token"], "plugin-include-secret");
+        let raw_plugins = fs::read_to_string(dst.join("plugins.json")).unwrap();
+        assert!(!raw_plugins.contains("plugin-include-secret"));
+        let weather = crate::secrets::read_decrypted(&dst, &dst.join("plugins-data/weather.json")).unwrap();
+        assert_eq!(weather["token"], "lua-include-secret");
+        let raw_weather = fs::read_to_string(dst.join("plugins-data/weather.json")).unwrap();
+        assert!(!raw_weather.contains("lua-include-secret"));
+        let account: Value = serde_json::from_slice(&fs::read(dst.join("plugins/youtube/data/account.json")).unwrap()).unwrap();
+        assert_eq!(account["access_token"], "yt-include-secret");
+        assert_eq!(fs::read_to_string(dst.join("plugins/youtube/data/cookies.txt")).unwrap(), "cookie=abc");
+
+        let _ = fs::remove_dir_all(src);
+        let _ = fs::remove_dir_all(dst);
+    }
+
+    #[test]
+    fn backup_with_secrets_aborts_when_ciphertext_cannot_be_decrypted() {
+        let src = std::env::temp_dir().join(format!("jarvis-bk-badkey-{}", rand_hex(6)));
+        fs::create_dir_all(&src).unwrap();
+        crate::secrets::write_encrypted(
+            &src,
+            &src.join("settings.json"),
+            &serde_json::json!({"openai_key":"sk-secret"}),
+            false,
+        )
+        .unwrap();
+        // Подменяем ключ на другой валидный: шифр в settings.json больше не читается.
+        fs::write(src.join("secrets.key"), "11".repeat(32)).unwrap();
+        let error = build_backup_archive(
+            &src,
+            vec![],
+            "0.10.15",
+            "lite",
+            "arm64",
+            "2026-11-22T12:00:00Z",
+            true,
+        )
+        .unwrap_err();
+        assert!(error.contains("не расшифровано"), "неожиданная ошибка: {error}");
+        let _ = fs::remove_dir_all(src);
     }
 
     #[test]
@@ -521,6 +865,7 @@ mod tests {
             "lite",
             "arm64",
             "2026-11-22T12:00:00Z",
+            false,
         )
         .unwrap();
         // Flip one byte inside compressed zip stream -> parse/crc/sha must fail cleanly.
@@ -545,6 +890,7 @@ mod tests {
                 size: payload.len() as u64,
             }],
             plugins: vec![],
+            secrets_included: false,
         };
         bad_zip.start_file(MANIFEST_NAME, opts).unwrap();
         bad_zip.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();

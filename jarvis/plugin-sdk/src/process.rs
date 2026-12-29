@@ -120,10 +120,30 @@ impl HostLink {
     pub async fn spectrum(&self) -> Result<Value, String> {
         self.call("music.spectrum", Value::Null, std::time::Duration::from_secs(2)).await
     }
+    /// Возможности RGB-кольца (право `led.rgb`). Проверяйте supported перед записью.
+    pub async fn led_capabilities(&self) -> Result<Value, String> {
+        self.call("led.rgb.capabilities", Value::Null, std::time::Duration::from_secs(2)).await
+    }
+    /// Кадр трёх зон Лайт 2: RGB 0..255, TTL 50..=2000 мс, не чаще 20 кадров/с.
+    pub async fn led_set_rgb(&self, zones: [[u8; 3]; 3], ttl_ms: u64) -> Result<(), String> {
+        self.call("led.rgb.set", json!({"zones": zones, "ttl_ms": ttl_ms}), std::time::Duration::from_secs(2)).await.map(|_| ())
+    }
+    /// Вернуть своё кольцо системе. false — у этого плагина нет активной аренды.
+    pub async fn led_release(&self) -> Result<bool, String> {
+        self.call("led.rgb.release", Value::Null, std::time::Duration::from_secs(2)).await
+            .and_then(|v| v.as_bool().ok_or_else(|| "invalid response for led.rgb.release".into()))
+    }
     /// Маршрутизация сети для «Плагины» (право `network`): `{}` напрямую, `{socks,user,pass}` через VPN, `{error}`.
     pub async fn network(&self) -> Result<Value, String> {
         self.call("network", Value::Null, std::time::Duration::from_secs(3)).await
     }
+    /// Отложенный ответ голосового инструмента по `continuation.ticket`. Право `dialog.complete`.
+    /// Успех подтверждает приём результата в очередь. Озвучивание зависит от состояния разговора.
+    pub async fn complete_dialog(&self, ticket: &str, result: &str) -> Result<(), String> {
+        self.call("dialog.complete", json!({"ticket":ticket, "result":result}), std::time::Duration::from_secs(5))
+            .await.map(|_| ())
+    }
+
     /// Событие Realtime-разговора (`provides: ["realtime"]`).
     pub async fn realtime_event(&self, id: &str, kind: &str, value: Value, last: bool) -> Result<(), String> {
         self.call("realtime.event", json!({"id": id, "kind": kind, "value": value, "final": last}), std::time::Duration::from_secs(5))

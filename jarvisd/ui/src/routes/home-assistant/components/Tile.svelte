@@ -134,7 +134,7 @@
   .gang-open { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 4px 6px; border: 0; border-radius: 7px;
     background: none; color: var(--fg); font: inherit; font-size: 12.5px; font-weight: 500; text-align: left; cursor: pointer;
     transition: background-color .14s var(--ease), color .14s var(--ease); }
-  .gang-open:hover { background: rgb(255 255 255 / .06); }
+  .gang-open:hover { background: color-mix(in srgb,var(--fg) 7%,transparent); }
   .gang-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .gang-ic { display: inline-grid; place-items: center; flex: none; color: var(--fg3); opacity: .55;
     transition: opacity .14s var(--ease), color .14s var(--ease); }

@@ -1,0 +1,13 @@
+[package]
+name = "jarvis-station2-ezsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Драйвер ASH/EZSP v8 для Станции 2 и автономный эмулятор"
+
+[dependencies]
+getrandom = "0.3"
+zigbee-ash = { version = "0.5.0", default-features = false }
+zigbee-ezsp = { version = "0.5.0", default-features = false }
+zigbee-primitives = { version = "0.5.0", default-features = false }

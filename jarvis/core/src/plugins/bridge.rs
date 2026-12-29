@@ -243,6 +243,33 @@ impl Host {
 }
 
 impl Host {
+    /// Общая для Lua и Rust проверка разрешения и первой реплики.
+    pub(crate) fn dialog_start(&self, id: &str, text: Option<&str>, prompt: Option<&str>) -> Value {
+        if !self.dialog_start_allowed(id) {
+            return json!({"ok": false, "reason": "permission_denied"});
+        }
+        let Some(text) = text.map(str::trim).filter(|s| !s.is_empty() && s.chars().count() <= 600) else {
+            return json!({"ok": false, "reason": "invalid_text"});
+        };
+        let prompt = match prompt {
+            Some(prompt) => {
+                let prompt = prompt.trim();
+                if prompt.is_empty() || prompt.chars().count() > 2000 {
+                    return json!({"ok": false, "reason": "invalid_prompt"});
+                }
+                if !self.dialog_prompt_allowed(id) {
+                    return json!({"ok": false, "reason": "permission_denied"});
+                }
+                Some(prompt)
+            }
+            None => None,
+        };
+        match (self.hooks.dialog_start)(id, text, prompt) {
+            Ok(()) => json!({"ok": true}),
+            Err(reason) => json!({"ok": false, "reason": reason}),
+        }
+    }
+
     /// Обратные вызовы Rust-плагина api 2. Доступно только то, что разрешено манифестом.
     pub async fn plugin_rpc(&self, m: &Manifest, method: &str, params: Value) -> Result<Value, String> {
         self.plugin_rpc_with_pcm(m, None, method, params).await
@@ -258,6 +285,17 @@ impl Host {
         method: &str,
         params: Value,
     ) -> Result<Value, String> {
+        self.plugin_rpc_with_runtime(m, output_stream, None, method, params).await
+    }
+
+    pub(super) async fn plugin_rpc_with_runtime(
+        &self,
+        m: &Manifest,
+        output_stream: Option<&Arc<tokio::sync::Mutex<Option<crate::multiroom::PluginOutput>>>>,
+        ring: Option<&super::ring::Session>,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, String> {
         let has = |p: &str| m.permissions.iter().any(|x| x == p);
         match method {
             "plugins.list" if has("plugins") => Ok(json!(self.plugin_directory(&m.id))),
@@ -270,6 +308,11 @@ impl Host {
                     .await)
             }
             "music.spectrum" if has("spectrum") => Ok(crate::plugin_feed::snapshot()),
+            "led.rgb.capabilities" | "led.rgb.set" | "led.rgb.release"
+                if has(super::ring::PERMISSION) =>
+            {
+                ring.ok_or("led.rgb requires a live plugin runtime")?.call(method, params)
+            }
             "music.pcm" if m.provides("music") && has("music.pcm") => {
                 let slot = output_stream.ok_or("Канал music.pcm не инициализирован")?;
                 let mut stream = slot.lock().await;
@@ -289,6 +332,37 @@ impl Host {
                 Ok(json!((self.hooks.dialog_close)(&m.id, params["now"].as_bool().unwrap_or(false))))
             }
             "dialog.active" if has("dialog") => Ok(json!((self.hooks.dialog_active)())),
+            "dialog.start" if has("dialog.start") => {
+                if !params["prompt"].is_null() && !params["prompt"].is_string() {
+                    return Ok(json!({"ok": false, "reason": "invalid_prompt"}));
+                }
+                Ok(self.dialog_start(&m.id, params["text"].as_str(), params["prompt"].as_str()))
+            },
+            "dialog.rephrase" if has("dialog.rephrase") => {
+                let prompt = params["prompt"].as_str().unwrap_or_default().trim();
+                let text = params["text"].as_str().unwrap_or_default().trim();
+                if prompt.is_empty() || text.is_empty() || prompt.len() > 8192 || text.len() > 8192 {
+                    return Err("Нужны инструкция и текст до 8 КБ каждый".into());
+                }
+                (self.hooks.rephrase)(prompt.into(), text.into()).await.map(Value::String)
+            }
+            "dialog.announce" | "dialog.cancel_announcement" if has("say") && has("dialog") => {
+                let cancel = method == "dialog.cancel_announcement";
+                let text = params["text"].as_str().unwrap_or_default().trim();
+                if !cancel && (text.is_empty() || text.chars().count() > 600) {
+                    return Err("Нужна фраза длиной до 600 символов".into());
+                }
+                if (cancel || params.get("id").is_some()) && !params["id"].as_str().is_some_and(|s| !s.is_empty() && s.len() <= 160) {
+                    return Err("Нужен идентификатор объявления".into());
+                }
+                let mut params = params;
+                params["owner"] = json!(m.id);
+                params["cancel"] = json!(cancel);
+                (self.hooks.announce)(params).await
+            }
+            "dialog.listen" if has("dialog") && has("dialog.listen") => {
+                (self.hooks.listen)(&m.id).map(Value::Bool)
+            }
             "network" if has("network") => Ok((self.hooks.network)(&m.id)),
             "realtime.event" if m.provides("realtime") => {
                 crate::plugin_voice::on_event(&m.id, params);
@@ -339,6 +413,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rgb_ring_rpc_rejects_an_unbound_caller_even_with_permission() {
+        let dir = std::env::temp_dir().join(format!("jarvis-rgb-perm-{}", crate::settings::rand_hex(6)));
+        let host = Host::new(dir.clone(), super::super::Hooks::default());
+        let ring = super::super::ring::Lifetime::new(true);
+        let mut m = Manifest { id:"rgb-probe".into(),kind:"rust".into(),api:2,..Default::default() };
+        assert!(host.plugin_rpc_with_runtime(&m,None,Some(&ring.0),"led.rgb.capabilities",Value::Null).await.is_err());
+        m.permissions.push("led.rgb".into());
+        assert!(host.plugin_rpc(&m,"led.rgb.capabilities",Value::Null).await.is_err());
+        assert!(host.plugin_rpc_with_runtime(&m,None,Some(&ring.0),"led.rgb.capabilities",Value::Null).await.is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn dialog_start_validates_text_and_owner_grant() {
+        let dir = std::env::temp_dir().join(format!("jarvis-dialog-start-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let calls = Arc::new(Mutex::new(Vec::<(String, String, Option<String>)>::new()));
+        let log = calls.clone();
+        let hooks = super::super::Hooks {
+            dialog_start: Box::new(move |id, text, prompt| {
+                log.lock().unwrap().push((id.into(), text.into(), prompt.map(str::to_owned)));
+                if text == "busy" { Err("busy") } else { Ok(()) }
+            }),
+            ..Default::default()
+        };
+        let host = Host::new(dir.clone(), hooks);
+        let manifest = Manifest {
+            id: "test".into(), kind: "rust".into(), api: 2,
+            permissions: vec!["dialog.start".into(), "dialog.prompt".into()], ..Default::default()
+        };
+        assert!(host.plugin_rpc(&Manifest::default(), "dialog.start", json!({"text":"hello"})).await.is_err());
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello"})).await.unwrap(),
+            json!({"ok":false, "reason":"permission_denied"}));
+        {
+            let mut state = host.inner.lock().unwrap();
+            state.plugins.insert(manifest.id.clone(), super::super::Plugin {
+                manifest: manifest.clone(), dir: dir.clone(), rt: None, err: String::new(),
+            });
+            state.state.insert(manifest.id.clone(), super::super::PluginState::default());
+        }
+        host.set_dialog_start_allowed("test", true).unwrap();
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello","prompt":"style"})).await.unwrap(),
+            json!({"ok":false, "reason":"permission_denied"}));
+        host.set_dialog_prompt_allowed("test", true).unwrap();
+        for prompt in [json!(42), json!("  "), json!("я".repeat(2001))] {
+            assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello","prompt":prompt})).await.unwrap(),
+                json!({"ok":false, "reason":"invalid_prompt"}));
+        }
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello","prompt":" style "})).await.unwrap(),
+            json!({"ok":true}));
+        host.set_dialog_prompt_allowed("test", false).unwrap();
+        for text in [json!(null), json!(42), json!("  "), json!("я".repeat(601))] {
+            assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":text})).await.unwrap(),
+                json!({"ok":false, "reason":"invalid_text"}));
+        }
+        let max = "я".repeat(600);
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":max})).await.unwrap(), json!({"ok":true}));
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":" busy "})).await.unwrap(),
+            json!({"ok":false, "reason":"busy"}));
+        host.set_dialog_start_allowed("test", false).unwrap();
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello"})).await.unwrap(),
+            json!({"ok":false, "reason":"permission_denied"}));
+        assert_eq!(*calls.lock().unwrap(), vec![("test".into(), "hello".into(), Some("style".into())),
+            ("test".into(), max, None), ("test".into(), "busy".into(), None)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn dialog_close_needs_the_permission_and_passes_the_mode() {
         let dir = std::env::temp_dir().join(format!("jarvis-dialog-perm-{}", crate::settings::rand_hex(6)));
         let calls = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
@@ -357,6 +499,22 @@ mod tests {
         assert_eq!(host.plugin_rpc(&allowed, "dialog.close", Value::Null).await, Ok(json!(true)));
         assert_eq!(host.plugin_rpc(&allowed, "dialog.close", json!({"now": true})).await, Ok(json!(true)));
         assert_eq!(*calls.lock().unwrap(), vec![("book".to_string(), false), ("book".to_string(), true)]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn speaking_does_not_grant_permission_to_start_a_conversation() {
+        let dir = std::env::temp_dir().join(crate::settings::rand_hex(8));
+        let host = Host::new(dir.clone(), super::super::Hooks {
+            listen: Box::new(|id| Ok(id == "bb")),
+            ..Default::default()
+        });
+        let mut plugin = Manifest { id: "bb".into(), permissions: vec!["say".into(), "dialog".into()], ..Default::default() };
+        assert!(host.plugin_rpc(&plugin, "dialog.listen", Value::Null).await.is_err());
+        plugin.permissions.push("dialog.listen".into());
+        let args = json!({"prompt":"Коротко", "text":"Второй вариант"});
+        assert!(host.plugin_rpc(&plugin, "dialog.rephrase", args).await.unwrap_err().contains("недоступен плагину"));
+        assert_eq!(host.plugin_rpc(&plugin, "dialog.listen", Value::Null).await, Ok(json!(true)));
         let _ = std::fs::remove_dir_all(dir);
     }
 

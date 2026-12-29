@@ -8,7 +8,6 @@
   import { icon } from "#helpers/core.js";
   import { plIcon } from "#state/plugins.js";
   import PluginSettings from "./ConnectionDialog/PluginSettings.svelte";
-  import PluginWarning from "./ConnectionDialog/PluginWarning.svelte";
   import ServiceEditor from "#components/ServiceEditor/ServiceEditor.svelte";
 
   let { openKey } = $props();
@@ -81,9 +80,7 @@
   id="cn-modal" role="dialog" aria-modal="true" aria-labelledby="cn-mt" bind:this={modal}>
   <div class="modal-bg" role="presentation" data-close onclick={closeConnectionDialog}></div>
   <div class="modal-card cn-card" id="cn-card">
-    {#if dialog?.warning}
-      <PluginWarning warning={dialog.warning} close={closeConnectionDialog} />
-    {:else if dialog?.item}
+    {#if dialog?.item}
       {@const item = dialog.item}
       {#key item.key}
         <div class="cn-mh">

@@ -37,7 +37,10 @@ pub async fn permit(State(_app): State<App>, Json(input): Json<Value>) -> Respon
         Ok(h) => h,
         Err(r) => return r,
     };
-    let seconds = input["seconds"].as_u64().unwrap_or(180).min(254) as u16;
+    let seconds = match h.permit_seconds(&input) {
+        Ok(seconds) => seconds,
+        Err(e) => return bad(e),
+    };
     match blocking(move || h.permit(seconds).map(|_| h.snapshot())).await {
         Ok(Ok(v)) => reply(StatusCode::OK, v),
         Ok(Err(e)) => bad(e),
@@ -60,6 +63,28 @@ pub async fn delete_device(State(_app): State<App>, Path(id): Path<String>) -> R
     };
     match blocking(move || h.remove_device(&id)).await {
         Ok(Ok(())) => reply(StatusCode::OK, json!({"ok": true})),
+        Ok(Err(e)) => bad(e),
+        Err(r) => r,
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct ForgetDevice {
+    nwk: u16,
+    last_seen: i64,
+    confirm: bool,
+}
+
+pub async fn forget_device(Path(id): Path<String>, Json(input): Json<ForgetDevice>) -> Response {
+    if !input.confirm {
+        return bad("Подтвердите удаление из YaJarvis");
+    }
+    let h = match home() {
+        Ok(h) => h,
+        Err(r) => return r,
+    };
+    match blocking(move || h.forget_device(&id, input.nwk, input.last_seen)).await {
+        Ok(Ok(())) => super::ok(),
         Ok(Err(e)) => bad(e),
         Err(r) => r,
     }

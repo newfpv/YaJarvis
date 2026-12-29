@@ -38,6 +38,98 @@ fn default_bt_codec_quality() -> String {
     "auto".into()
 }
 
+fn default_widget_size() -> String {
+    "md".into()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelThemeSettings {
+    pub active: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub overrides: BTreeMap<String, String>,
+    #[serde(default)]
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HomeWidgetPlacement {
+    pub id: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub plugin_id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_widget_size")]
+    pub size: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub height: String,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub col: u8,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub row: u8,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub w: u8,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub h: u8,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub config: Value,
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HomeLayoutSettings {
+    #[serde(default)]
+    pub columns: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub widgets: Vec<HomeWidgetPlacement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mobile_widgets: Vec<HomeWidgetPlacement>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelSettings {
+    pub theme: PanelThemeSettings,
+    pub home: HomeLayoutSettings,
+    pub icons: PanelIconSettings,
+    /// Шрифт: название из Google Fonts, `file:<id>` своего, `standard`; пусто — как в теме.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub font: String,
+    pub menu: PanelMenuSettings,
+}
+
+/// Выбор иконок панели: номер набора, `standard` — стандартные, пусто — как в теме.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelIconSettings {
+    pub active: String,
+    pub revision: u64,
+}
+
+/// Порядок меню настроек. Пусто — стандартный; новые пункты панель сама ставит в их раздел.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelMenuSettings {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<MenuGroup>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MenuGroup {
+    pub key: String,
+    pub title: String,
+    pub items: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BtSavedDevice {
@@ -105,6 +197,12 @@ pub enum MusicDisplayStyle {
     #[default]
     #[serde(alias = "mirror")]
     Bars,
+    // Отдельные значения: старый дефолт Bars на Станции 3 оставляет часы.
+    OrionSpectrum,
+    OrionColumns,
+    OrionMirror,
+    OrionPulse,
+    OrionWave,
     /// Бегущая строка из названия текущего трека.
     Title,
     /// Глаза или человечек реагируют на ритм музыки.
@@ -119,6 +217,16 @@ pub enum MusicDisplayStyle {
     Off,
 }
 
+impl MusicDisplayStyle {
+    pub fn supported_on(self, model: &str) -> bool {
+        !self.orion_eq() || model == "station3"
+    }
+
+    pub fn orion_eq(self) -> bool {
+        matches!(self, Self::OrionSpectrum | Self::OrionColumns | Self::OrionMirror | Self::OrionPulse | Self::OrionWave)
+    }
+
+}
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LedSettings {
@@ -281,6 +389,9 @@ pub struct Profile {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub gemini_agent_id: String,
     pub live_model: String,
+    /// Absent on legacy profiles. An explicit empty map opts in to model and voice selection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realtime_options: Option<Map<String, Value>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "nd")]
     pub gemini_models: Vec<String>,
     pub voice: String,
@@ -296,6 +407,8 @@ pub struct Profile {
     pub web_search: bool,
     pub idle_s: f64,
     pub single_reply: bool,
+    /// Вместе с `single_reply`: задал вопрос сам — слушает ответ без имени.
+    pub listen_if_asked: bool,
     #[serde(default)]
     pub stt_silence_s: f64,
     pub prompt: String,
@@ -553,11 +666,67 @@ impl Default for AlarmPrep {
     }
 }
 
+fn is_zero_u32(v: &u32) -> bool { *v == 0 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextSettings {
+    /// Сжимать системные правила (убирать дубликаты правил ожидания).
+    #[serde(skip_serializing_if = "is_false")]
+    pub compact_rules: bool,
+    /// Выносить динамический контекст (время, снимок умного дома) в инструмент get_context для стабильного кэша промпта.
+    #[serde(skip_serializing_if = "is_false")]
+    pub dynamic_via_tool: bool,
+    /// Включать снимок устройств и датчиков умного дома в системный промпт.
+    #[serde(default = "default_true")]
+    pub include_smart_home: bool,
+    /// Включать текущие дату и время в системный промпт.
+    #[serde(default = "default_true")]
+    pub include_time: bool,
+    /// Включать досье о хозяине в системный промпт.
+    #[serde(default = "default_true")]
+    pub include_profile: bool,
+    /// Включать конспект недавних разговоров в системный промпт.
+    #[serde(default = "default_true")]
+    pub include_summary: bool,
+    /// Включать дословные прошлые реплики в системный промпт (выкл = история только в текущем диалоге).
+    #[serde(default = "default_true")]
+    pub include_recent: bool,
+    /// Включать подробные правила подбора видео YouTube в системный промпт.
+    #[serde(default = "default_true")]
+    pub include_video_rules: bool,
+    /// Лимит символов памяти в системном промпте (0 = стандартный).
+    #[serde(skip_serializing_if = "is_zero_u32")]
+    pub memory_chars: u32,
+}
+
+impl Default for ContextSettings {
+    fn default() -> Self {
+        Self {
+            compact_rules: false,
+            dynamic_via_tool: false,
+            include_smart_home: true,
+            include_time: true,
+            include_profile: true,
+            include_summary: true,
+            include_recent: true,
+            include_video_rules: true,
+            memory_chars: 0,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MemorySettings {
     #[serde(skip_serializing_if = "is_false")]
     pub separate: bool,
+    /// Своя память у каждого уверенно узнанного по голосу человека (по слепку), а не по ассистенту.
+    #[serde(skip_serializing_if = "is_false")]
+    pub people: bool,
+    /// Устаревшее поле (до переноса в профиль человека): читается только для миграции.
+    #[serde(default, skip_serializing)]
+    pub people_off: Vec<String>,
     #[serde(skip_serializing_if = "is_false")]
     pub off: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -671,10 +840,37 @@ pub const ALICE_DUCK_DB: (i64, i64) = (6, 30);
 fn default_alice_duck() -> bool { true }
 fn default_alice_duck_db() -> i64 { DEFAULT_ALICE_DUCK_DB }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatGptVoiceTransport {
+    #[default]
+    Auto,
+    Tcp,
+    Udp,
+}
+
+/// Раскладка карточек панели. Не входит в конфигурацию плагина и голосовой каталог.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HaCategories {
+    pub custom: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub icons: BTreeMap<String, String>,
+    pub assignments: BTreeMap<String, String>,
+}
+
+impl HaCategories {
+    fn is_empty(&self) -> bool {
+        self.custom.is_empty() && self.icons.is_empty() && self.assignments.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub home_assistant: Value,
+    #[serde(skip_serializing_if = "HaCategories::is_empty")]
+    pub ha_categories: HaCategories,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub ha_bridge_token: String,
     pub ha_sound_target: String,
@@ -693,6 +889,7 @@ pub struct Settings {
     pub chatgpt_accounts: Vec<crate::chatgpt_accounts::Account>,
     pub chatgpt_active: String,
     pub chatgpt_auto_switch: bool,
+    pub chatgpt_voice_transport: ChatGptVoiceTransport,
     pub xiaomi: Value,
     pub tuya: Value,
     pub elevenlabs_key: String,
@@ -725,6 +922,15 @@ pub struct Settings {
     /// Перебивать ответ голосом: пока Джарвис говорит, в облако идёт настоящий микрофон, а не тишина.
     #[serde(default = "default_true")]
     pub voice_barge_in: bool,
+    /// Молчать, когда имя прозвучало в чужом разговоре: говорят об ассистенте, а не с ним.
+    #[serde(default = "default_true")]
+    pub ignore_mentions: bool,
+    /// Имена других ассистентов не срабатывают, пока идёт разговор с одним из них.
+    #[serde(default = "default_true")]
+    pub keep_assistant: bool,
+    /// На шёпот отвечать шёпотом.
+    #[serde(default = "default_true")]
+    pub whisper_reply: bool,
     /// Короткий нисходящий сигнал, когда Джарвис перестал слушать (тишина после ответа). По умолчанию выключен.
     #[serde(default)]
     pub end_chime: bool,
@@ -736,6 +942,10 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub voice_error_alice: bool,
     pub wake_profile: String,
+    /// Слово `wake_profile` уже назначено ассистенту (раньше оно срабатывало и без этого).
+    pub wake_profile_bound: bool,
+    /// Какому ассистенту его назначила колонка. Пусто — человек добавил слово сам, и смена «активной фразы» его не уберёт.
+    pub wake_profile_owner: String,
     pub wake_check: bool,
     pub wake_sensitivity: i64,
     /// Ноль означает общую чувствительность.
@@ -743,6 +953,12 @@ pub struct Settings {
     pub wake_sensitivity_reply: i64,
     pub mic_boost_db: i64,
     pub mic_gain_db: i64,
+    /// Убирать эхо ответа по сырому микрофону, а не по каналу, который уже почистила прошивка.
+    #[serde(default)]
+    pub echo_raw_mic: bool,
+    /// Рядом с Алисой искать имя в тех же трёх каналах, что и она.
+    #[serde(default)]
+    pub alice_wake_channels: bool,
     pub smart_volume: bool,
     /// Умная громкость колонки как у Алисы: при активации подстроить громкость под шум в комнате.
     #[serde(default)]
@@ -754,6 +970,8 @@ pub struct Settings {
     pub room_eq: [i64; 5],
     pub follow_up_s: f64,
     pub memory: MemorySettings,
+    #[serde(default)]
+    pub context: ContextSettings,
     pub city: String,
     pub timezone: String,
     pub place_moved: bool,
@@ -813,6 +1031,12 @@ pub struct Settings {
     /// Локальный mDNS-домен `<имя>.local` (пусто — `yajarvis`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub local_domain: String,
+    /// DNS-серверы через запятую; пусто — автоматически от сети.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dns_servers: String,
+    /// Режим DNS: auto (как в системе), dhcp (только DNS из DHCP), custom (свои серверы).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dns_mode: String,
     #[serde(default = "default_true")]
     pub native_timers: bool,
     #[serde(default)]
@@ -829,16 +1053,27 @@ pub struct Settings {
     /// Сторож: перезапускает jarvisd, если пропал микрофон или зависла панель. Выключен, пока хозяин не включит.
     #[serde(default)]
     pub watchdog: bool,
+    /// Класть ключи и токены в резервную копию открытым текстом. По умолчанию выключено.
+    #[serde(default)]
+    pub backup_include_sensitive: bool,
     /// Основной источник музыки: id музыкального плагина или `"alice"` (Яндекс Музыка через Алису). Пусто — автоматически.
     #[serde(default)]
     pub music_source: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub alarm_stream_url: String,
     pub offline_home_commands: bool,
+    /// Устаревшее поле (до переноса в профиль человека): читается только для миграции.
+    #[serde(default, skip_serializing)]
     pub bio_enabled: bool,
-    /// Выбирать ассистента по уверенно узнанному голосу в начале разговора. По умолчанию выключено.
-    #[serde(default)]
+    /// Устаревшее поле (до переноса в профиль человека): читается только для миграции.
+    #[serde(default, skip_serializing)]
     pub bio_auto_profile: bool,
+    /// Устаревшее поле (до переноса в профиль человека): читается только для миграции.
+    #[serde(default, skip_serializing)]
+    pub people_auto_assistant: Vec<String>,
+    /// Старые настройки узнавания уже перенесены в профили людей.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub people_migrated: bool,
     /// Порог узнавания голоса по ассистентам, проценты. Нет записи — 81,5.
     pub bio_thresholds: std::collections::BTreeMap<String, f64>,
     pub counteractivation_enabled: bool,
@@ -849,7 +1084,6 @@ pub struct Settings {
     pub led: LedSettings,
     pub dev_mode: bool,
     pub onboarded: bool,
-    pub plugins_warned: bool,
     pub language: String,
     pub radio_off: bool,
     pub night: NightSettings,
@@ -864,13 +1098,14 @@ pub struct Settings {
     pub update_check: bool,
     /// Автообновление ядра.
     pub update_auto: bool,
-    /// Автообновление официальных плагинов и плагинов сообщества; None — как у ядра (старые настройки).
+    /// Автообновление официальных плагинов; None — как у ядра (старые настройки).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_auto_official: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub update_auto_community: Option<bool>,
     pub no_stats: bool,
     pub auto_once: i64,
+
+    #[serde(default, deserialize_with = "by_tree")]
+    pub panel: PanelSettings,
 
     /// Поля модулей и будущих версий: ядро их не трогает, но и не теряет.
     #[serde(flatten)]
@@ -886,6 +1121,7 @@ impl Default for Settings {
         extra.insert("bg_to".into(), Value::from("gdrive"));
         Settings {
             home_assistant: Value::Object(Map::new()),
+            ha_categories: HaCategories::default(),
             ha_bridge_token: String::new(),
             ha_sound_target: String::new(),
             ha_phrases: vec![],
@@ -897,6 +1133,7 @@ impl Default for Settings {
             grok_key: String::new(),
             chatgpt: Value::Object(Map::new()),
             chatgpt_accounts: vec![], chatgpt_active: String::new(), chatgpt_auto_switch: false,
+            chatgpt_voice_transport: ChatGptVoiceTransport::Auto,
             xiaomi: Value::Object(Map::new()),
             tuya: Value::Object(Map::new()),
             elevenlabs_key: String::new(),
@@ -931,17 +1168,24 @@ impl Default for Settings {
             wake_enabled: true,
             wake_interrupt: true,
             voice_barge_in: true,
+            ignore_mentions: true,
+            keep_assistant: true,
+            whisper_reply: true,
             end_chime: false,
             wake_reply_enabled: true,
             wake_reply_instant: false,
             wake_reply_sound: "voice".into(),
             voice_error_alice: true,
             wake_profile: String::new(),
+            wake_profile_bound: false,
+            wake_profile_owner: String::new(),
             wake_check: false,
             wake_sensitivity: 5,
             wake_sensitivity_music: 0,
             wake_sensitivity_reply: 0,
             mic_boost_db: MIC_BOOST_DB.0,
+            echo_raw_mic: false,
+            alice_wake_channels: false,
             mic_gain_db: 0,
             smart_volume: true,
             smart_speaker_volume: false,
@@ -949,6 +1193,7 @@ impl Default for Settings {
             room_eq: [0; 5],
             follow_up_s: 6.0,
             memory: MemorySettings::default(),
+            context: ContextSettings::default(),
             city: String::new(),
             timezone: "UTC".into(),
             place_moved: false,
@@ -979,24 +1224,28 @@ impl Default for Settings {
             bt_route_music: true,
             bt_route_sounds: true,
             local_domain: String::new(),
+            dns_servers: String::new(),
+            dns_mode: String::new(),
             native_timers: true,
             alarm_button_only: false,
             alarm_repeat: false,
             reminder_repeat: true,
             maintenance: false,
             watchdog: false,
+            backup_include_sensitive: false,
             music_source: String::new(),
             alarm_stream_url: String::new(),
             offline_home_commands: false,
             bio_enabled: false,
             bio_auto_profile: false,
+            people_auto_assistant: Vec::new(),
+            people_migrated: false,
             bio_thresholds: Default::default(),
             counteractivation_enabled: false,
             gemini_voice_likes: Vec::new(),
             led: default_led(),
             dev_mode: false,
             onboarded: false,
-            plugins_warned: false,
             language: "ru".into(),
             radio_off: false,
             night: NightSettings::default(),
@@ -1008,9 +1257,9 @@ impl Default for Settings {
             update_check: true,
             update_auto: true,
             update_auto_official: None,
-            update_auto_community: None,
             no_stats: false,
             auto_once: 1,
+            panel: PanelSettings::default(),
             extra,
         }
     }
@@ -1031,15 +1280,19 @@ pub fn has_all(v: &Value, keys: &[&str]) -> bool {
 }
 
 impl Settings {
+    /// Один и тот же идентификатор карточки может означать разные приборы в двух домах.
+    pub fn set_home_assistant(&mut self, config: Value) {
+        if self.home_assistant.get("url") != config.get("url") {
+            self.ha_categories = HaCategories::default();
+        }
+        self.home_assistant = config;
+    }
+
     /// Ночью ставить новые версии официальных плагинов.
     pub fn auto_official_plugins(&self) -> bool {
         self.update_auto_official.unwrap_or(self.update_auto)
     }
 
-    /// Ночью ставить новые версии плагинов сообщества.
-    pub fn auto_community_plugins(&self) -> bool {
-        self.update_auto_community.unwrap_or(self.update_auto)
-    }
 }
 
 impl Settings {
@@ -1233,7 +1486,14 @@ impl Settings {
         HOME_CHANNELS.iter().map(|ch| (ch.to_string(), self.use_home(ch))).collect()
     }
 
+    fn normalize_music_display(&mut self, model: &str) -> bool {
+        if self.led.music_display.supported_on(model) { return false; }
+        self.led.music_display = MusicDisplayStyle::default();
+        true
+    }
+
     pub fn normalize(&mut self) {
+        self.normalize_music_display(crate::hardware::station_model().id);
         self.migrate_wake_words();
         self.migrate_gemini_agent();
     }
@@ -1325,6 +1585,9 @@ struct Hot {
     wake_enabled: AtomicBool,
     wake_interrupt: AtomicBool,
     voice_barge_in: AtomicBool,
+    whisper_reply: AtomicBool,
+    echo_raw_mic: AtomicBool,
+    alice_wake_channels: AtomicBool,
     mic_boost_db: AtomicI64,
     mic_gain_db: AtomicI64,
     wake_sensitivity: AtomicI64,
@@ -1335,6 +1598,10 @@ struct Hot {
     train_limit_mb: AtomicI64,
     tz: RwLock<jiff::tz::TimeZone>,
     dialog_profile: RwLock<Option<String>>,
+    /// Кто сейчас говорит в этом разговоре (по голосу), для личной памяти и подсказок модели.
+    dialog_speaker: RwLock<Option<crate::bio::SpeakerMatch>>,
+    /// Идёт голосовой разговор по слову активации: в режиме «по людям» неузнанный голос = гость без памяти.
+    dialog_voice_active: AtomicBool,
 }
 
 impl Hot {
@@ -1347,6 +1614,9 @@ impl Hot {
             wake_enabled: AtomicBool::new(s.wake_enabled),
             wake_interrupt: AtomicBool::new(s.wake_interrupt),
             voice_barge_in: AtomicBool::new(s.voice_barge_in),
+            whisper_reply: AtomicBool::new(s.whisper_reply),
+            echo_raw_mic: AtomicBool::new(s.echo_raw_mic),
+            alice_wake_channels: AtomicBool::new(s.alice_wake_channels),
             mic_boost_db: AtomicI64::new(s.mic_boost_db),
             mic_gain_db: AtomicI64::new(s.mic_gain_db),
             wake_sensitivity: AtomicI64::new(s.wake_sensitivity),
@@ -1357,6 +1627,8 @@ impl Hot {
             train_limit_mb: AtomicI64::new(s.train_limit_mb),
             tz: RwLock::new(Self::parse_tz(&s.timezone)),
             dialog_profile: RwLock::new(None),
+            dialog_speaker: RwLock::new(None),
+            dialog_voice_active: AtomicBool::new(false),
         }
     }
 
@@ -1364,6 +1636,9 @@ impl Hot {
         self.wake_enabled.store(s.wake_enabled, Ordering::Relaxed);
         self.wake_interrupt.store(s.wake_interrupt, Ordering::Relaxed);
         self.voice_barge_in.store(s.voice_barge_in, Ordering::Relaxed);
+        self.whisper_reply.store(s.whisper_reply, Ordering::Relaxed);
+        self.echo_raw_mic.store(s.echo_raw_mic, Ordering::Relaxed);
+        self.alice_wake_channels.store(s.alice_wake_channels, Ordering::Relaxed);
         self.mic_boost_db.store(s.mic_boost_db, Ordering::Relaxed);
         self.mic_gain_db.store(s.mic_gain_db, Ordering::Relaxed);
         self.wake_sensitivity.store(s.wake_sensitivity, Ordering::Relaxed);
@@ -1382,11 +1657,14 @@ pub struct Store {
     inner: Arc<RwLock<Settings>>,
     path: Arc<PathBuf>,
     hot: Arc<Hot>,
+    secrets: crate::secrets::SecretBox,
 }
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Store> {
         let path = path.as_ref().to_path_buf();
+        let data_dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let secrets = crate::secrets::SecretBox::open(data_dir)?;
         let data = match fs::read(&path) {
             Ok(d) => Some(d),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -1395,13 +1673,20 @@ impl Store {
         let Some(data) = data else {
             let s = Settings { vol_scale: 2, ..Default::default() }; // новая установка — сразу в новой шкале громкости
             let hot = Arc::new(Hot::new(&s));
-            let st = Store { inner: Arc::new(RwLock::new(s)), path: Arc::new(path), hot };
+            let st = Store { inner: Arc::new(RwLock::new(s)), path: Arc::new(path), hot, secrets };
             st.save(&st.inner.read().unwrap())?;
             st.apply_seed()?;
             return Ok(st);
         };
-        let mut s: Settings = serde_json::from_slice(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let mut dirty = migrate(&mut s);
+        let mut raw: serde_json::Value = serde_json::from_slice(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut dirty = crate::secrets::to_seal(data_dir, &raw);
+        let failed = secrets.decrypt_json(&mut raw);
+        if failed > 0 {
+            log::warn!("секреты: {failed} значений не расшифровано в {}, их придётся ввести заново", path.display());
+            dirty = true;
+        }
+        let mut s: Settings = serde_json::from_value(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        dirty |= migrate(&mut s);
         if s.auto_once < 1 || !contains(&data, b"\"auto_once\"") {
             // автообновление теперь по умолчанию: один раз включаем и тем, кто ставил раньше
             s.update_check = true;
@@ -1410,7 +1695,7 @@ impl Store {
             dirty = true;
         }
         let hot = Arc::new(Hot::new(&s));
-        let st = Store { inner: Arc::new(RwLock::new(s)), path: Arc::new(path), hot };
+        let st = Store { inner: Arc::new(RwLock::new(s)), path: Arc::new(path), hot, secrets };
         if dirty {
             st.save(&st.inner.read().unwrap())?;
         }
@@ -1421,6 +1706,9 @@ impl Store {
     pub fn wake_enabled(&self) -> bool { self.hot.wake_enabled.load(Ordering::Relaxed) }
     pub fn wake_interrupt(&self) -> bool { self.hot.wake_interrupt.load(Ordering::Relaxed) }
     pub fn voice_barge_in(&self) -> bool { self.hot.voice_barge_in.load(Ordering::Relaxed) }
+    pub fn whisper_reply(&self) -> bool { self.hot.whisper_reply.load(Ordering::Relaxed) }
+    pub fn echo_raw_mic(&self) -> bool { self.hot.echo_raw_mic.load(Ordering::Relaxed) }
+    pub fn alice_wake_channels(&self) -> bool { self.hot.alice_wake_channels.load(Ordering::Relaxed) }
     pub fn mic_boost_db(&self) -> i64 { self.hot.mic_boost_db.load(Ordering::Relaxed) }
     pub fn mic_gain_db(&self) -> i64 { self.hot.mic_gain_db.load(Ordering::Relaxed) }
     pub fn wake_sensitivity(&self) -> i64 { self.hot.wake_sensitivity.load(Ordering::Relaxed) }
@@ -1436,11 +1724,31 @@ impl Store {
         self.with(|s| s.is_night_in(&tz))
     }
     pub fn set_dialog_profile(&self, id: Option<String>) {
+        if id.is_none() {
+            *self.hot.dialog_speaker.write().unwrap() = None;
+            self.hot.dialog_voice_active.store(false, Ordering::Release);
+        }
         *self.hot.dialog_profile.write().unwrap() = id;
+    }
+
+    pub fn set_dialog_voice_active(&self, active: bool) {
+        self.hot.dialog_voice_active.store(active, Ordering::Release);
+    }
+
+    pub fn dialog_voice_active(&self) -> bool {
+        self.hot.dialog_voice_active.load(Ordering::Acquire)
     }
 
     pub fn dialog_profile_id(&self) -> Option<String> {
         self.hot.dialog_profile.read().unwrap().clone()
+    }
+
+    pub fn set_dialog_speaker(&self, speaker: Option<crate::bio::SpeakerMatch>) {
+        *self.hot.dialog_speaker.write().unwrap() = speaker;
+    }
+
+    pub fn dialog_speaker(&self) -> Option<crate::bio::SpeakerMatch> {
+        self.hot.dialog_speaker.read().unwrap().clone()
     }
 
     pub fn voice_volume(&self) -> i64 {
@@ -1487,8 +1795,17 @@ impl Store {
         Ok(())
     }
 
+    /// Записать те же настройки ещё раз: на диске ключи станут открытыми или зашифрованными, смотря что сейчас нужно.
+    pub fn resave(&self) {
+        if let Err(e) = self.save(&self.inner.write().unwrap()) {
+            log::warn!("настройки: {e}");
+        }
+    }
+
     fn save(&self, s: &Settings) -> io::Result<()> {
-        let data = serde_json::to_vec_pretty(s).map_err(io::Error::other)?;
+        let mut value = serde_json::to_value(s).map_err(io::Error::other)?;
+        self.secrets.encrypt_json(&mut value);
+        let data = serde_json::to_vec_pretty(&value).map_err(io::Error::other)?;
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
@@ -1585,6 +1902,7 @@ pub const MIC_GAIN_DB: (i64, i64) = (0, 42);
 
 fn migrate(s: &mut Settings) -> bool {
     let mut dirty = crate::chatgpt_accounts::ensure(s);
+    dirty |= s.normalize_music_display(crate::hardware::station_model().id);
     let boost = s.mic_boost_db.clamp(MIC_BOOST_DB.0, MIC_BOOST_DB.1);
     if boost != s.mic_boost_db {
         s.mic_boost_db = boost;
@@ -1662,6 +1980,17 @@ fn add_gemini4(p: &mut Profile) {
     }
 }
 
+/// Тип из файла через общее дерево JSON. Напрямую serde собирает разбор каждого типа отдельно для файла,
+/// тела запроса и `Value`, а так на всё хватает одной копии: ядро меньше на десятки килобайт.
+pub(crate) fn read_tree<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    serde_json::from_slice::<Value>(bytes).ok().and_then(|v| serde_json::from_value(v).ok())
+}
+
+/// То же для поля: `#[serde(deserialize_with = "by_tree")]`.
+pub(crate) fn by_tree<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
+    serde_json::from_value(Value::deserialize(d)?).map_err(serde::de::Error::custom)
+}
+
 /// Записать файл атомарно: временный файл рядом, потом rename.
 pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
     let tmp = path.with_extension(format!(
@@ -1730,12 +2059,34 @@ mod tests {
             Ok::<(), io::Error>(())
         })
         .unwrap();
-        let v: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        let raw = fs::read_to_string(&p).unwrap();
+        assert!(!raw.contains("\"plus\""), "аккаунт chatgpt зашифрован на диске");
+        let v = crate::secrets::read_decrypted(&dir, &p).unwrap();
         assert_eq!(v["youtube_refresh"], "x");
         assert_eq!(v["chatgpt"]["plan"], "plus");
         assert_eq!(v["profiles"][0]["future"], 1);
         assert_eq!(v["volume"], 33);
         assert_eq!(v["profiles"][0]["volume"], 30);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_secrets_migrate_on_open() {
+        let dir = std::env::temp_dir().join(format!("jarvis-st-{}", rand_hex(4)));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("settings.json");
+        fs::write(&p, r#"{"openai_key":"sk-legacy","session_key":"sess-legacy","chatgpt":{"access":"tok-legacy"}}"#).unwrap();
+        let first = Store::open(&p).unwrap();
+        assert_eq!(first.get().openai_key, "sk-legacy");
+        assert_eq!(first.get().session_key, "sess-legacy");
+        let raw = fs::read_to_string(&p).unwrap();
+        for secret in ["sk-legacy", "sess-legacy", "tok-legacy"] {
+            assert!(!raw.contains(secret), "секрет остался открытым: {secret}");
+        }
+        let reopened = Store::open(&p).unwrap().get();
+        assert_eq!(reopened.openai_key, "sk-legacy");
+        assert_eq!(reopened.session_key, "sess-legacy");
+        assert_eq!(reopened.chatgpt["access"], "tok-legacy");
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -1757,6 +2108,27 @@ mod tests {
         s.profiles[0].gemini_models.remove(0);
         migrate(&mut s);
         assert_eq!(s.profiles[0].gemini_models, ["gemini-3.8-live", "gemini-3.1-flash-live-preview"]);
+    }
+
+    #[test]
+    fn orion_tuning_import_respects_model() {
+        use MusicDisplayStyle::*;
+        let mut s = Settings::default();
+        for model in ["midi", "mini3pro", "station2", "unknown"] {
+            for style in [OrionSpectrum, OrionColumns, OrionMirror, OrionPulse, OrionWave] {
+                s.led.music_display = style;
+                assert!(!s.normalize_music_display("station3"));
+                assert_eq!(s.led.music_display, style);
+                assert!(s.normalize_music_display(model));
+                assert_eq!(s.led.music_display, Bars);
+                assert!(!s.normalize_music_display(model));
+            }
+            for style in [Off, Bars, Eyes, Title, Elapsed, Remaining] {
+                s.led.music_display = style;
+                assert!(!s.normalize_music_display(model));
+                assert_eq!(s.led.music_display, style);
+            }
+        }
     }
 
     #[test]

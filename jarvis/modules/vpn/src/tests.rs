@@ -56,6 +56,10 @@ fn parses_vless_and_rejects_unsupported_or_ambiguous_settings() {
     ))
     .unwrap();
     assert_eq!(tls_chrome.info()["fingerprint"], "rustls");
+    // h3 рядом с h2 — обычная подписка: сервер умеет больше, чем мы, и это не повод её отклонять.
+    for alpn in ["h2%2Ch3", "h3%2Ch2%2Chttp%2F1.1", "h3%2Chttp%2F1.1"] {
+        assert!(Config::parse(&format!("vless://{UUID}@example.org:443?security=tls&alpn={alpn}")).is_ok(), "{alpn}");
+    }
     let reality_default = Config::parse(&format!(
         "vless://{UUID}@example.org:443?security=reality&pbk={valid_pbk}&sni=example.org"
     ))

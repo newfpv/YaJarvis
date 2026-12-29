@@ -14,7 +14,6 @@
   const AUTO = [
     ["auto", "Ядро Джарвиса", "Новая версия ставится сама, Джарвис перезапускается за 20 секунд"],
     ["auto_official", "Официальные плагины", "Погода, музыка, умный дом и другие плагины YaJarvis"],
-    ["auto_community", "Плагины сообщества", "Плагины других авторов — из их репозиториев на GitHub"],
   ];
   let releasesUrl = $derived(
     update?.repo ? `https://github.com/${update.repo}/releases` : "https://github.com/newfpv/YaJarvis/releases"

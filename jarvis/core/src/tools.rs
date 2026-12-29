@@ -37,6 +37,7 @@ pub type MusicFastFn=Arc<dyn Fn(String)->crate::plugins::BoxFut<Option<String>>+
 #[derive(Clone)]
 pub struct ActiveWake {
     pub wake_id: String,
+    pub profile_id: String,
     pub clip: Vec<i16>,
     pub prob: f32,
 }
@@ -745,17 +746,31 @@ impl Tools {
         false
     }
 
-    /// Текст для инструкций бэкенда: время, устройства с возможностями, сценарии с фразами.
-    pub async fn context(&self) -> String {
+    fn time_context(&self) -> String {
         let now = self.store.with(|s| s.now());
-        let mut b = format!("\n\nСейчас {}, {}.", now.strftime("%d.%m.%Y %H:%M"), DAYS[now.weekday().to_sunday_zero_offset() as usize]);
-        // Independent providers must not add their cold-start delays together.
-        // Definitions are still prepared after context, so their first catalog is ready.
+        format!("Сейчас {}, {}.", now.strftime("%d.%m.%Y %H:%M"), DAYS[now.weekday().to_sunday_zero_offset() as usize])
+    }
+
+    async fn smart_home_context(&self) -> String {
         let ha=async{if self.use_ch("homeassistant") && self.ha_alive().await{as_str(&self.vendor("homeassistant","context",Value::Null,Duration::from_secs(4)).await.unwrap_or_default())}else{String::new()}};
         let vendor=|ch|async move{if self.use_ch(ch) && self.ready(ch){as_str(&self.vendor(ch,"context",Value::Null,Duration::from_secs(5)).await.unwrap_or_default())}else{String::new()}};
         let yandex=async{if self.use_ch("yandex"){self.yandex("context",Value::Null,Duration::from_secs(5)).await.map(|v|as_str(&v)).unwrap_or_default()}else{String::new()}};
         let (ha,xiaomi,smartlife,yandex)=tokio::join!(ha,vendor("xiaomi"),vendor("smartlife"),yandex);
-        b+=&ha;b+=&xiaomi;b+=&smartlife;
+        let mut b = String::new();
+        b += &ha;
+        b += &xiaomi;
+        b += &smartlife;
+        if let Some(home) = crate::home::get() {
+            b += &home.context();
+        }
+        if self.use_ch("yandex") {
+            b += &yandex;
+        }
+        b
+    }
+
+    async fn static_meta_context(&self, force_room: bool) -> String {
+        let mut b = String::new();
         if let crate::plugins::YandexAccounts::Known(list) = self.host.yandex_accounts(Duration::from_millis(250)).await
             && let Some(arr) = list["accounts"].as_array()
             && arr.len() > 1
@@ -801,12 +816,7 @@ impl Tools {
                 items.join(", ")
             );
         }
-        if let Some(home) = crate::home::get() {
-            b += &home.context();
-        }
-        if self.use_ch("yandex") {
-            b += &yandex;
-        } else {
+        if force_room || !self.use_ch("yandex") {
             let room = self.room();
             if !room.is_empty() {
                 b += &room_line(&room);
@@ -818,12 +828,30 @@ impl Tools {
         b
     }
 
+    /// Текст для инструкций бэкенда: время, устройства с возможностями, сценарии с фразами.
+    pub async fn context(&self) -> String {
+        let ctx_cfg = self.store.with(|s| s.context.clone());
+        if ctx_cfg.dynamic_via_tool {
+            return self.static_meta_context(true).await;
+        }
+        let mut b = String::new();
+        if ctx_cfg.include_time {
+            b += "\n\n";
+            b += &self.time_context();
+        }
+        if ctx_cfg.include_smart_home {
+            b += &self.smart_home_context().await;
+        }
+        b += &self.static_meta_context(!ctx_cfg.include_smart_home).await;
+        b
+    }
+
     pub async fn definitions(&self) -> Vec<Value> {
         self.definitions_except(None).await
     }
 
     pub async fn definitions_except(&self, skip_plugin: Option<&str>) -> Vec<Value> {
-        let mut defs = vec![def("set_speaker_volume")];
+        let mut defs = vec![def("set_speaker_volume"), def("get_speaker_volume")];
         if crate::hardware::has_battery() {
             defs.push(def("get_battery_status"));
         }
@@ -979,11 +1007,17 @@ impl Tools {
             defs.push(def("recall_conversation"));
             defs.push(def("edit_memory"));
         }
+        if self.store.with(|s| s.context.dynamic_via_tool) {
+            defs.push(def("get_context"));
+        }
         if self.has_active_wake_review() {
             defs.push(def("review_current_wake"));
         }
         if self.has_voice_session() {
             defs.push(def("end_conversation"));
+        }
+        if self.session_ctx.lock().unwrap().as_ref().is_some_and(|c| c.not_called.is_some()) {
+            defs.push(def("not_for_me"));
         }
         if self.store.with(|s| s.led.enabled && s.led.moods) && crate::led::moods_available() {
             defs.push(def("show_mood"));
@@ -1001,7 +1035,8 @@ impl Tools {
     /// Realtime models can call a tool before the destination at the end of
     /// the transcript arrives. Only the local command loop owns these actions.
     pub(crate) fn speaker_handles(&self, text: &str) -> bool {
-        crate::multiroom::house::matches(text)
+        crate::stopwatch::parse(text, self.timers.as_ref().map(|tm| &tm.stopwatch)).is_some()
+            || crate::multiroom::house::matches(text)
             || self.local_vacuum_room(text)
             || crate::led_scene::lamp_command(text).is_some()
             || crate::delayed::matches(text, &self.store.now())
@@ -1100,9 +1135,9 @@ impl Tools {
                 None => "Отложенные действия недоступны.".into(),
             };
         }
-        if name == "set_speaker_volume" {
-            // Без уровня это вопрос «какая громкость?»: только читаем, ничего не меняя.
-            if a.get("level").is_none_or(Value::is_null) {
+        if name == "set_speaker_volume" || name == "get_speaker_volume" {
+            // Узнать громкость — отдельный инструмент: на вопрос модель присылала level 0, и звук пропадал (#417).
+            if name == "get_speaker_volume" || a.get("level").is_none_or(Value::is_null) {
                 return tokio::task::spawn_blocking(crate::speakervol::speaker_volume).await.ok().flatten()
                     .map_or_else(|| "Не удалось узнать громкость.".into(), |n| format!("Сейчас громкость колонки {n} из 10."));
             }
@@ -1116,6 +1151,43 @@ impl Tools {
             };
         }
         let field = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if name == "get_context" {
+            let section = field("section");
+            let time = self.time_context();
+            let home_out = async {
+                let h = self.smart_home_context().await;
+                let trimmed = h.trim();
+                if trimmed.is_empty() {
+                    "Устройства умного дома не подключены.".to_string()
+                } else {
+                    trimmed.to_string()
+                }
+            };
+            let mem_out = || {
+                let dialog = self.store.dialog_profile_id();
+                let scope = self.store.with(|s| s.memory.separate.then(|| dialog.unwrap_or_else(|| s.active_profile().id)));
+                self.memory
+                    .as_ref()
+                    .filter(|m| m.enabled())
+                    .map(|m| m.scoped(scope.as_deref()).context(crate::memory::KEEP_CHARS))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Память пуста или выключена.".to_string())
+            };
+            return match section.as_str() {
+                "time" => time,
+                "home" => home_out.await,
+                "memory" => mem_out(),
+                _ => {
+                    let h = home_out.await;
+                    let m = mem_out();
+                    [time, h, m]
+                        .into_iter()
+                        .filter(|s| !s.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
+                }
+            };
+        }
         if name == "set_lamp" {
             let wanted = match field("lamp").as_str() {
                 "off" | "" => None,
@@ -1304,19 +1376,56 @@ impl Tools {
         if matches!(name, "recall_conversation" | "edit_memory")
             && let Some(m) = self.memory.as_ref().filter(|m| m.enabled()) {
             let dialog = self.store.dialog_profile_id();
-            let scope = self.store.with(|s| s.memory.separate.then(|| dialog.unwrap_or_else(|| s.active_profile().id)));
+            let s = self.store.get();
+            let pid = dialog.clone().unwrap_or_else(|| s.active_profile().id);
+            let scope = crate::memory::memory_scope(&self.store, &s, &pid);
+            if scope.as_deref() == Some(crate::memory::GUEST_SCOPE) {
+                return if name == "recall_conversation" {
+                    "Гостей и незнакомые голоса я не запоминаю — вспоминать о них нечего. Так и скажи.".into()
+                } else {
+                    "Гостей и незнакомые голоса я не запоминаю. Если хочешь, чтобы я тебя помнил, скажи: «запомни, это <имя>».".into()
+                };
+            }
             let m = m.scoped(scope.as_deref());
             if name == "recall_conversation" {
                 let (q, d) = (field("query"), field("date"));
                 if q.is_empty() && d.is_empty() {
                     return "Скажи, что вспомнить: ключевые слова или день.".into();
                 }
+                // Личная память ищет и по общей семейной (если у профильной памяти есть корневая).
                 return m.search(&q, &d);
             }
             if name == "edit_memory" {
                 let words: Vec<String> = a.get("words").and_then(Value::as_array).map(|w| w.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
-                return m.edit(&field("forget"), &field("remember"), &words);
+                let forget = field("forget");
+                let remember = field("remember");
+                // «Запомни в семейную память …» (scope: "family") — пишем в общий семейный слой дома.
+                if field("scope") == "family" && !remember.is_empty() && forget.is_empty() {
+                    return m.add_family(&remember);
+                }
+                // Своя память у каждого человека: неузнанному голосу не даём переписать имя хозяина.
+                let voice_dialog = s.memory.people && self.store.dialog_profile_id().is_some();
+                let confident_speaker = self.store.dialog_speaker().is_some_and(|m| m.confident);
+                let r = remember.to_lowercase().replace('ё', "е");
+                let owner_name_edit = ["имя хозяина", "хозяина зовут", "хозяин по имени", "меня зовут"].iter().any(|p| r.contains(p));
+                if voice_dialog && !confident_speaker && owner_name_edit && !remember.is_empty() {
+                    log::info!("память: отказ менять имя хозяина — голос не узнан уверенно");
+                    return "Голос сейчас не узнан уверенно, поэтому имя хозяина менять не буду. Уточни, кто говорит, или попроси запомнить без имени хозяина.".into();
+                }
+                return m.edit(&forget, &remember, &words);
             }
+        }
+        if name == "not_for_me" {
+            let ctx = self.session_ctx.lock().unwrap().clone();
+            let Some((not_called, user_turn)) = ctx.and_then(|c| Some((c.not_called?, c.user_turn))) else {
+                return "Сейчас это недоступно: ответь человеку.".into();
+            };
+            // Модель решает по звуку и может опередить расшифровку.
+            for _ in 0..7 {
+                if !user_turn().text.is_empty() { break; }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            return if not_called() { "Разговор закрыт. Молчи." } else { "Отказ: обращаются к тебе. Ответь на эту фразу." }.into();
         }
         if name == "end_conversation" {
             let ctx = self.session_ctx.lock().unwrap().clone();
@@ -1436,6 +1545,7 @@ impl Tools {
                 "training.review_wake",
                 json!({
                     "wake_id": wake.wake_id,
+                    "profile_id": wake.profile_id,
                     "label": label,
                     "pcm": pcm_b64,
                     "prob": wake.prob,
@@ -1617,7 +1727,11 @@ impl Tools {
                 if let Some(obj) = weather_args.as_object_mut() { obj.remove("city"); }
                 weather_args.to_string()
             } else { args.to_owned() };
-            if let Some(res) = self.host.call_tool(name, &args).await {
+            let speaker = self.wait_session_speaker(Duration::from_millis(600)).await;
+            // Живой голос зовёт инструмент и раньше `dialog.thinking`, и без него: реплику берём из разговора.
+            let turn = self.session_ctx.lock().unwrap().as_ref().map(|ctx| (ctx.user_turn)())
+                .filter(|turn| turn.turn_id != 0 && !turn.text.is_empty());
+            if let Some(res) = self.host.call_tool_by(name, &args, speaker.as_ref(), turn.as_ref()).await {
                 log::info!("инструмент плагина {name} → {}", crate::plugins::clip(&res, 200));
                 if name == "get_weather" {
                     crate::led::show_weather_text(&res);
@@ -1771,8 +1885,6 @@ pub(crate) fn normalize_music_control_command(command: &str, user_text: Option<&
     fixed.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Источник по умолчанию — Алиса: плагин нужен, только если его назвали, дали ссылку
-/// или просят лайки либо плейлист.
 tokio::task_local! {
     /// Просьба из текстового чата. В разговоре голосом её хранит `session_ctx`.
     pub(crate) static ASKED: String;
@@ -1790,6 +1902,8 @@ fn guessed_music(providers: &[crate::plugins::MusicProvider], query: &str, user:
     (wave && !user.trim().is_empty() && !fastcmd::norm_text(user).contains("волн")).then_some(false)
 }
 
+/// Источник по умолчанию — Алиса: плагин нужен, только если его назвали, дали ссылку
+/// или просят лайки либо плейлист.
 fn alice_plays_by_default(providers: &[crate::plugins::MusicProvider], query: &str, user_text: Option<&str>) -> bool {
     crate::music::parse_query_intent(query).is_none()
         && !query.contains("://")
@@ -1888,6 +2002,7 @@ mod tests {
             stop_session: Arc::new(|| {}),
             stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             user_turn: Arc::new(|| crate::session::UserTurnSnapshot {
+                recent: Vec::new(),
                 turn_id: 0,
                 text: String::new(),
                 user_turns: 0,
@@ -1943,6 +2058,14 @@ mod tests {
         ctx.claim_schedule = { let d = dialog.clone(); Arc::new(move |key| d.claim_cloud_schedule(key)) };
         let _guard = tools.enter_voice_session(ctx);
 
+        // GPT Live может начать делегирование до завершения локального разбора.
+        dialog.on_streamed_user_final("Джарвис Включи секундомер");
+        dialog.note_tool_call();
+        assert!(tools.speaker_handles("Включи секундомер"));
+        assert!(tools.taken_by_speaker("schedule", args).await.is_some());
+        assert!(dialog.claim_local_schedule());
+        dialog.finish_for_readback();
+
         // модель первая, повтор того же вызова не ставит второй таймер
         dialog.on_streamed_user_final("поставь таймер на пять минут");
         assert!(tools.taken_by_speaker("schedule", args).await.is_none());
@@ -1960,9 +2083,12 @@ mod tests {
 
     #[test]
     fn defs_load() {
-        for n in ["get_battery_status", "home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "review_current_wake", "end_conversation", "schedule", "bluetooth", "show_mood", "set_lamp", "delayed_action"] {
+        for n in ["get_battery_status", "home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "get_context", "review_current_wake", "not_for_me", "end_conversation", "schedule", "bluetooth", "show_mood", "set_lamp", "delayed_action"] {
             assert_eq!(super::def(n)["name"], n, "{n}");
         }
+        // Вопрос о громкости не должен её менять (#417): у чтения нет параметров, у установки уровень обязателен.
+        assert_eq!(super::def("get_speaker_volume")["parameters"]["properties"], json!({}));
+        assert_eq!(super::def("set_speaker_volume")["parameters"]["required"], json!(["level"]));
     }
 
     #[test]
@@ -2157,6 +2283,7 @@ mod tests {
         assert!(out_res.contains("только во время голосового"));
 
         let mk_snap = |turn_id: i64, text: &str| crate::session::UserTurnSnapshot {
+            recent: Vec::new(),
             turn_id,
             text: text.to_string(),
             user_turns: 1,
@@ -2475,12 +2602,15 @@ mod tests {
             profile_id: String::new(),
             score: 0.92,
             confident: true,
+            memory: true,
+            auto_assistant: false,
         }));
         let _guard = tools.enter_voice_session(VoiceSessionContext {
             close_after_reply: Arc::new(|| {}),
             stop_session: Arc::new(|| {}),
             stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             user_turn: Arc::new(|| crate::session::UserTurnSnapshot {
+                recent: Vec::new(),
                 turn_id: 1,
                 text: "включи мою волну".into(),
                 user_turns: 1,
@@ -2540,6 +2670,32 @@ mod tests {
         assert!(calls[0].speaker.is_none());
         assert!(calls[1].account.is_none());
         assert_eq!(calls[1].speaker.as_ref().map(|s| s.id.as_str()), Some("vp-dima"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn dynamic_via_tool_moves_time_to_get_context() {
+        let dir = std::env::temp_dir().join(format!("jarvis-getctx-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let tools = Tools::new(host.clone(), store.clone());
+
+        let default_ctx = tools.context().await;
+        assert!(default_ctx.contains("Сейчас "));
+        assert!(!tools.definitions().await.iter().any(|d| d["name"] == "get_context"));
+
+        store
+            .update(|s| -> std::io::Result<()> {
+                s.context.dynamic_via_tool = true;
+                Ok(())
+            })
+            .unwrap();
+        let static_ctx = tools.context().await;
+        assert!(!static_ctx.contains("Сейчас "));
+        assert!(tools.definitions().await.iter().any(|d| d["name"] == "get_context"));
+        let reply = tools.call("get_context", r#"{"section":"time"}"#).await;
+        assert!(reply.starts_with("Сейчас "), "{reply}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

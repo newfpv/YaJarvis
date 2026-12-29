@@ -1,5 +1,7 @@
 //! Before the first rename, persist a rollback plan on the same filesystem.
-use super::{RESTORE_PLUGINS_FILE, allowed_backup_path, is_secret_path, sync_dir};
+use super::{RESTORE_PLUGINS_FILE, allowed_backup_path, sync_dir};
+#[cfg(unix)]
+use super::is_secret_path;
 use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind, Write};
 use std::{fs, io, path::Path};

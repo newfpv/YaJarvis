@@ -4,21 +4,22 @@
   --line:#303039; --soft-line:#ffffff12; --soft:#1c1c22; --fg:#f7f5f4;
   --fg2:#b0afb9; --fg3:#9898a5; --acc:#ff8c43; --acc-ink:#ffb680;
   --acc-soft:#432d23; --on-acc:#211309;
+  --bg-glow:#a6542b2e; --side-bg:#15151a; --chat-bg:#15151b;
   --panel-edge:inset 0 1px #ffffff04,0 6px 26px #0000000a;
   --space:clamp(12px,1.15vw,18px);
-  --radius:22px; --pad:clamp(16px,1.5vw,22px);
+  --radius:16px; --pad:clamp(16px,1.5vw,22px);
 }
 body {background:var(--bg0);font-variant-numeric:tabular-nums}
-body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transparent 60%);opacity:1}
-.app .side {background:#15151a;border-right:1px solid #ffffff0b;padding:18px 12px 12px}
+body::before {background:radial-gradient(ellipse at 75% -10%,var(--bg-glow),transparent 60%);opacity:1}
+.app .side {background:var(--side-bg);border-right:1px solid var(--soft-line);padding:18px 12px 12px}
 .app .brand {margin-bottom:20px}
 .side .nav-group {font-size:11px;letter-spacing:.08em;text-transform:uppercase;margin-top:10px}
 .side .nav a,.side .navbtn {border-radius:13px;font-size:14px;min-height:42px}
-.side .nav a.on {background:linear-gradient(110deg,#ff833728,#ff883312);color:var(--acc-ink)}
+.side .nav a.on {background:color-mix(in srgb,var(--acc) 18%,transparent);color:var(--acc-ink)}
 .app .view {max-width:1590px;min-width:0}
 .view .ph {margin-bottom:var(--space)}
 .view h1 {font-size:clamp(26px,2.4vw,36px);line-height:1.2;letter-spacing:-.04em}
-.view :is(.card,.sec,.tg) {border:1px solid var(--soft-line);box-shadow:var(--panel-edge);border-radius:16px}
+.view :is(.card,.sec,.tg) {border:1px solid var(--soft-line);box-shadow:var(--panel-edge);border-radius:var(--radius)}
 .view :is(.sec-h h2,.card-head h2) {letter-spacing:-.025em}
 .view :is(.btn,.seg button,.section-pills button) {font-weight:680;transition:background .16s,color .16s,box-shadow .16s}
 .app dialog input[type=search]:focus-visible {outline:none}
@@ -27,12 +28,12 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
 .app .jelly:focus-visible {border-radius:10px}
 .app .jelly:focus-visible .j-track {outline:none}
 .app :is(input:not([type=checkbox],[type=radio],[type=range],[type=file]),select,textarea):focus-visible {outline:none}
-.app .section-pills {background:#ffffff08;border:1px solid var(--soft-line);border-radius:16px}
-.app .section-pills button.on {background:#ffffff10;border-color:#ffffff08;color:var(--fg);box-shadow:0 2px 6px #0002}
+.app .section-pills {background:color-mix(in srgb,var(--fg) 5%,transparent);border:1px solid var(--soft-line);border-radius:16px}
+.app .section-pills button.on {background:var(--card);border-color:var(--soft-line);color:var(--fg);box-shadow:0 2px 6px rgb(0 0 0 / .08)}
 .app .section-pills button {border-radius:12px}
 .service-search {position:relative;display:flex;align-items:center;margin-bottom:16px;max-width:520px}
 .service-search .ic {position:absolute;left:15px;color:var(--fg2);width:18px;height:18px}
-.view .service-search input {appearance:none;width:100%;padding:0 12px 0 44px;border-radius:11px;min-height:42px;border:1px solid var(--soft-line);background:#ffffff06;color:var(--fg);font:inherit}
+.view .service-search input {appearance:none;width:100%;padding:0 12px 0 44px;border-radius:11px;min-height:42px;border:1px solid var(--soft-line);background:var(--card);color:var(--fg);font:inherit}
 .ph-row,.device-status,.project-links,.project-links a,.setup-gaps,.setup-gaps a {display:flex;align-items:center}
 .ph-row {justify-content:space-between;gap:14px}
 .view .overview-heading {margin:0 0 18px;gap:8px;align-items:center;flex-wrap:nowrap}
@@ -55,7 +56,7 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
 }
 .dashboard > *,.dashboard .np {min-width:0;margin:0}
 .dashboard :is(.card,.tg,.kpi),.view[data-route=speaker] .vol-card {
-  background:#1b1b22;border:1px solid #ffffff12;box-shadow:0 1px 3px #0001;border-radius:16px
+  background:var(--card);border:1px solid var(--soft-line);box-shadow:0 1px 3px #0001;border-radius:var(--radius)
 }
 .dashboard .kpis {grid-area:metrics;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:var(--space);margin:0}
 .dashboard .kpi {position:relative;min-width:0;padding:14px 18px 15px;min-height:112px;gap:6px}
@@ -67,7 +68,7 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
 .dashboard .kpi .spark .l {stroke-width:1.2;vector-effect:non-scaling-stroke}
 .dashboard .tg {grid-area:chat;min-width:0;height:auto;position:static;min-height:0;overflow:hidden}
 .dashboard .tg-h {height:60px;padding:0 16px;flex:none}
-.dashboard .tg-body {flex:1 1 0;height:0;padding:15px 18px;scrollbar-width:none;background:radial-gradient(#ffffff09 1px,transparent 1px) center/18px 18px,#15151b}
+.dashboard .tg-body {flex:1 1 0;height:0;padding:15px 18px;scrollbar-width:none;background:radial-gradient(color-mix(in srgb,var(--fg) 7%,transparent) 1px,transparent 1px) center/18px 18px,var(--chat-bg)}
 .tg-body:has(.tg-empty)::before {display:none}
 .dashboard .tg-f {padding:10px 12px;min-height:66px}
 .dashboard .tg-f .rb {flex:none}
@@ -82,7 +83,7 @@ body::before {background:radial-gradient(ellipse at 75% -10%,#a6542b2e,transpare
 .dashboard .home-logs .card-head {padding:0 18px 10px}
 .dashboard :is(.tg-body,.home-logs,.logbox,.agenda,.events)::-webkit-scrollbar,
 dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
-.dashboard .home-logs .ll {padding:1px 18px;white-space:pre-wrap;overflow-wrap:anywhere;line-height:19px}
+.dashboard .home-logs .ll {padding:1px 18px;white-space:pre-wrap;overflow-wrap:break-word;line-height:19px}
 .dashboard .home-logs .logbox {padding:0 0 12px;mask-image:none;scrollbar-width:none}
 .app .nav {gap:2px}
 .app .side .nav-group {margin:13px 15px 6px}
@@ -105,7 +106,7 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
   .dashboard .tg-f input[type=text] {padding-inline:12px}
 }
 @media(max-width:860px) {
-  .app .view {padding-top:calc(14px + env(safe-area-inset-top))}
+  .app .view {padding-top:calc(14px + env(safe-area-inset-top));padding-bottom:calc(92px + env(safe-area-inset-bottom))}
   .app .ph-row {gap:8px;margin-bottom:14px}
   .dashboard {grid-template-columns:minmax(0,1fr);grid-template-areas:"player" "agenda" "chat" "logs" "metrics";gap:12px}
   .dashboard .tg {min-height:0;height:clamp(290px,calc(100dvh - 465px),540px)}
@@ -124,10 +125,13 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
   .view .security-group .btn {height:auto;max-width:100%;line-height:1.4;white-space:normal}
 }
 @media(max-width:680px) {
-  .view .overview-heading {display:grid;grid-template-columns:1fr auto;gap:2px 6px}
-  .overview-heading > div {display:contents}
+  .view .overview-heading {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 8px;align-items:center}
+  .overview-heading > .overview-title {display:contents}
+  .overview-heading h1 {white-space:nowrap}
+  .overview-heading > .home-head-actions {grid-column:2;grid-row:1;justify-content:flex-end;flex-wrap:nowrap}
+  .overview-heading.is-editing > .home-head-actions {grid-column:1/-1;grid-row:3;justify-content:stretch;margin-top:6px}
   .overview-heading .sub {grid-column:1/-1;grid-row:2;font-size:12px;margin:0}
-  .device-status {padding-inline:10px;gap:8px;font-size:12px;background:none;border:0}
+  .device-status {padding-inline:8px;gap:6px;font-size:12px;background:none;border:0}
   .dashboard .kpis {grid-template-columns:repeat(2,minmax(0,1fr))}
   .dashboard .kpis .kpi:last-child:nth-child(odd) {grid-column:1/-1}
   .dashboard .kpi .value span {font-size:11px}
@@ -186,7 +190,7 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
   .view[data-route=speaker] .vol-card {gap:10px;padding-block:14px}
 }
 
-.view input[type=date] {height:44px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:12px;font:inherit;color-scheme:dark}
+.view input[type=date] {height:44px;background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:12px;font:inherit;color-scheme:inherit}
 .view[data-route=speaker] .vol-card {border-radius:var(--radius)}
 @media(max-width:860px) {
 }
@@ -201,7 +205,9 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
     grid-template-rows:auto minmax(0,1fr);gap:var(--space);align-items:center;
   }
   .view[data-route=home] .overview-heading {display:contents}
-  .overview-heading > div {grid-area:heading}
+  .overview-heading > .overview-title {grid-area:heading;min-width:0;overflow:hidden}
+  .overview-heading .sub {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .overview-heading > .home-head-actions {grid-area:device;display:flex;align-items:center;gap:8px;justify-content:flex-end;flex-wrap:nowrap}
   .overview-heading .device-status {grid-area:device}
   .view[data-route=home] :is(.notice,.project-links) {grid-area:project;margin:0}
   .view[data-route=home] .notice {background:transparent;padding:0;gap:10px;border:none;font-size:13px}
@@ -222,8 +228,9 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
 }
 @media(min-width:861px) and (max-height:840px) {
   .app .view[data-route=home] {--radius:17px}
-  .overview-heading > div {display:flex;align-items:baseline;gap:15px;flex-wrap:wrap}
-  .overview-heading .sub {margin:0;font-size:12px}
+  .overview-heading > .overview-title {display:flex;align-items:baseline;gap:12px;flex-wrap:nowrap;min-width:0}
+  .overview-heading > .overview-title h1 {flex:none;white-space:nowrap}
+  .overview-heading .sub {margin:0;font-size:12px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .dashboard .kpi .value b {font-size:22px;line-height:24px}
   .dashboard .home-logs {padding-block:7px}
   .dashboard .logbox .ll {font-size:11px;line-height:17px}
@@ -251,7 +258,7 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
 }
 /* One slim volume control on the dashboard, speaker and player pages. */
 #np-vol .jelly {min-width:0;touch-action:pan-y;height:32px}
-#np-vol .j-track {top:calc(50% - 1.5px);height:3px;background:#ffffff30}
+#np-vol .j-track {top:calc(50% - 1.5px);height:3px;background:color-mix(in srgb,var(--fg) 22%,transparent)}
 #np-vol .j-goo {top:calc(50% - 80px);filter:none;clip-path:inset(0 26px)}
 #np-vol .j-thumb {width:10px;height:10px;margin:6px;box-shadow:0 1px 3px #0004}
 #np-vol .j-fill,#np-vol .j-thumb {background:var(--fg)}
@@ -273,19 +280,21 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
 .music-panel .np-info:hover .np-title {color:var(--acc-ink)}
 .music-panel .np .np-title {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:clamp(17px,4.7cqw,21px);font-weight:700;line-height:1.28}
 .music-panel .np .np-artist {font-size:clamp(13px,3.55cqw,15px);font-weight:500;line-height:1.3;margin-top:3px}
+/* Поверх обложки текст всегда светлый, какой бы ни была тема. */
+.music-panel .np:has(img.ok) {--fg:#fff;--fg2:#ffffffd1;--fg3:#ffffffa6;--ink2:#ffffffe6;--raise2:#ffffff33;--soft-line:#ffffff2b;--acc-ink:color-mix(in srgb,var(--acc) 62%,#fff);color:#fff}
 .music-panel .np:has(img.ok) :is(.np-artist,.progress) {color:#ffffffce}
 .music-panel .open-player {grid-area:open;display:flex;align-items:center;justify-content:end;gap:8px;min-width:42px;height:42px;color:var(--fg2)}
 .music-panel .np .np-eq {height:15px}
 .music-panel .np .np-eq i {background:var(--fg);border-radius:3px}
 .music-panel .np .controls {width:100%;margin:0;justify-content:space-between;gap:0}
 .music-panel .np .controls .cbtn {width:46px;height:44px;background:transparent;box-shadow:none;color:var(--fg);border-radius:14px}
-.music-panel .np .controls .cbtn:hover {background:#ffffff12}
+.music-panel .np .controls .cbtn:hover {background:color-mix(in srgb,var(--fg) 8%,transparent)}
 .music-panel .np .controls .cbtn.liked {color:var(--acc-ink)}
 .music-panel .np .controls .cbtn .ic {width:21px;height:21px}
 .music-panel .np .controls .cbtn.big .ic {width:31px;height:31px}
 .music-panel .np .controls .cbtn:first-child .ic {width:16px;height:16px}
 .music-panel .np .progress {grid-template-columns:37px minmax(0,1fr) 37px;gap:9px;margin:0;font:550 12px var(--sans);font-variant-numeric:tabular-nums}
-.music-panel .progress .j-track {height:5px;top:calc(50% - 2.5px);background:#ffffff38}
+.music-panel .progress .j-track {height:5px;top:calc(50% - 2.5px);background:color-mix(in srgb,var(--fg) 22%,transparent)}
 .music-panel .progress .j-fill,.music-panel .progress .j-thumb {background:var(--fg)}
 .music-panel .progress .j-goo {filter:none;opacity:0}
 .music-panel .progress .jelly:is(:hover,:focus-visible,:active) .j-goo {opacity:1}
@@ -362,7 +371,7 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
   .app .settings-frame:not(.overlay) .view.pinned-page{container-type:inline-size;padding-bottom:48px}
   .app .view:is(.pinned-page,[data-route^="p:"])>*{max-width:1060px}
   .app .settings-frame:not(.overlay) .view.pinned-page > :not(dialog,style,script){width:100%;margin-inline:auto}
-  .app .view.pinned-page:is([data-route=plugins],[data-route=charts],[data-route=logs],[data-route=connections],[data-route=characters])>*{max-width:1280px}
+  .app .view.pinned-page:is([data-route=plugins],[data-route=themes],[data-route=charts],[data-route=logs],[data-route=connections],[data-route=characters])>*{max-width:1280px}
   .app .settings-frame .view[data-route=console]{display:flex;flex-direction:column;padding-bottom:24px}
   .app .settings-frame:not(.overlay) .view.pinned-page[data-route=console]{height:min(1060px,100dvh);padding-bottom:24px}
   .app .view.pinned-page[data-route=logs]{display:flex;flex-direction:column;height:min(1060px,100dvh);overflow:hidden;padding-bottom:24px}
@@ -372,13 +381,63 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
   .app .view[data-route^="p:"] .savebar{border-top-color:var(--soft-line);margin-top:12px}
   .app .view[data-route=player] #plh{border-radius:18px}
   .app .view[data-route=home] .project-links{display:none}
-  .app .view[data-route=home] .dashboard{grid-template-columns:minmax(0,1.58fr) minmax(345px,1fr)}
+  .app .view[data-route=home] .dashboard:not(.custom-grid){grid-template-columns:minmax(0,1.58fr) minmax(345px,1fr)}
+  .app .view[data-route=home]:has(.dashboard.custom-grid){
+    height:auto;max-height:none;min-height:calc(100dvh - var(--inset-top));overflow:visible;padding-bottom:48px;
+    grid-template-rows:auto auto;
+    grid-template-areas:"heading project device" "dashboard dashboard dashboard";
+    align-items:start;align-content:start;
+  }
+  .app .view[data-route=home]:has(.dashboard.custom-grid):has(.home-editor),
+  .app .view[data-route=home]:has(.home-editor){
+    height:auto;max-height:none;min-height:calc(100dvh - var(--inset-top));overflow:visible;padding-bottom:48px;
+    grid-template-rows:auto auto auto;
+    grid-template-areas:"heading project device" "editor editor editor" "dashboard dashboard dashboard";
+    align-items:start;align-content:start;
+  }
+  .app .view[data-route=home]:has(.home-editor) .notice{display:none}
+  .app .view[data-route=home] .home-editor{grid-area:editor;margin:0;width:100%;max-width:none}
+  .app .view[data-route=home] .dashboard.custom-grid{
+    grid-area:dashboard;
+    width:100%;
+    height:auto;
+    grid-template-columns:repeat(12,minmax(0,1fr));
+    grid-template-rows:none;
+    grid-auto-rows:64px;
+    grid-template-areas:none;
+    align-items:stretch;
+  }
+  .app .view[data-route=home] .dashboard.custom-grid.is-mobile-grid{
+    grid-template-columns:minmax(0,1fr);
+    grid-auto-rows:auto;
+    max-width:440px;
+    margin-inline:auto;
+  }
+  .app .view[data-route=home] .dashboard.custom-grid .kpis{
+    grid-template-columns:repeat(auto-fit,minmax(130px,1fr));
+    height:100%;
+    align-content:stretch;
+  }
+  .app .view[data-route=home] .dashboard.custom-grid .home-logs{
+    contain:none;height:100%;min-height:0;max-height:none;overflow:hidden;
+  }
+  .app .view[data-route=home] .dashboard.custom-grid .home-logs .logbox{
+    flex:1;min-height:0;overflow-y:auto;padding:12px 0 12px;
+    -webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 18px,#000 calc(100% - 14px),transparent 100%);
+    mask-image:linear-gradient(to bottom,transparent 0,#000 18px,#000 calc(100% - 14px),transparent 100%);
+  }
+  .app .view[data-route=home] .dashboard.custom-grid .tg{
+    height:100%;min-height:0;
+  }
+  .app .view[data-route=home] .dashboard.custom-grid .kpi{
+    min-height:0;height:100%;
+  }
   .dim-settings{position:fixed;inset:0;border:0;z-index:100;background:rgb(5 5 8 / .66);cursor:default}
   .side[inert],.underlay{filter:blur(5px)}
   .underlay{grid-column:2;grid-row:1;min-width:0;max-height:100dvh;overflow:hidden;pointer-events:none}
-  .underlay:empty{margin:5vh 6%;border-radius:24px;background:linear-gradient(#25252c 12%,transparent 12% 15%,#202026 15% 78%,transparent 78% 81%,#18181d 81%)}
+  .underlay:empty{margin:5vh 6%;border-radius:24px;background:linear-gradient(var(--raise) 12%,transparent 12% 15%,var(--card) 15% 78%,transparent 78% 81%,var(--bg) 81%)}
   body:has(.settings-frame.overlay){overflow:hidden}
-  .settings-frame.overlay{position:fixed;inset:0;z-index:102;margin:auto;display:grid;grid-template-columns:clamp(195px,19vw,234px) minmax(0,1fr);grid-template-rows:60px minmax(0,1fr);width:min(1140px,94vw);height:min(820px,90dvh);background:#17171b;border:1px solid #ffffff14;box-shadow:0 28px 100px #0009;border-radius:16px;overflow:hidden;--radius:9px;--pad:18px;--card:#1f1f24;--line:#34343b;--raise:#28282e;--bg:#18181c;--fg2:#aaaab4;--space:14px}
+  .settings-frame.overlay{position:fixed;inset:0;z-index:102;margin:auto;display:grid;grid-template-columns:clamp(218px,20vw,242px) minmax(0,1fr);grid-template-rows:60px minmax(0,1fr);width:min(1140px,94vw);height:min(820px,90dvh);background:var(--bg);border:1px solid var(--soft-line);box-shadow:0 28px 100px #0009;border-radius:16px;overflow:hidden;--radius:9px;--pad:18px;--space:14px}
   .app .overlay .view{min-height:0;min-width:0;overflow:auto;overscroll-behavior:contain;scrollbar-width:none;padding:20px clamp(24px,3vw,44px) 48px;container-type:inline-size}
   .app .overlay .view[data-route=console]{padding-bottom:20px}
   /* Логи: окно не прокручивается, прокручивается только сам журнал. */
@@ -390,7 +449,7 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
   #toast{z-index:1100}
 }
 @media(min-width:861px) and (max-width:1090px){
-  .app .view[data-route=home] .dashboard{grid-template-columns:minmax(0,1fr) minmax(302px,.85fr)}
+  .app .view[data-route=home] .dashboard:not(.custom-grid){grid-template-columns:minmax(0,1fr) minmax(302px,.85fr)}
   .app .dashboard .kpis{gap:6px}
   .app .dashboard .kpi{padding-inline:7px}
   .app .dashboard .kpi .label{font-size:clamp(10px,1.1vw,12px)}
@@ -400,7 +459,7 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
 @media(min-width:861px) and (min-height:945px){
   .app{--heading-y:clamp(25px,3dvh,40px)}
   .app .view[data-route=home],.app .view[data-route=player]{--space:clamp(16px,1.85dvh,22px);--pad:21px;padding-block:var(--heading-y)}
-  .app .dashboard{grid-template-rows:105px auto minmax(240px,1.8fr) minmax(116px,1fr)}
+  .app .dashboard:not(.custom-grid){grid-template-rows:105px auto minmax(240px,1.8fr) minmax(116px,1fr)}
   .app .dashboard .kpi{gap:4px;padding-block:11px}
   .app .dashboard .kpi .value b{font-size:clamp(17px,1.9vw,26px)}
   .app .dashboard .music-panel .np{padding-block:16px 7px;gap:3px}
@@ -410,8 +469,15 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
   .app{grid-template-columns:252px minmax(0,1fr)}
 }
 @media(max-width:860px){
-  .dashboard .tg{height:clamp(430px,68dvh,720px)}
-  .dashboard .home-logs{height:185px;min-height:0}
+  .dashboard.custom-grid .home-logs{contain:none;height:100%;min-height:0;max-height:none;overflow:hidden}
+  .dashboard.custom-grid .home-logs .logbox{
+    flex:1;min-height:0;overflow-y:auto;padding:12px 0 12px;
+    -webkit-mask-image:linear-gradient(to bottom,transparent 0,#000 18px,#000 calc(100% - 14px),transparent 100%);
+    mask-image:linear-gradient(to bottom,transparent 0,#000 18px,#000 calc(100% - 14px),transparent 100%);
+  }
+  .dashboard.custom-grid .tg{height:100%;min-height:0}
+  .dashboard:not(.custom-grid) .tg{height:clamp(430px,68dvh,720px)}
+  .dashboard:not(.custom-grid) .home-logs{height:185px;min-height:0}
   /* Состояние колонки на телефоне: плитки с крупным числом и графиком. */
   .dashboard .kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
   .dashboard .kpis .kpi:last-child:nth-child(odd){grid-column:1/-1}
@@ -421,7 +487,7 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
   .dashboard .kpis .kpi .value b{font-size:25px;line-height:30px;font-weight:750}
   .dashboard .kpis .kpi .value span{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .dashboard .kpis .kpi .spark{height:35px;opacity:.75}
-  .music-panel #np-vol .j-track{height:3px;background:#ffffff35;border-radius:3px}
+  .music-panel #np-vol .j-track{height:3px;background:color-mix(in srgb,var(--fg) 22%,transparent);border-radius:3px}
   .music-panel #np-vol .j-thumb{width:10px;height:10px;margin:6px}
   .music-panel #np-vol .meter{grid-template-columns:25px minmax(0,1fr) 33px;gap:7px}
 }
@@ -455,7 +521,7 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
   :is(#view.settings-list) .card.cn.plg .plg-meta {grid-column:1}
   :is(#view.settings-list) .card.cn.plg .cn-f {grid-row:1/4}
 }
-.modal-card.cn-card {background:#17171b;border:1px solid #ffffff14;border-radius:16px;box-shadow:0 28px 90px #0009}
+.modal-card.cn-card {background:var(--bg);border:1px solid var(--soft-line);border-radius:16px;box-shadow:0 28px 90px #0009}
 
 /* Hide native tracks without changing the usable width during updates. */
 @media(max-width:860px) {

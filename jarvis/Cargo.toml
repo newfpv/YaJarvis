@@ -2,7 +2,7 @@
 resolver = "3"
 # Официальные плагины — каждый в своём репозитории newfpv/yajarvis-plugin-<id>. Здесь ядро и то, что
 # плагины берут у него: plugin-sdk, home-common, dsp, vpn (его использует и ядро).
-members = ["core", "dsp", "station-runtime", "setup", "plugin-sdk", "native-plugins", "modules/yandexhome", "modules/vpn", "modules/cloud", "modules/chatgpt", "modules/home-common"]
+members = ["core", "dsp", "station-runtime", "setup", "plugin-sdk", "native-plugins", "modules/yandexhome", "modules/vpn", "modules/cloud", "modules/chatgpt", "modules/home-common", "modules/station2-ezsp"]
 default-members = ["core", "dsp"]
 exclude = ["vendor/reality-tls"]
 

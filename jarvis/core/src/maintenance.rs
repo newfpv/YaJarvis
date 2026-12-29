@@ -180,6 +180,7 @@ async fn run(app: &App, date: jiff::civil::Date) {
             crate::hardware::station_model().id,
             jarvis_station::arch(),
             &created_at,
+            false,
         )
         .and_then(|bytes| save_backup(&data_dir.join("backups"), &bytes, date, free));
         (saved, free)

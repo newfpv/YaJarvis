@@ -30,7 +30,7 @@
   </section>
 {/if}
 <style>
-  .call-banner{position:fixed;top:max(12px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);z-index:800;background:#202027f5;border:1px solid var(--line);border-radius:18px;box-shadow:0 12px 50px #0007;display:flex;align-items:center;padding:12px 15px;gap:8px;flex-wrap:wrap;width:max-content;max-width:96vw}
+  .call-banner{position:fixed;top:max(12px,env(safe-area-inset-top));left:50%;transform:translateX(-50%);z-index:800;background:var(--card);border:1px solid var(--line);border-radius:18px;box-shadow:0 12px 50px #0004;display:flex;align-items:center;padding:12px 15px;gap:8px;flex-wrap:wrap;width:max-content;max-width:96vw}
   div{display:grid;gap:3px;margin-right:12px;min-width:110px;overflow-wrap:anywhere}small{color:var(--fg2)}
   button{border:0;border-radius:12px;padding:12px;color:white;background:#21774a;cursor:pointer}.hang{background:#ae3535}
 </style>

@@ -2,7 +2,24 @@
   import { onDestroy } from "svelte";
   import { api } from "#helpers/core.js";
 
-  let { id, actions } = $props();
+  let { id, actions, dynamic = false, settings } = $props();
+  let panel = $state(null);
+  let visible = $derived(dynamic ? actions.filter(a => panel?.visible?.includes(a.id)) : actions);
+  let revision = 0;
+  let loading = false;
+  async function refresh() {
+    if (!dynamic || busy || loading || document.hidden) return;
+    const current = revision;
+    loading = true;
+    try {
+      const next = await api("POST", `/api/plugins/${encodeURIComponent(id)}/actions/panel-state`, {}, { signal: lifetime.signal });
+      if (current !== revision) return;
+      panel = next;
+      if (!next.visible?.includes(active)) { prompt = null; value = ""; }
+    } catch (e) {
+      if (current === revision) panel = { message: e.message };
+    } finally { loading = false; }
+  }
   let active = $state("");
   let prompt = $state(null);
   let value = $state("");
@@ -10,6 +27,13 @@
   let busy = $state(false);
   const lifetime = new AbortController();
   onDestroy(() => lifetime.abort());
+  $effect(() => {
+    if (!dynamic) return;
+    void settings;
+    queueMicrotask(refresh);
+    const timer = setInterval(refresh, 5000);
+    return () => clearInterval(timer);
+  });
 
   async function send(action, step = "", input = "") {
     if (busy) return;
@@ -18,6 +42,7 @@
       prompt = null;
     }
     busy = true;
+    revision++;
     value = "";
     message = "";
     try {
@@ -32,13 +57,17 @@
         message = e.message;
         if (prompt?.type === "select") value = input;
       }
-    } finally { busy = false; }
+    } finally {
+      busy = false;
+      if (!prompt) await refresh();
+    }
   }
 </script>
 
 <div class="cn-body plg-form" aria-busy={busy}>
+  {#if dynamic}<p class="note" role="status">{panel?.message || "Проверяю состояние…"}</p>{/if}
   <div class="row">
-    {#each actions as action (action.id)}
+    {#each visible as action (action.id)}
       <button class="btn sm" type="button" disabled={busy} onclick={() => send(action.id)}>{action.label}</button>
     {/each}
   </div>

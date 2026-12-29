@@ -142,6 +142,20 @@ impl Cloud {
         }
     }
 
+    async fn request_stream(
+        &self,
+        params: Value,
+        on_delta: mpsc::UnboundedSender<String>,
+    ) -> Result<Value, String> {
+        let network = (self.services)("network".into(), Value::Null).await?;
+        Box::pin(self.provider.request_stream(params, network, on_delta)).await
+    }
+
+    async fn tts_stream(&self, params: Value) -> Result<(reqwest::Response, usize), String> {
+        let network = (self.services)("network".into(), Value::Null).await?;
+        Box::pin(self.provider.tts_stream(params, network)).await
+    }
+
     fn stop(&self) {
         if let Some(live) = self.current.lock().unwrap().take() {
             live.task.abort();
@@ -200,6 +214,58 @@ impl Builtin {
             tokio::time::timeout(timeout, fut)
                 .await
                 .map_err(|_| "Провайдер не ответил вовремя".to_string())?
+        })
+    }
+
+    /// Речь по мере готовности (Gemini): куски PCM 24 кГц.
+    pub async fn speak(&self, params: Value, timeout: Duration, sound: impl FnMut(Vec<u8>) + Send) -> Result<(), String> {
+        let Self::Cloud(cloud) = self else { return Err("Провайдер не отдаёт речь потоком".into()) };
+        let network = (cloud.services)("network".into(), Value::Null).await?;
+        tokio::time::timeout(timeout, cloud.provider.speak(params, network, sound)).await
+            .map_err(|_| "Провайдер не ответил вовремя".to_string())?
+    }
+
+    /// Execute an in-process streaming LLM request, forwarding text deltas as they arrive.
+    pub fn request_stream<'a>(
+        &'a self,
+        method: &'a str,
+        params: Value,
+        timeout: Duration,
+        on_delta: mpsc::UnboundedSender<String>,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let fut: Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> = match self {
+                Self::ChatGpt(provider) if method == "codex.request" => {
+                    Box::pin(provider.codex_stream(params, Some(on_delta)))
+                }
+                Self::ChatGpt(provider) => Box::pin(provider.request(method, params)),
+                Self::Cloud(provider) if method == provider.provider.id() => {
+                    Box::pin(provider.request_stream(params, on_delta))
+                }
+                Self::Cloud(provider) => Box::pin(provider.request(method, params)),
+            };
+            tokio::time::timeout(timeout, fut)
+                .await
+                .map_err(|_| "Провайдер не ответил вовремя".to_string())?
+        })
+    }
+
+    /// Open a streaming PCM TTS HTTP response for built-in cloud providers (`openai`, `elevenlabs`).
+    pub fn tts_stream<'a>(
+        &'a self,
+        params: Value,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<(reqwest::Response, usize)>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            match self {
+                Self::Cloud(provider) => {
+                    let res = tokio::time::timeout(timeout, provider.tts_stream(params))
+                        .await
+                        .map_err(|_| "Провайдер TTS не ответил вовремя".to_string())??;
+                    Ok(Some(res))
+                }
+                Self::ChatGpt(_) => Ok(None),
+            }
         })
     }
 

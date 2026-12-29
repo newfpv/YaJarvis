@@ -1,4 +1,5 @@
 // Общее: помощники, иконки, запросы к колонке, сообщения, пружины, ползунки, плашка переключателей.
+import { createSubscriber } from "svelte/reactivity";
 import { S, refreshRoute, reload, showGate } from "#state/panelState.js";
 // Веб-настройки Джарвиса на колонке. CSP запрещает inline-стили и обработчики.
 
@@ -64,8 +65,21 @@ export const ICONS = {
   mute: `<path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298z"/><path d="m22 9-6 6M16 9l6 6"/>`,
   telegram: `<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/>`,
   terminal: `<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>`,
+  logout: `<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>`,
+  pin: `<path d="m16 3 5 5-3 1-4 5-.5 4-8-8 4-.5 5-4Z M9.5 14.5 3 21"/>`,
+  eye: `<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>`,
+  eyeOff: `<path d="M10.7 5.1A10 10 0 0 1 12 5c6.5 0 10 7 10 7a17 17 0 0 1-2.2 3.1M6.6 6.6A16 16 0 0 0 2 12s3.5 7 10 7a9.7 9.7 0 0 0 5.4-1.6M9.9 9.9a3 3 0 0 0 4.2 4.2M2 2l20 20"/>`,
+  palette: `<path d="M12 22a10 10 0 1 1 10-10c0 2.8-2 4-4 4h-2.2a1.8 1.8 0 0 0-1.4 3c.8 1 .2 3-2.4 3Z"/><circle cx="7.5" cy="11.5" r=".6"/><circle cx="11" cy="7.5" r=".6"/><circle cx="16" cy="9.5" r=".6"/>`,
+  users: `<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>`,
+  grip: `<path d="M9 5h.01M9 12h.01M9 19h.01M15 5h.01M15 12h.01M15 19h.01"/>`,
 };
-export const icon = (name, cls = "") => `<svg class="ic${cls ? " " + cls : ""}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
+// Свой набор иконок (state/iconPack.js). Разметка, где есть icon(), сама перерисуется, когда его сменят.
+let pack = {};
+let redraw;
+const watchPack = createSubscriber((update) => { redraw = update; return () => { redraw = undefined; }; });
+export function setIconPack(icons) { pack = icons || {}; redraw?.(); }
+export const packShape = (name) => { watchPack(); return Object.hasOwn(pack, name) ? pack[name] : undefined; };
+export const icon = (name, cls = "") => `<svg class="ic${cls ? " " + cls : ""}" viewBox="0 0 24 24" aria-hidden="true">${packShape(name) ?? ICONS[name]}</svg>`;
 export const ring = (state, cls = "") => `<svg class="ring ${state}${cls ? " " + cls : ""}" viewBox="0 0 48 48" aria-hidden="true"><circle class="track" cx="24" cy="24" r="20"/><circle class="arc" cx="24" cy="24" r="20"/></svg>`;
 // Раздел настроек: слева название и пояснение, справа сами поля.
 export const sec = (title, desc, body, id = "", after = "") => `<section class="sec"><div class="sec-h"><h2${id ? ` id="${id}"` : ""}>${title}</h2>${desc ? `<p>${desc}</p>` : ""}${after}</div><div class="sec-b">${body}</div></section>`;

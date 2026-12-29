@@ -690,6 +690,34 @@ fn network_section(app: &App, s: &crate::settings::Settings) -> String {
     out
 }
 
+/// Статус плагина без личного: там бывают имя, логин или название аккаунта (#396). Сбой и просьбу
+/// что-то настроить оставляем целиком.
+fn plugin_status(text: &str) -> String {
+    const TROUBLE: [&str; 13] = ["нужен", "нужна", "нужно", "нет ", "не ", "неверн", "укажи", "введи", "конфликт", "ошибка", "сбой", "error", "http"];
+    const STATE: [&str; 10] = ["на связи", "подключ", "отключ", "включ", "выключ", "готов", "работа", "запуск", "загру", "ожида"];
+    let (text, low) = (text.trim(), text.trim().to_lowercase());
+    if text.is_empty() || TROUBLE.iter().any(|w| low.starts_with(w)) || low.contains("ограничил") {
+        return text.into();
+    }
+    if !STATE.iter().any(|w| low.starts_with(w)) {
+        return format!("[скрыт, символов: {}]", text.chars().count());
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let plain = words.windows(2).take_while(|w| !w[0].ends_with(':') && w[1].chars().all(|c| matches!(c, 'а'..='я' | 'ё' | '0'..='9' | '.' | ',' | '%' | '/'))).count() + 1;
+    let kept = words[..plain].join(" ");
+    if plain == words.len() { kept } else { format!("{kept} […]") }
+}
+
+/// Идентификатор колонки в журналах Алисы: в хвосте, который попадёт в отчёт, подписи рядом может и не быть.
+fn alice_device_ids(log: &str) -> Vec<String> {
+    let re = regex_lite::Regex::new(r"(?:deviceId=|Receiver-|endpointId=|endpoint id=|for endpoint |Stop discoveryItem |Queue connecting to |discoveryItem )([A-Za-z0-9_-]{8,})").expect("device id regex");
+    let mut ids: Vec<String> = re.captures_iter(log).map(|c| c[1].to_string())
+        .filter(|id| id.bytes().any(|b| b.is_ascii_digit()) && id.bytes().any(|b| b.is_ascii_alphabetic())).collect();
+    ids.sort_by_key(|id| std::cmp::Reverse(id.len()));
+    ids.dedup();
+    ids
+}
+
 fn plugins_section(app: &App) -> String {
     let mut out = String::new();
     for p in app.plugins.list() {
@@ -704,7 +732,7 @@ fn plugins_section(app: &App) -> String {
             short(&p["official"]),
             short(&p["source"]),
             p["size"].as_u64().unwrap_or(0) / 1024,
-            p.get("status").map(|v| format!(" status={}", short(v))).unwrap_or_default(),
+            p.get("status").map(|v| format!(" status={}", plugin_status(&short(v)))).unwrap_or_default(),
             p.get("error").map(|v| format!(" error={}", short(v))).unwrap_or_default(),
         );
     }
@@ -719,6 +747,8 @@ fn runtime_section(app: &App, s: &crate::settings::Settings) -> String {
     let _ = writeln!(out, "разговор_идёт: {}", app.engine.talking());
     let _ = writeln!(out, "музыка_играет: {}", app.engine.music_playing());
     let _ = writeln!(out, "перебивание_голосом: {}", s.voice_barge_in);
+    let _ = writeln!(out, "эхо_по_сырому_микрофону: {}, три_канала_рядом_с_алисой: {}", s.echo_raw_mic, s.alice_wake_channels);
+    let _ = writeln!(out, "молчать_когда_говорят_о_нём: {}, не_отвлекаться_на_чужие_имена: {}, шёпот_на_шёпот: {}", s.ignore_mentions, s.keep_assistant, s.whisper_reply);
     let _ = writeln!(out, "быстрый_отклик: {}", serde_json::to_string(&app.engine.wake_reply_status()).unwrap_or_default());
     let _ = writeln!(out, "таймеров: {}", app.timers.list().len());
     if app.engine.music.phone.playing() {
@@ -823,7 +853,14 @@ fn environment_section(data_dir: &Path) -> String {
         let first = state.lines().next().unwrap_or("нет").to_string();
         let _ = writeln!(out, "asound {card}: {first}");
     }
-    let qver = ["/system/vendor/quasar/version", "/system/vendor/quasar/BUILD", "/etc/yandex-release", "/etc/version"]
+    let qver = [
+        "/system/vendor/quasar/version_full",
+        "/system/vendor/quasar/VERSION",
+        "/system/vendor/quasar/version",
+        "/system/vendor/quasar/BUILD",
+        "/etc/yandex-release",
+        "/etc/version",
+    ]
         .into_iter()
         .find_map(|p| {
             let v = read(p);
@@ -972,7 +1009,8 @@ pub(crate) fn scrub_personal(text: &str, private_words: &[String]) -> String {
     out = ip
         .replace_all(&out, |c: &Captures| {
             let whole = &c[0];
-            if c[1] == *"127" || whole == "0.0.0.0" || c.iter().skip(1).flatten().any(|m| m.as_str().parse::<u16>().map_or(true, |n| n > 255)) {
+            // Версия из четырёх чисел (0.11.8.1) — не адрес.
+            if c[1] == *"0" || c[1] == *"127" || whole == "0.0.0.0" || whole == crate::version().trim_start_matches('v') || c.iter().skip(1).flatten().any(|m| m.as_str().parse::<u16>().map_or(true, |n| n > 255)) {
                 whole.to_string()
             } else {
                 "[IP]".to_string()
@@ -1025,6 +1063,7 @@ pub(crate) struct ReportData {
     pub speaker_volume: i64,
     pub free_data_mb: u64,
     pub firmware: String,
+    pub firmware_variant: String,
     pub profiles_count: usize,
     pub active_engine: String,
     pub active_model: String,
@@ -1101,6 +1140,9 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
     let _ = writeln!(out, "model: {} ({})", data.model_name, data.model_id);
     if !data.firmware.is_empty() {
         let _ = writeln!(out, "firmware: {}", redact_secrets(&data.firmware, extra_secrets));
+    }
+    if !data.firmware_variant.is_empty() {
+        let _ = writeln!(out, "firmware_variant: {}", redact_secrets(&data.firmware_variant, extra_secrets));
     }
     let _ = writeln!(out, "uptime_s: {}", data.uptime_s);
     let _ = writeln!(out, "no_alice: {}", data.no_alice);
@@ -1257,7 +1299,10 @@ fn read_tap_note(path: &Path) -> String {
 
 pub async fn report(State(app): State<App>) -> Response {
     let s = app.store.get();
-    let extra_secrets = collect_secrets(&s);
+    // И токены из настроек плагинов: плагин мог напечатать ссылку с ним в общий журнал.
+    let data_dir = app.data_dir.clone();
+    let extra_secrets = tokio::task::spawn_blocking(move || crate::logkeep::known_secrets(&data_dir).0).await
+        .unwrap_or_else(|_| collect_secrets(&s));
     let model = crate::hardware::station_model();
     let active = s.active_profile();
     let active_model = if !active.live_model.is_empty() {
@@ -1290,10 +1335,17 @@ pub async fn report(State(app): State<App>) -> Response {
         "environment".to_string(),
         tokio::task::spawn_blocking(move || environment_section(&env_dir)).await.unwrap_or_default(),
     ));
+    let voices = if app.engine.talking() {
+        "идёт разговор, проверка пропущена".to_string()
+    } else {
+        let bio = app.bio.clone();
+        tokio::task::spawn_blocking(move || bio.report()).await.unwrap_or_default()
+    };
+    sections.push(("voice_id (узнавание по голосу)".to_string(), voices));
     sections.push(("journal (последние реплики, без текста)".to_string(), journal_section(&app, &tz)));
 
     let data_dir = app.data_dir.clone();
-    let (speaker_volume, free_data_mb, mic_seen, mic_diag, jarvis_log, alice_log, media_log) =
+    let (speaker_volume, free_data_mb, mic_seen, mic_diag, jarvis_log, alice_log, media_log, station_ids, fw) =
         tokio::task::spawn_blocking(move || {
             let vol = super::vol();
             let free = crate::plugins::install::free_mb(&data_dir);
@@ -1310,10 +1362,18 @@ pub async fn report(State(app): State<App>) -> Response {
                 read_tail("jarvis", 800),
                 read_tail("alice", 100),
                 read_tail("media", 100),
+                ["maind.log", "maind.log.1", "mediad.log"].iter()
+                    .filter_map(|name| std::fs::read(Path::new("/data/quasar/daemons_logs").join(name)).ok())
+                    .flat_map(|log| alice_device_ids(&String::from_utf8_lossy(&log))).collect::<Vec<_>>(),
+                super::firmware_info::collect(),
             )
         })
         .await
-        .unwrap_or((-1, 0, String::new(), String::new(), Err("(ошибка чтения)".into()), Err("(ошибка чтения)".into()), Err("(ошибка чтения)".into())));
+        .unwrap_or((-1, 0, String::new(), String::new(), Err("(ошибка чтения)".into()), Err("(ошибка чтения)".into()), Err("(ошибка чтения)".into()), vec![], super::firmware_info::FirmwareInfo::default()));
+
+    if !fw.section.is_empty() {
+        sections.insert(0, ("firmware".to_string(), fw.section));
+    }
 
     let payload = ReportData {
         timestamp: jiff::Timestamp::now().to_string(),
@@ -1337,7 +1397,8 @@ pub async fn report(State(app): State<App>) -> Response {
             .load(std::sync::atomic::Ordering::Relaxed),
         speaker_volume,
         free_data_mb,
-        firmware: firmware_build(&std::fs::read_to_string("/etc/os-release").unwrap_or_default()),
+        firmware: fw.summary,
+        firmware_variant: fw.variant,
         profiles_count: s.profiles.len(),
         active_engine: active.engine.clone(),
         active_model,
@@ -1377,7 +1438,7 @@ pub async fn report(State(app): State<App>) -> Response {
         alice_log,
         media_log,
         sections,
-        private_words: private_words(&s),
+        private_words: private_words(&s).into_iter().chain(station_ids).collect(),
     };
 
     let body = render_report(&payload, &extra_secrets).into_bytes();
@@ -1564,6 +1625,24 @@ mod tests {
     }
 
     #[test]
+    fn plugin_status_and_station_id_stay_private() {
+        for (status, kept) in [
+            ("Иван Петров · Плюс", "[скрыт, символов: 18]"), ("ivan.petrov · 2 акк.", "[скрыт, символов: 20]"),
+            ("Подключено: ivan", "Подключено: […]"), ("Готов: вася", "Готов: […]"), ("Подключён как Иван Петров", "Подключён как […]"),
+            ("Подключено 3 устройства", "Подключено 3 устройства"), ("Нужен OAuth-токен", "Нужен OAuth-токен"), ("", ""),
+            ("Неверный Bot Token (401 Unauthorized)", "Неверный Bot Token (401 Unauthorized)"), ("На связи", "На связи"),
+            ("Telegram ограничил частоту запросов (429)", "Telegram ограничил частоту запросов (429)"),
+        ] {
+            assert_eq!(plugin_status(status), kept, "{status}");
+        }
+        let log = "deviceId=XW0000000000A7 ok\nCommiting service YandexIOReceiver-XW0000000000A7\nid=PhoneCallsCapability to endpoint id=phonecalls\n[glagol] Stop discoveryItem R104WGC005FD4T\nQueue connecting to R104WGC005FD4T cucumber";
+        let ids = alice_device_ids(log);
+        assert_eq!(ids, ["XW0000000000A7", "R104WGC005FD4T"]);
+        assert!(!scrub_personal("StereoPairCapability@XW0000000000A7 (local)", &ids).contains("XW0000000000A7"));
+        assert!(!scrub_personal("Queue connecting to R104WGC005FD4T cucumber", &ids).contains("R104WGC005FD4T"));
+    }
+
+    #[test]
     fn settings_section_keeps_flags_and_drops_private_fields() {
         let mut s = crate::settings::Settings::default();
         s.city = "Тестоград".into();
@@ -1606,6 +1685,7 @@ mod tests {
             speaker_volume: 5,
             free_data_mb: 120,
             firmware: "4923786594 (Buildroot 2023.11.1, user)".into(),
+            firmware_variant: "user".into(),
             profiles_count: 1,
             active_engine: "gemini".into(),
             active_model: "gemini-3.8-live".into(),
@@ -1650,6 +1730,7 @@ mod tests {
         let report_text = render_report(&payload, &extras);
         assert!(report_text.contains("[system]"));
         assert!(report_text.contains("firmware: 4923786594 (Buildroot 2023.11.1, user)"));
+        assert!(report_text.contains("firmware_variant: user"));
         assert!(report_text.contains("[settings]"));
         assert!(report_text.contains("vpn_subscriptions_count: 1"));
         assert!(report_text.contains("[initial_audio]"));
@@ -1686,6 +1767,7 @@ openai: [REDACTED]"));
             speaker_volume: 5,
             free_data_mb: 120,
             firmware: "4923786594 (Buildroot 2023.11.1, user)".into(),
+            firmware_variant: "user".into(),
             profiles_count: 1,
             active_engine: "gemini".into(),
             active_model: "gemini-live".into(),

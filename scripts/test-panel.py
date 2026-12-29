@@ -21,6 +21,21 @@ MIME = {".js": "text/javascript", ".css": "text/css", ".html": "text/html",
         ".woff2": "font/woff2", ".svg": "image/svg+xml"}
 
 
+ARCHIVE = "a" * 64
+CONSENT = dict(
+    archive=ARCHIVE, official=False, source="file", update_from="", size=48_200,
+    plugin=dict(id="weather", name="Погода у дачи", version="1.2.0", author="Сосед"),
+    access=[
+        dict(id="plugins", level="danger", title="Другие плагины", detail="Может вызывать их функции: например, включать свет или музыку"),
+        dict(id="network", level="warn", title="Интернет", detail="Обменивается данными только с этими адресами",
+             values=["api.open-meteo.com", "192.168.0.0/16"]),
+        dict(id="tools", level="info", title="Новые умения ассистента", detail="Ассистент сможет вызывать функции плагина"),
+    ],
+    found=[dict(id="undeclared.udp", level="warn", title="Устройства в домашней сети",
+                detail="Есть в коде, но автор об этом не сообщил. Без разрешения не сработает")],
+)
+
+
 class Fixture:
     def __init__(self):
         profile = dict(id="demo", name="Джарвис", engine="gemini", volume=60,
@@ -129,7 +144,19 @@ class Fixture:
             "/api/console/input": dict(ok=True),
             "/api/console/resize": dict(ok=True),
             "/api/console/close": dict(ok=True),
+            "/api/panel/themes": dict(active="default", revision=1, overrides={}, themes=[
+                dict(id="default", name="Стандартная", description="Стандартная тёмная тема панели YaJarvis.", scheme="dark", builtin=True, vars={}),
+                dict(id="light", name="Светлая", description="Светлая панель.", scheme="light", builtin=True, vars={}),
+                dict(id="oled", name="AMOLED", description="Чистый чёрный фон.", scheme="dark", builtin=True, vars={}),
+                dict(id="emerald", name="Изумруд", description="Тёмно-зелёная панель.", scheme="dark", builtin=True, vars={}),
+            ]),
+            "/api/panel/themes/catalog": dict(scope="official", items=[], error=""),
+            "/api/panel/fonts": dict(active="", fonts=[], theme=dict(name="Стандартная", font="")),
+            "/api/panel/icons": dict(active="", packs=[], theme=dict(name="Стандартная", icon_pack="")),
+            "/api/panel/widgets": dict(home=dict(columns=0, widgets=[], mobile_widgets=[]), plugin_widgets=[]),
         }
+        state["panel"] = dict(theme=dict(active="default", revision=1, overrides={}), home=dict(columns=0, widgets=[], mobile_widgets=[]))
+        self.home_puts = []
 
         ids = ["spotter_start", "spotter_cancel", "volume_up", "volume_down", "on", "off", "error", "notification",
                "timer", "bluetooth_on", "bluetooth_off"]
@@ -170,6 +197,14 @@ class Fixture:
             cursor = int(parse_qs(url.query)["before"][0])
             older = [t for t in self.older_turns if t["id"] < cursor]
             return route.fulfill(json=dict(items=older[:50], has_more=len(older)>50))
+        if path == "/api/panel/theme.css":
+            return route.fulfill(body="html:root { color-scheme: dark; }", content_type="text/css; charset=utf-8")
+        if path == "/api/panel/home" and req.method == "PUT":
+            body = req.post_data_json or {}
+            self.home_puts.append(body)
+            home = self.routes["/api/state"]["panel"]["home"]
+            home.update(body)
+            return route.fulfill(json=dict(ok=True, home=home))
         if path == "/api/bluetooth" and req.method == "POST":
             action = req.post_data_json["action"]
             if action == "connect":
@@ -182,6 +217,8 @@ class Fixture:
                 raise AssertionError(action)
             return route.fulfill(json=dict(ok=True, status=self.routes[path]))
         if path == "/api/plugins/upload" and req.method == "POST":
+            if "approved=" + ARCHIVE not in url.query:
+                return route.fulfill(json=dict(ok=True, changed=False, consent=CONSENT))
             return route.fulfill(json=dict(
                 ok=True,
                 plugin=dict(id="weather", name="Погода", version="1", kind="lua", source="file", official=False),
@@ -295,6 +332,8 @@ def check_system_sounds(browser, width):
 def check_wake_training(browser, width):
     fixture = Fixture()
     fixture.routes["/api/train/wake/profiles"]["training"] = True
+    fixture.settings["training_records"] = True
+    fixture.routes["/api/train/records"] = dict(clips=[], counts={}, mode=False, voice_review=False, limit_mb=5, max_limit_mb=100, used_kb=0)
     page = browser.new_page(viewport=dict(width=width, height=840), service_workers="block")
     page.set_default_timeout(8000)
     errors = []
@@ -318,6 +357,14 @@ def check_wake_training(browser, width):
     expect(page.get_by_label("Запись для прослушивания")).to_have_value("1")
     page.get_by_role("button", name="Перезаписать").click()
     expect(alert).to_have_count(0)
+    # Счётчик ниже считает другие записи, и панель об этом говорит; сами записи без вопроса не теряются (#295).
+    expect(page.get_by_text("Десять записей из «Новой фразы» сюда не попадают", exact=False)).to_be_visible()
+    expect(page.get_by_text("записи хранятся только в этой вкладке", exact=False)).to_be_visible()
+    page.evaluate("document.querySelector('a[href=\"/plugins\"]').click()")
+    question = page.locator("dialog.ask")
+    question.locator("[data-no]").click()
+    expect(question).to_have_count(0)
+    page.get_by_text("Записи · 13 из 13").wait_for()
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     assert not errors, errors
     page.close()
@@ -540,10 +587,11 @@ def check_reports_0118(browser, width):
         expect(select).to_have_value("")
         select.select_option("gemini-3.8-flash")
         select.select_option("")
-        page.locator("#p-single-reply").press("Space")
+        page.locator("#p-single-reply").select_option("asked")
         with page.expect_request("**/api/profile") as save:
             page.locator("#p-save").click()
-        assert save.value.post_data_json["llm_model"] == "", save.value.post_data_json
+        body = save.value.post_data_json
+        assert body["llm_model"] == "" and body["single_reply"] and body["listen_if_asked"], body
         state["profiles"][0].update(llm_model="", backend_model="")
 
     @part("повтор напоминания")
@@ -596,14 +644,48 @@ def check_reports_0118(browser, width):
         assert abs(same["height"] - same["otherHeight"]) <= 1, same
         assert same["over"] <= 0 and same["wide"] <= 1, same
 
-    @part("подсказка про голоса")
-    def voices_hint():
+    @part("узнавание по голосу живёт в разделе «Люди»")
+    def voices_moved():
         state["yandex_music"] = dict(configured=True, accounts=[dict(id="1", name="Паша")], active_id="1", set=True)
         page.goto(ORIGIN + "/plugins/yandex-music")
-        link = page.locator("p.note", has_text="Записать и проверить слепки").locator("a")
-        expect(link).to_have_text("Настройки, Микрофоны, Голоса")
-        expect(link).to_have_attribute("href", "/speaker#wake")
-        assert "Узнавание по голосу" not in page.locator("main").inner_text()
+        page.locator(".ym-accounts").wait_for()
+        assert page.locator("#ym-bio-enabled").count() == 0
+        person = dict(id="v1", name="Аня", profile_id="", samples=1, sample_ids=["s1"], recognize=True, memory=True, auto_assistant=False)
+        people = dict(voiceprints=[person], assistants=[], active="demo", max_samples=5, people_mode=False)
+        fixture.routes["/api/people"] = people
+        # Память по людям по умолчанию выключена: переключатель человека честно говорит, где её включить (#356, #410).
+        page.goto(ORIGIN + "/people")
+        page.wait_for_url("**/people/v1")
+        assert page.locator("#side #people, #side #add-person").count() == 0
+        toggle = page.locator("#person-memory-toggle")
+        expect(toggle).to_be_disabled()
+        expect(toggle).not_to_be_checked()
+        expect(page.locator('main a[href="/memory"]').first).to_be_visible()
+        people["people_mode"] = True
+        page.reload()
+        expect(toggle).to_be_enabled()
+        expect(toggle).to_be_checked()
+        # На десктопе «Люди» живут в настройках, закрепляются в левом меню и переключаются между позицией под «Умным домом» и под «Ассистентами».
+        if width >= 861:
+            assert page.locator('.preferences a[href="/people"]').count() >= 1
+            pin_btn = page.locator('.preferences .pref-row:has(a[href="/people"]) .pin-section')
+            pin_btn.click()
+            expect(page.locator('#side a.pinned-setting[href="/people?pin"]')).to_be_visible()
+            nav_pos = lambda: page.evaluate("""() => {
+                const nav = [...document.querySelectorAll('#side .nav > a')];
+                return {
+                    home: nav.findIndex(a => a.getAttribute('href') === '/home-assistant'),
+                    people: nav.findIndex(a => a.getAttribute('href') === '/people?pin'),
+                    addProf: nav.findIndex(a => a.id === 'add-profile'),
+                };
+            }""")
+            pos_top = nav_pos()
+            assert pos_top["home"] < pos_top["people"] < pos_top["addProf"], pos_top
+            page.locator('.preferences .pin-pos button', has_text="Под «Ассистентами»").click()
+            pos_bot = nav_pos()
+            assert pos_bot["people"] > pos_bot["addProf"], pos_bot
+            page.evaluate("localStorage.removeItem('yajarvis.nav.pinned'); localStorage.removeItem('yajarvis.nav.pinPos')")
+            page.reload()
 
     home, rules = long_home()
     state["home_assistant"] = dict(configured=True, url="http://ha.test:8123")
@@ -993,8 +1075,8 @@ def check(browser, width):
         if section == "system":
             language = page.locator("select#speaker-language")
             assert language.locator("option").all_text_contents() == [
-                "Русский", "English", "Українська", "Определять самому"]
-            for code in ("en", "uk", "", "ru"):
+                "Русский", "English", "Українська", "Қазақша", "Определять самому"]
+            for code in ("en", "uk", "kk", "", "ru"):
                 with page.expect_request(lambda r: r.url.endswith("/api/settings") and r.method == "PUT") as change:
                     language.select_option(value=code)
                 assert change.value.post_data_json["language"] == code
@@ -1104,8 +1186,15 @@ def check(browser, width):
     page.locator(sheet + '[data-list=reminder] time:has-text("08:45")').wait_for()
     assert fixture.timer_changes[-1] == ("PUT", "/api/timers/reminder",
         dict(kind="reminder", date="2026-12-15", time="08:45", label="Проверить почту"))
-    page.once("dialog", lambda d: d.accept())
     click(sheet + '[data-list=reminder] [aria-label="Удалить"]')
+    ask = page.locator("dialog.ask")
+    expect(ask.locator("[data-no]")).to_be_focused()  # Enter не удалит случайно
+    page.keyboard.press("Escape")
+    expect(ask).to_have_count(0)
+    assert page.locator(sheet + "[data-list=reminder] .item").count() == 1
+    click(sheet + '[data-list=reminder] [aria-label="Удалить"]')
+    expect(ask.locator("[data-yes]")).to_have_text("Удалить")
+    ask.locator("[data-yes]").click()
     page.locator(sheet + "[data-list=reminder] .item").wait_for(state="detached")
     visit("/profiles/demo")
     assert not page.locator("#p-active").count()
@@ -1130,11 +1219,22 @@ def check(browser, width):
             sort_sel.select_option("installed")
             assert page.locator(".cat-list .cat-row").first.locator(".cat-ic.installed").count() == 1
             sort_sel.select_option("popular")
-            page.locator('input[type="file"][accept*=".zip"]').set_input_files(
-                dict(name="demo-plugin.zip", mimeType="application/zip", buffer=b"PK\x05\x06" + b"\x00" * 18)
-            )
-            expect(page.get_by_role("heading", name="Неофициальный плагин")).to_be_visible()
-            page.locator("#pl-warn-yes").click()
+            package = dict(name="demo-plugin.zip", mimeType="application/zip", buffer=b"PK\x05\x06" + b"\x00" * 18)
+            picker = page.locator('input[type="file"][accept*=".zip"]')
+            picker.set_input_files(package)
+            ask = page.locator("dialog.ask")
+            expect(ask.get_by_role("heading", name="«Погода у дачи» получит доступ")).to_be_visible()
+            expect(ask.locator("li.danger")).to_contain_text("Другие плагины")
+            expect(ask).to_contain_text("api.open-meteo.com, 192.168.0.0/16")
+            expect(ask).to_contain_text("Нашлось в коде")
+            if os.environ.get("PANEL_SHOTS"):
+                page.screenshot(path=os.path.join(os.environ["PANEL_SHOTS"], f"plugin-access-{width}.png"))
+            ask.locator("[data-no]").click()
+            expect(ask).to_have_count(0)
+            assert page.url.endswith("/plugins"), "отказ ничего не ставит"
+            picker.set_input_files(package)
+            expect(ask.locator("[data-yes]")).to_have_text("Установить")
+            ask.locator("[data-yes]").click()
             page.wait_for_url("**/plugins/weather")
             visit("/plugins")
         if tab == "plugins/weather":
@@ -1361,7 +1461,7 @@ def check(browser, width):
         icons = page.locator(".cat-ic.installed")
         expect(icons).to_have_count(3)
         assert rows.evaluate_all("rows=>rows.every(r=>!!r.querySelector('a.btn') === !!r.querySelector('.cat-ic.installed'))")
-        assert icons.first.evaluate("n => getComputedStyle(n).color === 'rgb(255, 144, 68)'")
+        assert icons.first.evaluate("n => getComputedStyle(n).color === 'rgb(255, 182, 128)'")  # --acc-ink стандартной темы
         assert page.locator(".cat-ic:not(.installed)").count() > 0
         row_xs = [rows.nth(i).bounding_box()["x"] for i in range(rows.count())]
         assert max(row_xs) - min(row_xs) <= 2, f"Pinned plugins must stay single-column: {row_xs}"
@@ -1513,8 +1613,28 @@ def check(browser, width):
     page.locator("[data-section=light]").wait_for()
     assert not page.locator('[data-section=light] h3:text-is("Экран"),[data-section=light] h3:text-is("Ночник")').count()
     if mobile: click(".pref-back")
-    click('.preferences a[href="/speaker#system"]')
+    visit("/speaker#system")
     assert not page.get_by_text("Распознавать команды на колонке", exact=True).count()
+    # Home has no Темы or Виджеты header buttons; /themes holds 4 built-ins, styled selects and widget settings.
+    visit("/")
+    expect(page.locator('.home-head-actions :is(a,button):has-text("Темы")')).to_have_count(0)
+    expect(page.locator('.home-head-actions :is(a,button):has-text("Виджеты")')).to_have_count(0)
+    visit("/themes")
+    expect(page.locator("#widgets")).to_be_visible()
+    for name in ("Стандартная", "Светлая", "AMOLED", "Изумруд"):
+        expect(page.locator(".cat-row").get_by_role("button", name=name, exact=True)).to_be_visible()
+    for sel in ("#font-pick", "#icons-pick", 'select[aria-label="Схема"]', 'select[aria-label="Сортировка"]'):
+        bg_img = page.locator(sel).evaluate("el => getComputedStyle(el).backgroundImage")
+        assert bg_img and bg_img != "none", (sel, bg_img)
+    page.locator('#widgets input[aria-label="Показывать «Часы»"]').locator("..").click()
+    page.wait_for_function("() => true")
+    assert any(any(w.get("id") == "clock" for w in (p.get("widgets") or p.get("mobile_widgets") or [])) for p in fixture.home_puts), fixture.home_puts
+    page.locator("#hw-arrange-btn").click()
+    page.wait_for_selector(".home-editor")
+    expect(page.locator(".hw-dim")).to_have_count(0)
+    page.keyboard.press("Escape")
+    if page.locator("dialog.ask[open]").count():
+        page.locator("dialog.ask [data-yes]").click()
     page.close()
     print(f"Panel {width}px OK", flush=True)
 

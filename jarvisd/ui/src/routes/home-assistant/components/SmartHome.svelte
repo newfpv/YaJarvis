@@ -2,12 +2,15 @@
   import { onMount, untrack } from "svelte";
   import { goto } from "$app/navigation";
   import { SvelteSet } from "svelte/reactivity";
+  import { ask } from "#helpers/ask.js";
   import { api, toast } from "#helpers/core.js";
   import { getPanel } from "#state/panelContext.js";
   import { S, reload, speaker } from "#state/panelState.js";
   import Fold from "#components/Fold.svelte";
   import HomeAssistant from "#components/ServiceEditor/HomeAssistant.svelte";
-  import { CATS, HUB_CONTROLS, SCENARIO, buildUnits, catOrder, deviceControls, domain, isControl, isOn, isService, svg } from "./model.js";
+  import { HUB_CONTROLS, SCENARIO, buildUnits, deviceControls, domain, isControl, isOn, isService, svg } from "./model.js";
+  import { groupCards, panelCategories } from "./categories.js";
+  import Categories from "./Categories.svelte";
   import Tile from "./Tile.svelte";
   import DeviceSheet from "./DeviceSheet.svelte";
   import Connect from "./Connect.svelte";
@@ -29,6 +32,11 @@
   let areas = $state.raw([]);
   let devices = $state.raw({});
   let splitDevices = $state.raw([]);
+  let categoryLayout = $state.raw(null);
+  let categories = $derived(panelCategories(categoryLayout?.custom, categoryLayout?.icons));
+  let categoryEditor;
+  let categoryBusy = $state(false);
+  let categorySeq = 0;
   let live = $state(false);
   let loading = $state(false);
   let loadedOnce = $state(false);
@@ -114,6 +122,7 @@
       entities = [];
       areas = [];
       splitDevices = [];
+      categoryLayout = null;
       live = false;
       loadedOnce = false;
       openedId = null;
@@ -125,6 +134,7 @@
   async function loadPanel({ quiet = false } = {}) {
     if (!ha.configured || pluginMissing) return;
     const seq = ++requestSeq;
+    const categoryVersion = categorySeq;
     inFlight = true;
     if (!quiet) loading = true;
     try {
@@ -134,6 +144,7 @@
       areas = data.areas || [];
       devices = data.devices || {};
       splitDevices = data.split_devices || [];
+      if (categoryVersion === categorySeq && !categoryBusy) categoryLayout = data.categories || null;
       live = Boolean(data.live);
       panelError = "";
       loadedOnce = true;
@@ -216,6 +227,25 @@
     }
   }
 
+  async function saveCategory(change) {
+    if (categoryBusy) return "Дождитесь сохранения";
+    categoryBusy = true;
+    try {
+      categoryLayout = await api("POST", "/api/home-assistant/categories", change);
+      return "";
+    } catch (err) {
+      return err.message;
+    } finally {
+      categorySeq++;
+      categoryBusy = false;
+    }
+  }
+
+  async function assignCategory(change) {
+    const error = await saveCategory(change);
+    if (error) toast(error, true);
+  }
+
   async function saveDeviceSplit(deviceId, split) {
     if (!deviceId || splitBusy) return;
     splitBusy = true;
@@ -234,7 +264,7 @@
   async function setDevicesHidden(hidden) {
     const ids = hidden ? deviceEntities.filter((e) => !e.excluded).map((e) => e.entity_id) : lastHidden;
     if (visibilityBusy || !ids.length) return;
-    if (hidden && !confirm(`Скрыть все устройства (${ids.length})? Они пропадут из списка и перестанут управляться голосом.`)) return;
+    if (hidden && !await ask(`Скрыть все устройства (${ids.length})? Они пропадут из списка и перестанут управляться голосом.`)) return;
     visibilityBusy = true;
     try {
       await api("POST", "/api/home-assistant/device", { entity_ids: ids, hidden });
@@ -269,6 +299,7 @@
   let splitSet = $derived(new Set(splitDevices));
   // Одна карточка — один прибор: сущности собраны по device_id реестра HA (если устройство не разделено вручную).
   let units = $derived(buildUnits(baseDevices, devices, splitSet));
+  let openedUnit = $derived(openedEntity && units.find((u) => u.members.includes(openedEntity)));
   /** Сколько всего сущностей у каждого устройства, включая служебные и скрытые. */
   let perDevice = $derived.by(() => {
     const m = new Map();
@@ -303,27 +334,18 @@
 
   let visibleUnits = $derived.by(() => {
     const q = query.trim().toLowerCase();
+    const matchingCategories = new Set(categories.filter((c) => c.label.toLowerCase().includes(q)).map((c) => c.id));
     const hit = (e) =>
       e.name.toLowerCase().includes(q)
       || (e.ha_name || "").toLowerCase().includes(q)
       || e.entity_id.toLowerCase().includes(q);
     return roomUnits
-      .filter((u) => !q || u.name.toLowerCase().includes(q) || u.area.toLowerCase().includes(q) || u.members.some(hit))
-      .sort((a, b) => catOrder(a.primary) - catOrder(b.primary) || a.name.localeCompare(b.name, "ru") || a.key.localeCompare(b.key));
+      .filter((u) => !q || matchingCategories.has(categoryLayout?.assignments[u.key] || u.cat)
+        || u.name.toLowerCase().includes(q) || u.area.toLowerCase().includes(q) || u.members.some(hit))
+      .sort((a, b) => a.name.localeCompare(b.name, "ru") || a.key.localeCompare(b.key));
   });
 
-  let groupedDevices = $derived.by(() => {
-    const byCat = new Map();
-    for (const u of visibleUnits) {
-      let list = byCat.get(u.cat);
-      if (!list) byCat.set(u.cat, (list = []));
-      list.push(u);
-    }
-    return CATS.filter((c) => byCat.has(c.id)).map((c) => {
-      const items = byCat.get(c.id);
-      return { ...c, items, onCount: items.filter(unitOn).length };
-    });
-  });
+  let groupedDevices = $derived(groupCards(visibleUnits, categories, categoryLayout?.assignments || {}, unitOn));
 
   let activeSummary = $derived.by(() => {
     const all = buildUnits(deviceEntities.filter((e) => !e.excluded && !isService(e)), devices, splitSet);
@@ -413,7 +435,7 @@
     <div class="toolbar">
       <div class="search">
         {@html svg("search", "si")}
-        <input type="text" bind:value={query} placeholder="Найти устройство или комнату…" aria-label="Поиск устройств">
+        <input type="text" bind:value={query} placeholder="Устройство, комната или категория…" aria-label="Поиск устройств">
         {#if query}
           <button type="button" class="clr" aria-label="Очистить поиск" onclick={() => query = ""}>{@html svg("x")}</button>
         {/if}
@@ -421,6 +443,11 @@
 
       {#if lastHidden.length > 0}
         <button type="button" class="btn ghost sm" disabled={visibilityBusy} onclick={() => setDevicesHidden(false)}>Отменить скрытие</button>
+      {/if}
+      {#if categoryLayout}
+        <button type="button" class="btn ghost sm flt-btn categories" onclick={() => categoryEditor.open()}>
+          {@html svg("folder", "ti")} Категории
+        </button>
       {/if}
       {#if deviceEntities.length > 0}
         <button type="button" class="btn ghost sm flt-btn" class:on={filtersOpen || extraFiltersOn > 0} aria-expanded={filtersOpen} onclick={() => filtersOpen = !filtersOpen}>
@@ -490,7 +517,7 @@
       <div class="groups">
         {#each groupedDevices as group (group.id)}
           <Fold kind="group" title={group.label} icon={svg(group.icon)} key={"ha-" + group.id}
-            open={OPEN_GROUPS.includes(group.id)} force={Boolean(query.trim())}
+            open={group.custom || OPEN_GROUPS.includes(group.id)} force={Boolean(query.trim())}
             count={group.onCount > 0 ? `${group.onCount} из ${group.items.length}` : group.items.length}>
             <div class="grid">
               {#each group.items as u (u.key)}
@@ -517,7 +544,15 @@
   {@render settingsExtra?.()}
 {/if}
 
+<Categories bind:this={categoryEditor} {categories} busy={categoryBusy} onsave={saveCategory} />
+
 <DeviceSheet
+  unit={categoryLayout && openedUnit}
+  {categories}
+  categoryId={categoryLayout?.assignments[openedUnit?.key] || ""}
+  {categoryBusy}
+  oncategory={assignCategory}
+  oncreate={(key) => categoryEditor.open(key)}
   e={openedEntity}
   areas={roomNames}
   haUrl={ha.url || ""}
@@ -562,6 +597,8 @@
   .clr:hover { color: var(--fg); background: var(--raise); }
   .clr :global(.i) { width: 14px; height: 14px; }
   .toggles { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; font-size: 13px; color: var(--fg2); }
+  .categories { margin-left: auto; }
+  .groups :global(summary h2) { overflow-wrap: anywhere; }
   .flt-btn :global(.ti) { width: 15px; height: 15px; }
   .flt-btn.on { border-color: var(--acc); color: var(--acc-ink); background: var(--acc-soft); }
   .toggles-pop { margin: -4px 0 14px; padding: 10px 14px; border-radius: 12px; background: var(--card); border: 1px solid var(--line); }

@@ -1,5 +1,6 @@
 <script>
   import { onMount } from "svelte";
+  import { ask } from "#helpers/ask.js";
   import { api, toast } from "#helpers/core.js";
   import { PRESETS } from "./displayPresets.js";
   import SettingRange from "#components/SettingRange.svelte";
@@ -151,8 +152,8 @@
     save();
   }
 
-  function deleteClip() {
-    if (!active || !confirm(`Удалить анимацию «${active.name}»?`)) return;
+  async function deleteClip() {
+    if (!active || !await ask(`Удалить анимацию «${active.name}»?`)) return;
     const rest = clips.filter(clip => clip.id !== activeId);
     clips = rest;
     activeId = "";

@@ -19,8 +19,8 @@
   }
   :global(#view.pinned-page) .card:global(.card) {
     border-radius: 16px;
-    background: #1b1b22;
-    border: 1px solid #ffffff12;
+    background: var(--card);
+    border: 1px solid var(--soft-line);
     box-shadow: 0 1px 3px #0001;
   }
 }
@@ -127,7 +127,7 @@
   inset: auto 12px 12px;
   padding: 8px 12px;
   border-radius: 8px;
-  background: rgb(28 29 36 / .94);
+  background: color-mix(in srgb, var(--card) 94%, transparent);
   border: 1px solid color-mix(in srgb, var(--bad) 45%, transparent);
   color: var(--fg);
   font-size: 13px;

@@ -108,7 +108,7 @@ fn walk(path: &Path, root_dev: u64, now: SystemTime, out: &mut Sizes) {
     if device(&meta) != root_dev {
         return;
     }
-    out.bytes += used(&meta);
+    // Саму папку не считаем: иначе у очищенной группы оставались бы «4 КБ» и кнопка «Очистить».
     let Ok(entries) = std::fs::read_dir(path) else { return };
     for entry in entries.flatten() {
         walk(&entry.path(), root_dev, now, out);
@@ -188,9 +188,7 @@ fn remove(path: &Path) -> u64 {
         freed += remove(&entry.path());
     }
     // Папку мог пополнить тот, кто пишет в неё прямо сейчас: тогда она остаётся.
-    if std::fs::remove_dir(path).is_ok() {
-        freed += used(&meta);
-    }
+    let _ = std::fs::remove_dir(path);
     freed
 }
 

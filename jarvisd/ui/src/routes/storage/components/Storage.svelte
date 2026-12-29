@@ -70,10 +70,13 @@
     </div>
     <div class="sec-b">
       {#if tight}<p class="st-warn" role="status">Мало места: обновления и плагины могут не установиться.</p>{/if}
-      <div class="st-bar" role="img" aria-label={`Занято ${size(totalBytes - freeBytes)} из ${size(totalBytes)}`}>
-        {#each bar as part (part.id)}
-          <i class={"st-" + part.id} style:flex-grow={part.share} title={`${GROUPS[part.id].title}: ${size(part.bytes)}`}></i>
-        {/each}
+      <!-- Обёртка нужна: строкам раздела настроек общий стиль даёт отступы, и полоса сжалась бы до нуля. -->
+      <div>
+        <div class="st-bar" role="img" aria-label={`Занято ${size(totalBytes - freeBytes)} из ${size(totalBytes)}`}>
+          {#each bar as part (part.id)}
+            <i class={"st-" + part.id} style:flex-grow={part.share} title={`${GROUPS[part.id].title}: ${size(part.bytes)}`}></i>
+          {/each}
+        </div>
       </div>
       <ul class="st-list">
         {#each groups as group (group.id)}

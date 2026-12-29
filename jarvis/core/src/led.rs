@@ -2439,9 +2439,9 @@ impl St {
                         }
                     }
                 }
-            } else if self.lamp.is_some() {
-                // Микрофон выключен, и красное кольцо рисует прошивка.
-                if self.muted { self.lend_ring(); } else { self.paint_lamp(now); }
+            } else if let Some(lamp) = &self.lamp {
+                // Микрофон выключен, и красное кольцо рисует прошивка, или на нём ещё рисует Алиса.
+                if self.muted || lamp.lent(now) { self.lend_ring(); } else { self.paint_lamp(now); }
             } else {
                 if sound.is_none() { self.finish_idle_overlay(); }
                 if let Some(mini1) = &mut self.mini1 {
@@ -3355,6 +3355,14 @@ impl Leds {
             if st.plum_ring() { st.finish_idle_overlay(); }
             st.yield_midi_lights();
         }
+        self.inner.wake.notify_one();
+    }
+
+    /// Алиса рисует на кольце сама: ответ, громкость, будильник. Лампа ждёт. `None` — кольцо свободно.
+    pub fn lend_lamp(&self, time: Option<Duration>) {
+        let mut st = self.inner.st.lock().unwrap();
+        let Some(lamp) = &mut st.lamp else { return };
+        lamp.lend(time, Instant::now());
         self.inner.wake.notify_one();
     }
 
@@ -5284,6 +5292,18 @@ mod tests {
             st.alice_active_until = None;
             st.frame();
         }
+        assert_eq!(lit(), 6);
+        // Она ещё отвечает, хотя разговор уже разобран: ждём, пока кольцо не освободится. Громкость ожидание не сокращает.
+        let lend = |time: Option<u64>| {
+            let mut st = inner.st.lock().unwrap();
+            st.lamp.as_mut().unwrap().lend(time.map(Duration::from_secs), Instant::now());
+            st.frame();
+        };
+        lend(Some(600));
+        assert_eq!(lit(), 0);
+        lend(Some(0));
+        assert_eq!(lit(), 0);
+        lend(None);
         assert_eq!(lit(), 6);
         // Микрофон выключили, и красный свет рисует прошивка. Лампу гасят из панели — он остаётся.
         {

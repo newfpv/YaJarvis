@@ -6421,11 +6421,13 @@ impl Engine {
                 if let Some(shown) = alice::display_timer(line) {
                     e.leds.set_alice_timer(shown);
                 }
+                if let Some(busy) = alice::ring_busy(line) { e.leds.lend_lamp(busy.then_some(ALICE_RING_MAX)); }
                 if is_jarvis_alice_log(line) {
                     *last_jarvis_req.lock().unwrap() = Some(Instant::now());
                 }
                 e.observe_alice_interaction(line, Instant::now());
                 if let Some((volume, button)) = parse_alice_volume(line) {
+                    e.leds.lend_lamp(Some(ALICE_RING_VOLUME));
                     let before = last_volume.lock().unwrap().replace(volume);
                     let dir = if before.is_some_and(|old| volume < old) { -1 } else { 1 };
                     // На Миди шкала прошивки 0..20, на дисплей попадает только она.
@@ -6535,6 +6537,9 @@ impl AliceInteraction {
 
 const VOICE_MUSIC_DEDUPE: Duration = Duration::from_millis(1500);
 const ALICE_SELF_REQ_WINDOW: Duration = Duration::from_secs(2);
+/// Сколько лампа ждёт Алису, если строка «кольцо свободно» потерялась, и сколько видна громкость.
+const ALICE_RING_MAX: Duration = Duration::from_secs(600);
+const ALICE_RING_VOLUME: Duration = Duration::from_millis(2500);
 
 /// Новая громкость из журнала Алисы и нажата ли для неё кнопка.
 fn parse_alice_volume(line: &str) -> Option<(i64, bool)> {

@@ -365,6 +365,13 @@ pub(crate) fn display_timer(line: &str) -> Option<bool> {
     Some(["timer_countdown", "ringing"].iter().any(|name| display.contains(name)))
 }
 
+/// Рисует ли Алиса на кольце: ответ, звонок, уведомление. Отсчёт таймера идёт долго, лампе он не мешает.
+/// None — строка не про это.
+pub(crate) fn ring_busy(line: &str) -> Option<bool> {
+    let ring = line.split_once("Play animations: [")?.1.split_once(']')?.0.trim();
+    Some(!matches!(ring.rsplit('/').next()?, "" | "idle.led" | "standby.led" | "deep_standby.led" | "timer_countdown"))
+}
+
 /// Что Алиса показывала на дисплее последним: после перезапуска Джарвиса её таймер уже идёт.
 pub(crate) fn last_display_timer() -> bool {
     use std::io::{Read, Seek, SeekFrom};
@@ -850,6 +857,11 @@ mod tests {
         assert_eq!(display_timer("Play animations: [ timer_countdown ] [ idle.scled ] [ idle.led ]"), Some(false));
         assert_eq!(display_timer("Toggle play/pause"), None);
         assert_eq!(display_timer("Play animations: [ timer_countdown"), None);
+        // Мини 2: своё «слушаю» и конец ответа.
+        let listening = "[device_state_handler.cpp:743] Play animations: [ /system/vendor/quasar/ledpatterns/oknix/alice_listening.led ] \
+            [ /system/vendor/quasar/ledpatterns/clock/alice_listening.binscled.zst ] source=onSDKState";
+        assert_eq!([listening, ringing, counting, idle, "Toggle play/pause"].map(ring_busy),
+            [Some(true), Some(true), Some(false), Some(false), None]);
     }
 
     #[test]

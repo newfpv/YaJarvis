@@ -23,10 +23,10 @@ tokio::task_local! {
     pub(crate) static PROMPT_ACCESS: crate::plugins::dialog_access::PromptAccess;
 }
 
-fn check_prompt_provider(id: &str) -> Result<(), String> {
+fn check_prompt_access(provider: Option<&str>) -> Result<(), String> {
     PROMPT_ACCESS.try_with(|access| {
         if access.revoked() { return Err("Разрешение на разговор отозвано.".into()); }
-        if access.plugin() == id { return Err("Музыкальный сервис инициатора недоступен в этом разговоре.".into()); }
+        if provider == Some(access.plugin()) { return Err("Музыкальный сервис инициатора недоступен в этом разговоре.".into()); }
         Ok(())
     }).unwrap_or(Ok(()))
 }
@@ -1432,9 +1432,9 @@ impl Music {
     ) -> Result<Value, String> {
         // Проверяем выбранный сервис. Если убрать его из списка до выбора,
         // команда «пауза» может достаться другому плееру.
-        check_prompt_provider(&target.id)?;
-        if switch_active && let Some(id) = self.active_provider_id() {
-            check_prompt_provider(&id)?;
+        check_prompt_access(Some(&target.id))?;
+        if switch_active && PROMPT_ACCESS.try_with(|_| ()).is_ok() {
+            check_prompt_access(self.active_provider_id().as_deref())?;
         }
         if bump_seq {
             self.bump_transport_seq();
@@ -1475,7 +1475,7 @@ impl Music {
             if let Some(prev_id) = prev_id
                 && prev_id != target.id
             {
-                check_prompt_provider(&prev_id)?;
+                check_prompt_access(Some(&prev_id))?;
                 if let Some(prev) = host.music_provider(&prev_id) {
                     self.leave(&prev_id);
                     let _ = tokio::time::timeout(
@@ -1497,7 +1497,7 @@ impl Music {
         if swipe { crate::led::transport_event(op); }
         let mut cancel = self.cancel.subscribe();
         let (timeout, cancellable) = call_timeout_secs(op);
-        check_prompt_provider(&target.id)?;
+        check_prompt_access(Some(&target.id))?;
         let request = target.runtime.request(
             "music",
             json!({"op": op, "args": args}),
@@ -3132,7 +3132,7 @@ impl Music {
     /// Возвращает ссылку и название текущего (или недавно поставленного на паузу) трека для будильника.
     pub async fn current_alarm_stream(&self, host: &Host) -> Result<(String, String), String> {
         let mut provider_id = self.active_provider_id();
-        if let Some(id) = &provider_id { check_prompt_provider(id)?; }
+        check_prompt_access(provider_id.as_deref())?;
         let mut st = self.state();
         let active_or_recent = st.playing || st.paused || st.active || self.paused_recently();
         if active_or_recent
@@ -3185,6 +3185,8 @@ pub async fn set_current_track_as_default_alarm(
         Ok(v) => v,
         Err(msg) => return msg,
     };
+    // За время запроса состояния плеера владелец мог отозвать разрешение.
+    if let Err(reason) = check_prompt_access(None) { return reason; }
     if let Err(e) = store.update(|s| -> std::io::Result<()> {
         s.alarm_stream_url = canonical_url.clone();
         Ok(())
@@ -4916,7 +4918,7 @@ mod tests {
         let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
         let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
         let music = Music::default();
-        std::fs::write(dir.join("alarm_custom.wav"), b"RIFF").unwrap();
+        std::fs::write(dir.join("alarm-sound.bin"), b"RIFF").unwrap();
         music.event_from(
             "youtube",
             "music.state",
@@ -4926,6 +4928,11 @@ mod tests {
                 "cur": {"ID": "dQw4w9WgXcQ", "Title": "Never Gonna Give You Up", "Author": "Rick Astley"}
             }),
         );
+
+        let access = crate::plugins::dialog_access::PromptAccess::new(&host, "removed", Default::default());
+        let refused = PROMPT_ACCESS.scope(access, set_current_track_as_default_alarm(&music, &host, &store, &dir)).await;
+        assert!(refused.contains("отозвано"), "{refused}");
+        assert!(store.get().alarm_stream_url.is_empty() && crate::sounds::has_custom_alarm_sound(&dir));
 
         let reply = set_current_track_as_default_alarm(&music, &host, &store, &dir).await;
         assert_eq!(reply, "Поставил «Rick Astley — Never Gonna Give You Up» на будильник по умолчанию.");

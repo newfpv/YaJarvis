@@ -2359,13 +2359,15 @@ impl Engine {
                     // Плеер открыт весь разговор и в паузах молчит, а до разговора открыт, только пока звучит отклик.
                     let own = mic_muted || muted_input || playing_voice && (holding || peak(&render_chunk) > 60.0);
                     let whispers = e.store.whisper_reply();
+                    // Пока работает инструмент, человек ждёт: шорох в это время за шёпот не принимаем.
+                    let searching = live.as_ref().is_some_and(|session| session.dialog().awaiting_tool_reply());
                     let faint = {
                         let mut ear = e.ear.lock().unwrap();
                         // Посреди разговора настройку не меняем: ответ мог уже начаться шёпотом.
                         if live.is_none() && !holding {
                             ear.turn(whispers);
                         }
-                        ear.hear(bare.as_deref().unwrap_or(&raw), own, music, holding, live.is_some())
+                        ear.hear(bare.as_deref().unwrap_or(&raw), own, music || searching, holding, live.is_some())
                     };
                     let heard = !muted_input && !input_locked && !activity_pcm.is_empty()
                         && (activity.observe(activity_pcm, busy, boost_db) || faint.speaking);
@@ -5503,6 +5505,7 @@ impl Engine {
             (st.in_phrase.is_some(), st.whispered, st.misheard)
         };
         let mut hushed = whispered; // последнюю реплику сказали шёпотом
+        let mut question_voice = crate::faint::Question::default();
         let mut asked = usize::MAX; // после скольких реплик человека решали, шептать ли
         let mut whisper: Option<crate::hushed::Reply> = None; // ответ, который шепчет синтез
         let mut said_before = (0i64, 0usize); // сколько текста этой реплики уже прозвучало
@@ -5907,9 +5910,12 @@ impl Engine {
                             // Начинаем шептать только в ответ на новую реплику: шорох, пока работал
                             // инструмент, — не шёпот. В голос возвращаемся сразу.
                             let new = std::mem::replace(&mut asked, x.dialog().user_turns()) != asked;
-                            hushed = ear.level().is_some() && (hushed || new);
-                            let loud = crate::faint::loudness(ear.level());
-                            log::info!("Джарвис: отвечаю {} (вопрос: {}{})", if hushed { "шёпотом" } else { "голосом" }, ear.meter.describe(),
+                            let (id, text, _) = x.dialog().utterance();
+                            question_voice.hear((id, text.len()), &ear, hushed);
+                            let (level, how) = question_voice.whisper(id, &ear);
+                            hushed = level.is_some() && (hushed || new);
+                            let loud = crate::faint::loudness(level);
+                            log::info!("Джарвис: отвечаю {} (вопрос: {}{})", if hushed { "шёпотом" } else { "голосом" }, how,
                                 if hushed { format!(", громче обычного шёпота на {:.0} дБ", 20.0 * loud.log10()) } else { String::new() });
                             loud
                         };
@@ -6191,6 +6197,7 @@ impl Engine {
                 return None;
             }
             let (id, text, since) = x.dialog().utterance();
+            question_voice.hear((id, text.len()), &self.ear.lock().unwrap(), hushed);
             if by_word && (s.ignore_mentions || misheard) && !answered && !text.is_empty() {
                 let turn = x.dialog().user_turn_snapshot();
                 let began = *first_heard.get_or_insert_with(Instant::now);

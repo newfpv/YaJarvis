@@ -33,7 +33,7 @@
   }
 
   async function clear(group) {
-    if (busy || !await ask(`${GROUPS[group.id].confirm} Освободится ${size(group.bytes)}.`)) return;
+    if (busy || !await ask(`${GROUPS[group.id].confirm} Освободится ${size(group.clearable)}.`)) return;
     busy = group.id;
     try {
       const next = await api("POST", "/api/storage/clear", { id: group.id }, { signal });

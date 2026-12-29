@@ -13,11 +13,13 @@ test("размер пишется в привычных единицах", () =>
 });
 
 test("очистить можно только то, что ядро создаст заново, и последнюю копию не трогаем", () => {
-  assert.ok(clearable({ id: "cache", clear: "button", bytes: 10 }));
-  assert.ok(!clearable({ id: "cache", clear: "button", bytes: 0 }));
-  assert.ok(!clearable({ id: "personal", clear: "no", bytes: 10 }));
-  assert.ok(!clearable({ id: "backups", clear: "confirm", bytes: 10, count: 1 }));
-  assert.ok(clearable({ id: "backups", clear: "confirm", bytes: 10, count: 3 }));
+  assert.ok(clearable({ id: "cache", clear: "button", bytes: 10, clearable: 10 }));
+  assert.ok(!clearable({ id: "cache", clear: "button", bytes: 0, clearable: 0 }));
+  assert.ok(!clearable({ id: "personal", clear: "no", bytes: 10, clearable: 0 }));
+  // Одна копия или только журнал запусков: место занято, но чистить нечего.
+  assert.ok(!clearable({ id: "backups", clear: "confirm", bytes: 10, clearable: 0 }));
+  assert.ok(!clearable({ id: "logs", clear: "confirm", bytes: 3000, clearable: 0 }));
+  assert.ok(clearable({ id: "backups", clear: "confirm", bytes: 30, clearable: 20 }));
   // У каждой очищаемой группы есть вопрос, у остальных его нет.
   for (const [id, group] of Object.entries(GROUPS)) {
     assert.equal(Boolean(group.confirm), ["cache", "leftovers", "logs", "backups"].includes(id), id);

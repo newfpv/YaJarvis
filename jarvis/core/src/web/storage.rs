@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs::Metadata,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -124,7 +124,6 @@ fn snapshot(data: &Path, names: &[(String, String)], now: SystemTime) -> Value {
     let root_dev = std::fs::metadata(data).map(|m| device(&m)).unwrap_or(0);
     let mut groups: HashMap<&str, u64> = HashMap::new();
     let mut plugins: Vec<(String, u64)> = Vec::new();
-    let mut backups = 0;
     for entry in std::fs::read_dir(data).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let group = group_of(&name);
@@ -147,10 +146,6 @@ fn snapshot(data: &Path, names: &[(String, String)], now: SystemTime) -> Value {
         let stale = if group == "plugins" { 0 } else { size.stale };
         *groups.entry(group).or_default() += size.bytes - stale;
         *groups.entry("leftovers").or_default() += stale;
-        if name == "backups" {
-            backups = std::fs::read_dir(entry.path()).into_iter().flatten().flatten()
-                .filter(|e| nightly(&e.file_name().to_string_lossy())).count();
-        }
     }
     // Хранилище Lua-плагина лежит отдельным файлом: прибавляем к его строке.
     for (id, bytes) in &mut plugins {
@@ -164,17 +159,39 @@ fn snapshot(data: &Path, names: &[(String, String)], now: SystemTime) -> Value {
     json!({
         "jarvis_bytes": total,
         "groups": GROUPS.iter().map(|(id, clear)| {
-            let mut group = json!({"id": id, "bytes": groups.get(id).copied().unwrap_or(0), "clear": clear});
-            if *id == "backups" {
-                group["count"] = json!(backups);
-            }
-            group
+            let bytes = groups.get(id).copied().unwrap_or(0);
+            // Сколько освободит кнопка: у журналов и копий это меньше, чем группа занимает.
+            let clearable = match *id {
+                "cache" | "leftovers" => bytes,
+                "logs" => used_by(&old_logs(data)),
+                "backups" => used_by(&old_backups(data)),
+                _ => 0,
+            };
+            json!({"id": id, "bytes": bytes, "clear": clear, "clearable": clearable})
         }).collect::<Vec<_>>(),
         "plugins": plugins.iter().map(|(id, bytes)| {
             let name = names.iter().find(|(known, _)| known == id).map_or(id.as_str(), |(_, name)| name.as_str());
             json!({"id": id, "name": name, "bytes": bytes})
         }).collect::<Vec<_>>(),
     })
+}
+
+/// Журналы, которые уберёт очистка. Живой журнал старых установок и журнал запусков в их число не входят.
+fn old_logs(data: &Path) -> Vec<PathBuf> {
+    LOG_FILES.iter().map(|file| data.join(file)).filter(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())).collect()
+}
+
+/// Ночные копии, которые уберёт очистка: все, кроме самой новой (в имени дата).
+fn old_backups(data: &Path) -> Vec<PathBuf> {
+    let dir = data.join("backups");
+    let mut copies: Vec<String> = std::fs::read_dir(&dir).into_iter().flatten().flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|name| nightly(name)).collect();
+    copies.sort_by(|a, b| b.cmp(a));
+    copies.iter().skip(1).map(|name| dir.join(name)).collect()
+}
+
+fn used_by(paths: &[PathBuf]) -> u64 {
+    paths.iter().filter_map(|path| std::fs::symlink_metadata(path).ok()).map(|meta| used(&meta)).sum()
 }
 
 /// Удаляет файл или папку и возвращает, сколько освободилось. Ссылку удаляет саму, не то, на что она ведёт.
@@ -221,18 +238,8 @@ fn clear_group(data: &Path, id: &str, now: SystemTime) -> Option<u64> {
             std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| remove(&e.path())).sum::<u64>()
         }).sum(),
         "leftovers" => remove_stale_tmp(data, now, true),
-        "logs" => LOG_FILES.iter().map(|file| {
-            let path = data.join(file);
-            if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) { remove(&path) } else { 0 }
-        }).sum(),
-        "backups" => {
-            let dir = data.join("backups");
-            let mut copies: Vec<String> = std::fs::read_dir(&dir).into_iter().flatten().flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|name| nightly(name)).collect();
-            // В имени дата: самая новая копия остаётся всегда.
-            copies.sort_by(|a, b| b.cmp(a));
-            copies.iter().skip(1).map(|name| remove(&dir.join(name))).sum()
-        }
+        "logs" => old_logs(data).iter().map(|path| remove(path)).sum(),
+        "backups" => old_backups(data).iter().map(|path| remove(path)).sum(),
         _ => return None,
     })
 }
@@ -361,7 +368,12 @@ mod tests {
         // Старый недописанный файл можно убрать, свежий ещё пишется и считается у хозяина.
         assert!((8_000..12_000).contains(&bytes(&view, "leftovers")), "{}", bytes(&view, "leftovers"));
         assert!(bytes(&view, "personal") >= 3_000);
-        assert_eq!(view["groups"].as_array().unwrap().iter().find(|g| g["id"] == "backups").unwrap()["count"], 2);
+        // Кнопка обещает ровно то, что уберёт: новейшая копия остаётся, поэтому из двух копий освободится одна.
+        let clearable = |id: &str| view["groups"].as_array().unwrap().iter().find(|g| g["id"] == id).unwrap()["clearable"].as_u64().unwrap();
+        assert!(clearable("backups") >= 6_000 && clearable("backups") < bytes(&view, "backups"));
+        assert_eq!(clearable("cache"), bytes(&view, "cache"));
+        assert_eq!(clearable("leftovers"), bytes(&view, "leftovers"));
+        assert_eq!((clearable("logs"), clearable("personal"), clearable("plugins")), (0, 0, 0));
         let sum: u64 = GROUPS.iter().map(|(id, _)| bytes(&view, id)).sum();
         assert_eq!(view["jarvis_bytes"].as_u64(), Some(sum));
         let _ = std::fs::remove_dir_all(dir);
@@ -387,11 +399,23 @@ mod tests {
         assert!(!left("say-cache/a.pcm") && !left("say-cache/deep") && !left("voice-samples/c.pcm"));
         assert!(left("say-cache") && left("voice-samples"), "сами папки остаются");
 
-        assert!(clear_group(&dir, "logs", now).unwrap() >= 12_000);
+        let promised = |id: &str| {
+            let view = snapshot(&dir, &[], now);
+            view["groups"].as_array().unwrap().iter().find(|g| g["id"] == id).unwrap()["clearable"].as_u64().unwrap()
+        };
+        let logs = promised("logs");
+        assert_eq!(clear_group(&dir, "logs", now), Some(logs), "освобождается ровно обещанное");
+        assert!(logs >= 12_000);
         assert!(!left("journal/jarvis.log") && !left("journal/jarvis.log.1") && !left("jarvisd.prev.log"));
         assert!(left("jarvisd.log") && left("boot.log"), "живой журнал старых установок и журнал запусков не трогаем");
+        // Оставшиеся журналы занимают место, но чистить больше нечего: кнопка должна пропасть.
+        assert_eq!(promised("logs"), 0);
+        assert!(bytes(&snapshot(&dir, &[], now), "logs") >= 8_000);
 
-        assert!(clear_group(&dir, "backups", now).unwrap() >= 8_000);
+        let copies = promised("backups");
+        assert_eq!(clear_group(&dir, "backups", now), Some(copies));
+        assert!(copies >= 8_000);
+        assert_eq!(promised("backups"), 0);
         assert!(left("backups/nightly-2026-12-28.zip") && left("backups/manual.zip"));
         assert!(!left("backups/nightly-2026-12-27.zip") && !left("backups/nightly-2026-12-26.zip"));
         assert_eq!(clear_group(&dir, "backups", now), Some(0), "последнюю копию не удаляем");

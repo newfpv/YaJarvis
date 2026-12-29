@@ -41,9 +41,12 @@ export function size(bytes) {
   return number(mb / 1024, 1) + " ГБ";
 }
 
-/** Можно ли очистить группу кнопкой: есть что чистить, а у копий — есть лишние. */
+/**
+ * Можно ли очистить группу кнопкой. `clearable` — сколько она освободит: у журналов и копий это меньше,
+ * чем группа занимает (журнал запусков и самая новая копия остаются).
+ */
 export function clearable(group) {
-  return group.clear !== "no" && group.bytes > 0 && (group.id !== "backups" || group.count > 1);
+  return group.clear !== "no" && group.clearable > 0;
 }
 
 /**

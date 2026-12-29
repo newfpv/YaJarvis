@@ -412,7 +412,7 @@ fn write_fd_all(fd: i32, mut data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn spawn_pty_session(
     data_dir: &std::path::Path,
     cols: u16,
@@ -583,7 +583,7 @@ pub async fn create(State(app): State<App>, body: Option<Json<CreateReq>>) -> Re
     let req = body.map(|Json(v)| v).unwrap_or_default();
     let (cols, rows) = clamp_size(req.cols, req.rows);
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let evicted = evict_stale_or_oldest();
         if !evicted.is_empty() {
@@ -620,7 +620,7 @@ pub async fn create(State(app): State<App>, body: Option<Json<CreateReq>>) -> Re
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = (app, cols, rows, req.ssh);
         reply(

@@ -442,11 +442,19 @@ fn bind_mdns_socket(iface_ip: Ipv4Addr) -> io::Result<UdpSocket> {
     #[cfg(unix)]
     {
         use std::os::unix::io::FromRawFd;
-        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+        #[cfg(not(target_vendor = "apple"))]
+        let socket_type = libc::SOCK_DGRAM | libc::SOCK_CLOEXEC;
+        #[cfg(target_vendor = "apple")]
+        let socket_type = libc::SOCK_DGRAM;
+        let fd = unsafe { libc::socket(libc::AF_INET, socket_type, 0) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
         let std_sock = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
+        #[cfg(target_vendor = "apple")]
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
         let yes: libc::c_int = 1;
         unsafe {
             libc::setsockopt(
@@ -475,6 +483,8 @@ fn bind_mdns_socket(iface_ip: Ipv4Addr) -> io::Result<UdpSocket> {
             );
         }
         let addr = libc::sockaddr_in {
+            #[cfg(target_vendor = "apple")]
+            sin_len: std::mem::size_of::<libc::sockaddr_in>() as u8,
             sin_family: libc::AF_INET as _,
             sin_port: MDNS_PORT.to_be(),
             sin_addr: libc::in_addr { s_addr: 0 },

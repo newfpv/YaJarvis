@@ -194,14 +194,30 @@ impl Name {
     /// Ниже этого имя могло и послышаться.
     pub const SURE: f32 = 0.5;
 
-    /// Уверенность по двум каналам, приведённая к основному.
-    pub fn sure(main: f32, lifted: f32) -> f32 {
-        main.max(lifted * Self::ENOUGH / Self::LIFTED)
+    /// На сколько шагов чувствительность ниже обычной (5): от 0 до 4.
+    fn stricter(sensitivity: i64) -> f32 {
+        (5 - sensitivity.clamp(1, 5)) as f32
     }
 
-    /// Пора проверить запись: уверенности для шёпота хватает. Не чаще раза в 100 мс.
-    pub fn heard(&mut self, now: Instant, prob: f32) -> bool {
-        if prob < Self::ENOUGH || self.checked.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(100)) {
+    /// Порог имени шёпотом при этой чувствительности. Хозяин, который убавил чувствительность,
+    /// просит срабатывать реже: раньше имя шёпотом её не замечало и будило колонку с 0,26 при любой настройке.
+    pub fn enough(sensitivity: i64) -> f32 {
+        Self::ENOUGH + 0.06 * Self::stricter(sensitivity)
+    }
+
+    /// То же для усиленного канала: от 0,6 до 0,9, чтобы и при низкой чувствительности он мог сработать.
+    fn lifted_enough(sensitivity: i64) -> f32 {
+        Self::LIFTED + 0.075 * Self::stricter(sensitivity)
+    }
+
+    /// Уверенность по двум каналам, приведённая к основному: её сравнивают с `enough`.
+    pub fn sure(main: f32, lifted: f32, sensitivity: i64) -> f32 {
+        main.max(lifted * Self::enough(sensitivity) / Self::lifted_enough(sensitivity))
+    }
+
+    /// Пора проверить запись: уверенности для шёпота хватает (`enough`). Не чаще раза в 100 мс.
+    pub fn heard(&mut self, now: Instant, prob: f32, enough: f32) -> bool {
+        if prob < enough || self.checked.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(100)) {
             return false;
         }
         self.checked = Some(now);
@@ -226,6 +242,77 @@ impl Name {
             self.miss = None;
             best
         })
+    }
+}
+
+/// Доверие к имени шёпотом. Шёпот по звуку плохо отличим от далёкой речи, телевизора и шороха,
+/// особенно на тихом микрофоне. Поэтому смотрим на итог: если имя шёпотом дважды подряд разбудило колонку
+/// впустую (никто ничего не спросил, имя послышалось, модель промолчала), это не шёпот, а комната.
+/// Тогда имя шёпотом на время не слушаем; обычным голосом колонка зовётся как всегда.
+/// Выполненная команда, ответ плагина и сбой сети пустыми не считаются; ответ колонки возвращает доверие.
+#[derive(Default)]
+pub struct Trust {
+    fruitless: u32,
+    /// Когда кончился последний пустой разговор.
+    last: Option<Instant>,
+    until: Option<Instant>,
+    noted: Option<Instant>,
+    /// Имя шёпотом только что разбудило колонку: разговор ещё не начался.
+    woke: Option<Instant>,
+}
+
+impl Trust {
+    /// Столько пустых разговоров подряд ещё не повод: человек мог позвать и передумать.
+    const PATIENCE: u32 = 2;
+    /// Первая пауза; каждая следующая вдвое дольше.
+    const PAUSE: Duration = Duration::from_secs(10 * 60);
+    const LONGEST: Duration = Duration::from_secs(2 * 3600);
+    /// После такого спокойного времени прошлые пустые разговоры забываются.
+    const FORGET: Duration = Duration::from_secs(4 * 3600);
+    /// Разговор начинается сразу после срабатывания: метка старше — от слова, которое так и не дошло до разговора.
+    const FRESH: Duration = Duration::from_secs(10);
+
+    /// Слушаем ли сейчас имя шёпотом.
+    pub fn listens(&self, now: Instant) -> bool {
+        self.until.is_none_or(|until| now >= until)
+    }
+
+    /// Колонку разбудило именно имя шёпотом, а не обычный порог слова.
+    pub fn woke(&mut self, now: Instant) {
+        self.woke = Some(now);
+    }
+
+    /// Начинается разговор. Вернёт, разбудило ли его имя шёпотом; метка при этом снимается,
+    /// поэтому запасной ассистент после сбоя основного второй раз тот же оклик не засчитает.
+    pub fn began(&mut self, now: Instant) -> bool {
+        self.woke.take().is_some_and(|at| now.saturating_duration_since(at) < Self::FRESH)
+    }
+
+    /// Разговор, начатый именем шёпотом, закончился: колонка ответила (`answered`) или сработала впустую.
+    /// Вернёт паузу, если она началась.
+    pub fn ended(&mut self, now: Instant, answered: bool) -> Option<Duration> {
+        if answered {
+            *self = Self::default();
+            return None;
+        }
+        if self.last.is_some_and(|at| now.saturating_duration_since(at) > Self::FORGET) {
+            self.fruitless = 0;
+        }
+        self.last = Some(now);
+        self.fruitless += 1;
+        let extra = self.fruitless.checked_sub(Self::PATIENCE)?;
+        let pause = Self::PAUSE.saturating_mul(1 << extra.min(8)).min(Self::LONGEST);
+        self.until = Some(now + pause);
+        Some(pause)
+    }
+
+    /// Имя шёпотом пропущено из-за паузы: писать ли об этом в журнал (не чаще раза в пять минут).
+    pub fn skipped(&mut self, now: Instant) -> bool {
+        if self.noted.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(300)) {
+            return false;
+        }
+        self.noted = Some(now);
+        true
     }
 }
 
@@ -323,12 +410,82 @@ mod tests {
     fn whispered_name_has_its_own_threshold() {
         let (t, ms) = (Instant::now(), Duration::from_millis);
         let mut name = Name::default();
-        assert!(!name.heard(t, 0.22), "чужой разговор в комнате");
-        assert!(name.heard(t, 0.26));
-        assert!(!name.heard(t + ms(50), 0.6), "запись проверяем не на каждом кадре");
-        assert!(!Name::default().heard(t, Name::sure(0.1, 0.55)), "в усиленном канале порог выше");
-        assert!(Name::default().heard(t, Name::sure(0.1, 0.65)));
-        assert!(name.heard(t + ms(100), 0.6));
+        let usual = Name::enough(5);
+        assert!(!name.heard(t, 0.22, usual), "чужой разговор в комнате");
+        assert!(name.heard(t, 0.26, usual));
+        assert!(!name.heard(t + ms(50), 0.6, usual), "запись проверяем не на каждом кадре");
+        assert!(!Name::default().heard(t, Name::sure(0.1, 0.55, 5), usual), "в усиленном канале порог выше");
+        assert!(Name::default().heard(t, Name::sure(0.1, 0.65, 5), usual));
+        assert!(name.heard(t + ms(100), 0.6, usual));
+    }
+
+    #[test]
+    fn lower_sensitivity_raises_the_whispered_name_threshold() {
+        // Обычная и повышенная чувствительность порог не трогают: шёпот ловится, как раньше.
+        assert_eq!((Name::enough(5), Name::enough(6), Name::enough(10)), (Name::ENOUGH, Name::ENOUGH, Name::ENOUGH));
+        // Отчёт с Миди (29.12): чувствительность 2, а колонку будило с 0,26–0,41 на обычную речь в комнате.
+        let strict = Name::enough(2);
+        assert!((strict - 0.44).abs() < 1e-6, "{strict}");
+        let t = Instant::now();
+        for prob in [0.26, 0.28, 0.32, 0.35, 0.41] {
+            assert!(!Name::default().heard(t, prob, strict), "{prob}");
+        }
+        assert!(Name::default().heard(t, 0.48, strict));
+        assert!(Name::enough(1) > strict && Name::enough(0) == Name::enough(1));
+        assert!(Name::enough(4) > Name::ENOUGH && Name::enough(4) < Name::enough(3));
+        // Усиленный канал при любой чувствительности остаётся достижимым: реже, но не выключен.
+        for sensitivity in 1..=10 {
+            let enough = Name::enough(sensitivity);
+            assert!(Name::default().heard(t, Name::sure(0.1, 0.95, sensitivity), enough), "{sensitivity}");
+            assert!(!Name::default().heard(t, Name::sure(0.1, 0.55, sensitivity), enough), "{sensitivity}");
+        }
+        assert!(!Name::default().heard(t, Name::sure(0.1, 0.8, 2), strict), "при чувствительности 2 нужно больше 0,82");
+    }
+
+    #[test]
+    fn whispered_name_is_not_trusted_after_talks_with_no_answer() {
+        let (t, min) = (Instant::now(), |m: u64| Duration::from_secs(m * 60));
+        let mut trust = Trust::default();
+        assert!(trust.listens(t));
+        // Один раз позвали и передумали — бывает.
+        assert_eq!(trust.ended(t, false), None);
+        assert!(trust.listens(t));
+        // Второй раз подряд впустую: это комната, а не шёпот.
+        assert_eq!(trust.ended(t, false), Some(min(10)));
+        assert!(!trust.listens(t + min(9)) && trust.listens(t + min(10)));
+        // После паузы снова зря — пауза вдвое дольше, но не больше двух часов.
+        assert_eq!(trust.ended(t + min(11), false), Some(min(20)));
+        assert!(!trust.listens(t + min(30)) && trust.listens(t + min(31)));
+        let mut last = Duration::ZERO;
+        for _ in 0..12 {
+            last = trust.ended(t + min(12), false).unwrap();
+        }
+        assert_eq!(last, min(120));
+        // Колонка ответила на вопрос шёпотом — доверие возвращается сразу.
+        assert_eq!(trust.ended(t, true), None);
+        assert!(trust.listens(t));
+        assert_eq!(trust.ended(t, false), None);
+        // Старые промахи забываются: через полдня одно ложное срабатывание паузу не начинает.
+        assert_eq!(trust.ended(t + min(1), false), Some(min(10)));
+        assert_eq!(trust.ended(t + min(12 * 60), false), None);
+        assert!(trust.listens(t + min(12 * 60)));
+        // В журнал о пропуске пишем не чаще раза в пять минут.
+        assert!(trust.skipped(t) && !trust.skipped(t + min(4)) && trust.skipped(t + min(5)));
+    }
+
+    #[test]
+    fn only_a_talk_woken_by_the_whispered_name_counts() {
+        let (t, s) = (Instant::now(), Duration::from_secs);
+        let mut trust = Trust::default();
+        // Обычное срабатывание слова: разговор к имени шёпотом отношения не имеет.
+        assert!(!trust.began(t));
+        trust.woke(t);
+        assert!(trust.began(t + s(1)));
+        // Основной ассистент не открылся, запасной начинает тот же разговор: второй раз не считаем.
+        assert!(!trust.began(t + s(2)));
+        // Слово сработало, а до разговора дело не дошло: старая метка к следующему разговору не относится.
+        trust.woke(t);
+        assert!(!trust.began(t + s(30)));
     }
 
     #[test]

@@ -153,6 +153,36 @@ impl ConversationProfile {
     }
 }
 
+/// Чем кончился разговор, который разбудило имя шёпотом. Итог записывается при выходе любым путём.
+/// `None` — ни то ни сё: команду выполнила сама колонка, ответил плагин, не открылась сессия.
+/// Такие разговоры доверие к шёпоту не меняют.
+struct WhisperTalk<'a> {
+    trust: &'a Mutex<crate::whisper::Trust>,
+    whispered: bool,
+    outcome: Option<bool>,
+}
+
+impl WhisperTalk<'_> {
+    /// Слово сработало впустую: никто ничего не спросил, имя послышалось или модель промолчала.
+    fn empty(&mut self) {
+        if self.outcome.is_none() {
+            self.outcome = Some(false);
+        }
+    }
+}
+
+impl Drop for WhisperTalk<'_> {
+    fn drop(&mut self) {
+        let Some(answered) = self.outcome.filter(|_| self.whispered) else { return };
+        if let Some(pause) = self.trust.lock().unwrap().ended(Instant::now(), answered) {
+            log::info!(
+                "слово активации: имя шёпотом дважды сработало впустую — {} мин его не слушаю, обычным голосом зовите как всегда",
+                pause.as_secs() / 60
+            );
+        }
+    }
+}
+
 /// Разрешать ли биометрии сменить ассистента в начале разговора.
 /// - Общее слово без привязки к профилю (`None`) — да.
 /// - Основное слово активного профиля (`is_default_wake && id == active_profile_id`) — да,
@@ -925,6 +955,8 @@ pub struct Engine {
     /// Необработанный микрофон: там слышно шёпот и как далеко человек.
     ear: Mutex<crate::faint::Ear>,
     doubt: Mutex<crate::wake::Doubt>,
+    /// Верим ли имени шёпотом: после разговоров без единого ответа на время перестаём.
+    whisper_trust: Mutex<crate::whisper::Trust>,
     human_until: Mutex<Option<Instant>>,
     /// Когда Джарвис последний раз отвечал голосом в разговоре.
     answered_at: Mutex<Option<Instant>>,
@@ -1775,7 +1807,7 @@ impl Engine {
             alice_interaction: Default::default(),
             speech_epoch: AtomicU64::new(0), speech_notify: tokio::sync::Notify::new(), saying: AtomicBool::new(false), previews: Default::default(),
             plugin_speech: Mutex::new(None),
-            wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(), doubt: Default::default(), human_vad: Default::default(), intonation: Default::default(), ear: Default::default(), human_until: Mutex::new(None), answered_at: Mutex::new(None), last_profile: Mutex::new(None), pauses: Default::default(),
+            wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(), doubt: Default::default(), whisper_trust: Default::default(), human_vad: Default::default(), intonation: Default::default(), ear: Default::default(), human_until: Mutex::new(None), answered_at: Mutex::new(None), last_profile: Mutex::new(None), pauses: Default::default(),
             phrase_spot: Default::default(), phrases: Default::default(),
             last_error_notice: Mutex::default(), last_music_cmd: Mutex::default(), error_speaking: AtomicBool::new(false),
             alarm_preview: AtomicBool::new(false),
@@ -2550,7 +2582,8 @@ impl Engine {
                         let second = bnr.and_then(|_| det_bnr.as_ref()).map_or(0.0, |d| d.default_prob());
                         // На Станции 2 и в резервном режиме второй канал — уже усиленный микрофон, третий не нужен.
                         let raw_alsa = raw_alsa.unwrap_or(false);
-                        let prob = if raw_alsa { crate::whisper::Name::sure(det.default_prob(), second) } else { det.default_prob().max(second) };
+                        let sensitivity = e.store.wake_sensitivity();
+                        let prob = if raw_alsa { crate::whisper::Name::sure(det.default_prob(), second, sensitivity) } else { det.default_prob().max(second) };
                         let quiet = !raw_alsa && e.ear.lock().unwrap().quiet_room();
                         let prob = match multi.as_deref().filter(|_| quiet) {
                             Some(m) => {
@@ -2565,7 +2598,7 @@ impl Engine {
                                     hit = Some(h);
                                 }
                                 lifted_prob = det.default_prob();
-                                crate::whisper::Name::sure(prob, lifted_prob)
+                                crate::whisper::Name::sure(prob, lifted_prob, sensitivity)
                             }
                             None => {
                                 far_paused = true;
@@ -2573,16 +2606,35 @@ impl Engine {
                             }
                         };
                         let whispered = || e.ear.lock().unwrap().whispered();
-                        if hit.is_none() && whispered_name.heard(now, prob) && whispered() {
-                            hit = det.default_hit(prob);
+                        // Шёпот от комнаты по звуку отличим плохо. Два ограничителя: чувствительность хозяина
+                        // и пауза после разговоров, в которых колонку «позвали шёпотом», а спросить ничего не спросили.
+                        let enough = crate::whisper::Name::enough(sensitivity);
+                        let trusted = e.whisper_trust.lock().unwrap().listens(now);
+                        let skip = |best: f32| {
+                            if e.whisper_trust.lock().unwrap().skipped(now) {
+                                log::info!("слово активации: имя шёпотом (уверенность {best:.2}) пропущено: по нему недавно ничего не спросили");
+                            }
+                        };
+                        // Отмечаем, что разбудило именно имя шёпотом: только такие разговоры идут в счёт доверия.
+                        let woke = || e.whisper_trust.lock().unwrap().woke(now);
+                        if hit.is_none() && whispered_name.heard(now, prob, enough) && whispered() {
+                            if trusted {
+                                hit = det.default_hit(prob);
+                                woke();
+                            } else {
+                                skip(prob)
+                            }
                         }
                         if let Some(best) = whispered_name.missed(now, prob, hit.is_some()) && whispered() {
                             // Пока имя звучало, было не ясно, что это шёпот: засчитываем, когда договорили.
-                            let faint = best >= crate::whisper::Name::FAINT && quiet && e.checks_doubtful_name()
+                            let faint = trusted && sensitivity >= 5 && best >= crate::whisper::Name::FAINT && quiet && e.checks_doubtful_name()
                                 && e.ear.lock().unwrap().after_silence() && e.doubt.lock().unwrap().ask_whispered(now);
-                            if best >= crate::whisper::Name::ENOUGH || faint {
+                            if !trusted {
+                                if best >= enough { skip(best) }
+                            } else if best >= enough || faint {
                                 log::info!("слово активации: имя шёпотом, уверенность {best:.2}{}", if faint { " — проверю у модели" } else { "" });
                                 hit = det.default_hit(best);
+                                woke();
                             } else {
                                 log::info!("слово активации: похоже на имя шёпотом, уверенность {best:.2} ниже порога");
                             }
@@ -5552,6 +5604,11 @@ impl Engine {
         let mut speaking = false;
         let mut was_working = false;
         let mut answered = false;
+        let mut whisper_talk = WhisperTalk {
+            trust: &self.whisper_trust,
+            whispered: source == "слово" && self.whisper_trust.lock().unwrap().began(Instant::now()),
+            outcome: None,
+        };
         let mut user_spoke = !by_word && opening.is_none();
         let mut name = NameCheck { called: (!sure).then(Arc::default), ..NameCheck::default() };
         let mut closed = false; // движок ответил и закрыл разговор, а имя ещё ищем
@@ -5848,6 +5905,7 @@ impl Engine {
                         self.player.stop(true);
                         self.player.wait_released(Duration::from_millis(1500));
                         events.ended("false_wake");
+                        whisper_talk.empty();
                         x.dialog().annotate("ложное срабатывание", "");
                         x.dialog().finish_turn("");
                         close(&sess);
@@ -6047,6 +6105,7 @@ impl Engine {
                                 st.replay = None;
                             }
                             answered = true;
+                            whisper_talk.outcome = Some(true);
                             // Ответ без имени в расшифровке мог быть и чужим: паузу между проверками не сбрасываем.
                             if misheard && fastcmd::heard_name(&x.dialog().utterance().1, &wake_phrase) {
                                 self.doubt.lock().unwrap().confirmed();
@@ -6123,6 +6182,7 @@ impl Engine {
                     log::info!("Джарвис: {} — молчу (внутри фразы: {in_phrase}, по тексту: {first_said:?})",
                         if misheard { "имя послышалось" } else { "говорили о нём, а не с ним" });
                     events.ended("false_wake");
+                    whisper_talk.empty();
                     x.dialog().annotate("ложное срабатывание", "");
                 }
                 x.dialog().finish_turn("");
@@ -6247,6 +6307,7 @@ impl Engine {
                 last_voice.map(|t| t.elapsed()),
             ) {
                 log::info!("разговор: нет ответа модели — закрываю сессию");
+                whisper_talk.empty();
                 self.player.stop(true);
                 self.player.wait_released(Duration::from_millis(1500));
                 events.ended("error");
@@ -6261,6 +6322,7 @@ impl Engine {
                 && !x.dialog().heard_input_since(opening_at)
             {
                 log::info!("Джарвис: ложное срабатывание (никто ничего не сказал) — молчу");
+                whisper_talk.empty();
                 self.player.stop(true);
                 self.player.wait_released(Duration::from_millis(1500));
                 self.cancel_listening();
@@ -6613,6 +6675,7 @@ impl Engine {
                 if !single_reply_finished && !answered && (!user_spoke || waiting_for_reply) {
                     // На вопрос плагина никто не ответил — вернуться в ожидание без сигнала.
                     if opening.is_none() { self.cancel_listening(); }
+                    if !user_spoke { whisper_talk.empty(); }
                 } else if !single_reply_finished && !name.waiting() {
                     self.end_chime_cue();
                 }

@@ -1209,9 +1209,47 @@ pub struct Display {
 /// Общая яркость двух контроллеров дисплея Миди. Алиса меняет её по датчику света, каждому по очереди.
 struct Drive {
     paths: [PathBuf; 2],
+    /// Общий ток левого контроллера, если у правого его нет: держим на полном.
+    full: Option<PathBuf>,
     seen: Option<[u8; 2]>,
     checked: Option<Instant>,
     written: Option<Instant>,
+}
+
+impl Drive {
+    fn at(i2c: &Path) -> Option<Self> {
+        let chips = ["3-0037", "3-0021"].map(|chip| i2c.join(chip));
+        let paths = chips.each_ref().map(|chip| chip.join("current"));
+        // Без своего общего тока правый контроллер всегда на полном, а левый прошивка держит на 160 из 255 (#361).
+        let gcc = chips.map(|chip| chip.join("gcc"));
+        let full = (gcc[0].is_file() && !gcc[1].is_file()).then(|| gcc[0].clone());
+        paths.iter().all(|p| p.is_file()).then_some(Self { paths, full, seen: None, checked: None, written: None })
+    }
+
+    fn balance(&mut self, alice: bool, now: Instant) {
+        if self.checked.is_some_and(|at| now.saturating_duration_since(at) < DRIVE_CHECK) {
+            return;
+        }
+        self.checked = Some(now);
+        let read = |p: &PathBuf| fs::read_to_string(p).ok()?.trim().parse::<u8>().ok();
+        if let Some(full) = &self.full
+            && read(full).is_some_and(|v| v != u8::MAX)
+        {
+            let _ = fs::write(full, u8::MAX.to_string());
+        }
+        let (Some(first), Some(second)) = (read(&self.paths[0]), read(&self.paths[1])) else { return };
+        let levels = [first, second];
+        let level = drive_level(self.seen, levels, alice);
+        let levels = level.map_or(levels, |v| [v; 2]);
+        self.seen = Some(levels);
+        let repeat = self.written.is_none_or(|at| now.saturating_duration_since(at) >= DRIVE_REPEAT);
+        if level.is_some() || repeat {
+            self.written = Some(now);
+            for (path, level) in self.paths.iter().zip(levels) {
+                let _ = fs::write(path, level.to_string());
+            }
+        }
+    }
 }
 
 /// Какую яркость поставить обоим контроллерам; None — трогать нечего.
@@ -1258,9 +1296,7 @@ impl Display {
             (sync.to_vec(), channels)
         };
         let drive = base.join("cucumber:sync:clock-0/brightness").is_file()
-            .then(|| ["3-0037", "3-0021"].map(|chip| Path::new("/sys/bus/i2c/devices").join(chip).join("current")))
-            .filter(|paths| paths.iter().all(|p| p.is_file()))
-            .map(|paths| Drive { paths, seen: None, checked: None, written: None });
+            .then(|| Drive::at(Path::new("/sys/bus/i2c/devices"))).flatten();
         sync.iter().chain(channels.iter().flatten()).all(|p| p.is_file()).then_some(Self {
             sync, channels, current: None, saved: None, last_frame: None, live: None, dim: 1.0, drive,
         })
@@ -1268,24 +1304,7 @@ impl Display {
 
     /// Держит оба контроллера дисплея на одной яркости: без этого часть цифр бывает заметно ярче.
     pub fn balance(&mut self, alice: bool, now: Instant) {
-        let Some(drive) = &mut self.drive else { return };
-        if drive.checked.is_some_and(|at| now.saturating_duration_since(at) < DRIVE_CHECK) {
-            return;
-        }
-        drive.checked = Some(now);
-        let read = |p: &PathBuf| fs::read_to_string(p).ok()?.trim().parse::<u8>().ok();
-        let (Some(first), Some(second)) = (read(&drive.paths[0]), read(&drive.paths[1])) else { return };
-        let levels = [first, second];
-        let level = drive_level(drive.seen, levels, alice);
-        let levels = level.map_or(levels, |v| [v; 2]);
-        drive.seen = Some(levels);
-        let repeat = drive.written.is_none_or(|at| now.saturating_duration_since(at) >= DRIVE_REPEAT);
-        if level.is_some() || repeat {
-            drive.written = Some(now);
-            for (path, level) in drive.paths.iter().zip(levels) {
-                let _ = fs::write(path, level.to_string());
-            }
-        }
+        if let Some(drive) = &mut self.drive { drive.balance(alice, now); }
     }
 
     /// Превью из панели: всегда поверх событий; None — остановить и вернуть дисплей.
@@ -1557,7 +1576,7 @@ pub(crate) mod tests {
         Display {
             channels, sync: vec![dir.join("sync-a"), dir.join("sync-b")],
             current: None, saved: None, live: None, last_frame: None, dim: 1.0,
-            drive: Some(Drive { paths: [dir.join("current-a"), dir.join("current-b")], seen: None, checked: None, written: None }),
+            drive: Some(Drive { paths: [dir.join("current-a"), dir.join("current-b")], full: None, seen: None, checked: None, written: None }),
         }
     }
 
@@ -1596,6 +1615,41 @@ pub(crate) mod tests {
         assert_eq!(fs::read_to_string(&a).unwrap(), "90");
         d.balance(false, t0 + Duration::from_millis(12_300));
         assert_eq!(both(), [255, 255]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn left_digits_are_not_dimmer_when_the_right_controller_has_no_global_current() {
+        let dir = std::env::temp_dir().join(format!("midi-gcc-{}", std::process::id()));
+        let (left, right) = (dir.join("3-0037"), dir.join("3-0021"));
+        for d in [&left, &right] {
+            fs::create_dir_all(d).unwrap();
+            fs::write(d.join("current"), "255").unwrap();
+        }
+        let gcc = || [&left, &right].map(|d| fs::read_to_string(d.join("gcc")).ok());
+        let was = |a: Option<&str>, b: Option<&str>| [a.map(String::from), b.map(String::from)];
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        // Общего тока нет ни у одного: писать некуда.
+        Drive::at(&dir).unwrap().balance(true, at(0));
+        assert_eq!(gcc(), was(None, None));
+        // Есть только у левого: правый всегда на полном, значит, и левому нужен полный.
+        fs::write(left.join("gcc"), "160\n").unwrap();
+        let mut drive = Drive::at(&dir).unwrap();
+        drive.balance(true, at(0));
+        assert_eq!(gcc(), was(Some("255"), None));
+        // Прошивка вернула своё: поправляем, но не каждый кадр.
+        fs::write(left.join("gcc"), "160").unwrap();
+        drive.balance(true, at(100));
+        assert_eq!(gcc(), was(Some("160"), None));
+        drive.balance(true, at(1100));
+        assert_eq!(gcc(), was(Some("255"), None));
+        // Есть у обоих, цифры и так ровные: не трогаем.
+        for d in [&left, &right] { fs::write(d.join("gcc"), "160").unwrap(); }
+        let mut drive = Drive::at(&dir).unwrap();
+        for ms in [0, 1100] { drive.balance(true, at(ms)); }
+        assert_eq!(gcc(), was(Some("160"), Some("160")));
+        assert!(Drive::at(&dir.join("нет")).is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 

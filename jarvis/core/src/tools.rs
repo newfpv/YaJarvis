@@ -37,6 +37,7 @@ pub type MusicFastFn=Arc<dyn Fn(String)->crate::plugins::BoxFut<Option<String>>+
 #[derive(Clone)]
 pub struct ActiveWake {
     pub wake_id: String,
+    pub profile_id: String,
     pub clip: Vec<i16>,
     pub prob: f32,
 }
@@ -823,7 +824,7 @@ impl Tools {
     }
 
     pub async fn definitions_except(&self, skip_plugin: Option<&str>) -> Vec<Value> {
-        let mut defs = vec![def("set_speaker_volume")];
+        let mut defs = vec![def("set_speaker_volume"), def("get_speaker_volume")];
         if crate::hardware::has_battery() {
             defs.push(def("get_battery_status"));
         }
@@ -1004,7 +1005,8 @@ impl Tools {
     /// Realtime models can call a tool before the destination at the end of
     /// the transcript arrives. Only the local command loop owns these actions.
     pub(crate) fn speaker_handles(&self, text: &str) -> bool {
-        crate::multiroom::house::matches(text)
+        crate::stopwatch::parse(text, self.timers.as_ref().map(|tm| &tm.stopwatch)).is_some()
+            || crate::multiroom::house::matches(text)
             || self.local_vacuum_room(text)
             || crate::led_scene::lamp_command(text).is_some()
             || crate::delayed::matches(text, &self.store.now())
@@ -1087,9 +1089,9 @@ impl Tools {
                 None => "Отложенные действия недоступны.".into(),
             };
         }
-        if name == "set_speaker_volume" {
-            // Без уровня это вопрос «какая громкость?»: только читаем, ничего не меняя.
-            if a.get("level").is_none_or(Value::is_null) {
+        if name == "set_speaker_volume" || name == "get_speaker_volume" {
+            // Узнать громкость — отдельный инструмент: на вопрос модель присылала level 0, и звук пропадал (#417).
+            if name == "get_speaker_volume" || a.get("level").is_none_or(Value::is_null) {
                 return tokio::task::spawn_blocking(crate::speakervol::speaker_volume).await.ok().flatten()
                     .map_or_else(|| "Не удалось узнать громкость.".into(), |n| format!("Сейчас громкость колонки {n} из 10."));
             }
@@ -1435,6 +1437,7 @@ impl Tools {
                 "training.review_wake",
                 json!({
                     "wake_id": wake.wake_id,
+                    "profile_id": wake.profile_id,
                     "label": label,
                     "pcm": pcm_b64,
                     "prob": wake.prob,
@@ -1616,7 +1619,8 @@ impl Tools {
                 if let Some(obj) = weather_args.as_object_mut() { obj.remove("city"); }
                 weather_args.to_string()
             } else { args.to_owned() };
-            if let Some(res) = self.host.call_tool(name, &args).await {
+            let speaker = self.wait_session_speaker(Duration::from_millis(600)).await;
+            if let Some(res) = self.host.call_tool_by(name, &args, speaker.as_ref()).await {
                 log::info!("инструмент плагина {name} → {}", crate::plugins::clip(&res, 200));
                 if name == "get_weather" {
                     crate::led::show_weather_text(&res);
@@ -1942,6 +1946,14 @@ mod tests {
         ctx.claim_schedule = { let d = dialog.clone(); Arc::new(move |key| d.claim_cloud_schedule(key)) };
         let _guard = tools.enter_voice_session(ctx);
 
+        // GPT Live может начать делегирование до завершения локального разбора.
+        dialog.on_streamed_user_final("Джарвис Включи секундомер");
+        dialog.note_tool_call();
+        assert!(tools.speaker_handles("Включи секундомер"));
+        assert!(tools.taken_by_speaker("schedule", args).await.is_some());
+        assert!(dialog.claim_local_schedule());
+        dialog.finish_for_readback();
+
         // модель первая, повтор того же вызова не ставит второй таймер
         dialog.on_streamed_user_final("поставь таймер на пять минут");
         assert!(tools.taken_by_speaker("schedule", args).await.is_none());
@@ -1962,6 +1974,9 @@ mod tests {
         for n in ["get_battery_status", "home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "review_current_wake", "not_for_me", "end_conversation", "schedule", "bluetooth", "show_mood", "set_lamp", "delayed_action"] {
             assert_eq!(super::def(n)["name"], n, "{n}");
         }
+        // Вопрос о громкости не должен её менять (#417): у чтения нет параметров, у установки уровень обязателен.
+        assert_eq!(super::def("get_speaker_volume")["parameters"]["properties"], json!({}));
+        assert_eq!(super::def("set_speaker_volume")["parameters"]["required"], json!(["level"]));
     }
 
     #[test]

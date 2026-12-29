@@ -586,7 +586,7 @@ impl Voice {
                 &cand.model,
                 voice,
                 &p.voice_fallback,
-                &format!("{instructions}\n{context}"),
+                &format!("{instructions}\n{context}{}", crate::rules::model_note(&cand.model)),
                 &settings.language,
                 &defs,
                 search,
@@ -648,6 +648,10 @@ impl Voice {
                     if search && crate::gemini::is_quota_error(&err_msg) {
                         crate::gemini::block_search(&cand.model);
                         search = false;
+                        continue;
+                    }
+                    // код языка не подошёл модели: тот же ключ и модель, но без него
+                    if crate::gemini::is_language_error(&err_msg) && crate::gemini::relax_language(&cand.model, &settings.language) {
                         continue;
                     }
                     let failure = classify("gemini", Stage::Connect, &err_msg, ws_code, vpn_blocked());
@@ -758,7 +762,13 @@ impl Voice {
                     self.dialog.working(-1);
                     let (name, args, outcome, value) = match result.ok_or("Вызов инструмента завершился")? {
                         Ok(item) => item,
-                        Err(e) if e.is_cancelled() => continue,
+                        Err(e) if e.is_cancelled() => {
+                            // Отменили последний вызов, а ответы остальных уже готовы: модель их ждёт.
+                            if tasks.is_empty() && !gemini_responses.is_empty() {
+                                send(&mut socket, json!({"toolResponse": {"functionResponses": std::mem::take(&mut gemini_responses)}})).await?;
+                            }
+                            continue;
+                        }
                         Err(e) => return Err(e.to_string()),
                     };
                     let id = value
@@ -775,7 +785,7 @@ impl Voice {
                     }
                     music_turn.observe_tool(&name, &args, &outcome);
                     if tasks.is_empty() && self.dialog.user_turns()==1
-                        && matches!(name.as_str(),"set_lamp" | "set_speaker_volume" | "bluetooth" | "schedule" | "delayed_action" | "smart_home" | "alice_command")
+                        && matches!(name.as_str(),"set_lamp" | "set_speaker_volume" | "get_speaker_volume" | "bluetooth" | "schedule" | "delayed_action" | "smart_home" | "alice_command")
                         && !outcome.starts_with("Команду обрабатывает") && !outcome.ends_with('?')
                         && !crate::music::wants_keep_talking(&self.dialog.utterance().1)
                     {
@@ -884,6 +894,7 @@ impl Voice {
                     }
                     let event = message["event"].take();
                     for id in event.pointer("/toolCallCancellation/ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                        gemini_responses.retain(|r: &Value| r["id"] != id);
                         if let Some(handle) = handles.remove(id) {
                             handle.abort();
                         }

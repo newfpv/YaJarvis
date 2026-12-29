@@ -30,6 +30,13 @@
   let openAiModel = $derived(profile.engine === "openai" || profile.engine === "chatgpt" || (classic && usesOpenAiModel(profile.llm_engine)));
   let sttKind = $derived(modelKind(profile.stt_engine));
   let ttsKind = $derived(modelKind(profile.tts_engine));
+  const afterReplyOptions = [["listen", "Слушать дальше"], ["asked", "Слушать, если спросил сам"], ["name", "Ждать имени"]];
+  const afterReplyHints = {
+    listen: "Можно продолжать без имени, пока вы оба не замолчите.",
+    asked: "Без имени можно ответить только на вопрос ассистента. Чтобы спросить ещё или перебить, позовите его снова.",
+    name: "После ответа разговор закроется. Для следующего вопроса снова позовите ассистента.",
+  };
+  let afterReply = $derived(!profile.single_reply ? "listen" : profile.listen_if_asked ? "asked" : "name");
   let modelEfforts = $derived(S.model_efforts?.[draft.backend] || S.efforts || []);
   let efforts = $derived(subscription ? modelEfforts.filter(key => key !== "none") : modelEfforts);
   let effort = $derived(efforts.includes(requestedEffort) ? requestedEffort : efforts.includes("low") ? "low" : efforts[0] || "low");
@@ -358,10 +365,10 @@
       </div>
     {/if}
     <div class="f">
-      <label for="p-single-reply">Одно обращение на слово активации</label>
-      <SettingSelect label="Одно обращение на слово активации" id="p-single-reply" value={!!profile.single_reply}
-        onchange={(next) => onedit({ single_reply: next })} />
-      <small>После ответа разговор закроется. Для следующего вопроса снова позовите ассистента.</small>
+      <label for="p-single-reply">После ответа</label>
+      <SettingSelect label="После ответа" id="p-single-reply" value={afterReply} options={afterReplyOptions}
+        onchange={(next) => onedit({ single_reply: next !== "listen", listen_if_asked: next === "asked" })} />
+      <small>{afterReplyHints[afterReply]}</small>
     </div>
     {#if classic}
       <div class="f">
@@ -370,12 +377,12 @@
       </div>
       <div class="f">
         <label for="p-idle">Конец разговора после ответа, с {@html tip("Если вы оба молчите столько секунд, разговор закрывается и колонка снова ждёт «Джарвис». Пока разговор открыт, звать по имени не нужно.")}</label>
-        <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange} disabled={profile.single_reply}>
+        <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange} disabled={afterReply === "name"}>
       </div>
     {:else}
       <div class="f">
         <label for="p-idle">Конец разговора после ответа, с {@html tip("Если вы оба молчите столько секунд, разговор закрывается и колонка снова ждёт «Джарвис». Пока разговор открыт, звать по имени не нужно.")}</label>
-        <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange} disabled={profile.single_reply}>
+        <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange} disabled={afterReply === "name"}>
       </div>
     {/if}
   </div>

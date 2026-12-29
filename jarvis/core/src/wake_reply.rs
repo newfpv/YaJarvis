@@ -32,7 +32,8 @@ pub(super) enum WakeCue {
 }
 
 pub(super) const FOLLOW_ON_GAP: Duration = Duration::from_millis(150);
-const MAX_REPLY: Duration = Duration::from_millis(1400);
+/// Неспешные голоса говорят «Да, слушаю.» полторы секунды.
+const MAX_REPLY: Duration = Duration::from_millis(1900);
 const CACHE_BUDGET: u64 = 4 << 20;
 
 #[derive(Default)]
@@ -734,14 +735,14 @@ mod tests {
         let ok_sample = voice_preview::Sample {
             rate: 16_000,
             boost: 1.0,
-            pcm: vec![0; 16_000 * 11 / 10], // 1100 ms
+            pcm: vec![0; 16_000 * 152 / 100], // «Да, слушаю.» голосом ElevenLabs (#395)
         };
         assert!(short_enough(&ok_sample));
 
         let too_long = voice_preview::Sample {
             rate: 16_000,
             boost: 1.0,
-            pcm: vec![0; 16_000 * 16 / 10], // 1600 ms
+            pcm: vec![0; 16_000 * 2], // 2000 ms
         };
         assert!(!short_enough(&too_long));
     }

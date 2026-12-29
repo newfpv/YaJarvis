@@ -58,6 +58,17 @@
     data = await loadWakeProfiles(signal);
   }
 
+  export async function showRefined(id) {
+    await refresh();
+    results.set(id, "Дообученная модель. Проверьте её перед включением.");
+    await reload();
+  }
+
+  function label(profile) {
+    const duplicate = data.profiles.some((other) => other.id !== profile.id && other.phrase === profile.phrase);
+    return duplicate && profile.id ? profile.phrase + " · " + profile.id.slice(0, 6) : modelLabel(profile);
+  }
+
   async function run(operation, action) {
     if (busy) return;
     busy = operation;
@@ -207,14 +218,14 @@
         <label for="wake-pick">Активная фраза</label>
         <select id="wake-pick" value={data.selected} disabled={!!busy} onchange={changeProfile}>
           {#each data.profiles as profile (profile.id)}
-            <option value={profile.id}>{modelLabel(profile)}</option>
+            <option value={profile.id}>{label(profile)}</option>
           {/each}
         </select>
       </div>
       {#each data.profiles.filter((profile) => profile.id) as profile (profile.id)}
         {@const owner = (S?.profiles || []).find((p) => profileWakeWords(p).includes("profile:" + profile.id))}
         <div class="f">
-          <label for={"wake-test-" + profile.id}>«{profile.phrase}»</label>
+          <label for={"wake-test-" + profile.id}>«{label(profile)}»</label>
           <span class="ctl">
             {#if data.training}
               <button id={"wake-test-" + profile.id} class="btn" type="button" disabled={!!busy} onclick={() => testProfile(profile)}>Проверить</button>

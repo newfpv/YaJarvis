@@ -81,7 +81,8 @@
 {#if item.id === "training" && installed.enabled && panel.settings.wake_training}
   <!-- Обучение живёт прямо на странице своего плагина, без отдельного раздела. -->
   {#await import("../../training/components/Training.svelte") then { default: Training }}
-    <Training showRecords={Boolean(panel.settings.training_records)} />
+    <Training showRecords={Boolean(panel.settings.training_records)}
+      profileId={panel.settings.wake_profile || ""} profiles={panel.wake_profiles} />
   {:catch error}
     <p class="err">{error.message}</p>
   {/await}

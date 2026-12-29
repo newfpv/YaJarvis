@@ -1,5 +1,6 @@
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"
+rustflags = ["-Clink-arg=-Tno-unwind.ld", "-Clink-arg=--no-eh-frame-hdr", "-Clink-arg=--icf=all"]
 
 [target.armv7-unknown-linux-musleabihf]
 linker = "rust-lld"

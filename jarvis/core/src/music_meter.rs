@@ -21,6 +21,16 @@ struct Mixer {
 
 const MIDI: Mixer = Mixer { rate: 96_000.0, frames: 15_360, channels: 4 };
 const PICKLE: Mixer = Mixer { rate: 48_000.0, frames: 7_680, channels: 2 };
+const ORION: Mixer = Mixer { rate: 48_000.0, frames: 15_360, channels: 6 };
+// Только на Станции 3 микс динамиков использует pcm1p и отдельный IPC-ключ.
+fn playback_source(model: &str) -> (i32, &'static str, &'static str) {
+    if model == "station3" {
+        (1029, "/proc/asound/card0/pcm1p/sub0/status", "/proc/asound/card0/pcm1p/sub0/hw_params")
+    } else {
+        (1025, "/proc/asound/card0/pcm0p/sub0/status", "/proc/asound/card0/pcm0p/sub0/hw_params")
+    }
+}
+
 const KNOWN_MIXERS: [Mixer; 2] = [MIDI, PICKLE];
 
 impl Mixer {
@@ -31,6 +41,7 @@ impl Mixer {
 
 fn mixer_for(model: &str) -> Option<Mixer> {
     match model {
+        "station3" => Some(ORION),
         "midi" => Some(MIDI),
         // Lite 2 (plum) was verified: pcm.dmix_spk uses 48 kHz, stereo, 7680
         // frames, S16_LE and IPC key 1024 (61440-byte sample sums at key+1).
@@ -54,14 +65,15 @@ fn match_hw_params(hw: &str, m: Mixer) -> bool {
     rate_ok && ch_ok
 }
 
-/// Определяет раскладку ALSA dmix (shm key 1025, только чтение) без жёсткой привязки к модели.
+/// Определяет раскладку ALSA dmix (только чтение) без жёсткой привязки к модели.
 #[cfg(target_os = "linux")]
 fn detect_mixer() -> Option<Mixer> {
     static DETECTED: std::sync::Mutex<Option<Mixer>> = std::sync::Mutex::new(None);
     if let Some(m) = *DETECTED.lock().unwrap() {
         return Some(m);
     }
-    let id = unsafe { libc::shmget(1025, 0, 0) };
+    let (key, _, params) = playback_source(crate::hardware::station_model().id);
+    let id = unsafe { libc::shmget(key, 0, 0) };
     if id < 0 {
         return None;
     }
@@ -69,7 +81,7 @@ fn detect_mixer() -> Option<Mixer> {
     if unsafe { libc::shmctl(id, libc::IPC_STAT, &mut info) } != 0 {
         return None;
     }
-    let hw = std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/hw_params").unwrap_or_default();
+    let hw = std::fs::read_to_string(params).unwrap_or_default();
     let matched = known_model_mixer()
         .filter(|m| m.bytes() == info.shm_segsz)
         .or_else(|| KNOWN_MIXERS.iter().copied().find(|m| m.bytes() == info.shm_segsz && match_hw_params(&hw, *m)));
@@ -92,7 +104,7 @@ pub fn model_supported() -> bool {
 /// Идёт ли сейчас воспроизведение в ALSA dmix (работает для любых источников, включая Алису и BT).
 #[cfg(target_os = "linux")]
 pub fn playback_active() -> bool {
-    std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status")
+    std::fs::read_to_string(playback_source(crate::hardware::station_model().id).1)
         .is_ok_and(|s| s.starts_with("state: RUNNING"))
 }
 
@@ -234,7 +246,40 @@ fn ease(current: f64, target: f64, dt: f64, rise: f64, fall: f64) -> f64 {
     current + (target - current) * (1.0 - (-dt / tau).exp())
 }
 
+// В dmix Orion окно у самого hw_ptr иногда захватывает следующий оборот.
+// Берём конец окна на один период вперёд. Компенсация только для визуализации:
+// 40 мс за выборку + пробные 40 мс на тракт после микшера, без задержки аудио.
+fn visual_cursor(end: u64, model: &str) -> Option<u64> {
+    if model == "station3" { end.checked_add(1920) } else { Some(end) }
+}
+
+#[derive(Default)]
+struct OrionDelay(std::collections::VecDeque<(Instant, Option<[f64; BANDS]>)>);
+
+impl OrionDelay {
+    fn clear(&mut self) { self.0.clear(); }
+
+    fn push(&mut self, now: Instant, power: Option<[f64; BANDS]>) -> Option<[f64; BANDS]> {
+        const WAIT: Duration = Duration::from_millis(80);
+        if self.0.back().is_some_and(|(t, _)| now.saturating_duration_since(*t) > WAIT) {
+            self.clear();
+        }
+        let mut ready: Option<[f64; BANDS]> = None;
+        while self.0.front().is_some_and(|(t, _)| now.saturating_duration_since(*t) >= WAIT) {
+            // Не теряем короткий удар, если за один тик подошли два кадра.
+            if let Some((_, Some(bands))) = self.0.pop_front() {
+                let peak = ready.get_or_insert([0.; BANDS]);
+                for (v, x) in peak.iter_mut().zip(bands) { *v = v.max(x); }
+            }
+        }
+        if self.0.len() >= 32 { self.0.pop_front(); }
+        self.0.push_back((now, power));
+        ready
+    }
+}
+
 pub struct Meter {
+    orion_delay: OrionDelay,
     samples: Vec<f32>,
     /// Средняя громкость полосы (дБ) и её разброс: уровень считаем от них, а не от пика,
     /// поэтому столбики живут вокруг середины — не пустые и не упёртые в потолок.
@@ -258,6 +303,7 @@ pub struct Meter {
 impl Default for Meter {
     fn default() -> Self {
         Self {
+            orion_delay: OrionDelay::default(),
             samples: vec![0.0; N],
             mean_db: [QUIET_DB; BANDS],
             var_db: [36.0; BANDS],
@@ -280,10 +326,21 @@ impl Default for Meter {
 impl Meter {
     /// Новый кадр: прочитать микс колонки и разобрать его. Музыки нет — всё плавно гаснет.
     pub fn frame(&mut self, now: Instant) -> Sound {
+        self.frame_inner(now, false)
+    }
+
+    pub fn orion_frame(&mut self, now: Instant) -> Sound {
+        self.frame_inner(now, true)
+    }
+
+    pub fn clear_orion_delay(&mut self) { self.orion_delay.clear(); }
+
+    fn frame_inner(&mut self, now: Instant, orion: bool) -> Sound {
         let dt = self.last.replace(now).map_or(1.0 / 60.0, |last| {
             now.saturating_duration_since(last).as_secs_f64().clamp(0.001, 0.1)
         });
-        let power = capture(&mut self.samples).map(|m| band_power_at(&self.samples, m.rate));
+        let power = capture(&mut self.samples, orion).map(|m| band_power_at(&self.samples, m.rate));
+        let power = if orion { self.orion_delay.push(now, power) } else { power };
         self.step(power, dt)
     }
 
@@ -433,9 +490,10 @@ pub(crate) fn lite2_fixture_power(samples: &[f32]) -> [f64; BANDS] {
 /// The plugin keeps the signed sample sums in key + 1. Read a short window just
 /// behind the playback cursor, without opening the PCM or sampling the mic.
 #[cfg(target_os = "linux")]
-fn capture(out: &mut [f32]) -> Option<Mixer> {
+fn capture(out: &mut [f32], orion: bool) -> Option<Mixer> {
     let m = detect_mixer()?;
-    let status = std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status").ok()?;
+    let (key, path, _) = playback_source(crate::hardware::station_model().id);
+    let status = std::fs::read_to_string(path).ok()?;
     if !status.starts_with("state: RUNNING") {
         return None;
     }
@@ -443,10 +501,11 @@ fn capture(out: &mut [f32]) -> Option<Mixer> {
         .find_map(|line| line.strip_prefix("hw_ptr").and_then(|line| line.split_once(':')))
         .and_then(|(_, value)| value.trim().parse::<u64>().ok())?;
     end.checked_sub(out.len() as u64)?;
+    let end = if orion { visual_cursor(end, crate::hardware::station_model().id)? } else { end };
     let bytes = m.bytes();
     // SHM_RDONLY and no IPC_CREAT: this sampler never initializes or writes the mixer.
     unsafe {
-        let id = libc::shmget(1025, bytes, 0);
+        let id = libc::shmget(key, bytes, 0);
         if id < 0 {
             return None;
         }
@@ -467,7 +526,7 @@ fn capture(out: &mut [f32]) -> Option<Mixer> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn capture(_: &mut [f32]) -> Option<Mixer> {
+fn capture(_: &mut [f32], _: bool) -> Option<Mixer> {
     None
 }
 
@@ -508,7 +567,7 @@ pub async fn measure_room(engine:&crate::engine::Engine)->Option<[i64;3]> {
     for _ in 0..65 {
         tokio::time::sleep(Duration::from_millis(130)).await;
         if engine.mic.is_muted() || engine.talking() || !engine.music_playing() || engine.timers.is_ringing() { return None; }
-        let m = capture(&mut mix)?;
+        let m = capture(&mut mix, false)?;
         let mic=engine.raw_mic.recent(N);
         if mic.len()!=N || mic==previous {continue;}
         let pcm:Vec<_>=mic.iter().map(|&v|f32::from(v)/32768.).collect();
@@ -533,6 +592,46 @@ fn room_measurement_rejects_spikes_and_caps_cuts() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orion_timing_reads_next_period_across_wrap() {
+        let end = visual_cursor(15_000, "station3").unwrap();
+        let mut window = [0.; N];
+        mix_window(&mut window, end, ORION, |i| if i / 6 == 100 { 16000 } else { 0 }).unwrap();
+        assert_eq!(window.iter().filter(|v| **v > 0.).count(), 1);
+        assert_eq!(end, 16_920);
+        assert_eq!(visual_cursor(15_000, "midi"), Some(15_000));
+        assert_eq!(visual_cursor(u64::MAX, "station3"), None);
+    }
+
+    #[test]
+    fn orion_timing_delivers_once_and_discards_stale_frames() {
+        let t = Instant::now();
+        let mut delay = OrionDelay::default();
+        let at = |ms| t + Duration::from_millis(ms);
+        let pulse = Some([1.; BANDS]);
+        assert_eq!(delay.push(t, pulse), None);
+        assert_eq!(delay.push(at(79), None), None);
+        assert_eq!(delay.push(at(80), None), pulse);
+        assert_eq!(delay.push(at(96), None), None);
+        delay.push(at(112), pulse);
+        assert_eq!(delay.push(at(600), None), None);
+        delay.push(at(616), pulse);
+        delay.clear();
+        assert_eq!(delay.push(at(696), None), None);
+    }
+
+    #[test]
+    fn orion_playback_layout() {
+        assert_eq!(playback_source("station3").0, 1029);
+        assert!(playback_source("station3").1.contains("pcm1p"));
+        for model in ["midi", "mini3pro", "lite2", "station2", "unknown"] {
+            assert_eq!(playback_source(model).0, 1025);
+            assert!(playback_source(model).1.contains("pcm0p"));
+        }
+        let m = mixer_for("station3").expect("Orion dmix");
+        assert_eq!((m.rate, m.frames, m.channels, m.bytes()), (48000., 15360, 6, 368640));
+    }
 
     #[test]
     fn pickle_mixer_uses_stereo_and_48khz_bins() {

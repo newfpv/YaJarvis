@@ -65,6 +65,8 @@ pub struct Heard {
 /// Необработанный микрофон рядом с основным каналом.
 #[derive(Default)]
 pub struct Ear {
+    /// Ответ шёпотом выключен в настройках: ничего не слушаем и не копим.
+    off: bool,
     /// Последние 3 с; они же до срабатывания имени; всё, что сказали, пока открывался разговор.
     recent: VecDeque<i16>,
     before: Vec<i16>,
@@ -80,8 +82,17 @@ pub struct Ear {
 }
 
 impl Ear {
+    pub fn turn(&mut self, on: bool) {
+        if self.off == on {
+            *self = Self { off: !on, ..Self::default() };
+        }
+    }
+
     /// `own` — в микрофоне звук самой колонки или микрофон выключен, `music` — колонка играет музыку.
     pub fn hear(&mut self, pcm: &[i16], own: bool, music: bool, holding: bool, live: bool) -> Heard {
+        if self.off {
+            return Heard::default();
+        }
         self.recent.extend(pcm);
         let extra = self.recent.len().saturating_sub(RATE * 3);
         self.recent.drain(..extra);
@@ -132,6 +143,9 @@ impl Ear {
 
     /// Начинается разговор. Вернёт, как сказали имя; `by_word` — его действительно сказали.
     pub fn wake(&mut self, by_word: bool) -> Option<Meter> {
+        if self.off {
+            return None;
+        }
         self.held.clear();
         self.before = self.recent.iter().copied().collect();
         self.meter = Meter::default();
@@ -190,6 +204,25 @@ mod tests {
 
     fn hear(ear: &mut Ear, pcm: &[i16], holding: bool, live: bool) -> Vec<i16> {
         pcm.chunks(320).filter_map(|c| ear.hear(c, false, false, holding, live).whisper).flatten().collect()
+    }
+
+    #[test]
+    fn switched_off_ear_treats_whisper_as_usual_speech() {
+        let clip = whisper(60.0);
+        let mut ear = Ear::default();
+        hear(&mut ear, &clip, false, false);
+        assert!(ear.wake(true).is_some());
+        assert!(ear.level().is_some());
+        ear.turn(false);
+        assert!(ear.level().is_none() && !ear.whispered(), "прошлый шёпот забыт");
+        assert!(hear(&mut ear, &clip, true, true).is_empty());
+        assert!(ear.wake(true).is_none() && ear.first(RATE).is_none() && !ear.voice() && !ear.quiet_room());
+        ear.turn(false);
+        ear.turn(true);
+        hear(&mut ear, &clip, false, false);
+        assert!(ear.wake(true).is_some_and(|name| name.whispering(false) == Some(true)), "включили снова");
+        ear.turn(true);
+        assert!(ear.level().is_some(), "повторное «включено» разговор не сбивает");
     }
 
     #[test]

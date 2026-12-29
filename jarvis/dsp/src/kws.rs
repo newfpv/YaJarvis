@@ -6,6 +6,7 @@
 //! Формат wake.bin: "JKWS1" + u32 длина JSON-заголовка + JSON + f32 веса (little endian).
 
 use serde::Deserialize;
+use std::sync::{Arc, Mutex, Weak};
 
 #[derive(Deserialize, Clone)]
 pub struct Header {
@@ -27,11 +28,25 @@ struct Conv {
     cout: usize,
     k: usize,
     dil: usize,
-    w: Vec<f32>, // [cout][k][cin] — соседние каналы подряд для векторизации dot()
+    w: Arc<[f32]>, // [cout][k][cin] — соседние каналы подряд для векторизации dot()
     b: Vec<f32>,
     span: usize,
     hist: Vec<f32>, // плоское кольцо длиной span * cin
     pos: usize,
+}
+
+/// Одну и ту же модель слушают до трёх каналов сразу. Своя копия весов у каждого не помещалась в кеш
+/// процессора колонки, и сто раз в секунду они заново читались из памяти.
+fn shared(w: Vec<f32>) -> Arc<[f32]> {
+    static POOL: Mutex<Vec<Weak<[f32]>>> = Mutex::new(Vec::new());
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.retain(|w| w.strong_count() > 0);
+    if let Some(same) = pool.iter().filter_map(Weak::upgrade).find(|have| have[..] == w[..]) {
+        return same;
+    }
+    let w: Arc<[f32]> = w.into();
+    pool.push(Arc::downgrade(&w));
+    w
 }
 
 impl Conv {
@@ -192,7 +207,7 @@ impl Kws {
             }
             let b = take(cout)?;
             let span = (k - 1) * dil + 1;
-            Ok(Conv { cin, cout, k, dil, w, b, span, hist: vec![0.0; span * cin], pos: 0 })
+            Ok(Conv { cin, cout, k, dil, w: shared(w), b, span, hist: vec![0.0; span * cin], pos: 0 })
         };
         let proj = mk(h.n_mels, h.channels, 1, 1)?;
         let mut blocks = vec![];
@@ -379,6 +394,20 @@ mod tests {
         assert!(noise.subtract(1, 0.02) > 0.015);
         kws.set_noise_reduction(false);
         assert!(kws.noise.is_none());
+    }
+
+    #[test]
+    fn channels_share_the_weights_but_not_what_they_heard() {
+        let load = || Kws::load(include_bytes!("../../../models/wake.bin"), Box::new(|| 5)).unwrap();
+        let (mut a, mut b) = (load(), load());
+        assert!(a.blocks.iter().zip(&b.blocks).all(|(a, b)| Arc::ptr_eq(&a.w, &b.w)));
+        let tone: Vec<i16> = (0..8000).map(|i| ((i as f32 * 0.3).sin() * 9000.0) as i16).collect();
+        a.feed_with_tuning(&tone, None);
+        b.feed_with_tuning(&vec![0; 8000], None);
+        let mut alone = load();
+        alone.feed_with_tuning(&tone, None);
+        assert_eq!(a.last_prob, alone.last_prob);
+        assert_ne!(a.blocks[5].hist, b.blocks[5].hist);
     }
 
     #[test]fn rejects_invalid_geometry_before_allocating_or_running(){

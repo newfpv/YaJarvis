@@ -132,6 +132,14 @@ pub fn named(text: &str, phrase: &str) -> bool {
     name.contains(' ') || text.split_whitespace().any(|w| form(w, &name, jarvis).is_some())
 }
 
+/// То же, что `said`, но с учётом настройки: выключено — рассказ о нём считаем обращением, как раньше.
+pub fn judged(text: &str, phrase: &str, ignore_mentions: bool) -> Said {
+    match said(text, phrase) {
+        Said::About if !ignore_mentions => Said::Called,
+        said => said,
+    }
+}
+
 /// Зовут ассистента с именем `phrase` или говорят о нём. Ошибиться в сторону «зовут» не страшно:
 /// `About` — только когда иначе прочитать фразу нельзя.
 pub fn said(text: &str, phrase: &str) -> Said {
@@ -195,6 +203,14 @@ mod tests {
         }
         assert!(named("спроси Алису", "Алиса") && !named("алиса", "Пятница"));
         assert!(named("что угодно", "Эй друг"), "имя из двух слов в тексте не ищем");
+    }
+
+    #[test]
+    fn switched_off_mentions_count_as_calls() {
+        let talk = "Джарвис опять тупит";
+        assert_eq!(judged(talk, "Джарвис", true), Said::About);
+        assert_eq!(judged(talk, "Джарвис", false), Said::Called);
+        assert_eq!(judged("Джарвис, включи свет", "Джарвис", false), Said::Called);
     }
 
     #[test]

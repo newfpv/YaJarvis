@@ -71,6 +71,10 @@
   const top = new SvelteSet();
 
   let elapsed = $derived(Math.max(0, Math.floor((now - synced) / 1000)));
+  let watch = $derived(data.stopwatch);
+  let watchSeconds = $derived(Math.floor(((watch?.elapsed_ms ?? 0) + (watch?.running ? now - synced : 0)) / 1000));
+  let watchAction = $derived(watch?.running ? "pause" : watch?.paused ? "resume" : "start");
+  let watchLabel = $derived(watch?.running ? "Пауза" : watch?.paused ? "Продолжить" : "Запустить");
   let items = $derived(data.items || []);
   let ringing = $derived(data.ringing);
   let lists = $derived({
@@ -168,9 +172,13 @@
     ].filter(Boolean).join(" · ");
   }
 
-  function dayOf(item) {
-    if (!item.enabled) return "Прошло";
-    return item.date === data.today ? "Сегодня" : (item.date || "").split("-").reverse().join(".");
+  function reminderNote(item) {
+    const day = !item.enabled ? "Прошло" : item.date === data.today
+      ? "Сегодня" : (item.date || "").split("-").reverse().join(".");
+    const repeat = item.repeat_seconds
+      ? `Раз в ${Number((item.repeat_seconds / 60).toFixed(2))} мин${item.repeat_until ? " до " + item.repeat_until : ""}`
+      : item.repeat_days?.length ? daysText(item.repeat_days) : "";
+    return [day, repeat].filter(Boolean).join(" · ");
   }
 </script>
 
@@ -199,6 +207,21 @@
       </div>
     {/if}
 
+    {#if view === "timer" && watch}
+      <div class="box" role="group" aria-label="Секундомер">
+        <div class="item stopwatch">
+          <div class="main">
+            <time role="timer">{clock(watchSeconds)}</time>
+            <span class="what">Секундомер{#if watch.paused}<small>На паузе</small>{/if}</span>
+          </div>
+          <button type="button" class="act primary" disabled={busy} aria-label={watchLabel + " секундомер"}
+            title={watchLabel} onclick={() => change("POST", "/stopwatch", watchAction)}>{@html icon(watch.running ? "pause" : "play")}</button>
+          <button type="button" class="act" disabled={busy || !(watch.running || watch.paused)} aria-label="Сбросить секундомер"
+            title="Сбросить" onclick={() => change("POST", "/stopwatch", "reset")}>{@html icon("refresh")}</button>
+        </div>
+      </div>
+    {/if}
+
     <div class="box" data-list={view}>
       {#each rows as item (item.id)}
         {#if view === "timer"}
@@ -217,7 +240,7 @@
           </div>
         {:else}
           {@const alarm = view === "alarm"}
-          {@const note = alarm ? alarmNote(item) : dayOf(item)}
+          {@const note = alarm ? alarmNote(item) : reminderNote(item)}
           <div class="item" class:off={!isOn(item)}>
             <button type="button" class="main" title="Изменить" onclick={() => editor = item}>
               <time>{item.time || "--:--"}</time>
@@ -317,6 +340,8 @@
   .act:hover {color:var(--fg);background:#ffffff0d}
   .act :global(.ic) {width:16px;height:16px}
   .item .sw {flex:none;min-height:40px;margin-left:6px}
+  .stopwatch .main {flex-wrap:wrap;gap:2px 14px}
+  .stopwatch .primary {background:var(--acc-soft);color:var(--acc-ink);width:40px;margin-right:4px}
   .timer {padding-bottom:12px}
   progress {appearance:none;display:block;flex:0 0 calc(100% - 20px);height:4px;margin-left:16px;border:0;border-radius:2px;background:var(--raise);overflow:hidden}
   progress::-webkit-progress-bar {background:none}

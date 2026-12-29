@@ -153,6 +153,7 @@
       likedCount,
       albums: data?.albums || [],
       artists: data?.artists || [],
+      folderTree: data?.folder_tree?.version === 1 && data.folder_tree.root?.ID ? data.folder_tree : null,
       sections,
     };
   }
@@ -404,6 +405,14 @@
                 <span class="dj-ico" aria-hidden="true">{@html icon("heart")}</span>
                 <span class="dj-name">Мне нравится</span>
                 {#if lib?.likedCount}<small>{lib.likedCount}</small>{/if}
+              </button>
+            {/if}
+            {#if lib?.folderTree}
+              <button type="button" class={["dj-item", { on: isLibActive(src.id, "folders") }]} data-tree-item="folders"
+                onclick={() => openLibrary(src.id, "folders")}>
+                <span class="dj-ico" aria-hidden="true"><svg class="ic" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
+                <span class="dj-name">Папки</span>
+                {#if lib.folderTree.root.Count}<small>{lib.folderTree.root.Count}</small>{/if}
               </button>
             {/if}
             {#each (lib?.sections || []).filter((sec) => matchesTree(sec.label)) as sec (sec.id)}

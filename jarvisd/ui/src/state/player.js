@@ -418,8 +418,9 @@ export async function musicLibrary(source, refresh = false) {
 }
 
 /** Треки плейлиста музыкального плагина. */
-export async function musicPlaylistItems(source, id, refresh = false) {
+export async function musicPlaylistItems(source, id, refresh = false, page = null) {
   const params = new URLSearchParams({ source });
+  if (page) { params.set("offset", String(page.offset)); params.set("limit", String(page.limit)); }
   if (refresh) params.set("refresh", "1");
   const data = await api("GET", `/api/music/playlist/${encodeURIComponent(id)}?${params}`);
   const value = data?.value ?? data;

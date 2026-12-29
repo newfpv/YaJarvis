@@ -265,6 +265,8 @@ pub struct LedSettings {
     /// а Джарвис показывает свой разговор и сигналы, на Миди ещё часы и эквалайзер. Иначе оба рисуют поверх друг друга.
     #[serde(default = "default_true")]
     pub alice_animations: bool,
+    /// Задняя подсветка Станции 3: тёплый свет, пока Джарвис ничего не показывает. Её же включает кнопка.
+    pub backlight: bool,
 }
 
 impl LedSettings {
@@ -296,6 +298,7 @@ pub fn default_led() -> LedSettings {
         moods: true,
         auto_brightness: true,
         alice_animations: true,
+        backlight: false,
     }
 }
 

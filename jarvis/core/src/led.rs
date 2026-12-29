@@ -987,6 +987,9 @@ fn clear_sysfs_boot_leds(sys: &Path) -> usize {
     done
 }
 
+/// Штатный триггер задней подсветки Станции 3.
+const AMBILIGHT_TRIGGER: &str = "ledfb-ambilight";
+
 fn midi_fb_trigger_fix(name: &str, trigger_raw: &str) -> Option<&'static str> {
     let lower = name.to_lowercase();
     if !lower.starts_with("cucumber:") && !lower.starts_with("pickle:") {
@@ -1221,14 +1224,40 @@ impl St {
         }
     }
 
-    /// Погасить заднюю подсветку и не отдавать её триггеры ядру, пока кнопка включена.
-    fn clear_backlight(&mut self) {
-        for c in self.chans.iter_mut() {
-            if is_ambilight(&c.path) {
+    /// Включить или выключить заднюю подсветку (кнопка и настройка led.backlight). Кольцо не трогаем:
+    /// забираем у ядра только триггеры ambilight, а при выключении в простое отдаём их обратно.
+    fn set_backlight(&mut self, on: bool) -> bool {
+        if on == self.backlight || !self.chans.iter().any(|c| is_ambilight(&c.path)) {
+            return self.backlight;
+        }
+        self.backlight = on;
+        let idle = self.mode == Mode::Off;
+        for c in self.chans.iter_mut().filter(|c| is_ambilight(&c.path)) {
+            let tp = c.path.with_file_name("trigger");
+            if on {
+                if let Ok(b) = std::fs::read_to_string(&tp) {
+                    let t = current_trigger(&b);
+                    if !t.is_empty() && t != "none" {
+                        c.trig = t.into();
+                        let _ = std::fs::write(&tp, "none");
+                    } else if b.split_whitespace().any(|t| t == AMBILIGHT_TRIGGER) {
+                        // Триггер забрал прошлый запуск: помним, что вернуть при выключении.
+                        c.trig = AMBILIGHT_TRIGGER.into();
+                    }
+                }
+            } else {
                 write(&c.path, 0);
                 c.last = 0;
+                // Во время разговора триггеры вернёт restore_triggers, когда он кончится.
+                if idle && !c.trig.is_empty() {
+                    let _ = std::fs::write(&tp, &c.trig);
+                    c.trig.clear();
+                    c.last = -1;
+                }
             }
         }
+        self.paint_backlight();
+        on
     }
 
     fn shape_at(
@@ -3023,6 +3052,8 @@ impl Leds {
             source,
         });
         let l = Arc::new(Leds { inner: inner.clone() });
+        // Задняя подсветка переживает перезапуск: включаем, как её оставили кнопкой или в панели.
+        inner.st.lock().unwrap().set_backlight(initial.backlight);
         if inner.st.lock().unwrap().available() {
             std::thread::Builder::new()
                 .name("leds".into())
@@ -3157,6 +3188,8 @@ impl Leds {
         serde_json::json!({
             "available": st.available(),
             "chans": st.chans.len(),
+            "ambilight_chans": st.chans.iter().filter(|c| is_ambilight(&c.path)).count(),
+            "backlight": st.backlight,
             "clock": st.clock.len(),
             "clock_write_errors": st.clock.iter().filter(|c| c.last == Chan::FAILED).count(),
             "clock_one_based": st.clock_one_based,
@@ -3496,14 +3529,18 @@ impl Leds {
         // Блокировка держится, пока меняем кадр: поток подсветки не должен вклиниться между
         // снятием триггеров и записью яркости.
         let mut st = inner;
-        st.backlight = !st.backlight;
-        if st.backlight {
-            st.take_triggers();
-            st.paint_backlight();
-        } else {
-            st.clear_backlight();
-        }
-        st.backlight
+        let on = !st.backlight;
+        st.set_backlight(on)
+    }
+
+    /// Включена ли задняя подсветка: её переключает и кнопка.
+    pub fn backlight_on(&self) -> bool {
+        self.inner.st.lock().unwrap().backlight
+    }
+
+    /// Есть ли у колонки задняя подсветка (каналы ambilight Станции 3).
+    pub fn has_backlight(&self) -> bool {
+        self.inner.st.lock().unwrap().chans.iter().any(|c| is_ambilight(&c.path))
     }
 
     pub fn lamps(&self) -> &'static [Lamp] {
@@ -3538,6 +3575,7 @@ impl Leds {
             st.wave = s.eye_style == "wave";
             st.midi.face.small = s.eye_style != "big";
             st.auto_dim = s.auto_brightness;
+            st.set_backlight(s.backlight);
             let global_display: crate::music::PluginDisplayMode = s.music_display.into();
             if st.midi.playback.style != global_display {
                 st.midi.playback.last_drawn = None;
@@ -5132,6 +5170,76 @@ mod tests {
             last: -1,
             trig: String::new(),
         }
+    }
+
+    /// Поддельный sysfs Станции 3: один угол задней подсветки и один пиксель кольца.
+    #[cfg(unix)]
+    fn orion_backlight_fixture(dir: &Path) -> Vec<(PathBuf, &'static str)> {
+        let mut nodes = vec![];
+        for (zone, trig, value) in [("ambilight0a", "ledfb-ambilight", "0"), ("ring0", "ledfb-ring", "8")] {
+            for color in ["red", "green", "blue", "white"] {
+                if zone == "ring0" && color == "white" { continue; }
+                let node = dir.join(format!("orion:{color}:{zone}"));
+                std::fs::create_dir_all(&node).unwrap();
+                std::fs::write(node.join("max_brightness"), "255").unwrap();
+                std::fs::write(node.join("brightness"), value).unwrap();
+                std::fs::write(node.join("trigger"), format!("none [{trig}]")).unwrap();
+                nodes.push((node, trig));
+            }
+        }
+        nodes
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orion_backlight_takes_only_ambilight_and_gives_it_back() {
+        let dir = std::env::temp_dir().join(format!("orion-back-{}", crate::settings::rand_hex(6)));
+        let nodes = orion_backlight_fixture(&dir);
+        let mut st = state_with_clock(vec![]);
+        st.chans = nodes.iter().map(|(node, _)| {
+            let color = ["red", "green", "blue", "white"].into_iter().find(|c| node.file_name().unwrap().to_string_lossy().contains(c)).unwrap();
+            Chan { path: node.join("brightness"), color: color.into(), color_idx: color_idx(color), max: 255, group: 0, last: -1, trig: String::new() }
+        }).collect();
+        let read = |node: &PathBuf, file: &str| std::fs::read_to_string(node.join(file)).unwrap();
+        let ring = || nodes.iter().filter(|(n, _)| !is_ambilight(n)).map(|(n, _)| (read(n, "brightness"), read(n, "trigger"))).collect::<Vec<_>>();
+        let before = ring();
+        assert!(st.set_backlight(true));
+        for (node, _) in nodes.iter().filter(|(n, _)| is_ambilight(n)) {
+            assert_eq!(read(node, "trigger"), "none");
+        }
+        assert!(read(&dir.join("orion:red:ambilight0a"), "brightness").parse::<i64>().unwrap() > 0);
+        assert_eq!(ring(), before, "кольцо остаётся у прошивки");
+        assert!(!st.set_backlight(false));
+        for (node, trig) in nodes.iter().filter(|(n, _)| is_ambilight(n)) {
+            assert_eq!((read(node, "brightness"), read(node, "trigger")), ("0".to_string(), trig.to_string()));
+        }
+        assert_eq!(ring(), before);
+        // Прошлый запуск вышел со включённой подсветкой и оставил триггер снятым: выключение его вернёт.
+        for (node, _) in nodes.iter().filter(|(n, _)| is_ambilight(n)) {
+            std::fs::write(node.join("trigger"), "[none] timer ledfb-ambilight").unwrap();
+        }
+        assert!(st.set_backlight(true) && !st.set_backlight(false));
+        assert_eq!(read(&dir.join("orion:red:ambilight0a"), "trigger"), "ledfb-ambilight");
+        // Без задних каналов включать нечего.
+        st.chans.retain(|c| !is_ambilight(&c.path));
+        assert!(!st.set_backlight(true));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orion_backlight_setting_applies_at_start() {
+        let dir = std::env::temp_dir().join(format!("orion-start-{}", crate::settings::rand_hex(6)));
+        orion_backlight_fixture(&dir);
+        let leds = Leds::new_at(Box::new(|| LedSettings { backlight: true, auto_brightness: false, ..crate::settings::default_led() }), &dir);
+        let status = leds.hardware_status();
+        assert_eq!((status["ambilight_chans"].as_u64(), status["backlight"].as_bool()), (Some(4), Some(true)));
+        assert!(leds.has_backlight());
+        assert_eq!(std::fs::read_to_string(dir.join("orion:red:ambilight0a/trigger")).unwrap(), "none");
+        assert_eq!(std::fs::read_to_string(dir.join("orion:red:ring0/trigger")).unwrap(), "none [ledfb-ring]");
+        assert!(!leds.toggle_backlight());
+        assert_eq!(std::fs::read_to_string(dir.join("orion:red:ambilight0a/trigger")).unwrap(), "ledfb-ambilight");
+        cleanup_plum_fixture(dir, leds);
     }
 
     #[test]

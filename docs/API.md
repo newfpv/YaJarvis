@@ -96,7 +96,7 @@ curl -H 'Authorization: Bearer ТОКЕН' -H 'Content-Type: application/json' \
 | `GET /api/state` | Все настройки и состояние, ключи скрыты |
 | `GET /api/journal` | Последние разговоры |
 | `GET /api/logs` | Журнал ядра |
-| `GET /api/logs/hardware` | Микрофоны, подсветка, звук |
+| `GET /api/logs/hardware` | Микрофоны, подсветка, звук. В `lights.hardware.ambilight_chans` — сколько каналов задней подсветки Станции 3, в `lights.hardware.backlight` — горит ли она (`led.backlight` в настройках) |
 | `GET /api/logs/report` | Отчёт для разработчика, ключи и адреса вырезаны |
 
 ### Обновление

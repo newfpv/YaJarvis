@@ -83,6 +83,8 @@
   let moodsOn = $state(led.moods !== false);
   let autoBrightness = $state(led.auto_brightness !== false);
   let aliceAnimations = $state(led.alice_animations !== false);
+  let backlight = $state(led.backlight === true);
+  let hasBacklight = $state(false);
   let withAlice = $derived(!S.settings.standalone_no_alice);
   let lamp = $state(null);
   let ownLamps = $state([]);
@@ -107,13 +109,16 @@
           ownLamps = lamps.filter(([id]) => state?.lamps?.includes(id));
           lampsKnown = true;
           lightSensor = !!state?.light_sensor;
+          hasBacklight = !!state?.backlight_available;
+          // Подсветку переключает и кнопка на колонке.
+          if (version === lampVersion && !saving) backlight = !!state?.backlight;
           ambient = state?.ambient;
         } catch {
           lightSensor ??= false;
           ambient = null;
         }
       }
-      if (!signal.aborted && (!lampsKnown || lightSensor || ownLamps.length)) timer = setTimeout(refresh, autoBrightness ? 1000 : 3000);
+      if (!signal.aborted && (!lampsKnown || lightSensor || hasBacklight || ownLamps.length)) timer = setTimeout(refresh, autoBrightness ? 1000 : 3000);
     }
     if (available) void refresh();
     return () => { clearTimeout(timer); controller.abort(); };
@@ -290,6 +295,14 @@
           {/if}
         {/if}
         {#if !supportsMusic}{@render lampField()}{/if}
+        {#if hasBacklight}
+          <div class="f">
+            <label for="led-backlight">Задняя подсветка</label>
+            <SettingSelect id="led-backlight" label="Задняя подсветка" value={backlight} disabled={!!saving}
+              onchange={(next) => toggle(next, "backlight", (v) => backlight = v)} />
+            <small>Тёплый свет сзади колонки, пока Джарвис ничего не показывает. Работает и кнопкой подсветки.</small>
+          </div>
+        {/if}
       </div>
     </section>
 

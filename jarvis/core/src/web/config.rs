@@ -200,7 +200,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         } else if k == "led" {
             let obj = v.as_object().ok_or_else(|| invalid("Ожидался объект led"))?;
             let mut updated = false;
-            for key in ["enabled", "music", "eyes", "moods", "auto_brightness", "alice_animations"] {
+            for key in ["enabled", "music", "eyes", "moods", "auto_brightness", "alice_animations", "backlight"] {
                 if let Some(value) = obj.get(key) {
                     let enabled = value.as_bool().ok_or_else(|| invalid(format!("led.{key} должен быть true/false")))?;
                     out[k][key] = enabled.into();
@@ -839,6 +839,17 @@ mod tests {
             assert!(patch_settings_for(&mut s, &patch, model).is_err());
             assert_eq!(json!(s.led.music_display), "bars");
         }
+    }
+
+    #[test]
+    fn led_backlight_round_trips() {
+        let mut s = Settings::default();
+        assert!(!s.led.backlight);
+        patch_settings(&mut s, &json!({"led": {"backlight": true}})).unwrap();
+        assert!(s.led.backlight && s.led.enabled);
+        let back: crate::settings::LedSettings = serde_json::from_value(serde_json::to_value(&s.led).unwrap()).unwrap();
+        assert!(back.backlight);
+        assert!(patch_settings(&mut s, &json!({"led": {"backlight": "да"}})).is_err());
     }
 
     #[test]

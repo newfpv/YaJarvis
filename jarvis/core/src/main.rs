@@ -1406,6 +1406,10 @@ async fn run(f: Flags, store: settings::Store) {
             buttons::ButtonAction::Backlight => {
                 let on = app.engine.leds.toggle_backlight();
                 log::info!("кнопка: задняя подсветка {}", if on { "включена" } else { "выключена" });
+                // Запоминаем: после перезапуска подсветка останется как была, а панель покажет то же.
+                if let Err(e) = app.store.update(|s| -> std::io::Result<()> { s.led.backlight = on; Ok(()) }) {
+                    log::info!("задняя подсветка: не сохранилось: {e}");
+                }
             }
             buttons::ButtonAction::BluetoothPair => {
                 let app = app.clone();

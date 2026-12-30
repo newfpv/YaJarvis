@@ -1,4 +1,5 @@
-//! Сценарии Джарвиса: «когда» (фраза, время, кнопка, состояние устройства) → «если» → «сделать».
+//! Сценарии Джарвиса: «когда» (фраза, время, кнопка, состояние устройства, будильник,
+//! двойное касание) → «если» → «сделать».
 
 use super::{Home, Signal};
 use serde::{Deserialize, Serialize};
@@ -35,10 +36,54 @@ pub enum Trigger {
         #[serde(default)]
         action: String,
     },
+    /// «before» — за minutes минут до будильника, «dismissed» — будильник выключили.
+    Alarm {
+        when: String,
+        #[serde(default)]
+        minutes: u16,
+    },
+    /// Двойное касание кнопки на колонке.
+    DoubleTap,
 }
+
+/// События колонки для сценариев.
+pub const ALARM_BEFORE: &str = "alarm_before";
+pub const ALARM_DISMISSED: &str = "alarm_dismissed";
+pub const DOUBLE_TAP: &str = "double_tap";
 
 fn eq() -> String {
     "eq".into()
+}
+
+/// Для файла. Версии до 0.11.10 на незнакомом условии теряли весь список, поэтому события колонки
+/// лежат отдельным полем: старая версия его не заметит, и сценарий останется с остальными условиями.
+pub fn to_file(list: &[Scenario]) -> Value {
+    let mut out = json!(list);
+    for s in out.as_array_mut().into_iter().flatten() {
+        let Some(all) = s["triggers"].as_array().cloned() else { continue };
+        let (events, rest): (Vec<Value>, Vec<Value>) =
+            all.into_iter().partition(|t| matches!(t["type"].as_str(), Some("alarm" | "double_tap")));
+        s["triggers"] = json!(rest);
+        if !events.is_empty() {
+            s["events"] = json!(events);
+        }
+    }
+    out
+}
+
+/// Из файла. Сценарий, который эта версия не понимает, пропускаем, остальные остаются.
+pub fn from_file(bytes: &[u8]) -> Vec<Scenario> {
+    let list: Vec<Value> = serde_json::from_slice(bytes).unwrap_or_default();
+    list.into_iter()
+        .filter_map(|mut s| {
+            if let Some(events) = s.get_mut("events").and_then(Value::as_array_mut).map(std::mem::take)
+                && let Some(triggers) = s.get_mut("triggers").and_then(Value::as_array_mut)
+            {
+                triggers.extend(events);
+            }
+            serde_json::from_value(s).map_err(|e| log::warn!("сценарий не прочитан: {e}")).ok()
+        })
+        .collect()
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -141,6 +186,11 @@ impl Scenario {
                     *hold = if op == "changed" { 0.0 } else { hold.clamp(0.0, 86_400.0) };
                 }
                 Trigger::Button { device, .. } if device.is_empty() => return Err("Выберите кнопку.".into()),
+                Trigger::Alarm { when, minutes } => match when.as_str() {
+                    "before" => *minutes = (*minutes).clamp(1, 60),
+                    "dismissed" => *minutes = 0,
+                    _ => return Err("Выберите, когда срабатывать: до будильника или после его выключения.".into()),
+                },
                 _ => {}
             }
         }
@@ -231,6 +281,45 @@ pub fn phrase_match<'a>(list: &'a [Scenario], text: &str) -> Option<&'a Scenario
     })
 }
 
+/// Подходит ли условие запуска к событию колонки.
+pub fn event_match(t: &Trigger, kind: &str, minutes: u16) -> bool {
+    match t {
+        Trigger::Alarm { when, minutes: m } => match kind {
+            ALARM_BEFORE => when == "before" && *m == minutes,
+            ALARM_DISMISSED => when == "dismissed",
+            _ => false,
+        },
+        Trigger::DoubleTap => kind == DOUBLE_TAP,
+        _ => false,
+    }
+}
+
+/// Включённые сценарии, которые запускает событие колонки.
+pub fn event_targets<'a>(list: &'a [Scenario], kind: &str, minutes: u16) -> Vec<&'a Scenario> {
+    list.iter().filter(|s| s.enabled && s.triggers.iter().any(|t| event_match(t, kind, minutes))).collect()
+}
+
+/// Двойное касание занято включённым сценарием.
+pub fn has_double_tap(list: &[Scenario]) -> bool {
+    !event_targets(list, DOUBLE_TAP, 0).is_empty()
+}
+
+/// За сколько минут до будильника ждут включённые сценарии (без повторов).
+pub fn alarm_leads(list: &[Scenario]) -> Vec<u16> {
+    let mut v: Vec<u16> = list
+        .iter()
+        .filter(|s| s.enabled)
+        .flat_map(|s| s.triggers.iter())
+        .filter_map(|t| match t {
+            Trigger::Alarm { when, minutes } if when == "before" && *minutes > 0 => Some(*minutes),
+            _ => None,
+        })
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 pub(crate) fn spawn_engine(home: Weak<Home>, rx: mpsc::Receiver<Signal>) {
     let _ = std::thread::Builder::new().name("home-scenarios".into()).stack_size(256 * 1024).spawn(move || {
         let mut last_minute: Option<(i16, i8, i8, i8, i8)> = None;
@@ -305,6 +394,16 @@ pub(crate) fn spawn_engine(home: Weak<Home>, rx: mpsc::Receiver<Signal>) {
                         if hit {
                             fire.push((s.clone(), "кнопкой".into()));
                         }
+                    }
+                }
+                Ok(Signal::Event { kind, minutes }) => {
+                    let reason = match kind {
+                        ALARM_BEFORE => format!("за {minutes} мин до будильника"),
+                        ALARM_DISMISSED => "после будильника".into(),
+                        _ => "двойным касанием".into(),
+                    };
+                    for s in event_targets(&list, kind, minutes) {
+                        fire.push((s.clone(), reason.clone()));
                     }
                 }
                 Ok(Signal::Run { id, reason }) => {
@@ -482,7 +581,11 @@ pub fn templates() -> Value {
         {"name": "Доброе утро", "triggers": [{"type": "time", "at": "07:30", "days": [1, 2, 3, 4, 5]}],
          "actions": [{"type": "device", "devices": [], "command": {"on": true, "brightness": 60, "temperature_k": 4000}}]},
         {"name": "Я дома", "triggers": [{"type": "phrase", "phrases": ["я дома"]}],
-         "actions": [{"type": "device", "devices": [], "command": {"on": true}}], "reply": "С возвращением!"}
+         "actions": [{"type": "device", "devices": [], "command": {"on": true}}], "reply": "С возвращением!"},
+        {"name": "Утро после будильника", "triggers": [{"type": "alarm", "when": "dismissed"}],
+         "actions": [{"type": "device", "devices": [], "command": {"on": true, "brightness": 60, "temperature_k": 4000}}, {"type": "say", "text": "Доброе утро!"}]},
+        {"name": "Двойное касание — свет", "triggers": [{"type": "double_tap"}],
+         "actions": [{"type": "device", "devices": [], "command": {"toggle": true}}]}
     ])
 }
 
@@ -574,6 +677,83 @@ mod tests {
         .unwrap();
         wild.normalize().unwrap();
         assert!(matches!(wild.triggers[0], Trigger::Device { hold, .. } if hold == 86_400.0));
+    }
+
+    #[test]
+    fn alarm_and_double_tap_triggers_round_trip() {
+        let mut s: Scenario = serde_json::from_value(json!({
+            "id": "a", "name": "Утро", "triggers": [
+                {"type": "alarm", "when": "before", "minutes": 0},
+                {"type": "alarm", "when": "dismissed", "minutes": 15},
+                {"type": "alarm", "when": "before", "minutes": 500},
+                {"type": "double_tap"}
+            ],
+            "actions": [{"type": "say", "text": "x"}]
+        }))
+        .unwrap();
+        s.normalize().unwrap();
+        assert_eq!(s.triggers, vec![
+            Trigger::Alarm { when: "before".into(), minutes: 1 },
+            Trigger::Alarm { when: "dismissed".into(), minutes: 0 },
+            Trigger::Alarm { when: "before".into(), minutes: 60 },
+            Trigger::DoubleTap,
+        ]);
+        let back = serde_json::to_value(&s).unwrap();
+        assert_eq!(back["triggers"][1], json!({"type": "alarm", "when": "dismissed", "minutes": 0}));
+        assert_eq!(back["triggers"][3], json!({"type": "double_tap"}));
+        assert_eq!(serde_json::from_value::<Scenario>(back).unwrap(), s);
+        // без minutes тоже читается
+        let t: Trigger = serde_json::from_value(json!({"type": "alarm", "when": "dismissed"})).unwrap();
+        assert_eq!(t, Trigger::Alarm { when: "dismissed".into(), minutes: 0 });
+        let mut bad = s.clone();
+        bad.triggers = vec![Trigger::Alarm { when: "ringing".into(), minutes: 5 }];
+        assert!(bad.normalize().is_err());
+        // заготовки проходят проверку
+        for t in templates().as_array().unwrap() {
+            let mut s: Scenario = serde_json::from_value(t.clone()).unwrap();
+            s.normalize().unwrap();
+        }
+    }
+
+    #[test]
+    fn older_version_keeps_the_scenarios() {
+        let s: Scenario = serde_json::from_value(json!({
+            "id": "a", "name": "Утро", "triggers": [{"type": "double_tap"}, {"type": "phrase", "phrases": ["утро"]}],
+            "actions": [{"type": "say", "text": "x"}]
+        }))
+        .unwrap();
+        let file = to_file(std::slice::from_ref(&s));
+        assert_eq!(file[0]["triggers"], json!([{"type": "phrase", "phrases": ["утро"]}]), "незнакомого старой версии нет");
+        let back = from_file(&serde_json::to_vec(&file).unwrap());
+        assert_eq!(back[0].triggers, [s.triggers[1].clone(), Trigger::DoubleTap]);
+        // Файл прежней версии и сценарий из будущей.
+        let mixed = json!([{"id": "b", "name": "Свет", "triggers": [], "actions": []}, {"id": "c", "name": "?", "triggers": [{"type": "новое"}], "actions": []}]);
+        assert_eq!(from_file(&serde_json::to_vec(&mixed).unwrap()).iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b"]);
+        assert!(from_file(b"broken").is_empty());
+    }
+
+    #[test]
+    fn device_events_pick_enabled_scenarios() {
+        let make = |id: &str, enabled: bool, trigger: Value| -> Scenario {
+            serde_json::from_value(json!({"id": id, "name": id, "enabled": enabled, "triggers": [trigger], "actions": [{"type": "say", "text": "x"}]})).unwrap()
+        };
+        let list = vec![
+            make("ten", true, json!({"type": "alarm", "when": "before", "minutes": 10})),
+            make("five", true, json!({"type": "alarm", "when": "before", "minutes": 5})),
+            make("off", false, json!({"type": "alarm", "when": "before", "minutes": 20})),
+            make("after", true, json!({"type": "alarm", "when": "dismissed"})),
+            make("tap", true, json!({"type": "double_tap"})),
+            make("phrase", true, json!({"type": "phrase", "phrases": ["утро"]})),
+        ];
+        let ids = |kind, minutes| event_targets(&list, kind, minutes).iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(ALARM_BEFORE, 10), ["ten"]);
+        assert_eq!(ids(ALARM_BEFORE, 5), ["five"]);
+        assert!(ids(ALARM_BEFORE, 20).is_empty(), "выключенный не запускается");
+        assert_eq!(ids(ALARM_DISMISSED, 0), ["after"]);
+        assert_eq!(ids(DOUBLE_TAP, 0), ["tap"]);
+        assert_eq!(alarm_leads(&list), [5, 10]);
+        assert!(has_double_tap(&list));
+        assert!(!has_double_tap(&list[..4]));
     }
 
     #[test]

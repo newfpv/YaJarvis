@@ -9,7 +9,7 @@
   let { data, reload } = $props();
 
   const DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
-  const TRIGGERS = { phrase: "Фраза", time: "Время", button: "Кнопка", device: "Датчик или устройство" };
+  const TRIGGERS = { phrase: "Фраза", time: "Время", button: "Кнопка", device: "Датчик или устройство", alarm: "Будильник", double_tap: "Двойное касание" };
   const ACTION_TYPES = { device: "Устройства", ha: "Устройства Home Assistant", say: "Сказать", music: "Включить музыку", music_control: "Управлять музыкой", command: "Команда дома", plugin: "Команда плагина", delay: "Пауза", volume: "Громкость", scenario: "Другой сценарий" };
   const OPS = { eq: "равно", ne: "не равно", gt: "больше", lt: "меньше", changed: "изменилось" };
   // Подписи булевых состояний датчиков: дверь «открыто/закрыто», движение «движение/тихо».
@@ -99,6 +99,8 @@
     if (type === "phrase") return { type, phrases: [""] };
     if (type === "time") return { type, at: "07:30", days: [] };
     if (type === "button") return { type, device: buttons[0]?.id || "", action: "" };
+    if (type === "alarm") return { type, when: "before", minutes: 10 };
+    if (type === "double_tap") return { type };
     const d = devices[0];
     const property = d ? propsOf(d.id)[0] : "on";
     const cur = d?.state?.[property];
@@ -156,6 +158,7 @@
       for (const t of s.triggers) if (t.type === "phrase") t.phrases = t.phrases.flatMap((p) => p.split("\n")).map((p) => p.trim()).filter(Boolean);
       for (const t of s.triggers) if (t.type === "device" && typeof t.value === "string" && t.value !== "" && !Number.isNaN(Number(t.value))) t.value = Number(t.value);
       for (const t of s.triggers) if (t.type === "device") { const n = Number(t.for); t.for = Number.isFinite(n) && n > 0 ? n : 0; }
+      for (const t of s.triggers) if (t.type === "alarm") { const n = Math.round(Number(t.minutes)); t.minutes = t.when === "before" && Number.isFinite(n) ? Math.min(60, Math.max(1, n)) : 0; }
       await api("POST", "/api/home/scenarios", s);
       draft = null;
       await reload();
@@ -202,6 +205,8 @@
       if (t.type === "phrase") return t.phrases.map((p) => `«${p}»`).join(", ");
       if (t.type === "time") return `в ${t.at}${t.days?.length ? " · " + t.days.map((d) => DAYS[d - 1]).join(", ") : ""}`;
       if (t.type === "button") return `${devices.find((d) => d.id === t.device)?.name || "кнопка"}: ${(ACTIONS[t.action] || t.action).toLowerCase()}`;
+      if (t.type === "alarm") return t.when === "before" ? `за ${t.minutes} мин до будильника` : "после будильника";
+      if (t.type === "double_tap") return "двойное касание";
       const hold = t.for > 0 ? ` ${Math.round(t.for)} с подряд` : "";
       return `${devices.find((d) => d.id === t.device)?.name || "устройство"}: ${(PROPS[t.property] || t.property).toLowerCase()} ${OPS[t.op] || ""} ${t.op === "changed" ? "" : boolText(t.property, t.value)}${hold}`;
     }).join(" или ") || "только вручную";
@@ -294,6 +299,19 @@
                 {#each Object.entries(ACTIONS) as [k, label] (k)}<option value={k}>{label}</option>{/each}
               </select>
             </div>
+          {:else if t.type === "alarm"}
+            <div class="row">
+              <select bind:value={t.when}>
+                <option value="before">До будильника</option><option value="dismissed">Когда будильник выключили</option>
+              </select>
+              {#if t.when === "before"}<input type="number" min="1" max="60" class="num" bind:value={t.minutes}> минут{/if}
+            </div>
+            <small>{t.when === "before"
+              ? "Если будильник завели меньше чем за эти минуты, сценарий не сработает."
+              : "Только когда будильник выключили. Если его отложили, сценарий подождёт."}
+              Свет и сводка из настроек будильника работают отдельно.</small>
+          {:else if t.type === "double_tap"}
+            <small>Дважды коснитесь кнопки «Алисы» на колонке. Пока звонит будильник или таймер, касание, как и раньше, откладывает будильник или выключает таймер. Сценарий заменяет выбор жеста в настройках колонки.</small>
           {:else}
             <div class="row">
               <select value={t.device} onchange={(e) => setTriggerDevice(t, e.currentTarget.value)}>

@@ -65,6 +65,7 @@ mod mic_stats;
 mod gemini;
 mod gemini_agent;
 mod heard;
+mod health;
 mod gemini_pool;
 mod ha_scene;
 mod voice_error;
@@ -429,6 +430,45 @@ fn main() {
         .build()
         .expect("tokio");
     rt.block_on(run(f, store));
+}
+
+/// Что делает двойное касание, по порядку: звонящий будильник, таймер, сценарий,
+/// сцена из настройки, иначе — слушать без слова активации.
+#[derive(Debug, PartialEq)]
+enum DoubleTap {
+    Snooze,
+    StopTimer,
+    Scenario,
+    Scene,
+    Listen,
+}
+
+fn double_tap_choice(alarm: bool, ringing: bool, scenario: bool, scene: bool) -> DoubleTap {
+    if alarm {
+        DoubleTap::Snooze
+    } else if ringing {
+        DoubleTap::StopTimer
+    } else if scenario {
+        DoubleTap::Scenario
+    } else if scene {
+        DoubleTap::Scene
+    } else {
+        DoubleTap::Listen
+    }
+}
+
+#[cfg(test)]
+mod double_tap_tests {
+    use super::{DoubleTap, double_tap_choice};
+
+    #[test]
+    fn signal_comes_first_then_scenario_then_old_scene() {
+        assert_eq!(double_tap_choice(true, true, true, true), DoubleTap::Snooze);
+        assert_eq!(double_tap_choice(false, true, true, true), DoubleTap::StopTimer);
+        assert_eq!(double_tap_choice(false, false, true, true), DoubleTap::Scenario);
+        assert_eq!(double_tap_choice(false, false, false, true), DoubleTap::Scene);
+        assert_eq!(double_tap_choice(false, false, false, false), DoubleTap::Listen);
+    }
 }
 
 /// Остаток таймера цифрами дисплея: до часа — минуты и секунды, дальше — часы и минуты.
@@ -1373,16 +1413,31 @@ async fn run(f: Flags, store: settings::Store) {
                 });
             }
             buttons::ButtonAction::Listen => {
-                if app.engine.timers.ringing_is_alarm() && !app.engine.alarm_blocks_button() {
+                let (scene, config) = app.store.with(|s| (s.double_tap_scene.clone(), s.home_assistant.clone()));
+                let house = home::get().filter(|h| home::scenarios::has_double_tap(&h.scenarios()));
+                let tap = double_tap_choice(app.engine.timers.ringing_is_alarm() && !app.engine.alarm_blocks_button(),
+                    app.engine.timers.is_ringing(), house.is_some(), !scene.is_empty());
+                if tap == DoubleTap::Snooze {
                     let _ = app.engine.snooze_alarm();
                     return;
                 }
-                if app.engine.timers.is_ringing() {
+                if tap == DoubleTap::StopTimer {
                     app.engine.dismiss_timer_button("кнопка");
                     return;
                 }
-                let (scene, config) = app.store.with(|s| (s.double_tap_scene.clone(), s.home_assistant.clone()));
-                if !scene.is_empty() {
+                if let (DoubleTap::Scenario, Some(h)) = (&tap, house) {
+                    log::info!("кнопка: двойное касание — сценарий");
+                    let ok = h.fire_event(home::scenarios::DOUBLE_TAP, 0);
+                    if !ok {
+                        app.engine.journal.note("кнопка", "двойное касание", "условия сценария сейчас не выполнены");
+                    }
+                    let engine = app.engine.clone();
+                    app.engine.rt.spawn_blocking(move || {
+                        engine.play_sound(if ok { sounds::Sound::TurnOn } else { sounds::Sound::Error });
+                    });
+                    return;
+                }
+                if tap == DoubleTap::Scene {
                     log::info!("кнопка: двойное касание — сцена {scene}");
                     let (engine, plugins) = (app.engine.clone(), app.plugins.clone());
                     app.engine.rt.spawn(async move {

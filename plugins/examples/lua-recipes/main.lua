@@ -23,14 +23,15 @@ return {
     for _, g in ipairs(all) do kinds[#kinds + 1] = g.kind end
     for _, d in ipairs(group.dishes) do dishes[#dishes + 1] = { value = d.id, label = d.name } end
     for _, item in ipairs(dish.items) do
-      items[#items + 1] = item.name .. " " .. item.amount * people .. " " .. item.unit
+      items[#items + 1] = "• " .. item.name .. " " .. item.amount * people .. " " .. item.unit
     end
 
     return {
       fields = {
         kind = { options = kinds, value = group.kind },
-        dish = { options = dishes, value = dish.id, hint = "Готовится " .. dish.minutes .. " мин" },
-        people = { hint = "Понадобится: " .. table.concat(items, ", ") },
+        -- tone красит подсказку, \n переносит строку (0.11.10+).
+        dish = { options = dishes, value = dish.id, hint = "Готовится " .. dish.minutes .. " мин", tone = dish.minutes > 30 and "warn" or "ok" },
+        people = { hint = "Понадобится:\n" .. table.concat(items, "\n") },
       },
     }
   end,

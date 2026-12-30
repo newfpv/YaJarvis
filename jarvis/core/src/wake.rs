@@ -88,6 +88,16 @@ impl Detector {
         self.default_prob
     }
 
+    /// Пороги основного слова для чувствительности 1–10 (только для чтения).
+    pub fn default_thresholds(&self) -> Option<[f32; 10]> {
+        if let Some((oww, slots)) = &self.multi_oww
+            && let Some(idx) = slots.iter().position(|slot| slot.is_default)
+        {
+            return oww.head_thresholds(idx);
+        }
+        self.extra_kws.iter().find(|(_, slot)| slot.is_default).and_then(|(kws, _)| kws.thresholds())
+    }
+
     pub fn reset(&mut self) {
         if let Some((oww, _)) = &mut self.multi_oww {
             oww.reset();
@@ -847,6 +857,26 @@ mod tests {
         assert_eq!((peak.prob, peak.threshold), (0.77, 0.80));
         assert!(trace.observe(at(1450), mode, false, main, None).is_none());
         assert!(trace.observe(at(2000), mode, false, None, None).is_none());
+    }
+
+    #[test]
+    fn default_thresholds_come_from_the_main_word_model() {
+        assert!(Detector::empty().default_thresholds().is_none());
+        let dir = std::env::temp_dir().join(format!("jarvis-wake-thresholds-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let det = load_detector(&dir, &store, false);
+        let builtin = Kws::load(crate::wake_profiles::BUILTIN_JARVIS, Box::new(|| 5)).unwrap();
+        assert_eq!(det.default_thresholds(), builtin.thresholds());
+        assert!(det.default_thresholds().is_some());
+        store
+            .update(|s| {
+                s.profiles[0].wake_words = vec!["alice".into()];
+                Ok::<(), std::io::Error>(())
+            })
+            .unwrap();
+        assert!(load_detector(&dir, &store, false).default_thresholds().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

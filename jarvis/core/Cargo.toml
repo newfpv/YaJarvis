@@ -8,7 +8,7 @@ build = "build.rs"
 
 [features]
 default = ["lua"]
-lua = ["dep:mlua"]
+lua = ["dep:mlua", "dep:tokio-tungstenite"]
 native-plugins = ["dep:jarvis-native-plugins"]
 
 [[bin]]
@@ -23,6 +23,7 @@ jarvis-native-plugins = { path = "../native-plugins", optional = true }
 jarvis-station = { path = "../station-runtime" }
 jarvis-station2-ezsp = { path = "../modules/station2-ezsp" }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio-tungstenite = { version = "0.28", optional = true, default-features = false, features = ["handshake"] }
 mlua = { version = "0.11.4", optional = true, features = ["lua54", "vendored", "serialize", "send"] }
 jarvis-dsp = { path = "../dsp" }
 serde.workspace = true

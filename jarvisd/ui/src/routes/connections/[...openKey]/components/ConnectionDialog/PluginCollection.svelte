@@ -1,6 +1,7 @@
 <script>
   import SettingRange from "#components/SettingRange.svelte";
   import SettingSelect from "#components/SettingSelect.svelte";
+  import RichHint from "#components/RichHint.svelte";
   import { icon, toast } from "#helpers/core.js";
   import { optionList } from "#helpers/pluginOptions.js";
   import PluginCollection from "./PluginCollection.svelte";
@@ -425,7 +426,7 @@
             <div class={styles.subField}>
               <label for={subId}>{sub.label || sub.key}</label>
               {@render controlFor(sub, editingRow[sub.key], subId, (v) => { editingRow[sub.key] = v; })}
-              {#if sub.hint}<small>{sub.hint}</small>{/if}
+              {#if sub.hint}<small class={["rich", sub.tone && "tone-" + sub.tone]}><RichHint text={sub.hint} /></small>{/if}
             </div>
           {/each}
         </div>
@@ -474,7 +475,7 @@
                 <div class={[styles.subField, { [styles.wideSub]: isCollection(sub) || sub.type === "textarea" }]}>
                   <label for={subId}>{sub.label || sub.key}</label>
                   {@render controlFor(sub, row?.[sub.key], subId, (v) => updateItemField(index, sub.key, v))}
-                  {#if sub.hint}<small>{sub.hint}</small>{/if}
+                  {#if sub.hint}<small class={["rich", sub.tone && "tone-" + sub.tone]}><RichHint text={sub.hint} /></small>{/if}
                 </div>
               {/each}
             </div>

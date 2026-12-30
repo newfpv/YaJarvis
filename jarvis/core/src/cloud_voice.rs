@@ -321,7 +321,7 @@ impl Voice {
         });
         let run = me.clone();
         rt.spawn(async move {
-            let note = crate::bio::speaker_note(opts.speaker.take()).await;
+            let note = crate::bio::speaker_note(opts.speaker.take(), true).await;
             instructions.push_str(&note);
             for (_, text) in &mut opts.eleven_fallbacks {
                 text.push_str(&note);

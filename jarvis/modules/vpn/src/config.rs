@@ -23,6 +23,9 @@ pub(crate) struct Config {
     pub tls: bool,
     pub insecure: bool,
     pub server_name: String,
+    // pcs и vcn из ссылок Xray: SHA-256 сертификатов и имена для проверки вместо SNI.
+    pub pinned_sha256: Vec<[u8; 32]>,
+    pub verify_names: Vec<reality_tls::pki_types::ServerName<'static>>,
     pub websocket: bool,
     pub xhttp: Option<XhttpConfig>,
     pub ws_host: String,
@@ -729,6 +732,34 @@ fn parse_insecure_flag(allow_insecure: &str, insecure: &str) -> Result<bool, Str
     }
 }
 
+// Как pinnedPeerCertSha256 в Xray: список через запятую, двоеточия в отпечатке допустимы.
+fn parse_pinned_sha256(raw: &str) -> Result<Vec<[u8; 32]>, String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(|item| -> Result<[u8; 32], String> {
+            let mut hash = [0; 32];
+            hex::decode_to_slice(item.replace(':', ""), &mut hash)
+                .map_err(|_| "Неверный параметр pcs: нужен SHA-256 сертификата в hex".to_string())?;
+            Ok(hash)
+        })
+        .collect()
+}
+
+// Как verifyPeerCertByName в Xray: имена через запятую, подходит любое из них.
+fn parse_verify_names(
+    raw: &str,
+) -> Result<Vec<reality_tls::pki_types::ServerName<'static>>, String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(|item| {
+            reality_tls::pki_types::ServerName::try_from(item.to_string())
+                .map_err(|_| "Неверный параметр vcn".to_string())
+        })
+        .collect()
+}
+
 fn parse_fragment_name(url: &url::Url) -> String {
     percent_decode_str(url.fragment().unwrap_or(""))
         .decode_utf8_lossy()
@@ -832,11 +863,11 @@ impl Config {
 
         let query = parse_query_map(&url, "Повторяющийся параметр прокси")?;
         let get = |k: &str| query.get(k).map(String::as_str).unwrap_or("");
-        let (insecure, server_name) = if tls {
+        let (insecure, server_name, pinned_sha256, verify_names) = if tls {
             for key in query.keys() {
                 if !matches!(
                     key.as_str(),
-                    "allowInsecure" | "insecure" | "sni" | "peer"
+                    "allowInsecure" | "insecure" | "sni" | "peer" | "pcs" | "vcn"
                 ) {
                     return Err("Неподдерживаемые параметры ссылки HTTPS-прокси".into());
                 }
@@ -849,12 +880,17 @@ impl Config {
                 .to_string();
             reality_tls::pki_types::ServerName::try_from(server_name.clone())
                 .map_err(|_| "Неверный SNI HTTPS-прокси")?;
-            (insecure, server_name)
+            (
+                insecure,
+                server_name,
+                parse_pinned_sha256(get("pcs"))?,
+                parse_verify_names(get("vcn"))?,
+            )
         } else {
             if !query.is_empty() {
                 return Err("Неподдерживаемые параметры ссылки прокси".into());
             }
-            (false, String::new())
+            (false, String::new(), Vec::new(), Vec::new())
         };
 
         let name = parse_fragment_name(&url);
@@ -872,6 +908,8 @@ impl Config {
             tls,
             insecure,
             server_name,
+            pinned_sha256,
+            verify_names,
             websocket: false,
             xhttp: None,
             ws_host: String::new(),
@@ -1058,6 +1096,12 @@ impl Config {
         reality_tls::pki_types::ServerName::try_from(server_name.clone())
             .map_err(|_| "Неверный SNI VLESS")?;
         let insecure = parse_insecure_flag(get("allowInsecure"), get("insecure"))?;
+        // У REALITY своя проверка сертификата, pcs и vcn там не действуют.
+        let (pinned_sha256, verify_names) = if get("security") == "tls" {
+            (parse_pinned_sha256(get("pcs"))?, parse_verify_names(get("vcn"))?)
+        } else {
+            (Vec::new(), Vec::new())
+        };
         let authority = if host.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6()) {
             format!("[{host}]:{port}")
         } else {
@@ -1169,6 +1213,8 @@ impl Config {
             tls,
             insecure,
             server_name,
+            pinned_sha256,
+            verify_names,
             websocket,
             xhttp,
             ws_host,

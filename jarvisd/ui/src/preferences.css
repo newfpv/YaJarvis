@@ -154,6 +154,7 @@
 :is(#view.settings-list) .sec-b>.f>:is(small,.muted,.note,.err) {font-size:12.5px;line-height:1.45;color:var(--fg2);margin:0}
 :is(#view.settings-list) .sec-b>.f>small a {color:var(--acc-ink)}
 :is(#view.settings-list) .sec-b>.f>small .err {color:var(--err,#ff6b6b)}
+:is(#view.settings-list) .sec-b>.f>small:is(.tone-ok,.tone-warn,.tone-bad,.tone-acc) {color:var(--tone)}
 :is(#view.settings-list) .sec-b>.f:has(>label:first-child:not(.sw)+.sw) {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:2px 20px}
 :is(#view.settings-list) .sec-b>.f:has(>label:first-child:not(.sw)+.sw)>.sw {grid-column:2;grid-row:1}
 :is(#view.settings-list) .sec-b>.f:has(>label:first-child:not(.sw)+.sw):has(>:is(small,.muted,.note,.err))>.sw {grid-row:1/span 2}

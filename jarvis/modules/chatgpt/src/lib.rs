@@ -10,6 +10,7 @@ mod opus;
 mod mic;
 mod rtc_runtime;
 mod rtc_udp;
+mod playout;
 mod rtc_voice;
 pub use rtc_voice::CHATGPT_VOICES;
 mod account_error;

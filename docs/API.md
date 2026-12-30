@@ -139,6 +139,7 @@ curl -b jarvis.cookie -X PUT -H 'X-Jarvis: 1' -H 'Content-Type: application/json
 |---|---|
 | `POST /api/say` | `text`, `speak`, `wait`. С `wait: true` ответ придёт в поле `reply` |
 | `POST /api/talk`, `POST /api/stop` | Без тела |
+| `POST /api/talk?mode=chat` | `0.11.10+`: режим общения — начать долгий разговор или включить его в идущем |
 | `GET /api/music` | Что играет, очередь и источники |
 | `POST /api/music` | `action`: `play` и `queue` с `query`, `pause`, `resume`, `next`, `prev`, `stop`, `seek` с `sec`, `repeat` с `mode`. Необязательное `source` выбирает сервис |
 | `GET /api/music/search?q=` | Поиск |

@@ -74,6 +74,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "memory",
         "context",
         "follow_up_s",
+        "chat_quiet_min",
         "city",
         "timezone",
         "volume",
@@ -330,6 +331,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
     next.mic_boost_db = next.mic_boost_db.clamp(MIC_BOOST_DB.0, MIC_BOOST_DB.1);
     next.mic_gain_db = next.mic_gain_db.clamp(MIC_GAIN_DB.0, MIC_GAIN_DB.1);
     next.follow_up_s = next.follow_up_s.clamp(0.0, 30.0);
+    next.chat_quiet_min = next.chat_quiet_min.clamp(1, 30);
     next.volume = next.volume.clamp(0, 100);
     next.music_volume = next.music_volume.clamp(10, 100);
     next.alice_duck_db = next.alice_duck_db.clamp(ALICE_DUCK_DB.0, ALICE_DUCK_DB.1);

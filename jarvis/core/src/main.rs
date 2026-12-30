@@ -9,6 +9,7 @@ mod launchpatch;
 mod audio;
 mod bio;
 mod bluetooth;
+mod chat_mode;
 mod chatgpt;
 mod clock_sync;
 mod chatgpt_accounts;

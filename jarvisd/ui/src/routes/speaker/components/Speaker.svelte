@@ -600,6 +600,13 @@
   {@render toggle("Отвечать шёпотом на шёпот", "whisper_reply", settings.whisper_reply !== false,
     (value) => saveToggle("whisper_reply", value, "На шёпот Джарвис ответит шёпотом", "Джарвис всегда отвечает в голос"),
     "Позовите и спросите шёпотом. Шепчет голос Gemini, у остальных — свой голос, но совсем тихо.")}
+  <div class="f">
+    <label for="chat-quiet">Режим общения</label>
+    <SettingSelect id="chat-quiet" label="Когда закончить режим общения" value={settings.chat_quiet_min || 5}
+      options={[[1, "до минуты тишины"], [3, "до 3 минут тишины"], [5, "до 5 минут тишины"], [10, "до 10 минут тишины"], [20, "до 20 минут тишины"]]} disabled={pending.has("chat_quiet_min")}
+      onchange={(minutes) => save("chat_quiet_min", () => ({ chat_quiet_min: Number(minutes) }), "Режим общения настроен")} />
+    <small>Скажите «Джарвис, давай пообщаемся»: дальше имя не нужно, паузы и рассуждения вслух разговор не закроют. Закончить — «стоп» или «пока». Всё это время звук уходит голосовому ИИ, а кольцо светится.</small>
+  </div>
   {@render toggle("Звук окончания", "end_chime", settings.end_chime === true,
     (value) => saveToggle("end_chime", value, "Звук окончания включён", "Звук окончания выключен"),
     "Короткий нисходящий сигнал, когда Джарвис перестал слушать после ответа.")}

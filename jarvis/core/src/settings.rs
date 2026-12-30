@@ -1022,6 +1022,8 @@ pub struct Settings {
     #[serde(default)]
     pub room_eq: [i64; 5],
     pub follow_up_s: f64,
+    /// Режим общения: сколько минут тишины его заканчивают, 1–30.
+    pub chat_quiet_min: i64,
     pub memory: MemorySettings,
     #[serde(default)]
     pub context: ContextSettings,
@@ -1254,6 +1256,7 @@ impl Default for Settings {
             music_eq: [0; 3],
             room_eq: [0; 5],
             follow_up_s: 6.0,
+            chat_quiet_min: 5,
             memory: MemorySettings::default(),
             context: ContextSettings::default(),
             city: String::new(),
@@ -1422,6 +1425,9 @@ impl Settings {
     pub fn dnd_at(&self, ts: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> bool {
         crate::clock_sync::is_timestamp_set(ts) && self.modes.dnd && self.modes.quiet(&ts.to_zoned(tz.clone()))
     }
+
+    /// Режим общения: тишина до конца разговора, секунды.
+    pub fn chat_quiet_s(&self) -> f64 { self.chat_quiet_min.clamp(1, 30) as f64 * 60.0 }
 
     pub fn dnd(&self) -> bool {
         let tz = jiff::tz::TimeZone::get(&self.timezone).unwrap_or(jiff::tz::TimeZone::UTC);

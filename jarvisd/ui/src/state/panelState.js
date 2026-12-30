@@ -46,6 +46,7 @@ export async function readJournal(signal) {
   if (typeof data.muted === "boolean") S.speaker.muted = data.muted;
   S.speaker.mic_why = data.mic_why || "";
   S.speaker.talking = data.talking;
+  S.speaker.chat = !!data.chat;
   S.speaker.phase = data.phase || "";
   if (data.volume >= 0) S.speaker.volume = data.volume;
   if (data.volume_pct >= 0) S.speaker.volume_pct = data.volume_pct;
@@ -91,6 +92,7 @@ export function wakeWordPhrase(wakeWord, state = S) {
 export function speakerState() {
   const sp = S.speaker, word = S.settings.wake_word || "Джарвис";
   if (sp.muted) return { ring: "mute", title: "Микрофон выключен", text: "Чтобы снова говорить, включите микрофон на колонке" };
+  if (sp.talking && sp.chat) return { ring: "talk", title: "Режим общения", text: "Говорите сколько угодно, имя не нужно. Закончить — «стоп» или «пока»" };
   if (sp.talking) return { ring: "talk", title: "Идёт разговор", text: "Говорите — пока разговор открыт, звать по имени не нужно" };
   if (!sp.mic) return { ring: "off", title: "Микрофон не подключён", text: sp.mic_why ? `Колонка не присылает звук: ${sp.mic_why}. Подробности — в «Журнале».` : "Колонка не присылает звук. Проверьте, что она включена и установка завершилась." };
   const phrases = [];

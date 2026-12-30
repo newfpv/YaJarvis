@@ -387,6 +387,8 @@ fn separate_wake_words_leave_a_listening_dot() {
     assert!(!switch_wake(Some("dot"), "normal", false, false, true, 0.71));
     assert!(switch_wake(Some("dot"), "normal", false, false, true, 0.98));
 }
+/// Источник разговора, который режим общения открыл сам.
+const CHAT_AGAIN: &str = "режим общения";
 const MAX_SILENT_SESSION: Duration = Duration::from_secs(45);
 const MAX_UNANSWERED_WAKE: Duration = Duration::from_secs(15);
 
@@ -556,8 +558,9 @@ struct Aside {
 }
 
 impl Aside {
-    /// Дольше одной просьбы к нам: на неё модель ответила бы в первой же паузе.
-    const LONG: Duration = Duration::from_secs(15);
+    /// Дольше одной просьбы к нам: на неё модель ответила бы в первой же паузе. С 15 секундами
+    /// разговор обрывался и на рассказе одного человека (#609).
+    const LONG: Duration = Duration::from_secs(30);
 
     /// `turn` — реплика и длина её расшифровки, `acting` — модель отвечает или работает инструмент.
     fn over(&mut self, now: Instant, turn: (i64, usize), acting: bool) -> bool {
@@ -569,6 +572,35 @@ impl Aside {
             return now.saturating_duration_since(*self.since.get_or_insert(now)) >= Self::LONG;
         }
         false
+    }
+}
+
+/// Разговор закрыли как чужой, а нас тут же позвали снова: значит, говорили с нами. Полдня больше так не закрываем.
+#[derive(Default)]
+struct AsideMemory {
+    closed: Option<Instant>,
+    trusted_until: Option<Instant>,
+}
+
+impl AsideMemory {
+    const RECALL: Duration = Duration::from_secs(20);
+    const TRUST: Duration = Duration::from_secs(12 * 3600);
+
+    fn closed(&mut self, now: Instant) {
+        self.closed = Some(now);
+    }
+
+    /// `true` — позвали снова сразу после такого закрытия.
+    fn called(&mut self, now: Instant) -> bool {
+        let again = self.closed.take().is_some_and(|at| now.saturating_duration_since(at) < Self::RECALL);
+        if again {
+            self.trusted_until = Some(now + Self::TRUST);
+        }
+        again
+    }
+
+    fn trusts(&self, now: Instant) -> bool {
+        self.trusted_until.is_some_and(|until| now < until)
     }
 }
 
@@ -1007,6 +1039,13 @@ pub struct Engine {
     intonation: std::sync::OnceLock<crate::cmdspot::CmdSpotter>,
     /// Необработанный микрофон: там слышно шёпот и как далеко человек.
     ear: Mutex<crate::faint::Ear>,
+    pub chat: crate::chat_mode::ChatMode,
+    aside_memory: Mutex<AsideMemory>,
+    /// Проверки подставляют сюда свои разговоры вместо облака.
+    #[cfg(test)]
+    scripted: Mutex<Option<Box<dyn Fn() -> Arc<dyn Session> + Send + Sync>>>,
+    /// Кто начал разговор: в продолжении режима общения имени нет, а личная память должна остаться его.
+    talk_speaker: Mutex<Option<(crate::bio::SpeakerSlot, Option<crate::bio::SpeakerMatch>)>>,
     human_until: Mutex<Option<Instant>>,
     /// Когда Джарвис последний раз отвечал голосом в разговоре.
     answered_at: Mutex<Option<Instant>>,
@@ -1435,15 +1474,23 @@ struct DialogEvents<'a> {
     /// Для сводки «Как дела у колонки»: был ли ответ голосом и промолчал ли, решив, что говорят не с ним.
     spoke: bool,
     not_for_me: bool,
+    chat: Option<&'a crate::chat_mode::ChatMode>,
+    /// Продолжение режима общения: в сводке это тот же разговор.
+    continued: bool,
 }
 
 impl<'a> DialogEvents<'a> {
     fn new(host: &'a Host, profile: &'a Profile) -> Self {
-        Self { host, profile, started: false, speaking: false, ended: false, guard: None, spoke: false, not_for_me: false }
+        Self { host, profile, started: false, speaking: false, ended: false, guard: None, spoke: false, not_for_me: false, chat: None, continued: false }
     }
 
     fn guarded(mut self, guard: &'a crate::own_voice::Guard) -> Self {
         self.guard = Some(guard);
+        self
+    }
+
+    fn in_chat(mut self, chat: &'a crate::chat_mode::ChatMode, continued: bool) -> Self {
+        (self.chat, self.continued) = (Some(chat), continued);
         self
     }
 
@@ -1513,7 +1560,12 @@ impl<'a> DialogEvents<'a> {
         if self.ended {
             return;
         }
-        crate::health::dialog_ended(self.health(reason));
+        if !self.continued {
+            crate::health::dialog_ended(self.health(reason));
+        }
+        if let Some(chat) = self.chat {
+            chat.ended(reason);
+        }
         if self.speaking {
             self.speaking_end(reason != "idle" && reason != "command");
         }
@@ -1959,7 +2011,7 @@ impl Engine {
             alice_interaction: Default::default(),
             speech_epoch: AtomicU64::new(0), speech_notify: tokio::sync::Notify::new(), saying: AtomicBool::new(false), previews: Default::default(),
             plugin_speech: Mutex::new(None),
-            wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(), human_vad: Default::default(), intonation: Default::default(), ear: Default::default(), human_until: Mutex::new(None), answered_at: Mutex::new(None), last_profile: Mutex::new(None), pauses: Default::default(),
+            wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(), chat: Default::default(), aside_memory: Default::default(), #[cfg(test)] scripted: Default::default(), talk_speaker: Default::default(), human_vad: Default::default(), intonation: Default::default(), ear: Default::default(), human_until: Mutex::new(None), answered_at: Mutex::new(None), last_profile: Mutex::new(None), pauses: Default::default(),
             phrase_spot: Default::default(), phrases: Default::default(),
             last_error_notice: Mutex::default(), last_music_cmd: Mutex::default(), error_speaking: AtomicBool::new(false),
             alarm_preview: AtomicBool::new(false),
@@ -4155,6 +4207,7 @@ impl Engine {
             self.pauses.instead_of(&settings, &asked_profile_id, Instant::now(), &|p| profile_missing(&self.host, &settings, p).is_empty())
         } else { None };
         let resolved_profile_id = spare.clone().unwrap_or_else(|| asked_profile_id.clone());
+        let music_before = self.music_playing();
         let (clip, wake_at, epoch) = {
             let mut st = self.st.lock().unwrap();
             if self.mic.is_muted() { return Err("muted"); }
@@ -4165,6 +4218,9 @@ impl Engine {
             }
             let now = Instant::now();
             st.busy = true;
+            if opening.is_none() {
+                self.chat.begin(now, music_before);
+            }
             st.cancel_signaled = false;
             st.plugin_initiator = opening.as_ref().map(|o| o.plugin.clone())
                 .or_else(|| source.strip_prefix("plugin:").map(str::to_owned));
@@ -4261,6 +4317,7 @@ impl Engine {
                 impl Drop for ConverseGuard<'_> {
                     fn drop(&mut self) {
                         if !self.completed {
+                            self.engine.chat.finish();
                             self.engine.player.stop(true);
                             // Закрытие ждёт до 3 с: замок к этому времени должен быть отпущен.
                             let live = self.engine.st.lock().unwrap_or_else(|p| p.into_inner()).take_session();
@@ -4351,6 +4408,7 @@ impl Engine {
                         },
                     }
                 };
+                let failure = if opening.is_some() { failure } else { e.keep_chatting(failure, &resolved_profile_id, &wake_phrase) };
                 if let Some(token) = pause
                     && e.player.wait_released(Duration::from_millis(1500))
                     && !e.player.playing() && !e.timers.is_ringing()
@@ -4401,6 +4459,7 @@ impl Engine {
         // Памяти на поток может не хватить. Падать нельзя: это поток микрофона, а колонка осталась бы «занятой».
         if let Err(err) = thread {
             log::error!("разговор: не удалось начать ({err})");
+            self.chat.finish();
             self.store.set_dialog_profile(None);
             self.leds.configure(&self.store.led_for());
             crate::vqe_ctl::set_asr_mode(false);
@@ -4418,6 +4477,81 @@ impl Engine {
             return Err("unavailable");
         }
         Ok(())
+    }
+
+    /// Режим общения: после команды или обрыва открываем разговор снова, пока его не закончат.
+    fn keep_chatting(self: &Arc<Self>, mut failure: Option<crate::voice_error::VoiceFailure>, profile: &str, phrase: &str) -> Option<crate::voice_error::VoiceFailure> {
+        let active = self.store.with(|s| s.active.clone());
+        loop {
+            let mut again = self.chat.take_again();
+            // Обрыв уже посчитан, когда закрывался разговор. Здесь только те, что не успели открыться.
+            if again.is_none() && failure.is_some() && self.chat.on() {
+                self.chat.ended("error");
+                again = self.chat.take_again();
+            }
+            let Some(wait) = again else { break };
+            std::thread::sleep(wait);
+            // Просьбу могла взять Алиса: пока она отвечает, слушать её как человека нельзя.
+            let asked = Instant::now();
+            while self.alice_interaction.lock().unwrap().active(Instant::now()) && asked.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            // Чужие замки берём до своего.
+            if self.mic.is_muted() || self.timers.is_ringing() || self.chat.music_began(self.music_playing()) {
+                break;
+            }
+            {
+                let mut st = self.st.lock().unwrap();
+                // Команду мог выполнить местный распознаватель: он закрывает разговор сам, и это не «стоп».
+                if st.aborted && st.end_reason != Some("command") || st.pending_wake.is_some() {
+                    break;
+                }
+                st.live = None;
+                st.aborted = false;
+                st.end_reason = None;
+                st.cancel_signaled = false;
+                st.phrase_claimed = false;
+                st.local_turn = LocalTurn::default();
+                st.in_phrase = None;
+                (st.whispered, st.misheard) = (false, false);
+                st.keep_replay = false;
+                st.replay = None;
+                st.hold.clear();
+                st.hold_clean.clear();
+                st.preroll_clean.clear();
+                st.hold_echo = 0;
+                st.holding = true;
+                st.echo = EchoWindow::default();
+                st.playback_started_at = None;
+                st.playback_ends_at = None;
+            }
+            log::info!("режим общения: продолжаю разговор");
+            self.leds.set(Mode::Listening);
+            // По голосу мог ответить другой ассистент: продолжает он же.
+            let chosen = self.store.with(|s| s.active.clone());
+            let profile = if chosen != active { chosen } else {
+                self.st.lock().unwrap().dialog_profile_id.clone().unwrap_or_else(|| profile.to_owned())
+            };
+            failure = self.converse(CHAT_AGAIN.into(), false, false, true, vec![], vec![], vec![], Instant::now(), 1.0, None,
+                phrase.to_owned(), Some(profile), false, None);
+        }
+        if self.chat.finish() {
+            log::info!("режим общения: закончен");
+        }
+        failure
+    }
+
+    /// «Пообщаться» в панели: включить режим в идущем разговоре или начать с ним новый.
+    pub fn start_chat(self: &Arc<Self>, source: &str) -> bool {
+        if self.chat.on() || self.chat.start(Instant::now(), self.music_playing()) {
+            return true;
+        }
+        // Обычного разговора нет: просим режим для того, который сейчас начнём. Колонка занята
+        // вопросом плагина или озвучкой — не начнётся, и режим не должен достаться следующему.
+        self.chat.arm(true);
+        self.trigger(source, 1.0);
+        self.chat.arm(false);
+        self.chat.on()
     }
 
     fn instructions(&self, s: &Settings, p: &Profile) -> String {
@@ -4705,6 +4839,10 @@ impl Engine {
         &self, s: &Settings, p: &Profile, phrase: &str,
         speaker: Option<crate::bio::Speaker>, opening: Option<&PluginOpening>, direct_answer: bool,
     ) -> Arc<dyn Session> {
+        #[cfg(test)]
+        if let Some(open) = self.scripted.lock().unwrap().as_ref() {
+            return open();
+        }
         let context = |instructions| match opening {
             Some(o) => o.context(instructions),
             None => instructions,
@@ -4730,6 +4868,7 @@ impl Engine {
             (if opening.is_none() && (s.ignore_mentions || st.misheard) { rules::addressing(phrase) } else { String::new() })
                 + if st.misheard { rules::MISHEARD } else if st.in_phrase.is_some() { rules::MENTIONED } else { "" }
                 + if s.whisper_reply { rules::WHISPER_RULES } else { "" } + if st.whispered { rules::WHISPER_NOW } else { "" }
+                + if self.chat.on() && opening.is_none() { rules::CHAT_RULES } else { "" }
         };
         if opening.is_none() && self.music.alice.lock().unwrap().radio_playing() {
             hints.push_str("\nПри начале разговора на этой колонке играло радио через Алису. Текущее состояние уточняй командой «что играет» через music_control.");
@@ -5665,12 +5804,15 @@ impl Engine {
             });
             slot
         } else {
-            emit_dialog_event_for(
-                &self.host,
-                "dialog.speaker",
-                &profile.current,
-                serde_json::json!({ "speaker": serde_json::Value::Null }),
-            );
+            // В продолжении режима общения говорит тот же человек: о нём плагины уже знают.
+            if source != CHAT_AGAIN {
+                emit_dialog_event_for(
+                    &self.host,
+                    "dialog.speaker",
+                    &profile.current,
+                    serde_json::json!({ "speaker": serde_json::Value::Null }),
+                );
+            }
             crate::bio::SpeakerSlot::ready(None)
         };
         // Голос узнаём один раз, в начале разговора. Ждём, только когда от него зависит ассистент,
@@ -5681,8 +5823,12 @@ impl Engine {
         } else {
             None
         };
+        let continued = source == CHAT_AGAIN;
+        let before = continued.then(|| self.talk_speaker.lock().unwrap().clone()).flatten();
+        let (speaker_slot, matched) = before.unwrap_or((speaker_slot, matched));
+        *self.talk_speaker.lock().unwrap() = Some((speaker_slot.clone(), matched.clone()));
         self.store.set_dialog_speaker(matched.clone());
-        self.store.set_dialog_voice_active(by_word && s.memory.people);
+        self.store.set_dialog_voice_active((by_word || continued) && s.memory.people);
         // Голос выбирает ассистента один раз, до открытия разговора. Если голос не уверен
         // или не успел, остаётся исходный профиль. Решение принимает сам человек (auto_assistant).
         if allow_voice_switch && recognize {
@@ -5701,7 +5847,11 @@ impl Engine {
         if by_person {
             log::info!("биометрия: отвечает характер, выбранный у человека");
         }
-        let p = profile.start();
+        let mut p = profile.start();
+        let mut chat = opening.is_none() && self.chat.on();
+        if chat {
+            p.single_reply = false;
+        }
         // Запасному движку имя не повторяют: искать его в расшифровке незачем.
         let sure = !unsure || preroll.is_empty() || !hears_name(&p);
         if opening.is_some() && (!PluginOpening::supported(&p) || target_profile_id.as_deref() != Some(p.id.as_str())
@@ -5753,7 +5903,7 @@ impl Engine {
             Some((o, epoch)) => self.play_plugin_opening(o, &p, epoch)?,
             None => wake_at,
         };
-        let idle = p.effective_idle_s();
+        let mut idle = if chat { self.store.with(|s| s.chat_quiet_s()) } else { p.effective_idle_s() };
         let recipient = if p.engine == "chatgpt" && !p.is_classic() && p.chatgpt_dot_id.is_empty() {
             self.host.dialog_recipient(&source)
         } else { None };
@@ -5762,7 +5912,10 @@ impl Engine {
             self.st.lock().unwrap().plugin_prompt = Some(PromptOptions::default());
         }
         let mut speech_notified = false;
-        let mut events = DialogEvents::new(&self.host, &p).guarded(&self.own_voice);
+        // Настройки ответа меняются посреди разговора, когда включают режим общения; событиям они не нужны.
+        let event_profile = p.clone();
+        let mut events = DialogEvents::new(&self.host, &event_profile).guarded(&self.own_voice);
+        if opening.is_none() { events = events.in_chat(&self.chat, continued); }
         let activation = (source == "слово").then_some(wake_phrase.as_str());
         if sure {
             events.listening(&source, by_word.then_some(wake_prob), activation);
@@ -5773,12 +5926,17 @@ impl Engine {
         let mut was_working = false;
         let mut plugin_finished = None;
         let mut answered = false;
-        let mut user_spoke = !by_word && opening.is_none();
+        let mut user_spoke = !by_word && opening.is_none() && !continued;
         let mut name = NameCheck { called: (!sure).then(Arc::default), ..NameCheck::default() };
         let mut closed = false; // движок ответил и закрыл разговор, а имя ещё ищем
         let mut first_heard: Option<Instant> = None;
         let mut first_said = Said::Unclear;
         let mut aside = Aside::default();
+        let mut chat_heard = (0i64, 0usize);
+        if by_word && self.aside_memory.lock().unwrap().called(Instant::now()) {
+            log::info!("разговор: позвали сразу после «люди говорят между собой» — до завтра так не закрываю");
+        }
+        let one_talker = self.aside_memory.lock().unwrap().trusts(Instant::now());
         let mut checked = 0i64;
         let mut checked_text = String::new();
         let mut pre_checked = 0i64;
@@ -5794,6 +5952,7 @@ impl Engine {
         let close_after_flag = Arc::new(AtomicBool::new(false));
         let stop_session_flag = Arc::new(AtomicBool::new(false));
         let not_called_flag = Arc::new(AtomicBool::new(false));
+        let chat_flag = Arc::new(AtomicBool::new(chat));
         let (in_phrase, whispered, misheard) = {
             let st = self.st.lock().unwrap();
             (st.in_phrase.is_some(), st.whispered, st.misheard)
@@ -5894,8 +6053,10 @@ impl Engine {
                 let flag = not_called_flag.clone();
                 let active = active_session.clone();
                 let wake_phrase = wake_phrase.clone();
+                let chat_flag = chat_flag.clone();
                 Arc::new(move || {
                     let Some(s) = active.lock().unwrap().as_ref().and_then(std::sync::Weak::upgrade) else { return false };
+                    if chat_flag.load(Ordering::Relaxed) { return false; }
                     let turn = s.dialog().user_turn_snapshot();
                     if said(&turn.text, &wake_phrase) == Said::Called {
                         return false;
@@ -6186,7 +6347,8 @@ impl Engine {
                         close(&sess);
                         return Some(failure);
                     }
-                    events.ended(if x.dialog().stop_requested() { "stop" } else { "stop" });
+                    // Движок закрыл разговор сам. Режим общения откроет его снова.
+                    events.ended(if chat && !x.dialog().stop_requested() { "error" } else { "stop" });
                     x.dialog().finish_turn("");
                     close(&sess);
                     return None;
@@ -6278,6 +6440,7 @@ impl Engine {
                                 st.replay = None;
                             }
                             answered = true;
+                            self.chat.answered();
                             if p.single_reply {
                                 x.dialog().block_followups();
                                 aloud.voice();
@@ -6349,6 +6512,7 @@ impl Engine {
                 self.player.wait_released(Duration::from_millis(1500));
                 if answered {
                     log::info!("Джарвис: люди говорят между собой — заканчиваю разговор молча");
+                    self.aside_memory.lock().unwrap().closed(Instant::now());
                     events.ended("idle");
                 } else {
                     log::info!("Джарвис: {} — молчу (внутри фразы: {in_phrase}, по тексту: {first_said:?})",
@@ -6483,8 +6647,51 @@ impl Engine {
             if !speaking {
                 self.leds.keep_alive();
             }
+            if opening.is_none() {
+                let (id, text, since) = x.dialog().utterance();
+                if id != 0 && (id, text.len()) != chat_heard && (x.dialog().user_finalized() || since >= Duration::from_millis(700)) && !name.waiting() {
+                    chat_heard = (id, text.len());
+                    let said = fastcmd::command_for_phrase(&text, &wake_phrase);
+                    if crate::chat_mode::starts(&said) {
+                        self.chat.start(Instant::now(), self.music_playing());
+                    } else if chat && crate::chat_mode::ends(&said) {
+                        log::info!("режим общения: попрощались — заканчиваю после ответа");
+                        self.chat.stop();
+                        x.dialog().request_close_after_reply();
+                    }
+                }
+            }
+            if !chat && opening.is_none() && self.chat.on() {
+                chat = true;
+                chat_flag.store(true, Ordering::Relaxed);
+                idle = self.store.with(|s| s.chat_quiet_s());
+                p.single_reply = false;
+                x.dialog().allow_followups();
+                x.dialog().touch();
+                log::info!("режим общения: включён, закончу после {:.0} мин тишины или по слову «стоп»", idle / 60.0);
+            }
+            if chat {
+                let turn = x.dialog().user_turn_snapshot();
+                let busy = speaking || whispering || working || plugin_busy || x.dialog().awaiting_tool_reply();
+                let silent = last_voice.map(|at| at.elapsed());
+                // Звонок ждёт конца разговора, а этот может идти часами.
+                let ringing = self.timers.is_ringing();
+                let over = if ringing { Some("звонит таймер или будильник") }
+                    else if !busy && self.chat.music_began(self.music_playing()) { Some("включили музыку") }
+                    else { self.chat.over(Instant::now(), silent.unwrap_or_else(|| ready_at.elapsed())) };
+                let stuck = crate::chat_mode::stuck(busy, turn.turn_complete, turn.user_turns, turn.since_last_user_chunk, silent);
+                if ringing || over.is_some() && !busy || stuck {
+                    log::info!("режим общения: {}", over.map_or_else(|| "модель не ответила — открываю разговор заново".into(), |why| format!("{why} — заканчиваю")));
+                    self.player.stop(true);
+                    self.player.wait_released(Duration::from_millis(1500));
+                    events.ended(if over.is_some() { "idle" } else { "error" });
+                    x.dialog().finish_turn("");
+                    close(&sess);
+                    return None;
+                }
+            }
             let deferred = &x.dialog().deferred;
-            if !plugin_busy && !waiting_for_reply && !deferred.rendering()
+            if !chat && !plugin_busy && !waiting_for_reply && !deferred.rendering()
                 && !deferred.delivery_grace() && session_stuck_silent(
                 by_word,
                 answered,
@@ -6544,7 +6751,7 @@ impl Engine {
                 }
             }
             let acting = speaking || whispering || working || x.dialog().awaiting_tool_reply();
-            if s.ignore_mentions && answered && aside.over(Instant::now(), (id, text.len()), acting)
+            if !chat && !one_talker && s.ignore_mentions && answered && aside.over(Instant::now(), (id, text.len()), acting)
                 && said(&text, &wake_phrase) != Said::Called && !crate::multiroom::house::addressed_note(&text)
             {
                 x.dialog().mute();
@@ -6950,6 +7157,10 @@ impl Engine {
             x.dialog().block_followups();
             note("секундомер", &answer);
             return HandleResult::DoneSayIsolated(answer);
+        }
+        // Режим общения включает и заканчивает сам цикл разговора, а отвечает на это модель.
+        if crate::chat_mode::starts(&cmd) || self.chat.on() && crate::chat_mode::ends(&cmd) {
+            return HandleResult::Pass;
         }
         if fastcmd::only_no_schedule_action(&cmd) {
             quiet();
@@ -9641,17 +9852,32 @@ mod tests {
         let mut aside = super::Aside::default();
         assert!(!aside.over(start, (1, 20), true), "ещё отвечает");
         assert!(!aside.over(start + s(20), (1, 20), false), "тишина, а не разговор");
-        for (at, turn) in [(21, (2, 10)), (27, (2, 40)), (33, (3, 15))] {
+        for (at, turn) in [(21, (2, 10)), (27, (2, 40)), (33, (3, 15)), (48, (3, 40))] {
             assert!(!aside.over(start + s(at), turn, false), "{at}");
         }
-        assert!(!aside.over(start + s(40), (3, 15), false), "замолчали: разговор кончится по тишине");
-        assert!(aside.over(start + s(41), (3, 60), false));
+        assert!(!aside.over(start + s(55), (3, 40), false), "замолчали: разговор кончится по тишине");
+        assert!(aside.over(start + s(56), (3, 60), false));
         // Ответ посередине начинает отсчёт заново.
         let mut aside = super::Aside::default();
         aside.over(start, (1, 10), false);
         aside.over(start + s(10), (1, 10), true);
         assert!(!aside.over(start + s(16), (2, 10), false));
-        assert!(aside.over(start + s(31), (3, 10), false));
+        assert!(!aside.over(start + s(45), (3, 5), false));
+        assert!(aside.over(start + s(46), (3, 10), false));
+    }
+
+    #[test]
+    fn a_name_right_after_a_silent_end_means_they_talked_to_him() {
+        let (t, s) = (std::time::Instant::now(), std::time::Duration::from_secs);
+        let mut memory = super::AsideMemory::default();
+        assert!(!memory.called(t) && !memory.trusts(t));
+        memory.closed(t);
+        assert!(!memory.called(t + s(60)), "позвали через минуту: это новый разговор");
+        assert!(!memory.trusts(t + s(60)));
+        // Станция 3 из #609: после 21 из 23 таких закрытий звали снова через 4–7 секунд.
+        memory.closed(t + s(100));
+        assert!(memory.called(t + s(105)));
+        assert!(memory.trusts(t + s(3600)) && !memory.trusts(t + s(13 * 3600)));
     }
 
     #[test]
@@ -10887,6 +11113,124 @@ end}"#).unwrap();
             bio,
             raw_mic,
         )
+    }
+
+    /// Режим общения целиком: обрыв и команда открывают разговор снова, «один ответ» его не закрывает, «стоп» заканчивает.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chat_mode_survives_a_drop_and_a_command_until_stop() {
+        use std::{os::unix::fs::PermissionsExt, sync::{Arc, Mutex, mpsc}, time::{Duration, Instant}};
+        struct Script {
+            dialog: crate::session::Dialog,
+            tx: Mutex<Option<mpsc::Sender<Vec<i16>>>>,
+            rx: Mutex<Option<mpsc::Receiver<Vec<i16>>>>,
+        }
+        impl Script {
+            fn answer(&self, asked: &str) {
+                self.dialog.on_streamed_user_final(asked);
+                self.dialog.on_bot("Хорошо, рассказывай.");
+                if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+                    let _ = tx.send((0..4800).map(|i| ((i as f32 * 0.05).sin() * 9000.0) as i16).collect());
+                }
+                self.dialog.provider_turn_complete();
+            }
+        }
+        impl crate::session::Session for Script {
+            fn feed(&self, _pcm: &[i16]) {}
+            fn take_audio(&self) -> Option<mpsc::Receiver<Vec<i16>>> { self.rx.lock().unwrap().take() }
+            fn rate(&self) -> usize { 24_000 }
+            fn ready(&self, _timeout: Duration) -> Result<(), String> { Ok(()) }
+            fn say(&self, _text: &str) -> Result<(), String> { Ok(()) }
+            fn close(&self) { self.tx.lock().unwrap().take(); }
+            fn dialog(&self) -> &crate::session::Dialog { &self.dialog }
+        }
+        let dir = std::env::temp_dir().join(format!("jarvis-chat-mode-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let helper = dir.join("mini1-pcm");
+        std::fs::write(&helper, "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let engine = test_engine_with_player(&dir, &dir);
+        engine.store.update(|s| {
+            s.openai_key = "test".into();
+            for p in &mut s.profiles {
+                (p.engine, p.mode, p.single_reply, p.idle_s) = ("openai".into(), "live".into(), true, 2.0);
+            }
+            Ok::<(), std::io::Error>(())
+        }).unwrap();
+        let opened: Arc<Mutex<Vec<Arc<Script>>>> = Arc::default();
+        let list = opened.clone();
+        *engine.scripted.lock().unwrap() = Some(Box::new(move || {
+            let (tx, rx) = mpsc::channel();
+            let one = Arc::new(Script {
+                dialog: crate::session::Dialog::new(Arc::new(super::Journal::default()), "openai", "тест"),
+                tx: Mutex::new(Some(tx)), rx: Mutex::new(Some(rx)),
+            });
+            list.lock().unwrap().push(one.clone());
+            one
+        }));
+        let e = engine.clone();
+        tokio::task::spawn_blocking(move || {
+            let wait = |what: &str, ok: &dyn Fn() -> bool| {
+                let began = Instant::now();
+                while !ok() {
+                    assert!(began.elapsed() < Duration::from_secs(12), "не дождались: {what}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+            let count = || opened.lock().unwrap().len();
+            let last = || opened.lock().unwrap().last().unwrap().clone();
+            // Обычный разговор с «одним ответом» после ответа закрывается.
+            e.trigger("тест", 1.0);
+            wait("первый разговор", &|| count() == 1);
+            last().answer("который час в Токио");
+            wait("один ответ", &|| !e.talking());
+            // «Давай пообщаемся» посреди такого же разговора его удерживает.
+            std::thread::sleep(Duration::from_millis(1600));
+            e.trigger("тест", 1.0);
+            wait("второй разговор", &|| count() == 2);
+            last().answer("давай пообщаемся");
+            wait("режим включился", &|| e.chat.on());
+            std::thread::sleep(Duration::from_secs(5));
+            assert!(e.talking() && count() == 2, "после ответа и пяти секунд тишины разговор открыт");
+            // Сервер оборвал связь: открываем снова.
+            last().tx.lock().unwrap().take();
+            wait("разговор после обрыва", &|| count() == 3);
+            last().answer("я ещё здесь");
+            std::thread::sleep(Duration::from_millis(500));
+            // Команду выполнила колонка и закрыла разговор: он продолжается.
+            last().dialog.request_close();
+            wait("разговор после команды", &|| count() == 4);
+            assert!(e.chat.on());
+            last().answer("стоп");
+            wait("стоп", &|| !e.talking());
+            assert!(!e.chat.on());
+            std::thread::sleep(Duration::from_millis(1500));
+            assert_eq!(count(), 4, "после «стоп» разговор больше не открывается");
+            // Кнопка начинает разговор сразу в режиме, а звонок таймера его заканчивает: иначе он ждал бы часами.
+            assert!(e.start_chat("тест"));
+            wait("разговор с кнопки", &|| count() == 5);
+            last().answer("расскажи что-нибудь");
+            std::thread::sleep(Duration::from_secs(4));
+            assert!(e.talking() && e.chat.on());
+            let now = e.store.now();
+            e.timers.add(crate::timers::Kind::Timer, now.timestamp().as_second() - 1, 5, "чай".into(), vec![]);
+            assert!(e.timers.check_due(now.timestamp().as_second(), &now).is_some());
+            wait("звонок таймера", &|| !e.talking());
+            assert!(!e.chat.on() && count() == 5);
+            e.timers.dismiss();
+            // Пока колонка что-то озвучивает, разговор не начнётся, и режим не достанется следующему.
+            std::thread::sleep(Duration::from_millis(1600));
+            e.st.lock().unwrap().busy = true;
+            assert!(!e.start_chat("тест") && !e.chat.on());
+            e.st.lock().unwrap().busy = false;
+            e.trigger("тест", 1.0);
+            wait("обычный разговор", &|| count() == 6);
+            assert!(!e.chat.on());
+            last().answer("который час в Токио");
+            wait("обычный разговор кончился", &|| !e.talking());
+        }).await.unwrap();
+        *engine.scripted.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Плеер открыт весь разговор: раньше из-за этого вопрос на шёпот не проверяли ни разу, и ответ

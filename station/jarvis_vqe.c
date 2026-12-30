@@ -1207,13 +1207,18 @@ static void *init_vqe(const char *preset, const char *models_dir,
 
     const char *mdir = (models_dir && *models_dir) ? models_dir : "";
     char nr_nnet[512];
-    snprintf(nr_nnet, sizeof(nr_nnet), "%s/noise_reducer/model_call.nnet", mdir);
     vqe_kv_t kv[1];
     size_t n_kv = 0;
-    if (abi == VQE_ABI_5 && *mdir && access(nr_nnet, R_OK) == 0) {
-        kv[0].key = "noise_reducer";
-        kv[0].val = nr_nnet;
-        n_kv = 1;
+    if (abi == VQE_ABI_5 && *mdir) {
+        snprintf(nr_nnet, sizeof(nr_nnet), "%s/noise_reducer/model_call.nnet", mdir);
+        if (access(nr_nnet, R_OK) != 0) {
+            snprintf(nr_nnet, sizeof(nr_nnet), "%s/noise_reducer/model.nnet", mdir);
+        }
+        if (access(nr_nnet, R_OK) == 0) {
+            kv[0].key = "noise_reducer";
+            kv[0].val = nr_nnet;
+            n_kv = 1;
+        }
     }
 
     if (verbose) {

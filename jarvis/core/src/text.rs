@@ -67,6 +67,7 @@ impl Engine {
         });
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         let iot_sound = Arc::new(std::sync::Mutex::new(None::<String>));
+        let alice_answers = AtomicBool::new(false);
         let work = async {
             if crate::hardware::has_battery() && crate::hardware::asks_battery(command) {
                 return tokio::task::spawn_blocking(crate::hardware::battery_status).await.map_err(|e| e.to_string());
@@ -74,13 +75,20 @@ impl Engine {
             if let Some(action) = self.timers.stopwatch.command(command) {
                 return Ok(self.timers.stopwatch.apply(action));
             }
-            if fastcmd::no_schedule_action(command) {
+            if fastcmd::only_no_schedule_action(command) {
                 return Ok("Ничего не менял.".into());
             }
             if crate::bluetooth::asks_status(command) {
                 return Ok(crate::bluetooth::status_reply().await);
             }
-            if let Some(answer)=crate::multiroom::house::command_with_transcript(command, text).await{return Ok(answer)}
+            // Вслух — как голосом: Алиса ответит сама, пустой ответ это и значит.
+            let answer = if speak { crate::multiroom::house::command_with_transcript(command, text).await }
+                else { crate::multiroom::house::typed_command(command, text).await };
+            if let Some(answer) = answer {
+                if !answer.is_empty() { return Ok(answer); }
+                alice_answers.store(true, Ordering::SeqCst);
+                return Ok(crate::multiroom::house::ASKED_ALICE.into());
+            }
             if let Some(answer) = crate::delayed::handle(command, &s.now()) {
                 return Ok(answer);
             }
@@ -257,6 +265,7 @@ impl Engine {
             ),
         }
         if speak
+            && !alice_answers.load(Ordering::SeqCst)
             && self.speech_epoch.load(Ordering::SeqCst) == epoch
             && let Ok(answer) = &result
         {

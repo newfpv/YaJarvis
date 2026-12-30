@@ -12,7 +12,8 @@ const ROUGH: f64 = 2.0;
 const NTP_EPOCH: f64 = 2_208_988_800.0;
 const ERA: f64 = 4_294_967_296.0;
 /// 1 января 2026: раньше этой версии на колонке быть не могло.
-const EARLIEST: f64 = 1_767_225_600.0;
+const EARLIEST_SEC: i64 = 1_767_225_600;
+const EARLIEST: f64 = EARLIEST_SEC as f64;
 
 fn stamp(bytes: &[u8]) -> f64 {
     let part = |at: usize| f64::from(u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]));
@@ -37,6 +38,11 @@ fn now() -> f64 {
 /// Похоже ли время на настоящее: без сети колонка включается в 1970 году.
 pub fn is_set() -> bool {
     now() >= EARLIEST
+}
+
+/// Похоже ли переданное время на настоящее: без сети колонка включается в 1970 году.
+pub fn is_timestamp_set(ts: jiff::Timestamp) -> bool {
+    ts.as_second() >= EARLIEST_SEC
 }
 
 fn ask(server: SocketAddr) -> Option<f64> {
@@ -206,5 +212,14 @@ mod tests {
         // после 2036 года счётчик NTP начинается заново
         let later = 2_100_000_000.0;
         assert!((offset(&reply(&cookie, later), &cookie, later, later).unwrap()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn timestamp_plausibility_rejects_pre_2026_clock() {
+        let parse = |s: &str| s.parse::<jiff::Timestamp>().unwrap();
+        assert!(!is_timestamp_set(parse("1970-01-01T00:00:11Z")));
+        assert!(!is_timestamp_set(parse("2025-12-31T23:59:59Z")));
+        assert!(is_timestamp_set(parse("2026-01-01T00:00:00Z")));
+        assert!(is_timestamp_set(parse("2026-12-29T19:09:07Z")));
     }
 }

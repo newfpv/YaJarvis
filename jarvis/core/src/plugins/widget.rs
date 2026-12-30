@@ -63,7 +63,7 @@ fn clip_str(s: &str, max_chars: usize) -> String {
     s.trim().chars().take(max_chars).collect()
 }
 
-fn valid_tone(raw: &str) -> &'static str {
+pub(crate) fn valid_tone(raw: &str) -> &'static str {
     match raw {
         "ok" => "ok",
         "warn" => "warn",

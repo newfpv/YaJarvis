@@ -745,7 +745,7 @@ impl CmdSpotter {
             runtime_ld_library_path(std::env::var("LD_LIBRARY_PATH").ok().as_deref()),
         );
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         unsafe {
             use std::os::unix::process::CommandExt;
             let parent_pid = std::process::id() as libc::pid_t;

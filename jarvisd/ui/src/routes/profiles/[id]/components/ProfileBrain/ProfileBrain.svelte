@@ -21,6 +21,14 @@
   }
 
   const effortLabels = { none: "не думать", low: "немного", medium: "средне", high: "долго", xhigh: "очень долго", max: "максимум" };
+  const geminiThinkingOptions = [
+    ["minimal", "Минимум (по умолчанию, быстрее)"],
+    ["low", "Немного"],
+    ["medium", "Средне"],
+    ["high", "Долго"],
+    ["xhigh", "Очень долго (Gemini 4 Neon/Hydrogen)"],
+    ["auto", "По умолчанию модели"],
+  ];
   const llmPlaceholders = { gemini: "gemini-3.8-flash", grok: "grok-4-1-fast-non-reasoning" };
   const defaultAgentPresets = [
     { id: "gemini-3.8-flash", name: "Gemini 3.8 Flash (Interactions)", description: "Агент с серверной памятью (работает на бесплатных ключах; при лимите поиска отвечает без поиска)" },
@@ -387,6 +395,16 @@
           <small class="meta">Переписка, поиск и поручения. Если модель перегружена или отвечает долго, ответит запасная.</small>
         </div>
       {/if}
+    {/if}
+
+    {#if engineReady && usesGemini && !agentEnabled && !(profile.engine === "gemini" && profile.llm_plugin)}
+      <div class="f">
+        <label for="p-gemini-thinking">Сколько думать (Gemini) {@html tip("Управляет глубиной размышлений текстовой модели Gemini. «Минимум» даёт самый быстрый отклик на Gemini 3.6 / 3.5 Flash и Flash-Lite; на моделях без minimal (например Gemini 3.8 Flash) автоматически используется «Немного».")}</label>
+        <SettingSelect id="p-gemini-thinking" label="Сколько думать (Gemini)"
+          value={profile.gemini_thinking_level || "minimal"}
+          options={geminiThinkingOptions}
+          onchange={(next) => onedit({ gemini_thinking_level: next })} />
+      </div>
     {/if}
 
     {#if engineReady && usesGemini}

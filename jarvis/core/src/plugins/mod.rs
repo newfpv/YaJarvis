@@ -121,6 +121,9 @@ pub struct Setting {
     pub model_hints: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub section: String,
+    /// Соседние простые поля с одним `row` панель ставит в одну строку.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub row: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
     /// Подписи вариантов select: значение из `options` остаётся прежним.
@@ -257,6 +260,19 @@ fn validate_settings(fields: &[Setting], depth: usize) -> Result<(), String> {
         }
         if !seen.insert(s.key.as_str()) {
             return Err(format!("settings: повторяющийся ключ «{}»", s.key));
+        }
+        if !s.row.is_empty() {
+            let name = s.row.len() <= 32 && s.row.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-'));
+            let simple = matches!(s.kind.as_str(), "" | "text" | "select" | "bool" | "number");
+            // Сколько полей этой строки стоят прямо перед этим полем.
+            let run = fields[..index].iter().rev().take_while(|f| f.row == s.row).count();
+            let apart = fields[..index - run].iter().any(|f| f.row == s.row);
+            if depth != 0 || !name || !simple || run >= 4 || apart || (run > 0 && fields[index - 1].section != s.section) {
+                return Err(format!(
+                    "settings: «{}»: в одной строке (row) могут стоять только соседние простые поля, не больше четырёх",
+                    s.key
+                ));
+            }
         }
         match s.kind.as_str() {
             "" | "text" | "bool" | "number" | "textarea" => {}
@@ -2799,9 +2815,44 @@ impl Host {
 
 pub fn read_manifest(dir: &Path) -> Result<Manifest, String> {
     let b = std::fs::read(dir.join("plugin.json")).map_err(|e| e.to_string())?;
-    let m: Manifest = serde_json::from_slice(&b).map_err(|e| format!("plugin.json: {e}"))?;
+    let m = parse_manifest(&b)?;
     m.validate()?;
     Ok(m)
+}
+
+/// plugin.json → манифест. Вместо сырой ошибки serde подсказываем, как записать поле (#461).
+pub fn parse_manifest(bytes: &[u8]) -> Result<Manifest, String> {
+    serde_json::from_slice(bytes).map_err(|e| {
+        serde_json::from_slice::<Value>(bytes).ok().and_then(|v| manifest_hint(&v)).unwrap_or_else(|| format!("plugin.json: {e}"))
+    })
+}
+
+fn manifest_hint(v: &Value) -> Option<String> {
+    fn options(fields: &Value) -> Option<String> {
+        for f in fields.as_array()? {
+            let strings = |o: &Value| o.as_array().is_some_and(|o| o.iter().all(Value::is_string));
+            if f.get("options").is_some_and(|o| !strings(o)) {
+                let key = f.get("key").and_then(Value::as_str).unwrap_or("?");
+                return Some(format!(
+                    "plugin.json: settings «{key}»: options — список строк-значений, например [\"off\", \"auto\"]. \
+                     Подписи задайте отдельно: \"option_labels\": {{\"off\": \"Выключено\", \"auto\": \"Сам\"}}"
+                ));
+            }
+            if let Some(hint) = f.get("fields").and_then(options) {
+                return Some(hint);
+            }
+        }
+        None
+    }
+    if let Some(hint) = v.get("settings").and_then(options) {
+        return Some(hint);
+    }
+    let actions = v.get("actions")?;
+    let Some(list) = actions.as_array() else {
+        return Some("plugin.json: actions — список кнопок вида {\"id\": \"login\", \"label\": \"Войти\"}".into());
+    };
+    list.iter().position(|a| !(a.get("id").is_some_and(Value::is_string) && a.get("label").is_some_and(Value::is_string)))
+        .map(|i| format!("plugin.json: actions[{i}]: нужна кнопка вида {{\"id\": \"login\", \"label\": \"Войти\"}}"))
 }
 
 pub fn dir_size(dir: &Path) -> u64 {
@@ -2864,6 +2915,19 @@ mod tests {
         }
     }
     use super::*;
+
+    #[test]
+    fn manifest_errors_explain_options_and_actions() {
+        let parse = |v: Value| parse_manifest(v.to_string().as_bytes()).map(|m| m.id);
+        let select = json!({"key":"unit","type":"select","options":[{"value":"c","label":"Цельсий"}]});
+        let err = parse(json!({"id":"x1","settings":[{"key":"list","type":"table","fields":[select]}]})).unwrap_err();
+        assert!(err.contains("«unit»") && err.contains("option_labels"), "{err}");
+        let err = parse(json!({"id":"x1","actions":[{"id":"login","label":"Войти"},{"id":"reset"}]})).unwrap_err();
+        assert!(err.starts_with("plugin.json: actions[1]"), "{err}");
+        // Прочие ошибки остаются ошибками serde.
+        assert!(parse(json!({"id":1})).unwrap_err().starts_with("plugin.json: invalid type"));
+        assert_eq!(parse(json!({"id":"x1","settings":[{"key":"unit","type":"select","options":["c","f"]}]})).unwrap(), "x1");
+    }
 
     #[test]
     fn tls_roots_accept_only_the_known_root() {
@@ -3252,6 +3316,35 @@ fn conditional_settings_are_bounded_and_typed() {
     let lost: Vec<Setting> = serde_json::from_value(lost).unwrap();
     assert!(validate_settings(&lost, 0).is_err());
     assert!(validate_setting_value(&fields[1], &json!({}),0).is_err());
+}
+
+#[test]
+fn row_joins_only_neighbouring_simple_fields() {
+    let ok = |v: Value| validate_settings(&serde_json::from_value::<Vec<Setting>>(v).unwrap(), 0);
+    let link = json!([
+        {"key": "persona", "type": "select", "row": "link"},
+        {"key": "account", "type": "select", "row": "link"},
+        {"key": "linked", "type": "bool", "row": "link"},
+        {"key": "note", "type": "text"},
+    ]);
+    ok(link.clone()).unwrap();
+    for (i, patch) in [
+        (3usize, json!({"key": "note", "type": "text", "row": "link"})), // не рядом: между ними поле без row
+        (1, json!({"key": "account", "type": "textarea", "row": "link"})),
+        (1, json!({"key": "account", "type": "select", "row": "link", "section": "Ещё"})),
+        (1, json!({"key": "account", "type": "select", "row": "Связь"})),
+    ] {
+        let mut v = link.clone();
+        v[i] = patch;
+        if i == 3 { v[2]["row"] = json!(""); }
+        assert!(ok(v).is_err(), "{i}");
+    }
+    let five: Vec<Value> = (0..5).map(|i| json!({"key": format!("f{i}"), "type": "text", "row": "wide"})).collect();
+    assert!(ok(Value::Array(five[..4].to_vec())).is_ok());
+    assert!(ok(Value::Array(five)).is_err());
+    let nested = json!([{"key": "rows", "type": "table", "fields": [{"key": "a", "type": "text", "row": "r"}]}]);
+    assert!(ok(nested).is_err());
+    assert!(serde_json::to_value(&serde_json::from_value::<Setting>(json!({"key": "a"})).unwrap()).unwrap().get("row").is_none());
 }
 
 #[tokio::test]

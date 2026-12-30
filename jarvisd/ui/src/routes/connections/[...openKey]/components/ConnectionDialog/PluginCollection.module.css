@@ -250,6 +250,10 @@
   line-height: 1.4;
 }
 
+.subField > small[class*="tone-"] {
+  color: var(--tone);
+}
+
 .editorFoot {
   display: flex;
   flex-wrap: wrap;

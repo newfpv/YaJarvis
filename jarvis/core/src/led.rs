@@ -5813,6 +5813,8 @@ mod tests {
             mode: MusicLedMode::CoverOne,
             display: crate::music::PluginDisplayMode::Off,
             alice_preset: Default::default(),
+            sensitivity: 100,
+            smoothness: 0,
         };
         // Нет фонового потока. Пауза должна погасить последний кадр сама.
         for _ in 0..2 {

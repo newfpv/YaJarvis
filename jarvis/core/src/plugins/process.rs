@@ -475,7 +475,10 @@ impl Process {
                         log::warn!("плагины: {id}: процесс завершился: {status:?}");
                         false
                     }
-                    _ = peer.closed() => false,
+                    _ = peer.closed() => {
+                        log::warn!("плагины: {id}: соединение с плагином закрылось");
+                        false
+                    }
                 };
                 ring.0.close();
                 *supervised.lock().unwrap() = None;

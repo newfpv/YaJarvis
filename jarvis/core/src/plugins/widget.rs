@@ -12,7 +12,9 @@ use std::{
 const MAX_WIDGETS_PER_PLUGIN: usize = 8;
 const MAX_BLOCKS: usize = 12;
 const MAX_LIST_ITEMS: usize = 16;
+const MAX_TILES: usize = 24;
 const MAX_ACTIONS: usize = 6;
+const WIDGET_CAPABILITIES: &[&str] = &["tiles", "link"];
 
 fn default_widget_size() -> String {
     "md".into()
@@ -73,6 +75,68 @@ fn valid_tone(raw: &str) -> &'static str {
     }
 }
 
+fn valid_icon_key(raw: &str) -> String {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if (1..=24).contains(&bytes.len())
+        && bytes[0].is_ascii_alphabetic()
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    {
+        s.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn valid_rel_path(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || !s.starts_with('/')
+        || s.starts_with("//")
+        || s.chars().count() > 120
+        || s.contains('\\')
+        || s.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+fn checked_link(raw: &Value) -> Option<Value> {
+    let obj = raw.as_object()?;
+    let label = obj.get("label").and_then(Value::as_str).map(|s| clip_str(s, 32)).unwrap_or_default();
+    if label.is_empty() {
+        return None;
+    }
+    let path = match obj.get("path") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(valid_rel_path(s)?),
+        Some(_) => return None,
+    };
+    let port = match obj.get("port") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let p = v.as_u64()?;
+            if !(1024..=65535).contains(&p) {
+                return None;
+            }
+            Some(p as u16)
+        }
+    };
+    match (port, path) {
+        (Some(p), opt_path) => Some(json!({
+            "label": label,
+            "port": p,
+            "path": opt_path.unwrap_or_else(|| "/".to_string()),
+        })),
+        (None, Some(p)) => Some(json!({
+            "label": label,
+            "path": p,
+        })),
+        (None, None) => None,
+    }
+}
+
 /// Проверяет и нормализует декларативный ответ виджета (без сырого HTML).
 pub fn checked_render(raw: Value) -> Result<Value, String> {
     let obj = raw
@@ -82,6 +146,7 @@ pub fn checked_render(raw: Value) -> Result<Value, String> {
     let subtitle = obj.get("subtitle").and_then(Value::as_str).map(|s| clip_str(s, 160)).unwrap_or_default();
     let badge = obj.get("badge").and_then(Value::as_str).map(|s| clip_str(s, 40)).unwrap_or_default();
     let accent = valid_tone(obj.get("accent").and_then(Value::as_str).unwrap_or(""));
+    let link = obj.get("link").and_then(checked_link);
 
     let mut blocks = Vec::new();
     if let Some(arr) = obj.get("blocks").and_then(Value::as_array) {
@@ -169,6 +234,68 @@ pub fn checked_render(raw: Value) -> Result<Value, String> {
                         blocks.push(json!({ "type": "actions", "items": items }));
                     }
                 }
+                "tiles" => {
+                    let mut items = Vec::new();
+                    if let Some(list) = bo.get("items").and_then(Value::as_array) {
+                        for it in list.iter().take(MAX_TILES) {
+                            let Some(io) = it.as_object() else { continue };
+                            let label = io.get("label").and_then(Value::as_str).map(|s| clip_str(s, 60)).unwrap_or_default();
+                            if label.is_empty() { continue; }
+                            let action = match io.get("action") {
+                                None | Some(Value::Null) => String::new(),
+                                Some(Value::String(s)) if s.trim().is_empty() => String::new(),
+                                Some(Value::String(s)) if valid_id(s) => s.clone(),
+                                _ => continue,
+                            };
+                            let sub = io.get("sub").and_then(|v| match v {
+                                Value::String(s) => Some(clip_str(s, 60)),
+                                Value::Number(n) => Some(n.to_string()),
+                                _ => None,
+                            }).unwrap_or_default();
+                            let icon = io.get("icon").and_then(Value::as_str).map(valid_icon_key).unwrap_or_default();
+                            let badge = io.get("badge").and_then(Value::as_str).map(|s| clip_str(s, 12)).unwrap_or_default();
+                            let tone = valid_tone(io.get("tone").and_then(Value::as_str).unwrap_or(""));
+                            let active = io.get("active").and_then(Value::as_bool).unwrap_or(false);
+                            let offline = io.get("offline").and_then(Value::as_bool).unwrap_or(false);
+                            let mut tile = json!({
+                                "label": label,
+                                "sub": sub,
+                                "icon": icon,
+                                "badge": badge,
+                                "tone": tone,
+                                "active": active,
+                                "offline": offline,
+                                "action": action,
+                            });
+                            if !action.is_empty() {
+                                tile["payload"] = io.get("payload").cloned().unwrap_or(Value::Null);
+                            }
+                            if let Some(sec) = io.get("secondary").and_then(Value::as_object) {
+                                let sec_action = sec.get("action").and_then(Value::as_str).unwrap_or("");
+                                let sec_label = sec.get("label").and_then(Value::as_str).map(|s| clip_str(s, 24)).unwrap_or_default();
+                                let sec_icon = sec.get("icon").and_then(Value::as_str).map(valid_icon_key).unwrap_or_default();
+                                if valid_id(sec_action) && (!sec_label.is_empty() || !sec_icon.is_empty()) {
+                                    tile["secondary"] = json!({
+                                        "action": sec_action,
+                                        "label": sec_label,
+                                        "icon": sec_icon,
+                                        "active": sec.get("active").and_then(Value::as_bool).unwrap_or(false),
+                                        "payload": sec.get("payload").cloned().unwrap_or(Value::Null),
+                                    });
+                                }
+                            }
+                            items.push(tile);
+                        }
+                    }
+                    if !items.is_empty() {
+                        blocks.push(json!({
+                            "type": "tiles",
+                            "title": bo.get("title").and_then(Value::as_str).map(|s| clip_str(s, 48)).unwrap_or_default(),
+                            "compact": bo.get("compact").and_then(Value::as_bool).unwrap_or(false),
+                            "items": items,
+                        }));
+                    }
+                }
                 "text" => {
                     let text = bo.get("text").and_then(Value::as_str).map(|s| clip_str(s, 400)).unwrap_or_default();
                     if text.is_empty() { continue; }
@@ -183,13 +310,17 @@ pub fn checked_render(raw: Value) -> Result<Value, String> {
         }
     }
 
-    Ok(json!({
+    let mut out = json!({
         "title": title,
         "subtitle": subtitle,
         "badge": badge,
         "accent": accent,
         "blocks": blocks,
-    }))
+    });
+    if let Some(link) = link {
+        out["link"] = link;
+    }
+    Ok(out)
 }
 
 struct CachedView {
@@ -263,7 +394,11 @@ impl Host {
             }
         }
 
-        let req = json!({ "id": widget_id, "config": config });
+        let req = json!({
+            "id": widget_id,
+            "config": config,
+            "capabilities": WIDGET_CAPABILITIES,
+        });
         let raw = match runtime {
             Runtime::Process(p) => p.request("panel.widget.render", req, Duration::from_secs(10)).await?,
             #[cfg(feature = "lua")]
@@ -296,7 +431,12 @@ impl Host {
             }
             plugin.rt.clone().ok_or("Плагин не запущен")?
         };
-        let req = json!({ "id": widget_id, "action": action, "payload": payload });
+        let req = json!({
+            "id": widget_id,
+            "action": action,
+            "payload": payload,
+            "capabilities": WIDGET_CAPABILITIES,
+        });
         let raw = match runtime {
             Runtime::Process(p) => p.request("panel.widget.action", req, Duration::from_secs(15)).await?,
             #[cfg(feature = "lua")]
@@ -352,5 +492,113 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(view["blocks"].as_array().unwrap().len(), 3);
+        assert!(view.get("link").is_none());
+    }
+
+    #[test]
+    fn validates_tiles_block_and_header_link() {
+        let many: Vec<Value> = (0..30)
+            .map(|i| json!({
+                "label": format!("Лампа {i}"),
+                "sub": if i % 2 == 0 { "Вкл" } else { "Выкл" },
+                "icon": "sun",
+                "badge": "Дом",
+                "active": i % 2 == 0,
+                "action": "toggle-device",
+                "payload": { "idx": i },
+            }))
+            .collect();
+        let view = checked_render(json!({
+            "title": "Мой дом",
+            "link": { "label": "Панель", "port": 8095, "path": "/rooms" },
+            "blocks": [
+                {
+                    "type": "tiles",
+                    "title": "Устройства",
+                    "items": [
+                        {
+                            "label": "Пылесос",
+                            "sub": "Уборка · 78%",
+                            "icon": "home",
+                            "active": true,
+                            "action": "toggle-device",
+                            "payload": { "id": "vac-1" },
+                            "secondary": {
+                                "action": "pause-device",
+                                "label": "Пауза",
+                                "icon": "pause",
+                                "payload": { "id": "vac-1" }
+                            }
+                        },
+                        {
+                            "label": "Датчик",
+                            "sub": "22.5 °C",
+                            "tone": "warn"
+                        },
+                        {
+                            "label": "Битое действие",
+                            "action": "BAD_ACTION"
+                        },
+                        {
+                            "label": "Битая иконка",
+                            "icon": "<svg>",
+                            "secondary": { "action": "BAD", "label": "x" }
+                        }
+                    ]
+                },
+                { "type": "tiles", "compact": true, "items": many },
+                { "type": "tiles", "items": [] }
+            ]
+        }))
+        .unwrap();
+
+        assert_eq!(view["link"], json!({ "label": "Панель", "port": 8095, "path": "/rooms" }));
+        let blocks = view["blocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+
+        let first = blocks[0]["items"].as_array().unwrap();
+        assert_eq!(first.len(), 3);
+        assert_eq!(first[0]["secondary"]["action"], "pause-device");
+        assert_eq!(first[0]["secondary"]["icon"], "pause");
+        assert_eq!(first[1]["action"], "");
+        assert!(first[1].get("payload").is_none());
+        assert_eq!(first[1]["tone"], "warn");
+        assert_eq!(first[2]["icon"], "");
+        assert!(first[2].get("secondary").is_none());
+
+        assert_eq!(blocks[1]["compact"], true);
+        assert_eq!(blocks[1]["items"].as_array().unwrap().len(), MAX_TILES);
+    }
+
+    #[test]
+    fn rejects_unsafe_widget_links() {
+        let rel = checked_render(json!({
+            "link": { "label": "Все", "path": "/home-assistant" },
+            "blocks": []
+        }))
+        .unwrap();
+        assert_eq!(rel["link"], json!({ "label": "Все", "path": "/home-assistant" }));
+
+        let port_default_path = checked_render(json!({
+            "link": { "label": "Открыть", "port": 8095 },
+            "blocks": []
+        }))
+        .unwrap();
+        assert_eq!(port_default_path["link"], json!({ "label": "Открыть", "port": 8095, "path": "/" }));
+
+        for bad in [
+            json!({ "label": "X", "path": "https://evil.example/" }),
+            json!({ "label": "X", "path": "javascript:alert(1)" }),
+            json!({ "label": "X", "path": "//evil.example/a" }),
+            json!({ "label": "X", "path": "/a\\b" }),
+            json!({ "label": "X", "path": "/a b" }),
+            json!({ "label": "X", "port": 80 }),
+            json!({ "label": "X", "port": 70000 }),
+            json!({ "label": "X" }),
+            json!({ "label": "   ", "path": "/ok" }),
+        ] {
+            let v = checked_render(json!({ "link": bad, "blocks": [] })).unwrap();
+            assert!(v.get("link").is_none(), "link should be rejected: {bad}");
+        }
     }
 }

@@ -31,7 +31,7 @@ impl Engine {
         }
         if !crate::multiroom::house::matches(command) && fastcmd::is_stop(command) {
             let e = self.clone();
-            let all = fastcmd::is_stop_all(command);
+            let all = fastcmd::stop_pauses_music(command, self.store.with(|s| s.stop_pauses_music));
             let _ = tokio::task::spawn_blocking(move || {
                 if all {
                     e.stop_voice("написали стоп")
@@ -67,6 +67,7 @@ impl Engine {
         });
         let epoch = self.speech_epoch.load(Ordering::SeqCst);
         let iot_sound = Arc::new(std::sync::Mutex::new(None::<String>));
+        let alice_answers = AtomicBool::new(false);
         let work = async {
             if crate::hardware::has_battery() && crate::hardware::asks_battery(command) {
                 return tokio::task::spawn_blocking(crate::hardware::battery_status).await.map_err(|e| e.to_string());
@@ -74,13 +75,20 @@ impl Engine {
             if let Some(action) = self.timers.stopwatch.command(command) {
                 return Ok(self.timers.stopwatch.apply(action));
             }
-            if fastcmd::no_schedule_action(command) {
+            if fastcmd::only_no_schedule_action(command) {
                 return Ok("Ничего не менял.".into());
             }
             if crate::bluetooth::asks_status(command) {
                 return Ok(crate::bluetooth::status_reply().await);
             }
-            if let Some(answer)=crate::multiroom::house::command_with_transcript(command, text).await{return Ok(answer)}
+            // Вслух — как голосом: Алиса ответит сама, пустой ответ это и значит.
+            let answer = if speak { crate::multiroom::house::command_with_transcript(command, text).await }
+                else { crate::multiroom::house::typed_command(command, text).await };
+            if let Some(answer) = answer {
+                if !answer.is_empty() { return Ok(answer); }
+                alice_answers.store(true, Ordering::SeqCst);
+                return Ok(crate::multiroom::house::ASKED_ALICE.into());
+            }
             if let Some(answer) = crate::delayed::handle(command, &s.now()) {
                 return Ok(answer);
             }
@@ -116,9 +124,21 @@ impl Engine {
             if let Some(question) = fastcmd::clarification(command) {
                 return Ok(question.into());
             }
-            match self.host.command_outcome(command, skip_plugin.as_deref()).await {
-                crate::plugins::CommandOutcome::Handled(answer) => return Ok(answer),
-                crate::plugins::CommandOutcome::Passthrough => {
+            match self.host.command_outcome_detail(command, skip_plugin.as_deref()).await {
+                (crate::plugins::CommandOutcome::Handled(answer), by) => {
+                    // Музыкальный плагин мог сам включить музыку быстрой командой: как и в голосовом
+                    // пути, ядро должно подхватить его состояние, иначе spectrum и управление плеером
+                    // не видят воспроизведение.
+                    if let Some((id, state)) = by
+                        && self.host.music_provider(&id).is_some()
+                    {
+                        let music = self.music.clone();
+                        let host = self.host.clone();
+                        tokio::spawn(async move { music.adopt_from_command(&host, &id, state).await });
+                    }
+                    return Ok(answer);
+                }
+                (crate::plugins::CommandOutcome::Passthrough, _) => {
                     if p.is_classic() && p.effective_llm_engine() == "local" {
                         return Ok("Локальный режим: команда не распознана.".into());
                     }
@@ -141,7 +161,7 @@ impl Engine {
                     ))
                     .await;
                 }
-                crate::plugins::CommandOutcome::None => {}
+                (crate::plugins::CommandOutcome::None, _) => {}
             }
             if let Some(answer) = self.music.control(&self.host, command).await {
                 return Ok(answer);
@@ -257,6 +277,7 @@ impl Engine {
             ),
         }
         if speak
+            && !alice_answers.load(Ordering::SeqCst)
             && self.speech_epoch.load(Ordering::SeqCst) == epoch
             && let Ok(answer) = &result
         {

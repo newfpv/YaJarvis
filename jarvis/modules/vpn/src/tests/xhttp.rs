@@ -129,7 +129,7 @@ async fn mock_xhttp_stream_one(
     let (response, end_stream) = response(StatusCode::OK, false);
     let mut downlink = respond.send_response(response, end_stream).unwrap();
     let driver = tokio::spawn(async move {
-        while let Some(next) = connection.accept().await {
+        if let Some(next) = connection.accept().await {
             let (request, _) = next.unwrap();
             panic!("unexpected stream-one HTTP/2 request: {}", request.uri());
         }

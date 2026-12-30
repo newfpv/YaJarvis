@@ -957,6 +957,28 @@ impl Coordinator {
     }
 }
 
+/// Команда Identify кластера 0x0003: «мигай столько-то секунд».
+const IDENTIFY_CMD: u8 = 0x00;
+
+/// Сколько секунд мигать по кнопке «Найти»: `true` — 5 секунд, число — от 1 до 30.
+fn identify_seconds(v: &Value) -> Option<u16> {
+    if v.as_bool() == Some(true) {
+        return Some(5);
+    }
+    let s = v.as_f64().filter(|s| s.is_finite())?;
+    Some(s.clamp(1.0, 30.0).round() as u16)
+}
+
+/// Полезная нагрузка Identify: время в секундах, два байта, младший первым.
+fn identify_payload(secs: u16) -> [u8; 2] {
+    secs.to_le_bytes()
+}
+
+/// Точка устройства, которая умеет Identify. Без кластера 0x0003 мигать нечем: ON_OFF его не заменит.
+fn identify_ep(eps: &[Endpoint]) -> Option<u8> {
+    eps.iter().find(|e| e.inputs.contains(&cluster::IDENTIFY)).map(|e| e.id)
+}
+
 /// Найти устройство и сделать с ним одно действие.
 pub fn control(
     c: &Coordinator,
@@ -1024,6 +1046,11 @@ pub fn control(
             c.zcl(nwk, ep, cluster::COLOR, true, None, 0x07, &p, false)?;
             did = true;
         }
+    }
+    if let Some(secs) = cmd.get("identify").and_then(identify_seconds) {
+        let ep = identify_ep(eps).ok_or("устройство не умеет мигать")?;
+        c.zcl(nwk, ep, cluster::IDENTIFY, true, None, IDENTIFY_CMD, &identify_payload(secs), false)?;
+        did = true;
     }
     if let Some(obj) = cmd.get("dp").and_then(Value::as_object) {
         let ep = ep_with(cluster::TUYA).ok_or("это не устройство Tuya")?;
@@ -1150,6 +1177,23 @@ mod tests {
         let m = parse_incoming(&d2).unwrap();
         assert_eq!((m.src, m.src_ep, m.cluster), (0x5678, 0x0b, 0x0006));
         assert_eq!(m.lqi, Some(0xc4));
+    }
+
+    #[test]
+    fn identify_asks_to_blink_for_a_few_seconds() {
+        assert_eq!(identify_seconds(&json!(true)), Some(5));
+        assert_eq!(identify_seconds(&json!(10)), Some(10));
+        assert_eq!(identify_seconds(&json!(500)), Some(30));
+        assert_eq!(identify_seconds(&json!(0)), Some(1));
+        assert_eq!(identify_seconds(&json!(false)), None);
+        assert_eq!(identify_seconds(&json!("5")), None);
+        // кадр: команда кластера, без ответа по умолчанию, номер, команда 0x00, 5 секунд
+        let f = zcl::frame(true, None, 7, IDENTIFY_CMD, &identify_payload(5));
+        assert_eq!(f, vec![0x11, 7, 0x00, 5, 0]);
+        let ep = |id, inputs: Vec<u16>| Endpoint { id, profile: 0x0104, device: 0x0100, inputs, outputs: vec![] };
+        let lamp = [ep(1, vec![0x0000, 0x0006]), ep(2, vec![0x0000, 0x0003, 0x0006])];
+        assert_eq!(identify_ep(&lamp), Some(2));
+        assert_eq!(identify_ep(&[ep(1, vec![0x0000, 0x0006, 0xEF00])]), None);
     }
 
     #[test]

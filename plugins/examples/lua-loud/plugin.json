@@ -1,0 +1,14 @@
+{
+  "id": "lua-loud",
+  "name": "Громкость на максимум",
+  "version": "1.0.0",
+  "description": "Пример события speaker.volume: Джарвис говорит фразу, когда громкость выкрутили до упора",
+  "kind": "lua",
+  "main": "main.lua",
+  "api": 1,
+  "category": "fun",
+  "types": ["other"],
+  "min_core": "0.11.10",
+  "permissions": ["events", "speaker.volume", "say"],
+  "settings": [{"key": "phrase", "label": "Что сказать", "type": "text", "default": "Ты там это, не оглохни смотри."}]
+}

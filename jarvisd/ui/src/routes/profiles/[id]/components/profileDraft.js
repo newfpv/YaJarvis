@@ -19,6 +19,8 @@ export function createProfile(base, state) {
   });
   profile.chatgpt_dot = Boolean(profile.chatgpt_dot_id);
   profile.gemini_agent = Boolean(profile.gemini_agent_id);
+  profile.gemini_thinking_level = profile.gemini_thinking_level || "minimal";
+  profile.gemini_tts_stream = Boolean(profile.gemini_tts_stream);
   profile.wake_words = profileWakeWords(profile);
   delete profile.wake_word;
   profile.stt_silence_s ||= 0.7;
@@ -83,11 +85,13 @@ export function profilePayload(profile, models) {
   const usesGemini = profile.engine === "gemini" || (profile.engine === "classic" && profile.llm_engine === "gemini");
   if (!usesGemini || !profile.gemini_agent) delete payload.gemini_agent_id;
   else payload.gemini_agent_id = (profile.gemini_agent_id || "").trim();
+  payload.gemini_thinking_level = usesGemini ? (profile.gemini_thinking_level || "minimal") : "";
   delete payload.gemini_agent;
   if (profile.engine === "classic") {
     payload.mode = "classic";
     payload.stt_model = models.stt;
     payload.tts_model = profile.tts_engine === "none" ? "" : models.tts;
+    payload.gemini_tts_stream = profile.tts_engine === "gemini" && Boolean(profile.gemini_tts_stream);
     payload.live_model = "";
     payload.gemini_models = [];
     payload.llm_plugin = builtInLlm.includes(profile.llm_engine) ? "" : profile.llm_engine;

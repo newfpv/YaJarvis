@@ -156,7 +156,7 @@ pub fn apply_on_wake(cap: Option<i64>) {
         return;
     }
     WATCH.lock().unwrap().ours = Some(want);
-    match crate::speakervol::set_volume_percent(want) {
+    match crate::speakervol::set_volume_percent_quiet(want) {
         Ok(set) => {
             let mut w = WATCH.lock().unwrap();
             w.ours = Some(set);

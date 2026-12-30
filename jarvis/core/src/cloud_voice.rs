@@ -195,11 +195,19 @@ fn grok_session(instructions: &str, voice: &str, defs: &[Value]) -> Value {
     json!({"type":"session.update","session":{"instructions":instructions,"voice":voice,"turn_detection":{"type":"server_vad","threshold":0.5},"audio":{"input":{"format":{"type":"audio/pcm","rate":24000}},"output":{"format":{"type":"audio/pcm","rate":24000}}},"tools":defs}})
 }
 
+fn openai_live_voice(voice: &str) -> Value {
+    if voice.starts_with("voice_") {
+        json!({"id": voice})
+    } else {
+        json!(voice)
+    }
+}
+
 fn isolated_openai_start(p: &Profile, model: &str, voice: &str, instructions: &str) -> Value {
     json!({
         "type": "session.start",
         "session": {"model": model, "instructions": instructions,
-            "audio": {"format": {"type": "audio/pcm", "rate": 16000}, "output": {"voice": voice}}},
+            "audio": {"format": {"type": "audio/pcm", "rate": 16000}, "output": {"voice": openai_live_voice(voice)}}},
         "delegation": {"type": "responses", "responses": {
             "model": if p.backend_model.is_empty() { crate::settings::BACKEND_MODELS[0] } else { &p.backend_model },
             "instructions": instructions, "tools": [], "tool_choice": "none",
@@ -321,7 +329,7 @@ impl Voice {
         });
         let run = me.clone();
         rt.spawn(async move {
-            let note = crate::bio::speaker_note(opts.speaker.take()).await;
+            let note = crate::bio::speaker_note(opts.speaker.take(), true).await;
             instructions.push_str(&note);
             for (_, text) in &mut opts.eleven_fallbacks {
                 text.push_str(&note);
@@ -466,7 +474,7 @@ impl Voice {
                 if p.web_search {
                     backend.push(json!({"type":"web_search"}));
                 }
-                json!({"type":"session.start","session":{"model":model,"instructions":instructions,"audio":{"format":{"type":"audio/pcm","rate":16000},"output":{"voice":voice}},"delegation":{"type":"responses","responses":{"model":if p.backend_model.is_empty(){crate::settings::BACKEND_MODELS[0]}else{&p.backend_model},"instructions":format!("{}\n{context}",crate::rules::BACKEND_RULES),"tools":backend,"tool_choice":"auto","reasoning":{"effort":crate::chatgpt::effort(&p.backend_model,&p.effort)}}}}})
+                json!({"type":"session.start","session":{"model":model,"instructions":instructions,"audio":{"format":{"type":"audio/pcm","rate":16000},"output":{"voice":openai_live_voice(voice)}},"delegation":{"type":"responses","responses":{"model":if p.backend_model.is_empty(){crate::settings::BACKEND_MODELS[0]}else{&p.backend_model},"instructions":format!("{}\n{context}",crate::rules::BACKEND_RULES),"tools":backend,"tool_choice":"auto","reasoning":{"effort":crate::chatgpt::effort(&p.backend_model,&p.effort)}}}}})
             }
         };
         self.drive_socket(
@@ -1883,6 +1891,15 @@ mod tests {
         assert_eq!(candidates[0].key, keys[0]);
         assert_eq!(candidates[0].model, models[1]);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn live_voice_preserves_builtin_names_and_wraps_custom_ids() {
+        let profile = Profile::default();
+        for (voice, expected) in [("marin", json!("marin")), ("voice_example", json!({"id": "voice_example"}))] {
+            let start = isolated_openai_start(&profile, "gpt-live-1.1", voice, "Test");
+            assert_eq!(start["session"]["audio"]["output"]["voice"], expected);
+        }
     }
 
     #[test]

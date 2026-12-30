@@ -23,6 +23,7 @@ enum Request {
     Call(String, Value, Value, Reply),
     /// Ответ на `jarvis.plugins.call_async`: (номер колбэка, результат).
     Deliver(u64, Value),
+    Socket(u64, api::ws::Event, oneshot::Sender<()>),
     Configure(Map<String, Value>),
     Event(Value),
     Stop,
@@ -69,6 +70,7 @@ struct Vm {
     wall: Arc<Mutex<Instant>>,
     timers: api::Timers,
     callbacks: api::Callbacks,
+    sockets: api::ws::Sockets,
     ring: Arc<super::ring::Session>,
     audio: Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>,
 }
@@ -127,6 +129,7 @@ impl Vm {
         )?;
         let api = lua.create_table()?;
         let callbacks = api::Callbacks::default();
+        let sockets = api::ws::Sockets::default();
         let (timers, audio) = api::install(
             &lua,
             &api,
@@ -139,6 +142,7 @@ impl Vm {
             wall.clone(),
             mailbox,
             callbacks.clone(),
+            &sockets,
             ring.clone(),
         )?;
         extra::install(&lua, &api, &host, root.clone(), source.len())?;
@@ -298,6 +302,7 @@ impl Vm {
             wall,
             timers,
             callbacks,
+            sockets,
             ring,
             audio: audio.clone(),
         };
@@ -530,6 +535,14 @@ impl Script {
                             }
                         }
                         Request::Deliver(id, value) => vm.deliver(id, value),
+                        Request::Socket(id, event, done) => {
+                            vm.budget();
+                            if api::ws::deliver(&vm.lua, &vm.sockets, id, event).is_err() {
+                                vm.ring.release();
+                                log::info!("Ошибка обработчика WebSocket в Lua, соединение закрыто");
+                            }
+                            let _ = done.send(());
+                        }
                         Request::Call(name, args, ctx, reply) => {
                             if !reply.is_closed() {
                                 let _ = reply.send(vm.call(&name, args, ctx).map_err(|e| {
@@ -817,6 +830,10 @@ pub(crate) fn user_error(raw: &str) -> String {
 }
 
 #[cfg(test)]
+#[path = "lua_ws_tests.rs"]
+mod ws_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::plugins::{Hooks, Host};
@@ -861,7 +878,7 @@ mod tests {
         assert!(host.tools().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
-    async fn fixture(source: &str, permissions: Vec<&str>) -> (Arc<Host>, PathBuf) {
+    pub(super) async fn fixture(source: &str, permissions: Vec<&str>) -> (Arc<Host>, PathBuf) {
         fixture_hooks(source, permissions, Hooks::default()).await
     }
     async fn fixture_hooks(
@@ -1158,6 +1175,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clock_display_needs_permission_and_is_rate_limited() {
+        let source = r#"return {tools={{name='probe',description='x',parameters={type='object'},handler=function()
+            if not jarvis.display then return {permitted=false} end
+            local caps = jarvis.display.capabilities()
+            assert(type(caps.supported)=='boolean' and (caps.digits==4) == caps.supported and (caps.kind~=nil) == caps.supported)
+            local first = jarvis.display.show('привет мир', 99999)
+            assert(type(first)=='boolean')
+            -- второй вызов в ту же секунду отклоняется
+            assert(jarvis.display.show('25:00')==false)
+            return {permitted=true}
+        end}}}"#;
+        for allowed in [false, true] {
+            let permissions = if allowed { vec!["tools", "display"] } else { vec!["tools", "led.rgb"] };
+            let (host, dir) = fixture(source, permissions).await;
+            let response: Value = serde_json::from_str(&host.call_tool("probe", "{}").await.unwrap()).unwrap();
+            assert_eq!(response, json!({"permitted": allowed}));
+            host.stop_all().await;
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
     async fn spectrum_and_udp_need_permissions() {
         let (host, dir) = fixture(r#"return {tools={{name='probe',description='x',parameters={type='object'},handler=function()
             return {music = jarvis.music ~= nil, udp = jarvis.udp ~= nil, plugins = jarvis.plugins ~= nil}
@@ -1350,7 +1389,7 @@ mod tests {
             for redirect in [false, true] {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = [0; 4096];
-                socket.read(&mut request).await.unwrap();
+                assert!(socket.read(&mut request).await.unwrap() > 0);
                 let bytes = if redirect {
                     "HTTP/1.1 302 Found\r\nLocation: http://forbidden.invalid/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 } else {
@@ -1986,6 +2025,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// #512: самую длинную фразу classic (45 с) плагин распознавания должен суметь отправить
+    /// строкой `body`, например внутри JSON.
+    #[tokio::test]
+    async fn stt_plugin_posts_the_longest_phrase() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+        let app = axum::Router::new()
+            .route("/stt", axum::routing::post(|body: axum::body::Bytes| async move { body.len().to_string() }))
+            .layer(axum::extract::DefaultBodyLimit::disable());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let source = format!(
+            r#"local function post(body)
+                return jarvis.fetch('http://{addr}/stt', {{ method = 'POST', body = body }}).body
+            end
+            return {{ transcribe = function(req)
+                if req.oversize then return {{ text = post(string.rep('a', 3 * 1024 * 1024 + 1)) }} end
+                return {{ text = post(jarvis.json.encode({{ audio = req.audio_b64 }})) }}
+            end }}"#
+        );
+        let dir = std::env::temp_dir().join(format!("jarvis-lua-stt-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins/demo");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("main.lua"), source).unwrap();
+        std::fs::write(plugin.join("plugin.json"), json!({"id":"demo","name":"Lua STT","version":"1","kind":"lua",
+            "category":"assistant","main":"main.lua","provides":["stt"],"permissions":["network"],
+            "network_allow":["127.0.0.1"]}).to_string()).unwrap();
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        let wav = vec![0u8; 44 + 45 * 16_000 * 2];
+        let audio_b64 = B64.encode(&wav);
+        let sent = audio_b64.len() + r#"{"audio":""}"#.len();
+        let answer = host.plugin_stt("demo", json!({ "audio_b64": audio_b64 })).await.unwrap();
+        assert_eq!(answer["text"], sent.to_string());
+
+        let error = host.plugin_stt("demo", json!({ "oversize": true })).await.unwrap_err();
+        assert!(error.contains("HTTP body больше 3 МБ"), "{error}");
+        host.stop_all().await;
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn ask_and_transcribe_respect_permissions() {
         let (host_none, dir_none) = fixture("jarvis.ask('x'); return {}", vec![]).await;
@@ -2458,7 +2539,7 @@ mod tests {
             end
             return {
                 tools = {{ name = 'names', description = 'x', parameters = {}, handler = function() return names end }} }"#;
-        let all = ["tools", "say", "storage", "network", "timers", "ask", "transcribe", "station_diagnostics", "spectrum", "dialog", "udp", "plugins"];
+        let all = ["tools", "say", "storage", "network", "timers", "ask", "transcribe", "station_diagnostics", "spectrum", "dialog", "udp", "plugins", "display"];
         let (host, dir) = fixture(src, all.to_vec()).await;
         let names: Vec<String> = serde_json::from_str(&host.call_tool("names", "{}").await.unwrap()).unwrap();
         let doc = include_str!("../../../../docs/PLUGIN-AGENT.md");
@@ -2488,7 +2569,9 @@ mod tests {
         };
         let first = page(json!({"kind": "", "dish": "", "people": 3})).await;
         assert_eq!(first["fields"]["kind"], json!({"options": [{"value": "Завтрак", "label": "Завтрак"}, {"value": "Ужин", "label": "Ужин"}], "value": "Завтрак"}));
-        assert_eq!(first["fields"]["people"]["hint"], "Понадобится: Яйца 6 шт., Молоко 150 мл");
+        assert_eq!(first["fields"]["people"]["hint"], "Понадобится:\n• Яйца 6 шт.\n• Молоко 150 мл");
+        assert_eq!(first["fields"]["dish"]["tone"], "ok");
+        assert_eq!(host.list()[0]["settings"][1]["row"], "pick");
         // Сменили раздел: прежнего блюда в нём нет, плагин подставил своё.
         let dinner = page(json!({"kind": "Ужин", "dish": "omelette"})).await;
         assert_eq!((&dinner["fields"]["dish"]["value"], &dinner["fields"]["dish"]["hint"]), (&json!("pasta"), &json!("Готовится 20 мин")));
@@ -2701,6 +2784,60 @@ mod tests {
         host.emit_event(json!({"type": "dialog.ended", "ts": 2, "profile": "p1", "engine": "classic", "reason": "stop"}));
         let got = host.call_tool("get_log", "{}").await.unwrap();
         assert_eq!(got, "dialog.listening:слово,dialog.ended:stop");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn volume_events_only_for_plugins_that_ask() {
+        let src = r#"
+            local log = {}
+            return {
+                on_event = function(ev) table.insert(log, ev.type .. ':' .. tostring(ev.percent or '') .. ':' .. tostring(ev.max)) end,
+                tools = {{
+                    name = 'get_log', description = 'read', parameters = {type='object', properties={}},
+                    handler = function() return table.concat(log, ',') end,
+                }}
+            }
+        "#;
+        let volume = json!({"type": "speaker.volume", "ts": 1, "percent": 100, "max": true});
+        let dialog = json!({"type": "dialog.ended", "ts": 2, "profile": "p1", "engine": "classic", "reason": "stop"});
+        for (permissions, want) in [
+            (vec!["tools", "events"], "dialog.ended::nil"),
+            (vec!["tools", "events", "speaker.volume"], "speaker.volume:100:true,dialog.ended::nil"),
+        ] {
+            let (host, dir) = fixture(src, permissions).await;
+            host.emit_event(volume.clone());
+            host.emit_event(dialog.clone());
+            assert_eq!(host.call_tool("get_log", "{}").await.unwrap(), want);
+            host.stop_all().await;
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Пример из plugins/examples/lua-loud говорит фразу только на максимуме.
+    #[tokio::test]
+    async fn loud_example_speaks_at_full_volume() {
+        let dir = std::env::temp_dir().join(format!("jarvis-lua-loud-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins/lua-loud");
+        std::fs::create_dir_all(&plugin).unwrap();
+        let mut manifest: Value = serde_json::from_str(include_str!("../../../../plugins/examples/lua-loud/plugin.json")).unwrap();
+        manifest.as_object_mut().unwrap().remove("min_core");
+        std::fs::write(plugin.join("plugin.json"), manifest.to_string()).unwrap();
+        std::fs::write(plugin.join("main.lua"), include_str!("../../../../plugins/examples/lua-loud/main.lua")).unwrap();
+        let said = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = said.clone();
+        let host = Host::new(dir.clone(), Hooks { say: Box::new(move |text| log.lock().unwrap().push(text)), ..Default::default() });
+        host.load().await;
+        assert_eq!(host.list()[0]["running"], true, "{:?}", host.list());
+        host.emit_event(json!({"type": "dialog.ended", "ts": 1, "profile": "p1", "engine": "classic", "reason": "stop"}));
+        host.emit_event(json!({"type": "speaker.volume", "ts": 2, "percent": 90, "max": false}));
+        host.emit_event(json!({"type": "speaker.volume", "ts": 3, "percent": 100, "max": true}));
+        for _ in 0..100 {
+            if !said.lock().unwrap().is_empty() { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(*said.lock().unwrap(), ["Ты там это, не оглохни смотри."]);
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }

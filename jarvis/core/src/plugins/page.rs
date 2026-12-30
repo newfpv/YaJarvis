@@ -52,6 +52,9 @@ fn fields(declared: &[Setting], raw: &Value) -> Map<String, Value> {
             if let Some(v) = given.get(key).filter(|v| v.is_number()) { field.insert(key.into(), v.clone()); }
         }
         if let Some(hidden) = given.get("hidden").and_then(Value::as_bool) { field.insert("hidden".into(), hidden.into()); }
+        // Цвет подсказки: только из набора темы.
+        let tone = super::widget::valid_tone(given.get("tone").and_then(Value::as_str).unwrap_or(""));
+        if !tone.is_empty() { field.insert("tone".into(), tone.into()); }
         if s.kind == "select" && let Some(list) = given.get("options") {
             field.insert("options".into(), options(list).into());
         }
@@ -76,7 +79,12 @@ fn checked(declared: &[Setting], raw: Value) -> Result<Value, String> {
     if !raw.is_null() && !raw.is_object() {
         return Err("Страница плагина должна быть таблицей".into());
     }
-    Ok(json!({"fields": fields(declared, &raw["fields"])}))
+    let mut page = json!({"fields": fields(declared, &raw["fields"])});
+    // Обновлять страницу само по себе, но не чаще раза в 2 с: колонка слабая.
+    if let Some(every) = raw.get("refresh_s").and_then(Value::as_i64).filter(|s| *s > 0) {
+        page["refresh_s"] = every.clamp(2, 300).into();
+    }
+    Ok(page)
 }
 
 impl Host {
@@ -121,20 +129,25 @@ mod tests {
             "html": "<b>",
             "fields": {
                 "city": {"options": ["Москва", {"value": 7, "label": "Казань"}, "Москва", {"label": "без значения"}, null], "value": "Москва", "evil": 1},
-                "token": {"value": "секрет", "hint": "Где взять"},
-                "volume": {"max": 5, "value": "много"},
+                "token": {"value": "секрет", "hint": "Где взять", "tone": "warn"},
+                "volume": {"max": 5, "value": "много", "tone": "red"},
                 "rows": {"value": {}, "fields": {"room": {"options": ["Кухня"]}, "none": {}}},
                 "unknown": {"label": "x"},
             },
         })).unwrap();
         assert_eq!(page, json!({"fields": {
             "city": {"options": [{"value": "Москва", "label": "Москва"}, {"value": "7", "label": "Казань"}], "value": "Москва"},
-            "token": {"hint": "Где взять"},
+            "token": {"hint": "Где взять", "tone": "warn"},
             "volume": {"max": 5},
             "rows": {"value": [], "fields": {"room": {"options": [{"value": "Кухня", "label": "Кухня"}]}}},
         }}));
         assert!(checked(&declared, json!("текст")).is_err());
         assert_eq!(checked(&declared, Value::Null).unwrap()["fields"], json!({}));
+        let refresh = |every: Value| checked(&declared, json!({"refresh_s": every})).unwrap().get("refresh_s").cloned();
+        assert_eq!(refresh(json!(5)), Some(json!(5)));
+        assert_eq!(refresh(json!(1)), Some(json!(2)));
+        assert_eq!(refresh(json!(999)), Some(json!(300)));
+        for bad in [json!(0), json!(-3), json!("5"), json!(2.5)] { assert_eq!(refresh(bad), None); }
         let many: Vec<_> = (0..900).collect();
         assert_eq!(options(&json!(many)).len(), MAX_OPTIONS);
     }

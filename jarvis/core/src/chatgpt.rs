@@ -163,6 +163,17 @@ pub struct Open {
     pub proxy: Option<Arc<crate::vpn::Proxy>>,
 }
 
+/// Один источник истории для голосового звонка и задач бэкенда.
+/// У гостя оставляем отключённую память: None в with_history означает общий журнал.
+pub(super) fn voice_memory(
+    tools: &Tools, s: &crate::settings::Settings, profile_id: &str,
+) -> (Option<Arc<crate::memory::Memory>>, Value) {
+    let memory = tools.dialog_memory(s, profile_id);
+    // При null плагин использует одноразовый идентификатор звонка.
+    let thread = memory.as_ref().filter(|m| m.enabled()).map(|m| m.thread());
+    (memory, thread.into())
+}
+
 // Single deadline for voice.open (gathering, signaling, ICE/DTLS and any retry).
 // The caller must receive the provider's classified failure before its own cutoff.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(42);
@@ -264,7 +275,7 @@ impl ChatGptSession {
         let t0 = Instant::now();
         let open = async {
             if dot_id.is_empty() {
-                instructions.push_str(&crate::bio::speaker_note(speaker).await);
+                instructions.push_str(&crate::bio::speaker_note(speaker, true).await);
             }
             if self.prompt_revoked() { return Err("Разрешение на разговор отозвано".into()); }
             let left = OPEN_TIMEOUT.saturating_sub(t0.elapsed()).max(Duration::from_secs(1));
@@ -603,7 +614,7 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
         return Ok(Value::String("Секундомер обрабатывает колонка. Не ставь таймер и не повторяй подтверждение.".into()));
     }
     if crate::multiroom::house::matches(command) {
-        return Ok(Value::String("Команда для домашней колонки уже обрабатывается локально. Не вызывай сервисы и не подтверждай отправку.".into()));
+        return Ok(Value::String("Команду обрабатывает колонка. Не вызывай сервисы, не переспрашивай и не подтверждай отправку.".into()));
     }
     let t0 = Instant::now();
     log::info!("ChatGPT: делегирование в бэкенд ({} симв.)", task.chars().count());
@@ -1039,6 +1050,51 @@ mod tests {
         assert!(!message.contains("test-private-prompt"));
         assert!(!s.last_failure().unwrap().log_line().contains("test-private-prompt"));
         s.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn voice_memory_keeps_the_same_person_for_thread_and_backend() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("jarvis-voice-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let mut tools = Tools::new(Host::new(dir.clone(), crate::plugins::Hooks::default()), store.clone());
+        let settings = store.clone();
+        let root = crate::memory::Memory::load(
+            dir.join("memory.json"), Box::new(move || settings.with(|s| !s.memory.off)), Box::new(jiff::Zoned::now),
+        );
+        root.add("Общее", "Нептун");
+        tools.memory = Some(root.clone());
+        let mut s = store.get();
+        assert_eq!(voice_memory(&tools, &s, "main").1, root.thread());
+        s.memory.separate = true;
+        assert_eq!(voice_memory(&tools, &s, "main").1, root.scoped(Some("main")).thread());
+
+        s.memory.separate = false;
+        s.memory.people = true;
+        store.set_dialog_voice_active(true);
+        for (id, planet) in [("a", "Сатурн"), ("b", "Юпитер")] {
+            let person = root.scoped(Some(&format!("person/{id}")));
+            person.add("Личное", planet);
+            store.set_dialog_speaker(Some(crate::bio::SpeakerMatch {
+                id: id.into(), name: id.into(), profile_id: "main".into(), score: 0.95,
+                confident: true, memory: true, auto_assistant: false,
+            }));
+            let (memory, thread) = voice_memory(&tools, &s, "main");
+            assert_eq!(thread, person.thread());
+            let transcript = memory.unwrap().transcript(4000);
+            assert!(transcript.contains(planet) && !transcript.contains("Нептун"));
+        }
+        store.set_dialog_speaker(None);
+        let (guest, thread) = voice_memory(&tools, &s, "main");
+        assert!(thread.is_null());
+        assert!(!guest.unwrap().enabled());
+
+        store.set_dialog_voice_active(false);
+        assert_eq!(voice_memory(&tools, &s, "main").1, root.thread());
+        store.update(|s| -> std::io::Result<()> { s.memory.off = true; Ok(()) }).unwrap();
+        assert!(voice_memory(&tools, &store.get(), "main").1.is_null());
         let _ = std::fs::remove_dir_all(dir);
     }
 

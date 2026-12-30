@@ -2,12 +2,19 @@
 
 pub fn asks_time(text: &str) -> bool {
     let n = crate::fastcmd::norm_text(text);
-    let s = n
-        .trim()
-        .trim_start_matches("скажи ")
-        .trim_end_matches(" пожалуйста");
+    // «А время подскажешь?», «давай цифрами, сколько времени» (#515).
+    let mut words: Vec<&str> = n.split_whitespace().collect();
+    while words.len() > 1 && matches!(words[0], "а" | "ну" | "слушай" | "скажи" | "подскажи" | "давай" | "цифрами" | "точно" | "мне" | "пожалуйста") {
+        words.remove(0);
+    }
+    if words.len() > 2 && words[..2] == ["не", "подскажешь"] {
+        words.drain(..2);
+    }
+    while words.len() > 1 && matches!(words[words.len() - 1], "пожалуйста" | "подскажешь" | "скажешь" | "подскажи" | "скажи") {
+        words.pop();
+    }
     matches!(
-        s,
+        words.join(" ").as_str(),
         "время"
             | "который час"
             | "которой час"
@@ -31,6 +38,17 @@ pub fn confirmed_action(answer: &str) -> bool {
             "Продлил таймер на "].iter().any(|p| text.starts_with(p))
         || matches!(text, "Отменил таймер" | "Отменил будильник" | "Удалил напоминание" | "Запустил заново"
             | "Продолжаю отсчёт" | "Таймер на паузе" | "Выключил сигнал" | "Сигнал выключен")
+}
+
+#[cfg(test)]
+#[test]
+fn natural_questions_about_time_are_understood() {
+    for text in ["Который час?", "А время подскажешь?", "давай цифрами, сколько времени", "не подскажешь, сколько времени?", "скажи время, пожалуйста", "сколько сейчас времени"] {
+        assert!(asks_time(text), "{text}");
+    }
+    for text in ["не время", "сколько времени варить яйцо", "подскажи время отправления", "давай", "время вышло", "скажи"] {
+        assert!(!asks_time(text), "{text}");
+    }
 }
 
 #[cfg(test)]

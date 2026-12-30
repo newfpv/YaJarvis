@@ -611,28 +611,61 @@ fn title_glyph(c: char) -> &'static [&'static str] {
         'u' | 'и' | 'й' | 'ц' => &["bcdef"], 'v' => &["cde"], 'w' | 'ш' | 'щ' => &["cdef", "bcd"],
         'y' | 'у' | 'ч' => &["bcdfg"], 'z' => &["abdeg"], 'з' => &["abcdg"],
         'ж' => &["bcefg"], 'ю' => &["ef", "abcdef"], 'ы' => &["cdefg", "bc"], 'ь' | 'ъ' => &["cdefg"],
-        '-' | '—' | '–' => &["g"], '\'' | '’' => &["b"],
+        '-' | '—' | '–' => &["g"], '\'' | '’' => &["b"], '°' => &["abfg"],
         _ => &[""],
     }
 }
 
 /// Четыре разряда. Для букв без точного начертания используем похожие
 /// символы или транслитерацию. Пустое название оставляет на дисплее часы.
+#[derive(Clone)]
 pub struct TrackTitle {
     glyphs: Vec<&'static str>,
     start: Instant,
+    /// Время вида «25:00»: горит двоеточие между вторым и третьим знакоместом.
+    colon: bool,
 }
 
 impl TrackTitle {
     pub fn new(title: &str, start: Instant) -> Option<Self> {
+        Self::text(&readable_title(title), start)
+    }
+
+    /// Свой текст как есть, без чистки скобок: короткий показ на часах.
+    pub fn text(text: &str, start: Instant) -> Option<Self> {
+        if let Some((h, m)) = text.trim().split_once(':')
+            && (1..=2).contains(&h.len()) && m.len() == 2
+            && h.chars().chain(m.chars()).all(|c| c.is_ascii_digit())
+        {
+            let mut time = Self::text(&format!("{h}{m}"), start)?;
+            if h.len() == 1 { time.glyphs.insert(0, ""); }
+            time.colon = true;
+            return Some(time);
+        }
         let mut glyphs = Vec::new();
-        for c in readable_title(title).chars().take(96).flat_map(char::to_lowercase) {
+        for c in text.trim().chars().take(96).flat_map(char::to_lowercase) {
             for &glyph in title_glyph(c) {
                 if !glyph.is_empty() || glyphs.last().is_some_and(|s| *s != "") { glyphs.push(glyph); }
             }
         }
         if glyphs.last() == Some(&"") { glyphs.pop(); }
-        (!glyphs.is_empty()).then_some(Self { glyphs, start })
+        (!glyphs.is_empty()).then_some(Self { glyphs, start, colon: false })
+    }
+
+    /// Не помещается в четыре знакоместа и бежит строкой.
+    pub fn scrolls(&self) -> bool {
+        self.glyphs.len() > 4
+    }
+
+    /// Строка бежит с начала с этого момента.
+    pub fn restart(&mut self, start: Instant) {
+        self.start = start;
+    }
+
+    /// Те же четыре знакоместа маской: для часов, которые рисуют цифры сами.
+    pub fn mask(&self, now: Instant) -> [[bool; 7]; 4] {
+        let frame = self.frame(now, 1);
+        std::array::from_fn(|digit| std::array::from_fn(|i| frame[digit * 7 + i] > 0))
     }
 
     pub fn frame(&self, now: Instant, level: u8) -> Frame {
@@ -650,6 +683,10 @@ impl TrackTitle {
         for i in 0..4 {
             let Some(glyph) = self.glyphs.get((offset + i) % tape) else { continue };
             for b in glyph.bytes() { frame[7 * i + (b - b'a') as usize] = level; }
+        }
+        if self.colon && n <= 4 {
+            frame[36] = level; // p3
+            frame[41] = level; // q3
         }
         frame
     }
@@ -682,6 +719,33 @@ fn track_title_scrolls_without_lighting_clock_or_alarm_indicators() {
     let gap = long.frame(now + Duration::from_millis(450 * (3 + n) + 10), 30);
     assert!(gap[..21].iter().all(|v| *v == 0));
     assert!(gap[21..28].iter().any(|v| *v > 0));
+}
+
+#[test]
+fn clock_text_keeps_brackets_and_degree_and_scrolls_only_when_long() {
+    let now = Instant::now();
+    let short = TrackTitle::text("25:00", now).unwrap();
+    assert!(!short.scrolls());
+    assert_eq!(short.mask(now), short.mask(now + Duration::from_secs(5)));
+    // «5:00» стоит как часы: пусто, 5, двоеточие, 0, 0
+    let time = TrackTitle::text("5:00", now).unwrap().frame(now, 100);
+    assert!(time[..7].iter().all(|v| *v == 0) && time[7..14].iter().any(|v| *v > 0));
+    assert_eq!((time[36], time[41]), (100, 100));
+    assert_eq!(TrackTitle::text("12:345", now).unwrap().frame(now, 100)[36], 0);
+    let temp = TrackTitle::text("-5°", now).unwrap();
+    let frame = temp.frame(now, 100);
+    // минус — средняя черта, градус — верхний квадратик, индикаторы не горят
+    assert_eq!(&frame[..7], &[0, 0, 0, 0, 0, 0, 100]);
+    assert_eq!(&frame[14..21], &[100, 100, 0, 0, 0, 100, 100]);
+    assert!(frame[28..].iter().all(|v| *v == 0));
+    // скобки у названий трека убираются, а в своём тексте остаются пробелами
+    assert_eq!((TrackTitle::new("t(5)", now).unwrap().glyphs.len(), TrackTitle::text("t(5)", now).unwrap().glyphs.len()), (1, 3));
+    let mut long = TrackTitle::text("привет мир", now).unwrap();
+    assert!(long.scrolls());
+    let later = now + Duration::from_secs(3);
+    assert_ne!(long.mask(now), long.mask(later));
+    long.restart(later);
+    assert_eq!(long.mask(later), TrackTitle::text("привет мир", later).unwrap().mask(later));
 }
 
 /// Число на дисплее (громкость в процентах): справа или слева, яркость 0..100.

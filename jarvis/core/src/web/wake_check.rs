@@ -48,6 +48,9 @@ const GAIN_STEP: i64 = 6;
 const NO_ALICE_GAIN_CAP: i64 = 12;
 /// Выше этой чувствительности предупреждаем о ложных срабатываниях.
 const HIGH_SENSITIVITY: i64 = 8;
+/// Ниже обычной не советуем, даже если вблизи имя слышно с запасом: то же имя, сказанное тихо
+/// или издалека, колонка перестала бы слышать.
+const LOWEST_ADVICE: i64 = 5;
 
 const ONLY_MAIN: &str = "Мастер пока подбирает слух только для имени «Джарвис». Назначьте его ассистенту и повторите";
 
@@ -112,12 +115,15 @@ pub fn advise(
     }
     let weakest = attempts.iter().copied().min_by(|a, b| a.peak.total_cmp(&b.peak))?;
     if let Some(needed) = wakes_from(thresholds, weakest.peak) {
-        let level = (needed + MARGIN_LEVELS).min(10);
+        let level = (needed + MARGIN_LEVELS).clamp(LOWEST_ADVICE, 10);
         let mut text = if needed + MARGIN_LEVELS <= 10 {
             format!("Ставьте чувствительность {level}: все попытки проходят с запасом")
         } else {
             "Ставьте чувствительность 10: самая слабая попытка проходит только на ней, без запаса. Лучше подойти ближе или говорить чуть громче".to_string()
         };
+        if needed + MARGIN_LEVELS < LOWEST_ADVICE {
+            text.push_str(". Ниже не нужно: имя, сказанное тихо или издалека, будет слышно хуже");
+        }
         if level > HIGH_SENSITIVITY {
             text.push_str(". Это высокая чувствительность: колонка может чаще откликаться на похожие слова");
         }
@@ -320,11 +326,15 @@ mod tests {
     }
 
     #[test]
-    fn strong_attempts_allow_a_lower_sensitivity() {
-        // 0,98 проходит с уровня 1, запас — ещё один уровень.
-        let advice = advise(&tries(&[0.99, 0.98, 0.99]), &TH, 5, 6, 42).unwrap();
-        assert_eq!((advice.kind, advice.sensitivity, advice.gain_db), ("ok", 2, 6));
-        assert!(!advice.text.contains("высокая"));
+    fn strong_attempts_never_go_below_the_usual_sensitivity() {
+        // 0,98 проходит с уровня 1, но это имя, сказанное рядом: издалека оно слабее.
+        let advice = advise(&tries(&[0.99, 0.98, 0.99]), &TH, 8, 6, 42).unwrap();
+        assert_eq!((advice.kind, advice.sensitivity, advice.gain_db), ("ok", 5, 6));
+        assert!(!advice.text.contains("высокая") && advice.text.contains("Ниже не нужно"));
+        // Кому такой уровень и нужен, тому пояснение ни к чему: 0,76 проходит с уровня 4.
+        let advice = advise(&tries(&[0.99, 0.76, 0.99]), &TH, 5, 6, 42).unwrap();
+        assert_eq!(advice.sensitivity, 5);
+        assert!(!advice.text.contains("Ниже не нужно"));
     }
 
     #[test]
@@ -400,7 +410,8 @@ mod tests {
         let strong = advise(&tries(&[0.99, 0.97, 0.98]), &th, 5, 0, 42).unwrap();
         assert_eq!(strong.kind, "ok");
         assert!(strong.sensitivity <= 5, "{strong:?}, пороги {th:?}");
-        assert_eq!(strong.sensitivity, wakes_from(&th, 0.97).unwrap() + 1);
+        // На Мини 2 по таким попыткам мастер советовал 4, и издалека колонка стала слышать имя хуже.
+        assert_eq!((wakes_from(&th, 0.97), strong.sensitivity), (Some(3), 5));
         // Самая слабая попытка проходит лишь с 7: совет поднимает чувствительность выше 5, до 8.
         let weak_peak = (th[5] + th[6]) / 2.0;
         assert_eq!(wakes_from(&th, weak_peak), Some(7), "{th:?}");

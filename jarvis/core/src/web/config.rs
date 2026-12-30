@@ -93,6 +93,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "train_voice_review",
         "train_limit_mb",
         "night",
+        "lamp_schedule",
         "modes",
         "radio",
         "standalone_no_alice",
@@ -196,6 +197,18 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
             // поменяли голосом: «не беспокоить», ночной режим, яркость часов.
             for (name, value) in v.as_object().into_iter().flatten() {
                 out[k][name] = value.clone();
+            }
+        } else if k == "lamp_schedule" {
+            // Меняем только присланное, как у ночного режима.
+            let obj = v.as_object().ok_or_else(|| invalid("Ожидался объект расписания ночника"))?;
+            for (name, value) in obj {
+                let value = match name.as_str() {
+                    "enabled" => value.as_bool().map(Value::from),
+                    "lamp" => value.as_str().and_then(crate::led_scene::Lamp::parse).map(|l| l.id().into()),
+                    "from" | "to" => value.as_str().filter(|t| crate::settings::hhmm(t).is_some()).map(|t| t.trim().into()),
+                    _ => return Err(invalid(format!("Неизвестное поле расписания ночника: {name}"))),
+                };
+                out[k][name] = value.ok_or_else(|| invalid(format!("lamp_schedule.{name}: enabled — true/false, lamp — night, lava или candle, время — ЧЧ:ММ")))?;
             }
         } else if k == "led" {
             let obj = v.as_object().ok_or_else(|| invalid("Ожидался объект led"))?;
@@ -356,6 +369,10 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         return Err(invalid("Проверьте время, яркость и точку будильника."));
     }
     next.night.fill();
+    let lamp = &next.lamp_schedule;
+    if lamp.enabled && crate::settings::hhmm(&lamp.from) == crate::settings::hhmm(&lamp.to) {
+        return Err(invalid("Ночник: время включения и выключения совпадает"));
+    }
     *s = next;
     Ok(())
 }
@@ -515,6 +532,13 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
         p.stt_model = "scribe_v2".into(); // старая страница панели прислала realtime-модель (#60)
     }
     p.llm_model = p.llm_model.trim().into();
+    p.gemini_thinking_level = p.gemini_thinking_level.trim().to_ascii_lowercase();
+    if !matches!(
+        p.gemini_thinking_level.as_str(),
+        "" | "auto" | "minimal" | "low" | "medium" | "high" | "xhigh"
+    ) {
+        return bad("Неверный уровень размышлений Gemini");
+    }
     p.tts_model = p.tts_model.trim().into();
     p.drop_foreign_text_model();
     for (id, msg) in [
@@ -829,6 +853,19 @@ mod tests {
         patch_settings(&mut s, &json!({"zigbee_enabled": true, "volume": 55})).unwrap();
         assert!(s.zigbee_enabled);
         assert_eq!(s.volume, 55);
+    }
+
+    #[test]
+    fn lamp_schedule_patches_only_sent_fields() {
+        let mut s = Settings::default();
+        assert!(!s.lamp_schedule.enabled);
+        patch_settings(&mut s, &json!({"lamp_schedule": {"enabled": true, "lamp": "Лава-лампа", "from": "21:30"}})).unwrap();
+        assert_eq!((s.lamp_schedule.enabled, s.lamp_schedule.lamp.as_str(), s.lamp_schedule.from.as_str(), s.lamp_schedule.to.as_str()),
+            (true, "lava", "21:30", "07:00"));
+        for bad in [json!({"lamp": "torch"}), json!({"to": "25:00"}), json!({"enabled": "да"}), json!({"color": "red"}), json!({"to": "21:30"})] {
+            assert!(patch_settings(&mut s, &json!({"lamp_schedule": bad.clone()})).is_err(), "{bad}");
+        }
+        assert_eq!(s.lamp_schedule.to, "07:00");
     }
 
     #[test]

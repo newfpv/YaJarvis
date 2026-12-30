@@ -98,6 +98,21 @@ export function formatNumber(raw, round = false) {
   return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
 }
 
+export function roundHint(e) {
+  if (e?.display_precision === 0) {
+    return "В Home Assistant уже задана точность без десятых. Можно сбросить сохранённый выбор.";
+  }
+  if (isNumericSensor(e)) {
+    const rounded = formatNumber(e.state, true);
+    const exact = formatNumber(e.state, false);
+    if (rounded !== exact) {
+      const unit = e?.attributes?.unit_of_measurement ? ` ${e.attributes.unit_of_measurement}` : "";
+      return `В панели и голосом: ${rounded}${unit} вместо ${exact}${unit}`;
+    }
+  }
+  return "Показывать и озвучивать целое число без десятых";
+}
+
 export function stateText(e) {
   const a = e.attributes || {};
   const d = domain(e);

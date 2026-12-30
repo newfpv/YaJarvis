@@ -19,6 +19,7 @@ export function createProfile(base, state) {
   });
   profile.chatgpt_dot = Boolean(profile.chatgpt_dot_id);
   profile.gemini_agent = Boolean(profile.gemini_agent_id);
+  profile.gemini_thinking_level = profile.gemini_thinking_level || "minimal";
   profile.wake_words = profileWakeWords(profile);
   delete profile.wake_word;
   profile.stt_silence_s ||= 0.7;
@@ -83,6 +84,7 @@ export function profilePayload(profile, models) {
   const usesGemini = profile.engine === "gemini" || (profile.engine === "classic" && profile.llm_engine === "gemini");
   if (!usesGemini || !profile.gemini_agent) delete payload.gemini_agent_id;
   else payload.gemini_agent_id = (profile.gemini_agent_id || "").trim();
+  payload.gemini_thinking_level = usesGemini ? (profile.gemini_thinking_level || "minimal") : "";
   delete payload.gemini_agent;
   if (profile.engine === "classic") {
     payload.mode = "classic";

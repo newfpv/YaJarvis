@@ -11,10 +11,21 @@ pub struct CardAction {
 }
 
 pub(super) fn validate(actions: &[CardAction]) -> Result<(), String> {
-    if actions.len() > 16 || actions.iter().enumerate().any(|(i, a)| {
-        !valid_id(&a.id) || !label(&a.label) || actions[..i].iter().any(|other| other.id == a.id)
-    }) {
-        return Err("Некорректное действие в карточке плагина".into());
+    if actions.len() > 16 {
+        return Err(format!("actions: не больше 16 кнопок, а их {}", actions.len()));
+    }
+    // Автору плагина нужно знать, какая кнопка и что с ней не так (#461).
+    for (i, a) in actions.iter().enumerate() {
+        let what = if !valid_id(&a.id) {
+            "id — латиница в нижнем регистре, цифры и дефис, 2–32 символа"
+        } else if !label(&a.label) {
+            "label — непустая подпись до 120 символов"
+        } else if actions[..i].iter().any(|other| other.id == a.id) {
+            "такой id уже есть у другой кнопки"
+        } else {
+            continue;
+        };
+        return Err(format!("actions[{i}] «{}»: {what}", a.id));
     }
     Ok(())
 }
@@ -129,5 +140,16 @@ mod tests {
         assert!(checked_reply(prompt("html", json!([]))).is_err());
         assert!(checked_reply(json!({"message":"OK", "visible":["../reset"]})).is_err());
         assert_eq!(checked_reply(json!({"message":"OK", "visible":["check"]})).unwrap()["visible"], json!(["check"]));
+    }
+
+    #[test]
+    fn action_errors_name_the_button_and_the_problem() {
+        let a = |id: &str, label: &str| CardAction { id: id.into(), label: label.into() };
+        assert!(validate(&[a("login", "Войти"), a("reset", "Сбросить")]).is_ok());
+        assert_eq!(validate(&[a("login", "Войти"), a("Log In", "Войти")]).unwrap_err(),
+            "actions[1] «Log In»: id — латиница в нижнем регистре, цифры и дефис, 2–32 символа");
+        assert!(validate(&[a("login", " ")]).unwrap_err().starts_with("actions[0] «login»: label"));
+        assert!(validate(&[a("login", "Войти"), a("login", "Ещё раз")]).unwrap_err().contains("уже есть"));
+        assert!(validate(&vec![a("login", "Войти"); 17]).unwrap_err().contains("16"));
     }
 }

@@ -1260,10 +1260,17 @@ impl St {
                 0.15 + 0.85 * c.max(0.0).powi(2)
             }
             Mode::Speaking => {
+                // Полный цикл, а не только положительная половина: палитра
+                // speaking уже ×bright_k (0.45), гамма ^2.2, а старая форма
+                // 0.2 + 0.8·sin³₊ и свежая 0.3 + 0.7·level давали пик 1.0
+                // и blue ≈12–15/255 — кольцо почти не видно. Пол 0.45,
+                // пик 1.6 (как k в draw_clock_mode) — полоска пульсирует
+                // и остаётся заметной, пока level() обновляется от кусков
+                // голоса и когда они перестали приходить.
                 if lvl_elapsed > Duration::from_millis(400) {
-                    0.2 + 0.8 * (2.0 * PI * t * 1.7).sin().max(0.0).powi(3)
+                    0.45 + 1.15 * (2.0 * PI * t * 1.7).sin().abs().powi(2)
                 } else {
-                    0.3 + 0.7 * level
+                    0.45 + 1.15 * level
                 }
             }
             Mode::Alarm => 0.25 + 0.75 * (2.0 * PI * t * 2.5).sin().abs(),
@@ -2408,6 +2415,36 @@ impl St {
 
     /// Старая анимация состояний на часах — когда глазки выключены.
     fn draw_clock_mode(&mut self, t: f64, minute_edge: bool) {
+        // Мини 3 / сегментные часы при запущенной Алисе: время и числа
+        // громкости ведёт сама прошивка maind — она же единственная знает,
+        // что нарисовано. Старый draw_clock_mode писал все сегменты, а
+        // clock_digit_pos видит только 'g': он гасил a–f, прошивка
+        // перерисовывала время/громкость под полосой, и через неё то
+        // часы, то число «проступали». Поэтому при Speaking, Listening
+        // и Thinking пишем все сегменты через clock_shape_at: для 'g'
+        // волна, для a–f — 0. Часов на фоне не должно быть: только
+        // полоски. Форма волны: Speaking — по speech_level, Listening —
+        // по hear, Thinking — бегущий огонёк.
+        if self.firmware
+            && self.segment_clock_display()
+            && matches!(self.mode, Mode::Speaking | Mode::Listening | Mode::Thinking)
+        {
+            let pal = self.palette.get(self.mode);
+            let level = self.speech_level(t);
+            self.frames += 1;
+            let k = (pal.iter().fold(0f64, |a, &v| a.max(v)) * 1.6).min(1.0);
+            let rewrite = minute_edge || self.frames % 12 == 0;
+            let dim = self.active_clock_dim();
+            for c in self.clock.iter_mut() {
+                let s = Self::clock_shape_at(self.mode, self.clock_one_based, level, self.hear, &c.color, t);
+                let v = clock_brightness(k * s, c.max, dim);
+                c.write_segment(v, rewrite);
+            }
+            return;
+        }
+        if self.firmware && self.segment_clock_display() {
+            return;
+        }
         if self.mini2_display() && let Some(anim) = crate::led_mini2::mode_clock(self.mode) {
             // Будильник виден, даже если подсветка почти погашена.
             let bright = if self.mode == Mode::Alarm { self.bright_k.max(0.6) } else { self.bright_k };
@@ -3448,7 +3485,13 @@ impl Leds {
             st.drop_plugin_ring();
             st.midi.plugin_ring.volume_until = Some(now + ALICE_VOLUME_END);
         }
-        if !st.firmware || st.midi.display.is_none() || st.clock_fn.as_ref().and_then(|f| f()).is_none() { return; }
+        // Мини 3 (bergamot): midi.display отсутствует (Display::discover_at — только
+        // cucumber/pickle/mini3pro/orion), но сегментные часы bergamot:white:clock*
+        // есть, и clock_fn при запущенной Алисе возвращает None. Без этого числа
+        // громкости на часах не было: число рисовала только прошивка
+        // (sc_led_number_animation), а Джарвис во время речи перезаписывал
+        // сегменты своим draw_clock_mode — число появлялось и пропадало.
+        if !st.firmware || (st.midi.display.is_none() && !st.segment_clock_display()) { return; }
         let mut flash = VolumeFlash::new(level, None, now);
         flash.fade = (ALICE_VOLUME_FADE_START, ALICE_VOLUME_END);
         st.vol_flash = Some(flash);
@@ -3690,6 +3733,9 @@ impl Leds {
                 st.vol_flash = None;
                 st.ring_clip = None;
             }
+            // Прошивка извне могла перерисовать сегменты часов — кэш сегментов
+            // перестанет совпадать с реальным состоянием.
+            for c in &mut st.clock { c.last = -1; }
         }
         st.firmware = draws;
         st.firmware_music = draws && alice_music;
@@ -5680,6 +5726,104 @@ mod tests {
     }
 
     #[test]
+    fn segment_clock_alice_volume_and_firmware_clock_leave_firmware_digits() {
+        // Мини 3: сегментные часы, midi.display отсутствует, Алиса ведёт часы.
+        // alice_volume должна ставить vol_flash (число), а draw_clock_mode
+        // при Speaking должен гасить a–f и оставить только волну 'g'.
+        let dir = std::env::temp_dir().join(format!("segment-clock-{}", crate::settings::rand_hex(6)));
+        let mut clock = vec![];
+        for digit in 0..4 {
+            for part in "abcdefgh".chars() {
+                let folder = dir.join(format!("bergamot_white_clock_{part}{digit}"));
+                std::fs::create_dir_all(&folder).unwrap();
+                let path = folder.join("brightness");
+                std::fs::write(&path, "111").unwrap();
+                clock.push(Chan {
+                    path, color: format!("{part}{digit}"), color_idx: 3, max: 255, group: 0, last: 111, trig: String::new(),
+                });
+            }
+        }
+        let mut st = state_with_clock(clock);
+        st.clock_one_based = false;
+        st.firmware = true;
+        st.mode = Mode::Speaking;
+        let leds = Leds {
+            inner: Arc::new(Inner { st: Mutex::new(st), wake: Condvar::new(), source: Box::new(crate::settings::default_led) }),
+        };
+        // Без midi.display и без clock_fn: раньше alice_volume возвращалась.
+        leds.alice_volume(5.0, 1);
+        assert!(leds.inner.st.lock().unwrap().vol_flash.is_some());
+        // «Прошивку» в 111 во всех сегментах, затем draw_clock_mode
+        // при Speaking должен писать g0..g3 волной и гасить a–f до 0:
+        // часов на фоне не должно быть, только полоски.
+        for digit in 0..4 {
+            for part in "abcdefgh".chars() {
+                std::fs::write(dir.join(format!("bergamot_white_clock_{part}{digit}/brightness")), "111").unwrap();
+            }
+        }
+        {
+            let mut st = leds.inner.st.lock().unwrap();
+            st.vol_flash = None;
+            st.frames = 0;
+            st.lvl_at = Instant::now() - Duration::from_secs(5);
+            for i in 0..20 {
+                st.draw_clock_mode(i as f64 * 0.05, false);
+            }
+            assert!(st.frames > 0, "полоса g не обновилась");
+        }
+        for part in ["a0", "b0", "a3", "f3"] {
+            assert_eq!(read_int(&dir.join(format!("bergamot_white_clock_{part}/brightness"))), 0, "{part}");
+        }
+        // Внутренние g1/g2 пульсируют, а не остаются на 111 прошивки.
+        assert_ne!(read_int(&dir.join("bergamot_white_clock_g1/brightness")), 111);
+        assert!(read_int(&dir.join("bergamot_white_clock_g1/brightness")) > 0);
+        assert!(read_int(&dir.join("bergamot_white_clock_g2/brightness")) > 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn segment_clock_g_stripe_also_for_listening_and_thinking() {
+        // Полоса по g0..g3 — не только Speaking: Listening (hear) и
+        // Thinking (бегущий огонёк) тоже пишут g волной, a–f — гасят до 0.
+        let dir = std::env::temp_dir().join(format!("segment-clock-stripe-{}", crate::settings::rand_hex(6)));
+        let mut clock = vec![];
+        for digit in 0..4 {
+            for part in "abcdefg".chars() {
+                let folder = dir.join(format!("bergamot_white_clock_{part}{digit}"));
+                std::fs::create_dir_all(&folder).unwrap();
+                let path = folder.join("brightness");
+                std::fs::write(&path, "111").unwrap();
+                clock.push(Chan {
+                    path, color: format!("{part}{digit}"), color_idx: 3, max: 255, group: 0, last: 111, trig: String::new(),
+                });
+            }
+        }
+        let mut st = state_with_clock(clock);
+        st.clock_one_based = false;
+        st.firmware = true;
+        st.hear = 1.0;
+        st.lvl_at = Instant::now() - Duration::from_secs(5);
+        for mode in [Mode::Listening, Mode::Thinking] {
+            st.mode = mode;
+            for digit in 0..4 {
+                for part in "abcdefg".chars() {
+                    std::fs::write(dir.join(format!("bergamot_white_clock_{part}{digit}/brightness")), "111").unwrap();
+                }
+            }
+            for i in 0..20 {
+                st.draw_clock_mode(i as f64 * 0.05, false);
+            }
+            for part in ["a0", "b0", "a3", "f3"] {
+                assert_eq!(read_int(&dir.join(format!("bergamot_white_clock_{part}/brightness"))), 0, "{mode:?} {part}");
+            }
+            assert_ne!(read_int(&dir.join("bergamot_white_clock_g1/brightness")), 111, "{mode:?} g1");
+            assert!(read_int(&dir.join("bergamot_white_clock_g1/brightness")) > 0, "{mode:?} g1");
+            assert!(read_int(&dir.join("bergamot_white_clock_g2/brightness")) > 0, "{mode:?} g2");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn mini2_shows_the_wave_over_alice_clock() {
         // #149: часы ведёт Алиса, поэтому своего времени у Джарвиса нет, но волна в разговоре идёт.
         let mut st = state_with_clock((1..=4).map(|i| mini2_segment(&format!("mini2:white:clock-g{i}"), &format!("g{i}"))).collect());
@@ -6177,5 +6321,25 @@ mod tests {
         st.draw_clock_time();
         assert_ne!(shown(&st), theirs, "включённые часы снова видны");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn speaking_ring_pulses_visibly_without_a_light_sensor() {
+        // После 400 мс без свежих кусков голоса полоска должна пульсировать
+        // полным циклом: пол 0.45 и пик 1.6 (старая форма 0.2 + 0.8·sin³₊
+        // давала пик 1.0 и blue ≈12/255).
+        let stale = Duration::from_secs(5);
+        let mut lo = f64::MAX;
+        let mut hi = f64::MIN;
+        for i in 0..200 {
+            let v = St::shape_at(Mode::Speaking, 6, stale, 0.0, None, 0, i as f64 * 0.01);
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        assert!(lo > 0.44, "пол слишком низкий: {lo}");
+        assert!(hi > 1.55, "пик слишком низкий: {hi}");
+        // Свежие куски голоса: пол 0.45, пик 1.6 по уровню.
+        assert!(St::shape_at(Mode::Speaking, 6, Duration::from_millis(100), 1.0, None, 0, 0.0) > 1.5);
+        assert!(St::shape_at(Mode::Speaking, 6, Duration::from_millis(100), 0.0, None, 0, 0.0) < 0.5);
     }
 }

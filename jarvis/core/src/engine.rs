@@ -6269,7 +6269,7 @@ impl Engine {
                         || self.tools.local_vacuum_room(&command)
                         || (question.is_none() && crate::delayed::matches(&command, &self.store.now()))
                         || (question.is_none() && crate::home::get().is_some_and(|h| crate::home::manage::matches(&h, &command)))
-                        || crate::led::lamp_wanted(&command) || is_stop
+                        || crate::led::lamp_wanted(&command) || crate::ambilight::wanted(&command) || is_stop
                         || set_alarm_music
                         || (question.is_none()
                             && ((!local_timers && schedule == fastcmd::AliceSchedule::Ready)
@@ -6660,6 +6660,16 @@ impl Engine {
         if let Some(answer) = crate::led::lamp_voice(&cmd) {
             quiet();
             log::info!("Джарвис: «{text}» → подсветка ({from})");
+            note("подсветка", &answer);
+            if x.dialog().user_turns() == 1 {
+                self.iot_earcon(&cmd, true);
+                return HandleResult::Done;
+            }
+            return HandleResult::DoneSay(answer);
+        }
+        if let Some(answer) = crate::ambilight::voice(&cmd) {
+            quiet();
+            log::info!("Джарвис: «{text}» → задняя подсветка ({from})");
             note("подсветка", &answer);
             if x.dialog().user_turns() == 1 {
                 self.iot_earcon(&cmd, true);

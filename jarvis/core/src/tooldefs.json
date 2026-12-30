@@ -637,6 +637,29 @@
   },
   "type": "function"
  },
+ "set_ambilight": {
+  "description": "Задняя подсветка колонки Orion: enabled — включить или выключить; scene — режим: candle (свеча), night (ночник), breathe (дыхание), flow (поток), static (цвета зон), music (светомузыка), off (выключить); brightness — яркость 0..100. Вызывай, когда просят включить, выключить или сменить заднюю подсветку, зажечь свечу или ночник на подсветке.",
+  "name": "set_ambilight",
+  "parameters": {
+   "properties": {
+    "brightness": {
+     "description": "яркость 0..100",
+     "maximum": 100,
+     "minimum": 0,
+     "type": "integer"
+    },
+    "enabled": {
+     "type": "boolean"
+    },
+    "scene": {
+     "enum": ["candle", "night", "breathe", "flow", "static", "music", "off"],
+     "type": "string"
+    }
+   },
+   "type": "object"
+  },
+  "type": "function"
+ },
  "show_mood": {
   "description": "Показать настроение подсветкой колонки: кольцо, кнопка сверху и глазки на дисплее на несколько секунд. Вызывай сам, без просьбы, когда эмоция ярко подходит к твоему ответу: злишься или дерзишь — angry, тепло и по-доброму — kind, пофиг и лень — meh, рад — happy, грустно — sad, удивлён — surprised, нежность и любовь — love, смешно — laugh, хочется спать или ночь — sleepy. Не чаще одного раза за ответ и не в каждом ответе. Вызывай в начале ответа, вместе с речью; о самом вызове не рассказывай.",
   "name": "show_mood",

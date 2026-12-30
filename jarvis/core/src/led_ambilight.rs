@@ -178,7 +178,10 @@ impl Backend {
         );
         for (node, trigger, brightness) in saved {
             attempt(fs::write(node.join("trigger"), "none"));
-            attempt(fs::write(node.join("brightness"), brightness));
+            // With trigger "none" brightness is a static light level. Restoring a
+            // stale non-zero snapshot would leave the strip dimly lit after Off.
+            let value = if trigger == "none" { "0" } else { brightness };
+            attempt(fs::write(node.join("brightness"), value));
             attempt(fs::write(node.join("trigger"), trigger));
         }
         if let Some(error) = error {
@@ -499,6 +502,25 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn release_with_original_trigger_none_leaves_strip_dark() {
+        let (root, mut dev) = fixture();
+        let fb = dev.fb.clone();
+        // No firmware trigger was driving the strip before we took it.
+        for node in &dev.nodes {
+            fs::write(node.join("trigger"), "none").unwrap();
+            fs::write(node.join("brightness"), "14").unwrap();
+        }
+        dev.acquire().unwrap();
+        dev.write_frame(&[[255; 3]; 12]).unwrap();
+        dev.restore().unwrap();
+        for node in &dev.nodes {
+            assert_eq!(fs::read_to_string(node.join("trigger")).unwrap(), "none");
+            assert_eq!(fs::read_to_string(node.join("brightness")).unwrap(), "0");
+        }
+        assert_eq!(fs::read(&fb).unwrap(), [7; 72]);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn ambilight_obeys_fps_and_releases_when_disabled() {
         let (root, dev) = fixture();

@@ -72,7 +72,14 @@ fn with_gemini_fallback(mut models: Vec<String>) -> Vec<String> {
     models
 }
 
+pub fn memory_plugin(provider: &str) -> Option<&str> {
+    provider.strip_prefix("plugin:").filter(|id| crate::plugins::valid_id(id))
+}
+
 pub fn memory_available(host: &Host, settings: &Settings, provider: &str) -> bool {
+    if let Some(id) = memory_plugin(provider) {
+        return host.supports_chat(id);
+    }
     let configured = if provider == "chatgpt" {
         crate::chatgpt::signed_in(&settings.chatgpt)
     } else {
@@ -81,14 +88,16 @@ pub fn memory_available(host: &Host, settings: &Settings, provider: &str) -> boo
     configured && host.provider(provider).is_ok()
 }
 
-pub fn memory_candidates(host: &Host, settings: &Settings) -> Vec<&'static str> {
+pub fn memory_candidates<'a>(host: &Host, settings: &'a Settings) -> Vec<&'a str> {
     if settings.memory.off || settings.memory.provider == "none" { return vec![]; }
     let selected = settings.memory.provider.trim();
     if !selected.is_empty() {
-        return MEMORY_PROVIDERS.into_iter()
-            .find(|&provider| provider == selected && memory_available(host, settings, provider))
-            .into_iter()
-            .collect();
+        // Third-party providers only receive memory after explicit selection.
+        if (MEMORY_PROVIDERS.contains(&selected) || memory_plugin(selected).is_some())
+            && memory_available(host, settings, selected) {
+            return vec![selected];
+        }
+        return vec![];
     }
     MEMORY_PROVIDERS.into_iter()
         .filter(|provider| memory_available(host, settings, provider)).collect()
@@ -96,6 +105,9 @@ pub fn memory_candidates(host: &Host, settings: &Settings) -> Vec<&'static str> 
 
 pub fn memory_model<'a>(settings: &'a Settings, provider: &str) -> &'a str {
     let selected = &settings.memory.model;
+    if memory_plugin(provider).is_some() {
+        return if settings.memory.provider.trim() == provider { selected.trim() } else { "" };
+    }
     let use_selected = settings.memory.provider.is_empty() || settings.memory.provider == provider;
     if provider == "gemini" {
         return if use_selected && selected.starts_with("gemini-") { selected } else { GEMINI_TEXT_MODEL };
@@ -149,6 +161,12 @@ pub async fn summarize(host: &Host, s: &Settings, tools: &Tools, pool: &crate::g
     let limit = if providers.len() == 1 { MEMORY_LIMIT } else { answer_limit() };
     let mut error = crate::memory::NO_SUMMARIZER.to_string();
     for provider in providers {
+        if let Some(id) = memory_plugin(provider) {
+            // Never forward tool definitions or retry on another provider.
+            return ask_plugin(host, id, memory_model(s, provider), instructions, &[], text, None, &[])
+                .await.map(|reply| reply.text)
+                .map_err(|_| "Текстовый плагин не смог сжать память. Проверьте ключ и модель.".to_owned());
+        }
         let model = memory_model_now(s, provider, &mut MEMORY_SLOW.lock().unwrap(), std::time::Instant::now());
         let profile = Profile {
             engine: provider.into(), backend_model: model.clone(),
@@ -728,6 +746,51 @@ fn decode(id:&str,response:&Value)->Result<(String,Vec<Call>),String>{
     assert!(memory_candidates(&host, &s).is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }
+#[cfg(feature = "lua")]
+#[tokio::test]
+async fn memory_plugin_is_explicit_and_tool_free() {
+    let dir = std::env::temp_dir().join(format!("jarvis-memory-{}", crate::settings::rand_hex(6)));
+    let plugin = dir.join("plugins/test-memory");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(plugin.join("plugin.json"), json!({
+        "id":"test-memory","name":"Test","version":"1.0.0","kind":"lua","category":"assistant",
+        "main":"main.lua","api":1,"provides":["llm"],
+        "settings":[{"key":"model","label":"Model","type":"select","options":["a","b"],"default":"a"}]
+    }).to_string()).unwrap();
+    std::fs::write(plugin.join("main.lua"), r#"return {chat=function(req)
+        assert(#req.tools==0 and #req.messages==2)
+        assert(req.messages[1].role=="system" and req.messages[2].content=="test")
+        if req.model=="fail" then error("sensitive") end
+        if req.model=="tool" then return {tool_calls={{id="x"}}} end
+        return {text=req.model or "default"}
+    end}"#).unwrap();
+    let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+    host.load().await;
+    let pool = crate::gemini_pool::GeminiPool::load(dir.join("pool.json"));
+    let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+    let tools = Tools::new(host.clone(), store);
+    let mut s = Settings::default();
+    let id = "plugin:test-memory";
+    assert!(!memory_candidates(&host,&s).contains(&id));
+    s.memory.provider = id.into();
+    assert_eq!(memory_candidates(&host,&s),vec![id]);
+    for (model,expected) in [("","default"),("b","b"),("router/combo","router/combo")] {
+        s.memory.model = model.into();
+        assert_eq!(summarize(&host,&s,&tools,&pool,"system","test").await.unwrap(),expected);
+    }
+    s.openai_key = "unused".into();
+    for model in ["tool","fail"] {
+        s.memory.model = model.into();
+        let error = summarize(&host,&s,&tools,&pool,"system","test").await.unwrap_err();
+        assert!(error.contains("плагин") && !error.contains("sensitive"));
+    }
+    s.memory.provider = "plugin:missing".into();
+    assert!(memory_candidates(&host,&s).is_empty());
+    assert!(summarize(&host,&s,&tools,&pool,"system","test").await.is_err());
+    host.stop_all().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]fn slow_memory_model_gives_way_to_the_fast_one(){
     let mut s=Settings::default(); s.memory.provider="chatgpt".into(); s.memory.model="gpt-6.2-sol".into();
     let fast=crate::settings::BACKEND_MODELS[0]; let now=std::time::Instant::now();

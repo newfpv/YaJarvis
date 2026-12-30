@@ -171,10 +171,21 @@ pub fn memory_state(s: &Settings, host: &crate::plugins::Host) -> Value {
     let candidates = crate::llm::memory_candidates(host, s);
     let active = candidates.first().copied();
     let backend = catalog().get("backend_models").cloned().unwrap_or(json!([]));
+    let mut available = json!({"chatgpt": has("chatgpt"), "gemini": has("gemini"), "openai": has("openai")});
+    let mut models = json!({"chatgpt": backend, "gemini": [crate::llm::GEMINI_TEXT_MODEL], "openai": backend});
+    let plugins = host.text_plugins();
+    for plugin in &plugins {
+        if let Some(id) = plugin["id"].as_str() {
+            let key = format!("plugin:{id}");
+            available[&key] = json!(true);
+            if plugin["models"].is_array() {
+                models[&key] = plugin["models"].clone();
+            }
+        }
+    }
     json!({
         "separate": s.memory.separate, "people": s.memory.people, "off": s.memory.off, "provider": s.memory.provider, "model": s.memory.model,
-        "has": {"chatgpt": has("chatgpt"), "gemini": has("gemini"), "openai": has("openai")},
-        "models": {"chatgpt": backend, "gemini": [crate::llm::GEMINI_TEXT_MODEL], "openai": backend},
+        "has": available, "models": models, "plugins": plugins,
         "candidates": candidates,
         "active": active, "active_model": active.map(|provider| crate::llm::memory_model(s, provider)),
     })

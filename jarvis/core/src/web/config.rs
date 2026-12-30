@@ -336,6 +336,11 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
     next.room_eq = next.room_eq.map(|v|v.clamp(-6,0));
     next.music_eq = next.music_eq.map(|d| d.clamp(-12, 12));
     next.train_limit_mb = next.train_limit_mb.clamp(1, MAX_TRAIN_LIMIT_MB);
+    if next.memory.provider.starts_with("plugin:") &&
+        (crate::llm::memory_plugin(&next.memory.provider).is_none()
+        || next.memory.model.len() > 160 || next.memory.model.chars().any(char::is_control)) {
+        return Err(invalid("Проверьте идентификатор плагина и модель для памяти"));
+    }
     if next.context.memory_chars != 0 && !(500..=30_000).contains(&next.context.memory_chars) {
         return Err(invalid("Лимит памяти — 0 (стандарт) или от 500 до 30000 символов"));
     }

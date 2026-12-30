@@ -8,7 +8,7 @@
   import ContextEditor from "./ContextEditor.svelte";
   import styles from "./Memory.module.css";
 
-  const providers = [
+  const builtins = [
     ["chatgpt", "Подписка ChatGPT"],
     ["gemini", "Google Gemini — ключ"],
     ["openai", "OpenAI — ключ, платно"],
@@ -36,6 +36,13 @@
   let archiveCount = $derived(memory.archive || 0);
   let provider = $derived(settings.provider || "");
   let available = $derived(settings.has || {});
+  let plugins = $derived(settings.plugins || []);
+  let selectedPlugin = $derived(plugins.find(p => "plugin:" + p.id === provider));
+  let providers = $derived([
+    ...builtins,
+    ...plugins.map(p => ["plugin:" + p.id, p.name + " · плагин"]),
+    ...(provider.startsWith("plugin:") && !selectedPlugin ? [[provider, provider.slice(7)]] : [])
+  ]);
   let modelProvider = $derived(available[provider] ? provider : settings.active);
 
   onMount(() => {
@@ -164,7 +171,7 @@
 
   function changeVersion(event) {
     const input = event.currentTarget;
-    const model = input.value;
+    const model = input.value.trim();
     input.value = settings.active_model ?? "";
     changeSettings({ model });
   }
@@ -174,6 +181,7 @@
   }
 
   function versionName(version) {
+    if (selectedPlugin) return version || (selectedPlugin.default ? "из настроек плагина (" + selectedPlugin.default + ")" : "из настроек плагина");
     return version || "по очереди: кончился лимит — следующая";
   }
 
@@ -250,24 +258,41 @@
             {/each}
             <option value="none">Не сжимать</option>
           </select>
+          {#if plugins.length && !provider}
+            <small>«Сам выбирает» использует только встроенные сервисы. Для передачи истории плагину выберите его в списке.</small>
+          {/if}
           {#if provider === "none"}
             <small>Джарвис видит только последние реплики, старое ищет в архиве.</small>
           {:else if provider && !available[provider]}
             <small class="err">Выбранный сервис ({providerName(provider)}) сейчас недоступен: сжатие отложено, другим сервисам история не отправляется.</small>
+          {:else if selectedPlugin}
+            <small>Конспекты делает {selectedPlugin.name}. Модель {versionName(settings.active_model)}. При ошибке сжатие откладывается. Ключ и подключение проверяются в настройках плагина.</small>
           {:else if settings.active}
             <small>Сейчас: {providerName(settings.active)} · {versionName(settings.active_model)}.{#if !provider && (settings.candidates?.length || 0) > 1} При сбое могут использоваться: {settings.candidates.slice(1).map(providerName).join(", ")}. Чтобы ограничить обработку одним сервисом, выберите его выше.{/if} Раз в несколько десятков реплик старое уходит в досье и конспект.</small>
           {:else}
-            <small class="err">Нужна текстовая модель: подписка ChatGPT, ключ Gemini или OpenAI — в разделе <a href="/connections">Голос и ИИ</a>. Пока её нет, архив пишется, но не сжимается.</small>
+            <small class="err">Выберите текстовый плагин или подключите сервис в разделе <a href="/connections">Голос и ИИ</a>. До этого архив сохраняется без сжатия.</small>
           {/if}
         </div>
         {#if modelProvider && provider !== "none"}
           <div class="f">
             <label for="mem-model">Версия модели</label>
+            {#if selectedPlugin && !selectedPlugin.models?.length}
+              <input type="text" id="mem-model" maxlength="160" value={settings.active_model ?? ""} disabled={busy}
+                placeholder="Из настроек плагина" onchange={changeVersion} />
+              <small>Можно указать ID модели или оставить поле пустым для настроек плагина.</small>
+            {:else}
             <select id="mem-model" value={settings.active_model ?? ""} disabled={busy} onchange={changeVersion}>
+              {#if selectedPlugin}
+                <option value="">{versionName("")}</option>
+                {#if settings.active_model && !selectedPlugin.models.includes(settings.active_model)}
+                  <option value={settings.active_model}>{settings.active_model} (сохранена)</option>
+                {/if}
+              {/if}
               {#each settings.models?.[modelProvider] || [] as model (model)}
                 <option value={model}>{versionName(model)}</option>
               {/each}
             </select>
+            {/if}
           </div>
         {/if}
       {/if}

@@ -1,0 +1,21 @@
+name: Lint
+on:
+  push:
+    branches: [main, rust]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  clippy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable && rustup component add clippy
+      - name: Empty panel (build.rs embeds it, clippy does not need a real one)
+        run: |
+          mkdir -p "$RUNNER_TEMP/ui" && echo '<!doctype html>' > "$RUNNER_TEMP/ui/index.html"
+          echo "JARVIS_UI=$RUNNER_TEMP/ui" >> "$GITHUB_ENV"
+          echo "JARVIS_SETUP_UI=$RUNNER_TEMP/ui" >> "$GITHUB_ENV"
+      # Останавливает только явные ошибки (clippy::correctness). Замечания о стиле не показываем: их сотни.
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -A warnings -A clippy::all -D clippy::correctness
+        working-directory: jarvis

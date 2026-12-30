@@ -1,5 +1,6 @@
 <script>
   import Fold from "#components/Fold.svelte";
+  import HaPackage from "#components/ServiceEditor/HaPackage.svelte";
   import SettingSelect from "#components/SettingSelect.svelte";
   import { onMount, untrack } from "svelte";
   import { act, api, toast } from "#helpers/core.js";
@@ -552,6 +553,7 @@
     {/if}
   </div>
 </div>
+{#if current.bridge_token_set}<HaPackage room={snapshot.settings?.speaker_room || ""} />{/if}
   {:else if section === "Активаторы"}
 <h3>Фразы-активаторы</h3>
 <p class="note">«Джарвис, включи пылесос» — и сценарий Home Assistant запускается сразу, не дожидаясь ответа ИИ. Фразы берутся из автоматизаций с триггером «Предложение» (до 10 вариантов на сценарий). Их 10 секунд после слова «Джарвис» слушает Vosk у вас дома.</p>

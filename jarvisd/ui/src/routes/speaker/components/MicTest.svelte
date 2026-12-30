@@ -89,11 +89,15 @@
 </script>
 
 <div class="f">
-  <label for="mic-sample">Проверка голоса</label>
+  <div class="test-header">
+    <div class="instructions">
+      <label for="mic-sample">Проверка голоса</label>
+      <small>Первую секунду помолчите, затем говорите 2–3 секунды. Запись доступна в этой вкладке две минуты.</small>
+    </div>
   <button id="mic-sample" type="button" class="btn" onclick={active ? clear : start}>
     {active ? "Остановить" : result ? "Повторить" : "Записать 5 секунд"}
   </button>
-  <small>Первая секунда — тишина. Затем скажите фразу за 2–3 секунды. Запись с колонки доступна в этой вкладке две минуты.</small>
+  </div>
   {#if error}<small class="err" role="alert">{error}</small>{/if}
   {#if active || result}
     {@const value = result ? result.peak : level}
@@ -121,11 +125,17 @@
 </div>
 
 <style>
-  .measurement {grid-column:1/-1;width:100%;min-width:0;display:grid;gap:10px;font-size:14px;line-height:1.45;font-variant-numeric:tabular-nums}
+  .test-header {display:flex;flex-wrap:wrap;gap:10px 20px;align-items:center;justify-content:space-between;min-width:0}
+  .instructions {display:grid;gap:4px;flex:1 1 265px;min-width:0}
+  .instructions label {font-weight:550;font-size:14px}
+  .instructions small {color:var(--fg2);line-height:1.45;font-size:12.5px}
+  .test-header button {flex:none;white-space:nowrap}
+  .measurement {grid-template-columns:minmax(0,1fr);margin-top:8px;width:100%;min-width:0;display:grid;gap:10px;font-size:14px;line-height:1.45;font-variant-numeric:tabular-nums}
   .line {display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 10px}
   .track {position:relative;border-radius:6px;background:color-mix(in srgb,currentColor 12%,transparent);height:12px}
   .fill {height:100%;border-radius:6px;transition:width 70ms}
   i {position:absolute;top:-3px;bottom:-3px;width:2px;background:currentColor}
   audio {width:100%;max-width:100%;height:42px}
   .measurement button {justify-self:start}
+  .measurement div {overflow-wrap:anywhere}
 </style>

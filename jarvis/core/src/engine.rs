@@ -5459,7 +5459,12 @@ impl Engine {
             Some((o, epoch)) => self.play_plugin_opening(o, &p, epoch)?,
             None => wake_at,
         };
-        let idle = p.effective_idle_s();
+        // Диалог, начатый плагином (вопрос «Назовите песню.» и т. п.), должен ждать ответ
+        // дольше обычного короткого idle профиля: иначе он закрывается через пару секунд тишины.
+        let mut idle = p.effective_idle_s();
+        if opening.is_some() {
+            idle = idle.max(65.0);
+        }
         let recipient = if p.engine == "chatgpt" && !p.is_classic() && p.chatgpt_dot_id.is_empty() {
             self.host.dialog_recipient(&source)
         } else { None };

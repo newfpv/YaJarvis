@@ -525,7 +525,7 @@ const NETWORK_WAIT: Duration = Duration::from_secs(60);
 /// Lua не отличает пустой список от пустого объекта: `required = {}` приходит как `{}`. Gemini из-за
 /// одного такого инструмента отклоняет весь разговор («value at top-level must be a list»), поэтому
 /// схемы плагинов приводим в порядок до отправки.
-fn tidy_schema(schema: &mut Value) {
+pub(crate) fn tidy_schema(schema: &mut Value) {
     let Some(map) = schema.as_object_mut() else { return };
     map.retain(|key, value| match key.as_str() {
         "required" => value.is_array(),

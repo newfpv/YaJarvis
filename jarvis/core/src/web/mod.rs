@@ -27,6 +27,7 @@ mod homeassistant;
 mod home;
 mod home_vendor;
 mod keys;
+mod mcp;
 mod memory;
 mod music;
 mod people;
@@ -73,6 +74,7 @@ pub struct Web {
     pub plugins: Arc<Host>,
     pub proxy: Arc<Proxy>,
     pub engine: Arc<crate::engine::Engine>,
+    pub mcp: Arc<crate::mcp::Mcp>,
     pub timers: Arc<crate::timers::Timers>,
     pub bio: Arc<crate::bio::BioStore>,
     pub data_dir: PathBuf,
@@ -116,8 +118,9 @@ impl Web {
         };
         let wifi_setup = crate::wifi_ap::WifiSetupManager::new(engine.clone(), mdns.clone(), maintenance);
         let sessions = auth::Sessions::open(&data_dir);
+        let mcp = engine.tools.mcp.clone().unwrap_or_else(|| crate::mcp::Mcp::new(store.clone(), proxy.clone(), &data_dir));
         Arc::new(Web {
-            store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater, wifi_setup, mdns, tls,
+            store, plugins, proxy, mcp, engine, timers, bio, data_dir, telemetry, updater, wifi_setup, mdns, tls,
             ha_announce_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             ha_announce_lock: Arc::default(),
             wake_update: Arc::default(),
@@ -291,6 +294,9 @@ pub fn router(app: App) -> Router {
         .route("/api/smartlife/qr", get(home_vendor::smartlife_qr))
         .route("/api/smartlife/refresh", post(home_vendor::smartlife_refresh))
         .route("/api/smartlife", axum::routing::delete(home_vendor::smartlife_logout))
+        .route("/api/mcp", get(mcp::list).post(mcp::add))
+        .route("/api/mcp/{id}", put(mcp::change).delete(mcp::remove))
+        .route("/api/mcp/{id}/refresh", post(mcp::refresh))
         .route("/api/plugins", get(plugins::list))
         .route("/api/plugins/catalog", get(plugins::catalog))
         .route("/api/plugins/install", post(plugins::install))

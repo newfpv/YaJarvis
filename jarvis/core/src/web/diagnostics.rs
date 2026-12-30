@@ -239,6 +239,14 @@ pub(crate) fn collect_secrets(s: &crate::settings::Settings) -> Vec<String> {
             push_secret(&mut set, &node.link);
         }
     }
+    for server in &s.mcp_servers {
+        push_secret(&mut set, &server.token);
+        push_secret(&mut set, &server.url);
+        // Ключ бывает и частью адреса: сервер может вернуть его в тексте ошибки.
+        for part in server.url.split(['/', '?', '&', '=']).filter(|part| part.len() >= 12 && part.bytes().any(|b| b.is_ascii_digit()) && !part.contains('.')) {
+            push_secret(&mut set, part);
+        }
+    }
     push_secret(&mut set, &s.password_hash);
     push_secret(&mut set, &s.session_key);
     push_secret(&mut set, &s.ha_bridge_token);

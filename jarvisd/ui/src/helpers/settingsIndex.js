@@ -102,6 +102,7 @@ export const settingsIndex = [
   ["Слова активации", "@", "имя ассистента джарвис", "Профиль"],
   ["Поиск в интернете", "@", "ассистент", "Модель"],
   ["Характер", "/people", null],
+  ["Новый сервер", "/mcp", "mcp внешние инструменты подключить сервис"],
 ];
 
 const sectionNames = {
@@ -109,7 +110,7 @@ const sectionNames = {
   "/speaker#alice": "Алиса и Джарвис", "/speaker#audio": "Звук", "/speaker#light": "Свет и часы", "/speaker#house": "Колонки дома",
   "/speaker#bluetooth": "Сеть", "/speaker#modes": "Режимы", "/speaker#wake": "Микрофоны", "/speaker#system": "Система",
   "/memory": "Память", "/connections": "Голос и ИИ", "/security": "Безопасность", "/security#updates": "Обновления",
-  "/security#backup": "Резервная копия", "/home-assistant": "Умный дом", "/people": "Люди", "@": "Ассистент",
+  "/security#backup": "Резервная копия", "/home-assistant": "Умный дом", "/people": "Люди", "/mcp": "Инструменты MCP", "@": "Ассистент",
 };
 
 const sectionName = (url) => sectionNames[url.split("?")[0]];

@@ -679,6 +679,22 @@ pub struct Prompt {
     pub text: String,
 }
 
+/// Внешний сервер инструментов (`mcp.rs`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServer {
+    pub id: String,
+    pub name: String,
+    /// В адресе у многих сервисов сидит ключ, поэтому на диске и в копии он хранится как секрет.
+    #[serde(rename = "secret_url")]
+    pub url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub token: String,
+    pub enabled: bool,
+    /// Инструменты, которые хозяин разрешил модели.
+    pub tools: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomVoice {
@@ -1024,6 +1040,8 @@ pub struct Settings {
     pub follow_up_s: f64,
     /// Режим общения: сколько минут тишины его заканчивают, 1–30.
     pub chat_quiet_min: i64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<McpServer>,
     pub memory: MemorySettings,
     #[serde(default)]
     pub context: ContextSettings,
@@ -1257,6 +1275,7 @@ impl Default for Settings {
             room_eq: [0; 5],
             follow_up_s: 6.0,
             chat_quiet_min: 5,
+            mcp_servers: vec![],
             memory: MemorySettings::default(),
             context: ContextSettings::default(),
             city: String::new(),

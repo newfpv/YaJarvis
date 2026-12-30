@@ -107,6 +107,7 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "chatgpt-chat-archive.jsonl",
     "profile-memory",
     "gemini-quota.json",
+    "mcp-tools.json",
     "timers.json",
     "delayed.json",
     "timers-missed.json",

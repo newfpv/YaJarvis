@@ -23,6 +23,7 @@ mod counter;
 mod deferred;
 mod delayed;
 mod dmix;
+mod mcp;
 mod memory;
 mod mp3_stream;
 mod music;
@@ -991,6 +992,9 @@ async fn run(f: Flags, store: settings::Store) {
     };
     tools.memory = Some(memory.clone());
     tools.timers = Some(timers.clone());
+    let mcp = mcp::Mcp::new(store.clone(), proxy.clone(), &f.data);
+    mcp.spawn();
+    tools.mcp = Some(mcp.clone());
     for (target, queue) in [(&mut tools.music, false), (&mut tools.music_queue, true)] {
         let (music, host, player_music) = (music.clone(), host.clone(), player.clone());
         *target = Some(Arc::new(move |req: tools::MusicPlayRequest| {

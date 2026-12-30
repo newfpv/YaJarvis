@@ -4466,7 +4466,7 @@ impl Engine {
             None => instructions,
         };
         let isolated = opening.filter(|o| o.prompt.is_some());
-        let hints = {
+        let mut hints = {
             let st = self.st.lock().unwrap();
             // Имя шёпотом могло послышаться, и подсказка про not_for_me нужна при любой настройке.
             // На вопрос плагина отвечают без имени: проверять обращение незачем.
@@ -4474,6 +4474,9 @@ impl Engine {
                 + if st.misheard { rules::MISHEARD } else if st.in_phrase.is_some() { rules::MENTIONED } else { "" }
                 + if s.whisper_reply { rules::WHISPER_RULES } else { "" } + if st.whispered { rules::WHISPER_NOW } else { "" }
         };
+        if opening.is_none() && self.music.alice.lock().unwrap().radio_playing() {
+            hints.push_str("\nПри начале разговора на этой колонке играло радио через Алису. Текущее состояние уточняй командой «что играет» через music_control.");
+        }
         if p.is_classic() {
             if let Some(o) = isolated {
                 // В Classic вопрос уже есть в истории как реплика ассистента.

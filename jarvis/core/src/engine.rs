@@ -6731,6 +6731,12 @@ impl Engine {
             note("таймер", answer);
             return HandleResult::DoneSay(answer.into());
         }
+        if fastcmd::resets_theme(&cmd) {
+            quiet();
+            let answer = self.store.reset_panel_theme();
+            note("панель", answer);
+            return HandleResult::DoneSay(answer.into());
+        }
         if crate::multiroom::house::matches(&cmd) {
             quiet();
             if let Some(answer)=self.rt.block_on(crate::multiroom::house::command_with_transcript(&cmd, text)){

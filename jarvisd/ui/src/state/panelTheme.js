@@ -1,13 +1,18 @@
 // Темы оформления, онлайн-каталог тем и раскладка виджетов главной страницы.
+import { ask } from "#helpers/ask.js";
 import { api, toast } from "#helpers/core.js";
 import { fontHref } from "#helpers/fonts.js";
+import { keepStyles } from "#helpers/keepStyles.js";
 import { reload } from "#state/panelState.js";
 
 let appliedRevision = -1;
 let latest = null;
+// «/themes?plain» открывает панель без темы: сменить её можно, даже если чужие стили спрятали кнопки.
+let plain = typeof location !== "undefined" && new URLSearchParams(location.search).has("plain");
 
 export function applyThemeCss(revision) {
   if (typeof document === "undefined") return;
+  if (plain) return document.getElementById("jarvis-theme-css")?.remove();
   const rev = Number(revision ?? 0);
   if (appliedRevision === rev && document.getElementById("jarvis-theme-css")) return;
   appliedRevision = rev;
@@ -35,6 +40,7 @@ export function applyThemeCss(revision) {
 }
 
 export function forceReloadThemeCss(revision) {
+  plain = false;
   appliedRevision = -1;
   applyThemeCss(revision ?? Date.now());
 }
@@ -78,6 +84,33 @@ export async function activateTheme(id, { overrides, resetOverrides = false } = 
   forceReloadThemeCss(res.theme?.revision);
   await reload().catch(() => {});
   return res;
+}
+
+// Примерка: стили несохранённой темы лежат отдельным листом, а листок включённой темы на это время выключен.
+let trial = null;
+let trialTurn = 0;
+
+export async function tryTheme(payload) {
+  const turn = ++trialTurn;
+  const { css } = await api("POST", "/api/panel/themes/preview", payload);
+  if (turn !== trialTurn) return;
+  trial ??= new CSSStyleSheet();
+  trial.replaceSync(css);
+  if (!document.adoptedStyleSheets.includes(trial)) document.adoptedStyleSheets = [...document.adoptedStyleSheets, trial];
+  const link = document.getElementById("jarvis-theme-css");
+  if (link) link.disabled = true;
+  syncMetaColors();
+  syncGoogleFont();
+}
+
+export function endThemeTrial() {
+  trialTurn++;
+  if (!trial || !document.adoptedStyleSheets.includes(trial)) return;
+  document.adoptedStyleSheets = document.adoptedStyleSheets.filter((sheet) => sheet !== trial);
+  const link = document.getElementById("jarvis-theme-css");
+  if (link) link.disabled = false;
+  syncMetaColors();
+  syncGoogleFont();
 }
 
 export async function saveCustomTheme(payload) {
@@ -154,16 +187,42 @@ export async function loadThemeCatalog(scope = "official", fresh = false) {
 }
 
 export async function installCatalogTheme(item, activate = true) {
-  const res = await api("POST", "/api/panel/themes/install", {
-    id: item.id || "",
-    repo: item.repo || "",
-    default_branch: item.default_branch || "main",
-    official: Boolean(item.official),
-    activate,
-  });
-  if (activate) forceReloadThemeCss(res.revision);
-  await reload().catch(() => {});
-  toast(res.warning || `Тема «${res.theme?.name || item.name}» установлена`, Boolean(res.warning));
+  const install = async (allow_css) => {
+    const res = await api("POST", "/api/panel/themes/install", {
+      id: item.id || "",
+      repo: item.repo || "",
+      default_branch: item.default_branch || "main",
+      official: Boolean(item.official),
+      activate,
+      allow_css,
+    });
+    if (activate) forceReloadThemeCss(res.revision);
+    await reload().catch(() => {});
+    return res;
+  };
+  let res = await install(false);
+  const name = res.theme?.name || item.name;
+  // Чужие стили подключаем, только когда человек прочитал, чем они опасны (#594).
+  if (res.css_skipped && await ask({
+    title: `У темы «${name}» есть свои стили`,
+    text: "Сейчас поставлены цвета, обои, шрифт и иконки. Свои стили меняют саму панель: могут спрятать кнопку или подменить надпись. "
+      + "Загружать что-то с чужих сайтов они не могут. Подключайте, если доверяете автору темы.\n\n"
+      + "Не понравятся — отключатся сами: через 20 секунд панель вернёт всё как было, если вы не нажмёте «Оставить». "
+      + "Позже хватит сказать «Джарвис, сбрось тему».",
+    ok: "Подключить стили",
+    no: "Только цвета",
+    danger: true, // по случайному Enter останутся только цвета
+  })) {
+    res = await install(true);
+    if (!await keepStyles(name)) {
+      const off = await api("DELETE", `/api/panel/themes/${encodeURIComponent(res.theme.id)}/css`);
+      forceReloadThemeCss(off.revision);
+      await reload().catch(() => {});
+      res = { ...res, css_skipped: true };
+    }
+  }
+  toast(res.css_skipped ? `Тема «${name}» установлена без своих стилей` : res.warning || `Тема «${name}» установлена`,
+    !res.css_skipped && Boolean(res.warning));
   return res;
 }
 

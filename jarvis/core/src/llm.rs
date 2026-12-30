@@ -291,8 +291,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
     }
     if !explicit.is_empty() && !matches!(explicit, "openai" | "live" | "chatgpt" | "gemini" | "grok") {
         // В классическом профиле модель выбирает панель (пусто — модель из настроек плагина).
-        // В живом режиме llm_model — это модель OpenAI для разговора, плагину её не передаём.
-        let model = if p.is_classic() { p.llm_model.as_str() } else { "" };
+        let model = p.plugin_text_model();
         return ask_plugin_inner(host, explicit, model, instructions, history, text, tools, &defs, access).await;
     }
     let id = if !explicit.is_empty() {
@@ -370,6 +369,9 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
             "grok"=>{let tools:Vec<_>=defs.iter().filter(|d|d["type"]=="function").map(|d|json!({"type":"function","function":{"name":d["name"],"description":d["description"],"parameters":d["parameters"]}})).collect();let mut body=json!({"model":model,"messages":messages,"stream":false});if !tools.is_empty(){body["tools"]=tools.into();}body},
             _=>{let mut tools=defs.clone();if p.web_search{tools.push(json!({"type":"web_search"}));}json!({"model":model,"instructions":instructions,"input":input,"tools":tools,"reasoning":{"effort":crate::chatgpt::effort(model,&p.effort)},"store":false,"stream":false})},
         };
+        if p.shared_text && id == "openai" && explicit == "openai" && p.priority {
+            body["service_tier"] = json!("priority");
+        }
         let response = if id == "gemini" {
             let tz = jiff::tz::TimeZone::get(&s.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
             let all_keys = crate::gemini_pool::effective_keys(&s.gemini_keys, &s.gemini_key);

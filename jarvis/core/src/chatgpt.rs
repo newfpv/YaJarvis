@@ -75,12 +75,16 @@ pub struct BrainReply {
 
 pub enum Brain {
     Subscription(Arc<dyn Fn(String) -> BoxFut<Result<BrainReply, String>> + Send + Sync>),
-    Plugin { host: Arc<Host>, id: String, turn: AtomicUsize },
+    Plugin { host: Arc<Host>, id: String, model: String, turn: AtomicUsize },
 }
 
 impl Brain {
     pub fn plugin(host: Arc<Host>, id: &str) -> Self {
-        Self::Plugin { host, id: id.to_owned(), turn: AtomicUsize::new(0) }
+        Self::plugin_model(host, id, "")
+    }
+
+    pub fn plugin_model(host: Arc<Host>, id: &str, model: &str) -> Self {
+        Self::Plugin { host, id: id.to_owned(), model: model.to_owned(), turn: AtomicUsize::new(0) }
     }
 
     /// Плагин ведёт собственный диалог. Не передаём историю колонки, настройки
@@ -90,13 +94,13 @@ impl Brain {
         task: &str,
         with_history: impl FnOnce(&str) -> String,
     ) -> Result<BrainReply, String> {
-        let (host, id, turn) = match self {
+        let (host, id, model, turn) = match self {
             Self::Subscription(ask) => return ask(with_history(task)).await,
-            Self::Plugin { host, id, turn } => (host, id, turn),
+            Self::Plugin { host, id, model, turn } => (host, id, model, turn),
         };
         let current = turn.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let error = "Нет ответа от выбранного помощника. Проверьте подключение.";
-        let query = crate::llm::ask_plugin(host, id, "", "Ответь кратко для озвучивания.",
+        let query = crate::llm::ask_plugin(host, id, model, "Ответь кратко для озвучивания.",
             &[], task, None, &[]);
         let answer = match tokio::time::timeout(Duration::from_secs(35), query).await {
             Ok(Ok(reply)) => reply.text,

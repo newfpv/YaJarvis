@@ -6,7 +6,7 @@
   import { realtimeDraft } from "../realtimeDraft.js";
   import { S } from "#state/panelState.js";
   import { pluginModels, spareAssistants, usesOpenAiModel } from "../profileDraft.js";
-  import { brainOptions, geminiTextModels, liveDelegateOptions, modelKind } from "./options.js";
+  import { brainOptions, geminiTextModels, modelKind } from "./options.js";
 
   let languages;
   try { languages = new Intl.DisplayNames(["ru"], { type: "language" }); } catch { /* старый браузер */ }
@@ -75,11 +75,11 @@
 
   let classic = $derived(profile.engine === "classic");
   const spares = spareAssistants(S.profiles, original.id);
-  let subscription = $derived(profile.engine === "chatgpt" || (classic && profile.llm_engine === "chatgpt"));
+  let subscription = $derived(profile.llm_engine === "chatgpt");
   let dotEnabled = $derived(profile.engine === "chatgpt" && profile.chatgpt_dot);
-  let usesGemini = $derived(profile.engine === "gemini" || (classic && profile.llm_engine === "gemini"));
+  let usesGemini = $derived(profile.engine === "gemini" || profile.llm_engine === "gemini");
   let agentEnabled = $derived(usesGemini && Boolean(profile.gemini_agent));
-  let openAiModel = $derived(profile.engine === "openai" || profile.engine === "chatgpt" || (classic && usesOpenAiModel(profile.llm_engine)));
+  let openAiModel = $derived(usesOpenAiModel(profile.llm_engine));
   let sttKind = $derived(modelKind(profile.stt_engine));
   let ttsKind = $derived(modelKind(profile.tts_engine));
   const afterReplyOptions = [["listen", "Слушать дальше"], ["asked", "Слушать, если спросил сам"], ["name", "Ждать имени"]];
@@ -97,7 +97,12 @@
   );
   // Плагины-провайдеры, которые отдают панели свой список моделей (select-настройка model/stt_model).
   let textPlugins = $derived(S.text_plugins || []);
-  let delegates = $derived(liveDelegateOptions(profile, textPlugins));
+  const splitRoutes = original.engine === "chatgpt" && !original.shared_text && !original.chatgpt_dot_id
+    && (original.live_delegate_plugin || "") !== (original.llm_plugin || "");
+  function changeTextProvider(id) {
+    draft.customLlm = "";
+    onedit({ llm_engine: id, priority: false });
+  }
   let sttPlugins = $derived(S.stt_plugins || []);
   let llmPlugin = $derived(pluginModels(textPlugins, profile.llm_engine));
   let sttPlugin = $derived(pluginModels(sttPlugins, profile.stt_engine));
@@ -263,26 +268,6 @@
             oninput={event => onedit({ chatgpt_dot_id: event.currentTarget.value.trim() })} />
           <small class="meta">Голос и инструкции звонка задаются в Dot. Если он недоступен, звонок завершится. Для местных команд и откликов используется голос из профиля.</small>
         </div>
-      {:else if delegates.length}
-        <div class="f">
-          <label for="p-live-delegate">Кому GPT-Live передаёт вопросы</label>
-          <SettingSelect id="p-live-delegate" label="Кому GPT-Live передаёт вопросы" description="p-live-delegate-hint"
-            value={profile.live_delegate_plugin || ""} options={delegates}
-            onchange={(id) => onedit({ live_delegate_plugin: id })} />
-          <small class="meta" id="p-live-delegate-hint">
-            {#if profile.live_delegate_plugin}
-              GPT-Live получает инструкцию передавать вопросы плагину. Плагин получает текст задачи без журнала колонки и сам ведёт контекст. При сбое переключения на штатную модель нет.
-              {#if !textPlugins.some(({ id }) => id === profile.live_delegate_plugin)}
-                Включите плагин в <a href="/connections/plugins">«Подключениях»</a> или выберите штатную модель.
-              {/if}
-            {:else}
-              GPT-Live ведёт разговор и распознаёт речь. Текстовая модель и настройка «Сколько думать» относятся к переписке и поручениям, например к поиску музыки.
-              {#if !textPlugins.length}
-                Для выбора другого обработчика включите текстовый плагин в <a href="/connections/plugins">«Подключениях»</a>.
-              {/if}
-            {/if}
-          </small>
-        </div>
       {/if}
     {/if}
 
@@ -304,38 +289,6 @@
         </div>
       {:else}
         {@render stageModel("stt", "Модель STT", sttKind, models.stt[sttKind])}
-      {/if}
-      <div class="f">
-        <label for="p-llm-engine">2. Текстовая модель (LLM)</label>
-        <select id="p-llm-engine" value={profile.llm_engine} onchange={(e) => onedit({ llm_engine: e.currentTarget.value })}>
-          {@render options(providers.llm)}
-        </select>
-      </div>
-      {#if !usesOpenAiModel(profile.llm_engine) && profile.llm_engine !== "local"}
-        {#if llmPlugin}
-          <div class="f" id="p-llm-custom-box">
-            <label for="p-llm-model-select">Модель</label>
-            <select id="p-llm-model-select" value={llmModelValue} onchange={(e) => { draft.customLlm = e.currentTarget.value; onchange(); }}>
-              <option value="">По умолчанию плагина{llmPlugin.default ? ` (${llmPlugin.default})` : ""}</option>
-              {#each llmPlugin.models as model (model)}<option value={model}>{model}</option>{/each}
-            </select>
-            <small class="meta">Список моделей — из настроек плагина «{llmPlugin.name}» в «Подключениях».</small>
-          </div>
-        {:else}
-          <div class="f" id="p-llm-custom-box">
-            <label for="p-llm-model-custom">Модель (необязательно)</label>
-            <input id="p-llm-model-custom" type="text" maxlength="160" list={profile.llm_engine === "gemini" ? "gemini-text-models" : undefined} bind:value={draft.customLlm} oninput={onchange}
-              placeholder={llmPlaceholders[profile.llm_engine] || "deepseek/deepseek-chat-v3-0324"} autocomplete="off">
-            {#if profile.llm_engine === "gemini"}
-              <datalist id="gemini-text-models">
-                {#each geminiTextModels.slice(1) as [id, label] (id)}<option value={id}>{label}</option>{/each}
-              </datalist>
-            {/if}
-          </div>
-        {/if}
-      {/if}
-      {#if profile.llm_engine === "local"}
-        <p class="note">Локальный режим без LLM: срабатывают умный дом, локальные таймеры, громкость, Bluetooth и локальные плагины. Нераспознанные фразы в облачную модель не отправляются.</p>
       {/if}
     {:else if engineReady && profile.engine === "eleven_realtime"}
       <div class="f">
@@ -386,18 +339,10 @@
           {/each}
         </div>
       </div>
-      {#if !profile.llm_plugin}
-        <div class="f">
-          <label for="p-gemini-text">Текстовая модель</label>
-          <select id="p-gemini-text" bind:value={draft.geminiText} onchange={onchange}>
-            {@render options(models.geminiText)}
-          </select>
-          <small class="meta">Переписка, поиск и поручения. Если модель перегружена или отвечает долго, ответит запасная.</small>
-        </div>
-      {/if}
+
     {/if}
 
-    {#if engineReady && usesGemini && !agentEnabled && !(profile.engine === "gemini" && profile.llm_plugin)}
+    {#if engineReady && profile.llm_engine === "gemini" && !agentEnabled}
       <div class="f">
         <label for="p-gemini-thinking">Сколько думать (Gemini) {@html tip("Управляет глубиной размышлений текстовой модели Gemini. «Минимум» даёт самый быстрый отклик на Gemini 3.6 / 3.5 Flash и Flash-Lite; на моделях без minimal (например Gemini 3.8 Flash) автоматически используется «Немного».")}</label>
         <SettingSelect id="p-gemini-thinking" label="Сколько думать (Gemini)"
@@ -429,7 +374,44 @@
       {/if}
     {/if}
 
-    {#if engineReady && openAiModel && !dotEnabled}
+    {#if engineReady}
+      <div class="f">
+        <label for="p-llm-engine">Провайдер текста</label>
+        <select id="p-llm-engine" value={profile.llm_engine} onchange={(e) => changeTextProvider(e.currentTarget.value)}>
+          {@render options(providers.llm.filter(([id]) => classic || (id !== "local" && (profile.engine !== "chatgpt" || id))))}
+        </select>
+      </div>
+      {#if splitRoutes}
+        <small class="note">Раньше чат и поручения использовали разные подключения. После сохранения оба будут использовать выбранного провайдера.</small>
+      {/if}
+      {#if !usesOpenAiModel(profile.llm_engine) && profile.llm_engine !== "local"}
+        {#if llmPlugin}
+          <div class="f" id="p-llm-custom-box">
+            <label for="p-llm-model-select">Модель</label>
+            <select id="p-llm-model-select" value={llmModelValue} onchange={(e) => { draft.customLlm = e.currentTarget.value; onchange(); }}>
+              <option value="">По умолчанию плагина{llmPlugin.default ? ` (${llmPlugin.default})` : ""}</option>
+              {#each llmPlugin.models as model (model)}<option value={model}>{model}</option>{/each}
+            </select>
+            <small class="meta">Список моделей — из настроек плагина «{llmPlugin.name}» в «Подключениях».</small>
+          </div>
+        {:else}
+          <div class="f" id="p-llm-custom-box">
+            <label for="p-llm-model-custom">Модель (необязательно)</label>
+            <input id="p-llm-model-custom" type="text" maxlength="160" list={profile.llm_engine === "gemini" ? "gemini-text-models" : undefined} bind:value={draft.customLlm} oninput={onchange}
+              placeholder={llmPlaceholders[profile.llm_engine] || "deepseek/deepseek-chat-v3-0324"} autocomplete="off">
+            {#if profile.llm_engine === "gemini"}
+              <datalist id="gemini-text-models">
+                {#each geminiTextModels.slice(1) as [id, label] (id)}<option value={id}>{label}</option>{/each}
+              </datalist>
+            {/if}
+          </div>
+        {/if}
+      {/if}
+      {#if profile.llm_engine === "local"}
+        <p class="note">Локальный режим без LLM: срабатывают умный дом, локальные таймеры, громкость, Bluetooth и локальные плагины. Нераспознанные фразы в облачную модель не отправляются.</p>
+      {/if}
+    {/if}
+    {#if engineReady && openAiModel}
       <div class="f">
         <label for="p-model">Текстовая модель {@html tip("Чем умнее модель, тем дольше она думает. Для голосового помощника обычно хватает самой быстрой.")}</label>
         <select id="p-model" value={draft.backend} onchange={(e) => changeBackend(e.currentTarget.value)}>
@@ -441,22 +423,12 @@
         <SettingSelect id="p-effort" label="Сколько думать" value={effort} options={efforts.map(key => [key, effortLabels[key] || key])}
           onchange={(next) => { requestedEffort = next; onchange(); }} />
       </div>
-      {#if !subscription}
+      {#if profile.llm_engine === "openai"}
         <div class="f">
           <label for="p-priority">Приоритет {@html tip("Запросы обрабатываются в быстрой очереди OpenAI: ответ быстрее, но стоит дороже.")}</label>
           <SettingSelect label="Приоритет" id="p-priority" value={profile.priority} onchange={(next) => onedit({ priority: next })} />
         </div>
       {/if}
-    {/if}
-    {#if engineReady && !classic && providers.text.length}
-      <div class="f">
-        <label for="p-llm-plugin">Текстовая модель из плагина</label>
-        <select id="p-llm-plugin" value={profile.llm_plugin || ""} onchange={(e) => onedit({ llm_plugin: e.currentTarget.value })}>
-          <option value="">По настройкам ассистента</option>
-          {@render options(providers.text)}
-        </select>
-        <small>{delegates.length ? "Для переписки. Обработчик голосовых вопросов GPT-Live выбирается отдельно выше." : "Используется в переписке и при ответе голосовому плагину."}</small>
-      </div>
     {/if}
     {#if engineReady && classic}
       <div class="f">

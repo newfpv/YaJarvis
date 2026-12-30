@@ -42,6 +42,15 @@ export function createProfile(base, state) {
     profile.tts_engine ||= builtin || state.tts_plugins?.[0]?.id || "elevenlabs";
   }
   profile.llm_engine ||= profile.llm_plugin || "";
+  if (!profile.shared_text) {
+    // Раньше флаг по умолчанию был true, но в запрос не попадал.
+    profile.priority = false;
+    if (profile.engine !== "classic") {
+      const plugin = profile.llm_engine || profile.live_delegate_plugin;
+      profile.llm_engine = plugin || (["openai","chatgpt","gemini","grok"].includes(profile.engine) ? profile.engine : "");
+      if (plugin && !builtInLlm.includes(plugin)) profile.llm_model = "";
+    }
+  }
   const llmPlugin = pluginModels(state.text_plugins, profile.llm_engine);
   if (llmPlugin) {
     // Старое значение от другого провайдера (например gpt-6-luna) не должно включаться как выбор:
@@ -82,7 +91,7 @@ export function profilePayload(profile, models) {
   else if (!profile.chatgpt_dot) delete payload.chatgpt_dot_id;
   else payload.chatgpt_dot_id = (profile.chatgpt_dot_id || "").trim();
   delete payload.chatgpt_dot;
-  const usesGemini = profile.engine === "gemini" || (profile.engine === "classic" && profile.llm_engine === "gemini");
+  const usesGemini = profile.engine === "gemini" || profile.llm_engine === "gemini";
   if (!usesGemini || !profile.gemini_agent) delete payload.gemini_agent_id;
   else payload.gemini_agent_id = (profile.gemini_agent_id || "").trim();
   payload.gemini_thinking_level = usesGemini ? (profile.gemini_thinking_level || "minimal") : "";
@@ -105,13 +114,14 @@ export function profilePayload(profile, models) {
     else if (profile.tts_engine !== "elevenlabs") payload.voice = profile.tts_voice;
   } else {
     payload.mode = "live";
-    // Модель OpenAI нужна только движкам, которые ходят в OpenAI. Gemini и Grok берут свою (#81).
-    const own = ["gemini", "grok"].includes(profile.engine);
-    payload.backend_model = own ? "" : models.backend;
-    payload.llm_model = profile.engine === "gemini" ? models.geminiText : payload.backend_model;
-    payload.llm_engine = payload.llm_plugin = profile.llm_plugin || "";
+    payload.llm_plugin = builtInLlm.includes(profile.llm_engine) ? "" : profile.llm_engine;
+    payload.backend_model = usesOpenAiModel(profile.llm_engine) ? models.backend : "";
+    payload.llm_model = usesOpenAiModel(profile.llm_engine) ? models.backend : models.customLlm;
     payload.live_model = models.live;
     payload.gemini_models = profile.engine === "gemini" ? (models.geminiModels || []) : [];
   }
+  payload.shared_text = true;
+  payload.live_delegate_plugin = "";
+  payload.priority = profile.llm_engine === "openai" && Boolean(profile.priority);
   return payload;
 }

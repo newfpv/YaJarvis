@@ -4500,16 +4500,30 @@ impl Engine {
     /// или выбранный плагин. Выбор на весь звонок, в том числе если плагин временно выключен.
     fn brain(&self, p: &Profile, opening: Option<&PluginOpening>, tools: Arc<Tools>) -> chatgpt::Brain {
         if let Some(id) = p.live_delegate() {
-            return chatgpt::Brain::plugin(self.host.clone(), id);
+            return chatgpt::Brain::plugin_model(self.host.clone(), id, p.plugin_text_model());
         }
         let (host, p) = (self.host.clone(), p.clone());
+        // Разные модели в чате и поручениях неожиданно меняют ответы одного
+        // ассистента. Для пользователя это выглядит как «другой Джарвис».
+        let store = self.store.clone();
         // Голосовая модель и бэкенд получают контекст независимо друг от друга.
         let question = opening.map(|o| crate::llm::Turn { role: "assistant", content: o.text.clone() });
         chatgpt::Brain::Subscription(Arc::new(move |task: String| {
             let (host, tools, p) = (host.clone(), tools.clone(), p.clone());
             let question = question.clone();
+            let store = store.clone();
             Box::pin(async move {
                 crate::llm::check_prompt_access(tools.prompt_access())?;
+                if p.shared_text && !matches!(p.effective_llm_engine(), "" | "chatgpt") {
+                    let (ctx, defs) = tools.prepare().await;
+                    let instr = format!("{}{ctx}", rules::BACKEND_RULES);
+                    let mut history: Vec<_> = question.into_iter().collect();
+                    history.extend(crate::deferred::backend_history());
+                    let reply = crate::llm::ask_with_history_detail(
+                        &host, &store.get(), &p, &instr, &history, &task, &tools, defs,
+                    ).await?;
+                    return Ok(chatgpt::BrainReply { text: reply.text, close_dialog: reply.close_dialog });
+                }
                 // вход и подготовка дома параллельно; инструменты зависят от загруженного каталога
                 let t0 = Instant::now();
                 let ((ctx, defs), auth) = tokio::join!(tools.prepare(), async {

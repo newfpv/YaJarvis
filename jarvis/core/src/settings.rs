@@ -427,6 +427,9 @@ pub struct Profile {
     /// Обработчик задач GPT-Live по подписке. Пусто — штатная модель ChatGPT.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub live_delegate_plugin: String,
+    /// Старые профили сохраняют маршруты до явного сохранения в новой панели.
+    #[serde(default)]
+    pub shared_text: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub gemini_agent_id: String,
     pub live_model: String,
@@ -520,8 +523,20 @@ impl Profile {
     }
 
     pub fn live_delegate(&self) -> Option<&str> {
-        (self.engine == "chatgpt" && !self.is_classic() && self.chatgpt_dot_id.is_empty()
-            && !self.live_delegate_plugin.is_empty()).then_some(&self.live_delegate_plugin)
+        if self.engine != "chatgpt" || self.is_classic() || !self.chatgpt_dot_id.is_empty() {
+            return None;
+        }
+        if self.shared_text {
+            return match self.effective_llm_engine() {
+                "" | "chatgpt" | "openai" | "live" | "gemini" | "grok" | "local" => None,
+                plugin => Some(plugin),
+            };
+        }
+        (!self.live_delegate_plugin.is_empty()).then_some(&self.live_delegate_plugin)
+    }
+
+    pub fn plugin_text_model(&self) -> &str {
+        if self.shared_text || self.is_classic() { &self.llm_model } else { "" }
     }
 
     pub fn is_classic(&self) -> bool {
@@ -2573,5 +2588,23 @@ mod stt_model_tests {
         assert_eq!(m("gemini", ""), "gemini-3.5-transcribe");
         assert_eq!(m("gemini", "gemini-3.5-transcribe-live"), "gemini-3.5-transcribe");
         assert_eq!(m("gemini", " gemini-transcribe-1 "), "gemini-transcribe-1");
+    }
+}
+
+#[test]
+fn shared_text_respects_legacy_routing_and_dot() {
+    let mut p = Profile { engine:"chatgpt".into(), mode:"live".into(), llm_engine:"example".into(),
+        live_delegate_plugin:"legacy".into(), llm_model:"selected".into(), ..Default::default() };
+    assert_eq!(p.live_delegate(), Some("legacy"));
+    assert_eq!(p.plugin_text_model(), "");
+    p.shared_text = true;
+    assert_eq!(p.live_delegate(), Some("example"));
+    assert_eq!(p.plugin_text_model(), "selected");
+    p.chatgpt_dot_id = "dot".into();
+    assert_eq!(p.live_delegate(), None);
+    p.chatgpt_dot_id.clear();
+    for id in ["openai", "gemini", "grok", "chatgpt"] {
+        p.llm_engine = id.into();
+        assert_eq!(p.live_delegate(), None);
     }
 }

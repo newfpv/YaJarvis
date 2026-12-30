@@ -154,6 +154,14 @@
       .then((data) => tapScenes = (data.entities || []).filter((e) => e.entity_id.startsWith("scene.")))
       .catch(() => {});
   });
+  // Двойное касание занято сценарием умного дома — старая настройка не действует.
+  let tapScenario = $state(false);
+  $effect(() => {
+    if (section !== "modes") return;
+    api("GET", "/api/home", undefined, { signal })
+      .then((data) => tapScenario = !!data.double_tap_used)
+      .catch(() => {});
+  });
 
   onMount(() => () => controller.abort());
 
@@ -694,6 +702,12 @@
         {#each tapScenes as scene (scene.entity_id)}<option value={scene.entity_id}>{scene.attributes?.friendly_name || scene.entity_id}</option>{/each}
         {#if settings.double_tap_scene && !tapScenes.some(s=>s.entity_id===settings.double_tap_scene)}<option value={settings.double_tap_scene}>{settings.double_tap_scene}</option>{/if}
       </select>
+      <small>{#if tapScenario}Сейчас касание запускает <a href="/home-assistant">сценарий умного дома</a>, этот выбор не действует.{:else}Больше действий — в <a href="/home-assistant">сценариях умного дома</a>.{/if}</small>
+    </div>
+  {:else if tapScenario}
+    <div class="f">
+      <span class="lbl">Двойное касание «Алисы»</span>
+      <small>Запускает <a href="/home-assistant">сценарий умного дома</a>.</small>
     </div>
   {/if}
   {@render modeSwitch("dnd","Не беспокоить","Напоминания и объявления молчат, их можно спросить: «что я пропустил». Таймеры и будильники прозвучат.")}

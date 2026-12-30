@@ -81,6 +81,9 @@ impl Engine {
             if fastcmd::only_no_schedule_action(command) {
                 return Ok("Ничего не менял.".into());
             }
+            if fastcmd::restarts_self(command) {
+                return Ok(self.restart_soon().into());
+            }
             if crate::bluetooth::asks_status(command) {
                 return Ok(crate::bluetooth::status_reply().await);
             }

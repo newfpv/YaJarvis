@@ -121,7 +121,12 @@ fn mic_state(app: &App) -> Mic {
     }
 }
 
-fn restart() -> ! {
+/// Есть ли кому поднять ядро обратно.
+pub(crate) fn supervised() -> bool {
+    std::env::var_os("JARVIS_READY_PATH").is_some()
+}
+
+pub(crate) fn restart() -> ! {
     // Сначала по-хорошему: обработчик SIGTERM остановит плагины. Если ядро зависло — выходим сами.
     #[cfg(unix)]
     unsafe {

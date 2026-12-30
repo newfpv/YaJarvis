@@ -1082,6 +1082,24 @@ pub fn wake_confusion(text: &str) -> bool {
         && !n.split_whitespace().any(|w| matches!(w, "джарвис" | "jarvis"))
 }
 
+re!(RESTART_SELF, concat!(r"^(?:пожалуйста )?(?:перезапустись|перезагрузись|(?:перезапусти|перезагрузи) (?:себя|джарвиса?))",
+    r"(?: пожалуйста)?$"));
+
+/// «Перезагрузись» (#607): перезапустить самого Джарвиса. Только целая фраза: колонку, роутер и лампу это не трогает.
+pub fn restarts_self(text: &str) -> bool {
+    RESTART_SELF.is_match(&norm_text(text))
+}
+
+#[test]
+fn only_jarvis_himself_is_restarted_by_voice() {
+    for text in ["Перезагрузись", "перезапустись, пожалуйста", "Перезагрузи себя", "перезапусти Джарвиса"] {
+        assert!(restarts_self(text), "{text}");
+    }
+    for text in ["перезагрузи роутер", "перезагрузи колонку", "перезапусти таймер", "он сказал перезагрузись", "как перезагрузить Джарвиса", "перезапусти песню"] {
+        assert!(!restarts_self(text), "{text}");
+    }
+}
+
 #[test]
 fn theme_is_reset_only_by_a_whole_phrase() {
     for text in ["Сбрось тему", "сбрось тему панели, пожалуйста", "Верни обычную тему", "поставь стандартное оформление панели"] {

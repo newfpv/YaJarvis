@@ -8332,6 +8332,10 @@ fn parse_alice_volume(line: &str) -> Option<(i64, bool)> {
 fn parse_alice_player_frame(line: &str) -> Option<&'static str> {
     let (_, rest) = line.split_once("Parsed frames=[")?;
     let inside = rest.split(']').next()?;
+    // На Миди здесь все догадки сразу: у «выключи свет» после умного дома стоит и пауза плеера (#579).
+    if inside.split(',').any(|frame| frame.trim().starts_with("alice.iot.")) {
+        return None;
+    }
     for frame in inside.split(',') {
         match frame.trim() {
             "personal_assistant.scenarios.player.pause" => return Some("pause"),
@@ -8435,6 +8439,10 @@ fn cmd_spot_input<'a>(
 fn spot_stop_accepted(phrase: &str, conf: Option<f32>, ear: Ear, urgent: bool, answering: bool, music_playing: bool) -> bool {
     let Some(c) = conf else { return true; };
     if !c.is_finite() { return false; }
+    // Настоящие «следующий» и «назад» приходили от 0,28, а с 0,21 за команду сошло имя «Алиса» (#589).
+    if ["следующ", "предыдущ", "назад"].iter().any(|word| fastcmd::norm_text(phrase).contains(word)) {
+        return c >= 0.25;
+    }
     let needed = if urgent { Ear::Keen } else if music_playing { Ear::Music } else { Ear::Factory };
     if ear > Ear::Keen && ear >= needed { return true; }
     let min = match (fastcmd::norm_text(phrase).as_str(), needed) {
@@ -11289,6 +11297,11 @@ end}"#).unwrap();
             super::parse_alice_player_frame("[info] Parsed frames=[personal_assistant.scenarios.music_play]"),
             None
         );
+        // «Выключи свет» на Миди (#579).
+        assert_eq!(
+            super::parse_alice_player_frame("[local_begemot_classifier.cpp:45] Parsed frames=[alice.iot.action.capability.on_off, alice.iot.turn_off_device, personal_assistant.scenarios.player.pause]"),
+            None
+        );
 
         assert!(super::is_jarvis_alice_log("routeDirective foo via AliceCapability, vins=jarvis-123"));
         assert!(super::is_jarvis_alice_log("requestId=jarvis-123"));
@@ -11569,6 +11582,9 @@ end}"#).unwrap();
         assert!(ok("стоп", Some(0.72), Ear::Factory, true, false));
 
         assert!(ok("стоп", None, Ear::Keen, false, false) && !ok("стоп", Some(f32::NAN), Ear::Factory, false, false));
+        // Трек: настоящие «следующий» 0,28 и «назад» 0,29 проходят, «Алиса» с 0,21 — нет (#589).
+        assert!(ok("следующий", Some(0.28), Ear::Music, false, true) && ok("назад", Some(0.29), Ear::Music, false, true));
+        assert!(!ok("следующий", Some(0.21), Ear::Music, false, true) && ok("дальше", Some(0.71), Ear::Factory, false, true));
         assert!(ok("громче", Some(0.20), Ear::Keen, true, false) && ok("хватит", Some(0.20), Ear::Music, false, true));
     }
 

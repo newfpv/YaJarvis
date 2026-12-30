@@ -433,7 +433,7 @@ strip = true
 | `configure` | `Plugin::configure(&self, settings)` | обновить внутренний `RwLock`/`Mutex` | **5 с** |
 | `"command"` | `params`: JSON-строка (нормализованная фраза) | `Ok(json!("Ответ"))`, `{ handled, answer, state? }`, `{ passthrough: true }` или `Ok(Value::Null)` | **2 с** |
 | `"event"` | `{ type, ts, profile, engine, ... }` | `Ok(Value::Null)` (при `provides`/`permissions` `"events"`) | **2 с** |
-| `"voice.command"` | `{ source, phrase, text }` | `{ status: "handled"\|"declined"\|"failed", answer? }` | **15–20 с** |
+| `"voice.command"` | `{ source, phrase, text, profile? }` | `{ status: "handled"\|"declined"\|"failed", answer? }` | **15–20 с** |
 | `"panel.action"` | `{ action, step, value }` | `{ message }` или `{ prompt: { step, type, label, options? } }` | **21 с** |
 | `"tool"` | `params`: `{"name": "...", "arguments": {...}, "caller"?: "id", "request_id"?: "..."}` (`caller`/`request_id` есть, когда зовёт другой плагин, `0.11.2+`) | `Ok(json!("Ответ"))`, любой JSON или `Err(msg)` | **15 с** (от плагинов: их `timeout_ms`, до 60 с) |
 | `"llm.chat"` | `{ messages, model, tools }` | строка или `{ text, tool_calls }` | **30 с** |
@@ -732,5 +732,7 @@ jobs:
    - `build.sh` / CI подставляет `"arch": "armv7"` в `jarvis-plugin-armv7.zip` и `"arch": "arm64"` в `jarvis-plugin-arm64.zip`.
 4. **Инструкция для пользователя в конце ответа**:
    - напомни создать **новый публичный репозиторий (не форк!)** с именем `yajarvis-<id>`, добавить в **About -> Topics** темы `yajarvis-plugin` и `yajarvis-<category>`, держать актуальный `plugin.json` на теге релиза и опубликовать обычный **GitHub Release** (не Draft / не Pre-release) с `jarvis-plugin.zip` или `jarvis-plugin-arm64.zip` / `jarvis-plugin-armv7.zip`.
+
+При `init.info.voice_command_profile == true` команда `voice.command` с `source: "assistant"` содержит `profile` — ID ассистента, который ведёт этот разговор (Classic и Live). Это не ID говорящего человека. Lua получает то же поле в `voice_command(req)`. При отдельном слове плагина (`source: "keyword"`) ассистент не выбирался, поля нет. Учитывайте отсутствие поля и в старых сборках.
 
 Для голосового доступа объявите `command_prefixes` для запросов после штатного вызова (`voice.command` 15 с), `wake_phrase` для отдельного слова из словаря станции или оба поля, и реализуйте `voice.command` (Rust) / `voice_command` (Lua с правом `commands`). Используйте `local_stt` только для распознавателя на устройстве или в домашней сети.

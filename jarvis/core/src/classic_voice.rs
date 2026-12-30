@@ -732,7 +732,7 @@ impl Classic {
             self.dialog.finish_turn("");
             return Ok(());
         }
-        if !llm_only && let Some((owner,answer))=context.host.voice_prefix_command(command).await {
+        if !llm_only && let Some((owner,answer))=context.host.voice_prefix_command(command, &context.profile.id).await {
             self.dialog.annotate(&owner,&answer);
             self.speak(context,&answer,generation).await?;
             self.dialog.finish_turn("");

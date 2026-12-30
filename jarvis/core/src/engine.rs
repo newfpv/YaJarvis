@@ -4657,10 +4657,9 @@ impl Engine {
             }
         }
         if include_memory {
-            match &self.tools.memory {
+            match self.tools.dialog_memory(s, &p.id) {
                 Some(m) => {
-                    let scope = crate::memory::memory_scope(&self.store, s, &p.id);
-                    text += &crate::memory::instructions_with(&m.scoped(scope.as_deref()), p.engine == "chatgpt", &s.context);
+                    text += &crate::memory::instructions_with(&m, p.engine == "chatgpt", &s.context);
                 }
                 None => {
                     let h = self.journal.history();
@@ -4848,17 +4847,6 @@ impl Engine {
         }))
     }
 
-    fn chat_thread(&self, scope: Option<&str>) -> String {
-        if let Some(m) = &self.tools.memory {
-            return m.scoped(scope).thread();
-        }
-        std::fs::read(self.data.join("chatgpt-chat.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v.get("id").and_then(|x| x.as_str()).map(String::from))
-            .unwrap_or_default()
-    }
-
     /// Чем шептать ответ: синтез Gemini тем же голосом. У других движков голос свой, и чужим шёпотом
     /// он не заменяется.
     fn whisper_synth(&self, s: &Settings, p: &Profile) -> Option<crate::hushed::Synth> {
@@ -4899,7 +4887,7 @@ impl Engine {
             None => instructions,
         };
         let isolated = opening.filter(|o| o.prompt.is_some());
-        let hints = {
+        let mut hints = {
             let st = self.st.lock().unwrap();
             // Имя шёпотом могло послышаться, и подсказка про not_for_me нужна при любой настройке.
             // На вопрос плагина отвечают без имени: проверять обращение незачем.
@@ -4909,6 +4897,9 @@ impl Engine {
                 + if st.misheard { rules::MISHEARD } else if st.in_phrase.is_some() { rules::MENTIONED } else { "" }
                 + if s.whisper_reply { rules::WHISPER_RULES } else { "" } + if st.whispered { rules::WHISPER_NOW } else { "" }
         };
+        if opening.is_none() && self.music.alice.lock().unwrap().radio_playing() {
+            hints.push_str("\nПри начале разговора на этой колонке играло радио через Алису. Текущее состояние уточняй командой «что играет» через music_control.");
+        }
         if p.is_classic() {
             if let Some(o) = isolated {
                 // В Classic вопрос уже есть в истории как реплика ассистента.
@@ -5003,6 +4994,7 @@ impl Engine {
             );
         }
         let dot = p.engine == "chatgpt" && !p.chatgpt_dot_id.is_empty();
+        let (memory, thread) = chatgpt::voice_memory(&self.tools, s, &p.id);
         chatgpt::ChatGptSession::open(
             &self.rt,
             chatgpt::Open {
@@ -5011,13 +5003,13 @@ impl Engine {
                 speaker,
                 host: self.host.clone(),
                 voice: p.voice.clone(),
-                thread: if dot || direct_answer || p.live_delegate().is_some() { serde_json::Value::Null } else { self.chat_thread(s.memory.separate.then_some(p.id.as_str())).into() },
+                thread: if dot || direct_answer || p.live_delegate().is_some() { serde_json::Value::Null } else { thread },
                 instructions: if direct_answer { "Только распознай реплику. Не отвечай и не делегируй задачи.".into() }
                     else if dot { String::new() } else { context(self.voice_instructions_with_wake(s, p, phrase) + &hints) },
                 brain: (!dot && !direct_answer).then(|| self.brain(p, opening)),
                 timers: Some(self.timers.clone()),
                 journal: self.journal.clone(),
-                memory: self.tools.memory.as_ref().map(|m| m.scoped(s.memory.separate.then_some(p.id.as_str()))),
+                memory,
                 proxy: Some(self.proxy.clone()),
             },
         )
@@ -7188,7 +7180,7 @@ impl Engine {
             note("Bluetooth", &answer);
             return HandleResult::DoneSay(answer);
         }
-        if let Some((id, answer)) = self.rt.block_on(self.host.voice_prefix_command(&cmd)) {
+        if let Some((id, answer)) = self.rt.block_on(self.host.voice_prefix_command(&cmd, &profile.id)) {
             quiet();
             note(&id, &answer);
             return HandleResult::DoneSay(answer);

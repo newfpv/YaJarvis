@@ -436,6 +436,11 @@ pub fn alice_music_request(bare: &str) -> bool {
     MUSIC_PLAY.is_match(bare) && MUSIC_WORDS.is_match(bare) && !NOT_MUSIC.is_match(bare)
 }
 
+/// Запуск музыки и управление плеером должны учитывать один и тот же выбор источника.
+pub(crate) fn music_intent(bare: &str) -> bool {
+    alice_music_request(bare) || crate::music::command(bare).is_some()
+}
+
 /// Просьба из тех, что выполняет только Алиса: вернуть её без имени, чтобы отдать Алисе.
 pub fn alice_skill(text: &str) -> Option<String> {
     let bare = strip_lead(&norm_text(text));
@@ -463,7 +468,7 @@ pub fn alice_skill_for_opts(text: &str, yandex_music: bool, allow_schedule: bool
     if !allow_schedule && alice_schedule(text) != AliceSchedule::None {
         return None;
     }
-    alice_skill(text).filter(|b| yandex_music || !alice_music_request(b))
+    alice_skill(text).filter(|b| yandex_music || !music_intent(b))
 }
 
 /// Короткая команда умного дома без обращения к каталогу устройств — её можно отдать Алисе целиком.

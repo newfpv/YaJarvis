@@ -312,6 +312,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phrase_validation_accepts_allowed_and_rejects_punctuation() {
+        assert_eq!(phrase("  Эй   Оскар  ").as_deref(), Ok("Эй Оскар"));
+        assert_eq!(phrase("Эй-Оскар").as_deref(), Ok("Эй-Оскар"));
+        assert_eq!(phrase("O'Connor").as_deref(), Ok("O'Connor"));
+        assert_eq!(phrase("О’Коннор 2").as_deref(), Ok("О’Коннор 2"));
+        assert!(phrase("Эй, Оскар").is_err());
+        assert!(phrase("Оскар!").is_err());
+        assert!(phrase("12345").is_err());
+        assert!(phrase("---").is_err());
+        assert!(phrase(&"а".repeat(49)).is_err());
+    }
+
+    #[test]
     fn named_model_can_be_loaded_and_rolled_back_without_touching_builtin() {
         let root = std::env::temp_dir().join(format!(
             "jarvis-wake-profile-{}",

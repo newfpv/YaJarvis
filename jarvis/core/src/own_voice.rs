@@ -179,6 +179,7 @@ impl Guard {
             return Verdict::Person;
         }
         saved.false_stops.push(unix);
+        crate::health::self_stop();
         let count = saved.false_stops.len();
         let verdict = if count >= LIMIT {
             let days = if saved.pauses == 0 { 1 } else { 7 };

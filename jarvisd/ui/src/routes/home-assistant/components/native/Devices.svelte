@@ -2,7 +2,7 @@
   import { ask } from "#helpers/ask.js";
   import { api, tip, toast } from "#helpers/core.js";
   import { svg } from "../model.js";
-  import { KINDS, brief, iconFor, isPowered, ago } from "./home.js";
+  import { KINDS, brief, canIdentify, iconFor, isPowered, ago } from "./home.js";
 
   let { data, reload } = $props();
 
@@ -251,10 +251,16 @@
       <button type="button" class="x" aria-label="Закрыть" onclick={() => openedId = ""}>{@html svg("x")}</button>
     </div>
 
-    {#if isPowered(opened)}
+    {#if isPowered(opened) || canIdentify(opened)}
       <div class="row">
-        <button type="button" class="btn sm" class:primary={opened.state?.on !== true} onclick={() => control(opened, { on: true })}>Включить</button>
-        <button type="button" class="btn sm" class:primary={opened.state?.on === true} onclick={() => control(opened, { on: false })}>Выключить</button>
+        {#if isPowered(opened)}
+          <button type="button" class="btn sm" class:primary={opened.state?.on !== true} onclick={() => control(opened, { on: true })}>Включить</button>
+          <button type="button" class="btn sm" class:primary={opened.state?.on === true} onclick={() => control(opened, { on: false })}>Выключить</button>
+        {/if}
+        {#if canIdentify(opened)}
+          <button type="button" class="btn sm" disabled={busy === opened.id} title="Устройство помигает 5 секунд, чтобы его было легко узнать"
+            onclick={() => control(opened, { identify: 5 })}>Найти</button>
+        {/if}
       </div>
     {/if}
     {#if opened.endpoints?.some((e) => e.inputs.includes(8))}

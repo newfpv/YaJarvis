@@ -46,6 +46,11 @@ export function isPowered(d) {
   return ["light", "socket", "switch"].includes(d.kind) || (d.kind === "other" && typeof d.state?.on === "boolean");
 }
 
+// Кнопка «Найти» нужна, только если устройство умеет Identify (кластер 0x0003): тогда оно мигает.
+export function canIdentify(d) {
+  return !!d?.endpoints?.some((e) => e.inputs?.includes(3));
+}
+
 export function iconFor(d) {
   const s = d.state || {};
   if (d.kind === "light") return "bulb";

@@ -175,7 +175,7 @@ impl PluginVoice {
                 None => (String::new(), Vec::new()),
             };
             let mut instructions = if context.is_empty() { o.instructions } else { format!("{}\n{context}", o.instructions) };
-            instructions.push_str(&crate::bio::speaker_note(o.speaker).await);
+            instructions.push_str(&crate::bio::speaker_note(o.speaker, true).await);
             (instructions, tools)
         };
         if revoked() || self.cancelled.load(Ordering::SeqCst) {

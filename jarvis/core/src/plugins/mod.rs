@@ -803,6 +803,10 @@ pub fn newer(a: &str, b: &str) -> bool {
 #[serde(default)]
 pub struct PluginState {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dialog_memory_allowed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dialog_tools_allowed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dialog_prompt_allowed: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dialog_start_allowed: bool,
@@ -831,7 +835,7 @@ pub struct PluginState {
 
 impl Default for PluginState {
     fn default() -> Self {
-        PluginState { dialog_prompt_allowed: false, dialog_start_allowed: false, approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), auto_update: false, access_note: String::new(), verified: String::new(), settings: Map::new() }
+        PluginState { dialog_memory_allowed: false, dialog_tools_allowed: false, dialog_prompt_allowed: false, dialog_start_allowed: false, approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), auto_update: false, access_note: String::new(), verified: String::new(), settings: Map::new() }
     }
 }
 
@@ -894,7 +898,7 @@ pub struct Hooks {
     /// Идёт ли сейчас разговор с ассистентом.
     pub dialog_active: Box<dyn Fn() -> bool + Send + Sync>,
     /// Начать разговор с первой реплики плагина (id, текст, необязательные инструкции). При отказе вернуть причину.
-    pub dialog_start: Box<dyn Fn(&str, &str, Option<&str>) -> Result<(), &'static str> + Send + Sync>,
+    pub dialog_start: Box<dyn Fn(&str, &str, Option<&str>, dialog_access::PromptOptions) -> Result<(), &'static str> + Send + Sync>,
     pub alice: Box<dyn Fn(String, bool) -> BoxFut<bool> + Send + Sync>,
     pub info: Box<dyn Fn() -> Value + Send + Sync>,
     pub ask: Box<dyn Fn(String, String, bool) -> BoxFut<Result<String, String>> + Send + Sync>,
@@ -916,7 +920,7 @@ impl Default for Hooks {
             dialog_close: Box::new(|_, _| false),
             sound: Box::new(|_, _| Err("busy")),
             dialog_active: Box::new(|| false),
-            dialog_start: Box::new(|_, _, _| Err("unavailable")),
+            dialog_start: Box::new(|_, _, _, _| Err("unavailable")),
             alice: Box::new(|_, _| Box::pin(async { false })),
             info: Box::new(|| json!({})),
             ask: Box::new(|_, _, _| Box::pin(async { Err("Запросы к ассистенту недоступны".to_string()) })),
@@ -2312,16 +2316,23 @@ impl Host {
     }
 
     pub fn tools_except(&self, skip_id: Option<&str>) -> Vec<Value> {
-        let running: Vec<Runtime> = {
-            let g = self.inner.lock().unwrap();
-            g.plugins
-                .iter()
-                .filter_map(|(id, p)| (skip_id != Some(id.as_str())).then(|| p.rt.clone()).flatten())
-                .collect()
-        };
+        self.tools_excluding(skip_id, None)
+    }
+
+    // Исключаем и голосовой движок, и автора инструкций. Отбираем исполнителей
+    // до устранения дублей по имени инструмента, в том же порядке, что при вызове.
+    fn tool_providers(&self, skip_id: Option<&str>, initiator: Option<&str>) -> Vec<Runtime> {
+        let g = self.inner.lock().unwrap();
+        g.plugins.iter()
+            .filter(|(id, _)| skip_id != Some(id.as_str()) && initiator != Some(id.as_str()))
+            .filter_map(|(_, p)| p.rt.clone())
+            .collect()
+    }
+
+    pub(crate) fn tools_excluding(&self, skip_id: Option<&str>, initiator: Option<&str>) -> Vec<Value> {
         let mut seen = std::collections::HashSet::new();
         let mut out = vec![];
-        for rt in running {
+        for rt in self.tool_providers(skip_id, initiator) {
             for mut t in rt.tools() {
                 tidy_schema(&mut t["parameters"]);
                 let name = t.get("name").and_then(Value::as_str).unwrap_or("").to_string();
@@ -2342,7 +2353,14 @@ impl Host {
         &self, name: &str, args: &str,
         speaker: Option<&crate::bio::SpeakerMatch>, turn: Option<&crate::session::UserTurnSnapshot>,
     ) -> Option<String> {
-        for rt in self.running() {
+        self.call_tool_excluding(name, args, speaker, turn, None, None).await
+    }
+
+    pub(crate) async fn call_tool_excluding(
+        &self, name: &str, args: &str, speaker: Option<&crate::bio::SpeakerMatch>,
+        turn: Option<&crate::session::UserTurnSnapshot>, skip_id: Option<&str>, initiator: Option<&str>,
+    ) -> Option<String> {
+        for rt in self.tool_providers(skip_id, initiator) {
             if let Some(r) = rt.call_tool(name, args, speaker, turn).await {
                 return Some(r);
             }
@@ -2440,7 +2458,7 @@ impl Host {
     pub fn provider(&self, cap: &str) -> Result<Runtime, String> {
         self.provider_named(cap).map(|(_,runtime)|runtime)
     }
-    fn provider_named(&self,cap:&str)->Result<(String,Runtime),String> {
+    pub(crate) fn provider_named(&self,cap:&str)->Result<(String,Runtime),String> {
         if modules::is_embedded(cap) {
             return Ok((cap.to_owned(), self.builtin_provider(cap)?));
         }
@@ -2760,6 +2778,8 @@ impl Host {
                 o.insert("enabled".into(), st.enabled.into());
                 o.insert("dialog_start_allowed".into(), st.dialog_start_allowed.into());
                 o.insert("dialog_prompt_allowed".into(), st.dialog_prompt_allowed.into());
+                o.insert("dialog_memory_allowed".into(), st.dialog_memory_allowed.into());
+                o.insert("dialog_tools_allowed".into(), st.dialog_tools_allowed.into());
                 o.insert("running".into(), rt.as_ref().is_some_and(Runtime::running).into());
                 o.insert("auto_update".into(), st.auto_update.into());
                 if !st.access_note.is_empty() {

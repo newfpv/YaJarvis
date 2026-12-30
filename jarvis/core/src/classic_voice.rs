@@ -272,8 +272,7 @@ impl Classic {
     }
     /// Плагин задаёт инструкции на один разговор. История остаётся в этой сессии.
     #[allow(clippy::too_many_arguments)]
-    pub fn open_with_prompt(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32,opening:&str,plugin:&str)->Arc<Self>{
-        let access=crate::plugins::dialog_access::PromptAccess::new(&host,plugin);
+    pub fn open_with_prompt(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32,opening:&str,access:crate::plugins::dialog_access::PromptAccess)->Arc<Self>{
         Self::open_inner(rt,host,tools,Arc::new(Journal::default()),settings,profile,instructions,phrase,gemini_pool,proxy,initial_background,None,Some(opening),Some(access))
     }
     #[allow(clippy::too_many_arguments)]
@@ -1014,6 +1013,7 @@ impl Classic {
     /// В разговоре с промптом распознанная речь идёт только текстовой модели.
     async fn answer_prompt(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
         self.check_prompt_access()?;
+        if text.trim().is_empty() { return Ok(()); }
         let command=crate::fastcmd::command_for_phrase(text,&context.phrase);
         if crate::fastcmd::is_stop(&command) || crate::fastcmd::norm_text(&command)=="пауза" {
             self.dialog.request_stop();
@@ -1023,9 +1023,20 @@ impl Classic {
         }
         let history=context.history.lock().unwrap().clone();
         let access=self.prompt_access.as_ref().ok_or("Нет разрешения на разговор")?;
-        let reply=crate::llm::ask_text_only_with_history_detail_pool(
-            &context.host,&context.settings,&context.profile,&context.instructions,&history,text,context.gemini_pool.as_deref(),
-            access,
+        // Инструменты доступны только после распознанного ответа человека.
+        let (extra, defs) = if access.options().tools {
+            context.tools.prepare().await
+        } else {
+            (String::new(), Vec::new())
+        };
+        self.check_prompt_access()?;
+        if self.generation.load(Ordering::SeqCst)!=generation || self.closed.load(Ordering::SeqCst) { return Ok(()); }
+        let instructions = if extra.is_empty() { context.instructions.clone() } else {
+            format!("{}\n\n{}", context.instructions, extra)
+        };
+        let reply=crate::llm::ask_with_prompt_history_detail_pool(
+            &context.host,&context.settings,&context.profile,&instructions,&history,text,
+            access.options().tools.then_some(context.tools.as_ref()),defs,context.gemini_pool.as_deref(),access,
         ).await?;
         self.check_prompt_access()?;
         if self.generation.load(Ordering::SeqCst)!=generation || self.closed.load(Ordering::SeqCst) { return Ok(()); }
@@ -1207,7 +1218,8 @@ impl Classic {
                     }
                 }
                 *self.last_failure.lock().unwrap() = None;
-                log::warn!("озвучка: конец ответа не прозвучал ({err})");
+                log::warn!("озвучка: конец ответа не прозвучал ({})",
+                    crate::llm::prompt_error(err, self.prompt_access.is_some()));
                 Ok(false)
             }
         }
@@ -1490,7 +1502,7 @@ impl Classic {
         };
         match tokio::try_join!(async { make.await.map_err(Some) }, play) {
             Ok((Err(why), ())) => {
-                log::warn!("озвучка: конец ответа не прозвучал ({why})");
+                log::warn!("озвучка: конец ответа не прозвучал ({})", crate::llm::prompt_error(why, self.prompt_access.is_some()));
                 Ok(())
             }
             Ok(_) | Err(None) => Ok(()),
@@ -1643,7 +1655,10 @@ impl Session for Classic {
     fn submit_result(&self,delivery:crate::deferred::Delivery)->Result<(),String>{
         self.say.try_send(Speech::Result(delivery)).map_err(|e|e.to_string())
     }
-    fn close(&self){self.closed.store(true,Ordering::SeqCst);self.stop.notify_one();}
+    fn close(&self){
+        if let Some(access) = &self.prompt_access { access.close(); }
+        self.closed.store(true,Ordering::SeqCst);self.stop.notify_one();
+    }
     fn dialog(&self)->&Dialog{&self.dialog}
     fn speech_onset(&self){if !self.closed.load(Ordering::SeqCst){self.onset.notify_one();}}
     fn interrupted(&self)->bool{self.interrupted.swap(false,Ordering::SeqCst)}
@@ -2378,7 +2393,8 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
             llm_engine:"my-llm".into(),tts_engine:"my-tts".into(),web_search:true,
             gemini_agent_id:"unused".into(),..Default::default() };
         let sess=Classic::open_with_prompt(&tokio::runtime::Handle::current(),host.clone(),tools,
-            Settings::default(),profile,"роль".into(),"Джарвис".into(),None,None,24.0,"Как дела?","talker");
+            Settings::default(),profile,"роль".into(),"Джарвис".into(),None,None,24.0,"Как дела?",
+            crate::plugins::dialog_access::PromptAccess::new(&host,"talker",Default::default()));
         assert!(!crate::llm::prompt_error("private-marker".into(),true).contains("private-marker"));
         assert!(sess.say("команда").is_err());
         assert_eq!(crate::llm::prompt_error("ordinary error".into(),false),"ordinary error");
@@ -2392,6 +2408,71 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         assert!(sess.check_prompt_access().is_err());
         phrase(&sess).await;
         assert!(!heard_answer(&rx,Duration::from_millis(300)).await);
+        sess.close();host.stop_all().await;
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature="lua")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prompt_conversation_can_use_a_scoped_tool_after_recognition() {
+        let dir=std::env::temp_dir().join(format!("jarvis-classic-tools-{}",crate::settings::rand_hex(6)));
+        for (id, provides, src) in [
+            ("talker", "tools", r#"return {tools={{name="talker_echo",description="Проверка",parameters={type="object",properties={}},handler=function() error("Не вызывать") end}}}"#),
+            ("helper", "tools", r#"return {tools={{name="helper_echo",description="Проверка",parameters={type="object",properties={}},handler=function() return "проверено" end}}}"#),
+            ("my-stt", "stt", "return {transcribe=function() return {text='проверь'} end}"),
+            ("my-llm", "llm", r#"return {chat=function(req)
+                local found = {}
+                for _, t in ipairs(req.tools) do found[t["function"].name] = true end
+                assert(found.helper_echo and not found.talker_echo)
+                assert(not found.recall_conversation and not found.edit_memory)
+                assert(req.messages[2].content == "Как дела?")
+                if req.messages[#req.messages].role == "user" then
+                    assert(req.messages[#req.messages].content == "проверь")
+                    return {text="",tool_calls={{id="c1",name="helper_echo",arguments="{}"}}}
+                end
+                assert(req.messages[#req.messages].role == "tool")
+                assert(req.messages[#req.messages].content:find("проверено",1,true))
+                return "Готово"
+            end}"#),
+            ("my-tts", "tts", "return {speak=function() return {audio='AQE=',rate=24000} end}"),
+        ] {
+            let pdir=dir.join("plugins").join(id);
+            std::fs::create_dir_all(&pdir).unwrap();
+            let permissions=if id=="talker" {
+                json!(["tools","dialog.start","dialog.prompt","dialog.tools"])
+            } else if id=="helper" { json!(["tools"]) } else { json!([]) };
+            let manifest=json!({"id":id,"name":id,"version":"1","kind":"lua","category":"assistant",
+                "main":"main.lua","provides":[provides],"permissions":permissions});
+            std::fs::write(pdir.join("plugin.json"),manifest.to_string()).unwrap();
+            std::fs::write(pdir.join("main.lua"),src).unwrap();
+        }
+        let host=Host::new(dir.clone(),crate::plugins::Hooks::default());
+        host.load().await;
+        host.set_dialog_start_allowed("talker",true).unwrap();
+        host.set_dialog_prompt_allowed("talker",true).unwrap();
+        host.set_dialog_tools_allowed("talker",true).unwrap();
+        let access=crate::plugins::dialog_access::PromptAccess::new(&host,"talker",
+            crate::plugins::dialog_access::PromptOptions{memory:false,tools:true});
+        let store=crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let ordinary=Tools::new(host.clone(),store.clone());
+        let tools=ordinary.for_prompt(access.clone());
+        let profile=Profile{mode:"classic".into(),engine:"classic".into(),stt_engine:"my-stt".into(),
+            llm_engine:"my-llm".into(),tts_engine:"my-tts".into(),..Default::default()};
+        assert!(crate::llm::ask_with_prompt_history_detail_pool(
+            &host,&Settings::default(),&profile,"роль",&[],"проверь",Some(&ordinary),vec![],None,&access
+        ).await.is_err(), "обычные инструменты нельзя передать вместо ограниченных");
+        assert!(crate::llm::ask_with_prompt_history_detail_pool(
+            &host,&Settings::default(),&profile,"роль",&[],"   ",Some(&tools),vec![],None,&access
+        ).await.is_err(), "без ответа человека модель не запускается");
+        let sess=Classic::open_with_prompt(&tokio::runtime::Handle::current(),host.clone(),tools,
+            Settings::default(),profile,"роль".into(),"Джарвис".into(),None,None,24.0,"Как дела?",access);
+        let rx=sess.take_audio().unwrap();
+        phrase(&sess).await;
+        assert!(heard_answer(&rx,Duration::from_secs(5)).await,"первая реплика не озвучена");
+        phrase(&sess).await;
+        assert!(heard_answer(&rx,Duration::from_secs(5)).await,"инструмент не вызван");
+        host.set_dialog_tools_allowed("talker",false).unwrap();
+        assert!(sess.check_prompt_access().is_err());
         sess.close();host.stop_all().await;
         let _=std::fs::remove_dir_all(dir);
     }

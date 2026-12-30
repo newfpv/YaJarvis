@@ -244,12 +244,16 @@ impl Host {
 
 impl Host {
     /// Общая для Lua и Rust проверка разрешения и первой реплики.
-    pub(crate) fn dialog_start(&self, id: &str, text: Option<&str>, prompt: Option<&str>) -> Value {
+    pub(crate) fn dialog_start(&self, id: &str, text: Option<&str>, prompt: Option<&str>, options: Option<&Value>) -> Value {
         if !self.dialog_start_allowed(id) {
             return json!({"ok": false, "reason": "permission_denied"});
         }
         let Some(text) = text.map(str::trim).filter(|s| !s.is_empty() && s.chars().count() <= 600) else {
             return json!({"ok": false, "reason": "invalid_text"});
+        };
+        let parsed = match super::dialog_access::PromptOptions::parse(options) {
+            Ok(parsed) if options.is_none_or(Value::is_null) || prompt.is_some() => parsed,
+            _ => return json!({"ok": false, "reason": "invalid_options"}),
         };
         let prompt = match prompt {
             Some(prompt) => {
@@ -257,14 +261,14 @@ impl Host {
                 if prompt.is_empty() || prompt.chars().count() > 2000 {
                     return json!({"ok": false, "reason": "invalid_prompt"});
                 }
-                if !self.dialog_prompt_allowed(id) {
+                if !self.dialog_prompt_options_allowed(id, parsed) {
                     return json!({"ok": false, "reason": "permission_denied"});
                 }
                 Some(prompt)
             }
             None => None,
         };
-        match (self.hooks.dialog_start)(id, text, prompt) {
+        match (self.hooks.dialog_start)(id, text, prompt, parsed) {
             Ok(()) => json!({"ok": true}),
             Err(reason) => json!({"ok": false, "reason": reason}),
         }
@@ -336,7 +340,7 @@ impl Host {
                 if !params["prompt"].is_null() && !params["prompt"].is_string() {
                     return Ok(json!({"ok": false, "reason": "invalid_prompt"}));
                 }
-                Ok(self.dialog_start(&m.id, params["text"].as_str(), params["prompt"].as_str()))
+                Ok(self.dialog_start(&m.id, params["text"].as_str(), params["prompt"].as_str(), params.get("options")))
             },
             "dialog.rephrase" if has("dialog.rephrase") => {
                 let prompt = params["prompt"].as_str().unwrap_or_default().trim();
@@ -429,11 +433,11 @@ mod tests {
     async fn dialog_start_validates_text_and_owner_grant() {
         let dir = std::env::temp_dir().join(format!("jarvis-dialog-start-{}", crate::settings::rand_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
-        let calls = Arc::new(Mutex::new(Vec::<(String, String, Option<String>)>::new()));
+        let calls = Arc::new(Mutex::new(Vec::<(String, String, Option<String>, super::super::dialog_access::PromptOptions)>::new()));
         let log = calls.clone();
         let hooks = super::super::Hooks {
-            dialog_start: Box::new(move |id, text, prompt| {
-                log.lock().unwrap().push((id.into(), text.into(), prompt.map(str::to_owned)));
+            dialog_start: Box::new(move |id, text, prompt, options| {
+                log.lock().unwrap().push((id.into(), text.into(), prompt.map(str::to_owned), options));
                 if text == "busy" { Err("busy") } else { Ok(()) }
             }),
             ..Default::default()
@@ -441,7 +445,7 @@ mod tests {
         let host = Host::new(dir.clone(), hooks);
         let manifest = Manifest {
             id: "test".into(), kind: "rust".into(), api: 2,
-            permissions: vec!["dialog.start".into(), "dialog.prompt".into()], ..Default::default()
+            permissions: vec!["dialog.start".into(), "dialog.prompt".into(), "dialog.memory".into(), "dialog.tools".into()], ..Default::default()
         };
         assert!(host.plugin_rpc(&Manifest::default(), "dialog.start", json!({"text":"hello"})).await.is_err());
         assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello"})).await.unwrap(),
@@ -457,6 +461,20 @@ mod tests {
         assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello","prompt":"style"})).await.unwrap(),
             json!({"ok":false, "reason":"permission_denied"}));
         host.set_dialog_prompt_allowed("test", true).unwrap();
+        for options in [json!(true), json!([]), json!({"memory":null}), json!({"tools":"true"}), json!({"unknown":false})] {
+            assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello","prompt":"style","options":options})).await.unwrap(),
+                json!({"ok":false, "reason":"invalid_options"}));
+        }
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello","options":{}})).await.unwrap(),
+            json!({"ok":false, "reason":"invalid_options"}));
+        let extended = json!({"text":"hello","prompt":"style","options":{"memory":true,"tools":true}});
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", extended.clone()).await.unwrap(),
+            json!({"ok":false, "reason":"permission_denied"}));
+        host.set_dialog_memory_allowed("test", true).unwrap();
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", extended.clone()).await.unwrap(),
+            json!({"ok":false, "reason":"permission_denied"}));
+        host.set_dialog_tools_allowed("test", true).unwrap();
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", extended).await.unwrap(), json!({"ok":true}));
         for prompt in [json!(42), json!("  "), json!("я".repeat(2001))] {
             assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello","prompt":prompt})).await.unwrap(),
                 json!({"ok":false, "reason":"invalid_prompt"}));
@@ -475,8 +493,9 @@ mod tests {
         host.set_dialog_start_allowed("test", false).unwrap();
         assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello"})).await.unwrap(),
             json!({"ok":false, "reason":"permission_denied"}));
-        assert_eq!(*calls.lock().unwrap(), vec![("test".into(), "hello".into(), Some("style".into())),
-            ("test".into(), max, None), ("test".into(), "busy".into(), None)]);
+        assert_eq!(*calls.lock().unwrap(), vec![("test".into(), "hello".into(), Some("style".into()), super::super::dialog_access::PromptOptions {memory: true, tools: true}),
+            ("test".into(), "hello".into(), Some("style".into()), Default::default()),
+            ("test".into(), max, None, Default::default()), ("test".into(), "busy".into(), None, Default::default())]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

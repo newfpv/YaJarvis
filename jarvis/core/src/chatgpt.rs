@@ -184,15 +184,16 @@ impl ChatGptSession {
         Self::open_inner(rt, o, None)
     }
 
-    /// Инструкции плагина действуют только в новом разговоре без истории и инструментов.
+    /// Разговор плагина всегда получает отдельную историю. Делегирование
+    /// доступно только с явным разрешением на инструменты в этой сессии.
     pub fn open_with_prompt(
-        rt: &tokio::runtime::Handle, host: Arc<Host>, plugin: &str, voice: String,
-        instructions: String, proxy: Arc<crate::vpn::Proxy>,
+        rt: &tokio::runtime::Handle, host: Arc<Host>, access: PromptAccess, voice: String,
+        instructions: String, brain: Option<Brain>, proxy: Arc<crate::vpn::Proxy>,
     ) -> Arc<ChatGptSession> {
-        let access = PromptAccess::new(&host, plugin);
+        let brain = brain.filter(|_| access.options().tools);
         Self::open_inner(rt, Open {
             plugin_started: true, dot_id: String::new(), speaker: None, host, voice,
-            thread: Value::Null, instructions, brain: None, timers: None, journal: Arc::new(Journal::default()),
+            thread: Value::Null, instructions, brain, timers: None, journal: Arc::new(Journal::default()),
             memory: None, proxy: Some(proxy),
         }, Some(access))
     }
@@ -253,6 +254,7 @@ impl ChatGptSession {
     }
 
     fn cancel(&self) {
+        if let Some(access) = &self.prompt_access { access.close(); }
         self.cancelled.store(true, Ordering::SeqCst);
         self.wake.notify_one();
     }
@@ -347,6 +349,7 @@ impl ChatGptSession {
                 break;
             }
         }
+        if let Some(access) = &self.prompt_access { access.close(); }
         self.out_tx.lock().unwrap().take(); // канал голоса закрывается — движок поймёт, что разговор оборвался
         SESSIONS.lock().unwrap().remove(&self.id);
         let _ = n.request("voice.close", json!({"id": self.id}), Duration::from_secs(1)).await;
@@ -603,17 +606,17 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     if !s.dialog.can_delegate() && !s.dialog.wait_for_plugin_reply(s.dialog.user_turn_snapshot().has_recent_input).await {
         return Ok(Value::String("Человек ещё не ответил. Ничего не выполняй до его ответа.".into()));
     }
-    if s.cancelled.load(Ordering::SeqCst) { return Err("session closed".into()); }
+    if s.cancelled.load(Ordering::SeqCst) || s.prompt_revoked() { return Err("session closed".into()); }
     let brain = s.brain.as_ref().ok_or("brain unavailable")?;
     if task.trim().is_empty() || s.dialog.stop_requested() {
         return Ok(Value::String(String::new()));
     }
     let user_text = s.dialog.utterance().1;
     let command = if user_text.trim().is_empty() { task } else { &user_text };
-    if crate::stopwatch::parse(command, s.timers.as_ref().map(|tm| &tm.stopwatch)).is_some() {
+    if s.prompt_access.is_none() && crate::stopwatch::parse(command, s.timers.as_ref().map(|tm| &tm.stopwatch)).is_some() {
         return Ok(Value::String("Секундомер обрабатывает колонка. Не ставь таймер и не повторяй подтверждение.".into()));
     }
-    if crate::multiroom::house::matches(command) {
+    if s.prompt_access.is_none() && crate::multiroom::house::matches(command) {
         return Ok(Value::String("Команду обрабатывает колонка. Не вызывай сервисы, не переспрашивай и не подтверждай отправку.".into()));
     }
     let t0 = Instant::now();
@@ -621,7 +624,7 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
     let answer = s.dialog.deferred.backend(task, brain.answer(task, |t| s.with_history(t)));
     let r = match tokio::time::timeout(Duration::from_secs(55), answer).await {
         Ok(Ok(reply)) => {
-            if s.dialog.stop_requested() || s.cancelled.load(Ordering::Acquire) {
+            if s.dialog.stop_requested() || s.cancelled.load(Ordering::Acquire) || s.prompt_revoked() {
                 return Ok(Value::String(String::new()));
             }
             let mut reply_text = reply.text;
@@ -637,7 +640,7 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
             }
             Ok(Value::String(reply_text))
         }
-        Ok(Err(e)) => Err(e),
+        Ok(Err(e)) => Err(crate::llm::prompt_error(e, s.prompt_access.is_some())),
         Err(_) => Err("бэкенд не ответил за 55 с".into()),
     };
     match &r {
@@ -802,7 +805,9 @@ pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &
     let started = Instant::now();
     let mut executed: Vec<String> = Vec::new();
     let mut music_turn = crate::music::MusicTurnTracker::default();
+    let access = tools.and_then(Tools::prompt_access);
     for _ in 0..5 {
+        crate::llm::check_prompt_access(access)?;
         let step_timeout = if executed.is_empty() {
             crate::llm::answer_limit()
         } else {
@@ -835,11 +840,12 @@ pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &
             Some(tx) => n.request_stream("codex.request", req_params, step_timeout, tx.clone()).await,
             None => n.request("codex.request", req_params, step_timeout).await,
         };
+        crate::llm::check_prompt_access(access)?;
         let r = match req_res {
             Ok(r) => r,
             Err(e) => {
                 if let Some(reply) = recover_after_tools(&executed, &music_turn) {
-                    log::warn!("подписка: ошибка ответа после выполнения инструмента ({e}) — возвращаю итог инструмента");
+                    log::warn!("подписка: ошибка ответа после выполнения инструмента ({}) — возвращаю итог инструмента", crate::llm::prompt_error(e, access.is_some()));
                     return Ok(reply);
                 }
                 return Err(e);
@@ -874,6 +880,7 @@ pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &
         let mut direct: Vec<String> = Vec::new();
         let mut direct_ok = true;
         for c in calls {
+            crate::llm::check_prompt_access(access)?;
             let name = c.get("name").and_then(Value::as_str).unwrap_or("");
             let args = c.get("arguments").and_then(Value::as_str).unwrap_or("");
             if !defs.iter().any(|d| d["name"] == name) {
@@ -898,6 +905,7 @@ pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &
                     }
                 },
             };
+            crate::llm::check_prompt_access(access)?;
             if !by_speaker {
                 executed.push(result.clone());
             }
@@ -1035,9 +1043,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
         let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let access = PromptAccess::new(&host, "removed", Default::default());
         let s = ChatGptSession::open_with_prompt(
-            &tokio::runtime::Handle::current(), host, "removed", "cove".into(),
-            "Говори коротко".into(), crate::vpn::Proxy::new(store),
+            &tokio::runtime::Handle::current(), host, access, "cove".into(),
+            "Говори коротко".into(), None, crate::vpn::Proxy::new(store),
         );
         assert!(s.brain.is_none() && s.memory.is_none());
         s.feed(&[1234; 320]);
@@ -1123,6 +1132,54 @@ mod tests {
         SESSIONS.lock().unwrap().remove(&s.id);
         s.cancel();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "lua")]
+    #[test]
+    fn subscription_prompt_delegates_only_with_permission_and_a_spoken_reply() {
+        use super::*;
+        use crate::plugins::dialog_access::PromptOptions;
+        // Цикл подключения не запускаем. Вручную имитируем обратный вызов GPT-Live.
+        let offline = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let dir = std::env::temp_dir().join(format!("jarvis-brain-{}", new_id()));
+            let path = dir.join("plugins/talker");
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("main.lua"), "return {}").unwrap();
+            std::fs::write(path.join("plugin.json"), json!({
+                "id":"talker", "name":"Talker", "kind":"lua", "category":"fun", "main":"main.lua",
+                "permissions":["dialog.start","dialog.prompt","dialog.tools"]
+            }).to_string()).unwrap();
+            let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+            host.load().await;
+            host.set_dialog_start_allowed("talker", true).unwrap();
+            host.set_dialog_prompt_allowed("talker", true).unwrap();
+            host.set_dialog_tools_allowed("talker", true).unwrap();
+            let proxy = crate::vpn::Proxy::new(crate::settings::Store::open(dir.join("settings.json")).unwrap());
+            let open = |tools| ChatGptSession::open_with_prompt(
+                offline.handle(), host.clone(), PromptAccess::new(&host, "talker", PromptOptions { memory: false, tools }),
+                "cove".into(), "Отвечай кратко".into(), Some(Brain::Subscription(Arc::new(|_| Box::pin(async {
+                    Ok(BrainReply { text: "Проверил".into(), close_dialog: false })
+                })))), proxy.clone(),
+            );
+            assert!(open(false).brain.is_none());
+            let s = open(true);
+            assert!(s.brain.is_some() && s.memory.is_none());
+            SESSIONS.lock().unwrap().insert(s.id.clone(), Arc::downgrade(&s));
+            let ask = || brain_request(json!({"id":s.id, "task":"Узнай погоду"}));
+            assert_ne!(ask().await.unwrap(), "Проверил");
+            s.dialog.confirmed_speech(Instant::now());
+            s.dialog.on_user_final("Да, узнай");
+            s.dialog.heard_input(Instant::now());
+            assert_eq!(ask().await.unwrap(), "Проверил");
+            host.set_dialog_tools_allowed("talker", false).unwrap();
+            assert!(ask().await.is_err());
+            SESSIONS.lock().unwrap().remove(&s.id);
+            s.cancel();
+            host.stop_all().await;
+            let _ = std::fs::remove_dir_all(dir);
+        });
     }
 
     fn with_session(name: &str, check: impl FnOnce(&super::ChatGptSession)) {

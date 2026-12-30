@@ -189,6 +189,8 @@ fn default_music_color() -> String { "#8d5cff".into() }
 
 fn default_music_brightness() -> i64 { 100 }
 
+fn default_music_sensitivity() -> i64 { 100 }
+
 /// Что показывает дисплей часов во время воспроизведения музыки.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -245,6 +247,12 @@ pub struct LedSettings {
     /// Яркость подсветки музыки 5..100, отдельно от яркости ассистента.
     #[serde(default = "default_music_brightness")]
     pub music_brightness: i64,
+    /// Чувствительность подсветки музыки 10..100: ниже — спокойнее, вспышки только на сильных ударах.
+    #[serde(default = "default_music_sensitivity")]
+    pub music_sensitivity: i64,
+    /// Плавность подсветки музыки 0..100: выше — мягче нарастание и дольше затухание.
+    #[serde(default)]
+    pub music_smoothness: i64,
     pub music_display: MusicDisplayStyle,
     #[serde(default)]
     pub alice_preset: AliceSpectrum,
@@ -289,6 +297,8 @@ pub fn default_led() -> LedSettings {
         music_mode: MusicLedMode::default(),
         music_color: default_music_color(),
         music_brightness: default_music_brightness(),
+        music_sensitivity: default_music_sensitivity(),
+        music_smoothness: 0,
         music_display: MusicDisplayStyle::default(),
         alice_preset: AliceSpectrum::default(),
         eyes: true,

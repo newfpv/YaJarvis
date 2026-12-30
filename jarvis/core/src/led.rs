@@ -1582,12 +1582,18 @@ impl St {
             })
         };
         let brightness = self.midi.brightness;
+        let feel = look.map_or(crate::led_midi::MusicFeel::default(), |l| crate::led_midi::MusicFeel::from_settings(l.sensitivity, l.smoothness));
         let (mut pixels, mut logo_pixels) = match look.filter(|l| l.mode == MusicLedMode::Alice) {
             Some(look) => {
-                let (ring, logo) = self.midi.spectrum.frame(look.alice_preset, sound);
+                let mut scaled = *sound;
+                let gain = 0.5 + 0.5 * feel.sensitivity;
+                scaled.bands = std::array::from_fn(|b| scaled.bands[b] * gain);
+                scaled.kick *= gain;
+                scaled.loud *= gain;
+                let (ring, logo) = self.midi.spectrum.frame(look.alice_preset, &scaled);
                 (ring.map(calibrated), logo.map(calibrated))
             }
-            None => (self.midi.lights.ring(sound, gradient, &color), self.midi.lights.logo(sound, &color)),
+            None => (self.midi.lights.ring_with(sound, gradient, &color, feel), self.midi.lights.logo_with(sound, &color, feel)),
         };
         // Пауза или тишина: последний кадр не обрывается, а медленно тает.
         let silent = sound.loud < 0.02 && sound.bands.iter().all(|&b| b < 0.03);
@@ -3564,6 +3570,8 @@ impl Leds {
                     look.colors = [[r, g, b]; 3];
                 }
                 look.brightness = s.music_brightness.clamp(5, 100);
+                look.sensitivity = s.music_sensitivity.clamp(10, 100);
+                look.smoothness = s.music_smoothness.clamp(0, 100);
             }
             if !has_override && s.music_display != crate::settings::MusicDisplayStyle::Bars {
                 st.midi.equalizer = Default::default();
@@ -5373,7 +5381,7 @@ mod tests {
         let look=crate::led_midi::MusicLook {
             colors:[[1.,0.,0.],[0.,0.15,1.],[0.,0.15,1.]], count:2, brightness:100, ring_enabled:true,
             mode:MusicLedMode::CoverTwo,display:crate::settings::MusicDisplayStyle::Off.into(),
-            alice_preset:Default::default(),
+            alice_preset:Default::default(), sensitivity:100, smoothness:0,
         };
         st.midi.music=Some(look);
         let tone=|hz:f64,amp:f64| -> Vec<f32> {(0..2048).map(|i|(amp*(std::f64::consts::TAU*hz*i as f64/48000.).sin()) as f32).collect()};
@@ -5445,7 +5453,7 @@ mod tests {
         {let st=leds.inner.st.lock().unwrap();assert_eq!(st.mode,Mode::Alarm);assert!(!st.midi.plum_owned);}
         leds.set(Mode::Off);reset_triggers();
         {let mut st=leds.inner.st.lock().unwrap();
-            st.midi.music=Some(crate::led_midi::MusicLook{colors:[[1.,0.,0.];3],count:1,brightness:100,ring_enabled:true,mode:MusicLedMode::CoverOne,display:crate::settings::MusicDisplayStyle::Off.into(),alice_preset:Default::default()});
+            st.midi.music=Some(crate::led_midi::MusicLook{colors:[[1.,0.,0.];3],count:1,brightness:100,ring_enabled:true,mode:MusicLedMode::CoverOne,display:crate::settings::MusicDisplayStyle::Off.into(),alice_preset:Default::default(),sensitivity:100,smoothness:0});
             for _ in 0..100 { let sound=st.midi.meter.step(None,0.032);st.midi_music_frame(&sound); }
             assert!(st.idle_overlay.is_none() && !st.midi.plum_owned,"silence must not capture RGB triggers");
         }
@@ -5481,7 +5489,7 @@ mod tests {
 
         // Музыка: кольцо живёт, кнопка остаётся красной.
         st.midi.music = Some(crate::led_midi::MusicLook { colors: [[0.0, 0.4, 1.0]; 3], count: 1, brightness: 100, ring_enabled: true,
-            mode: MusicLedMode::CoverOne, display: crate::settings::MusicDisplayStyle::Off.into(), alice_preset: Default::default() });
+            mode: MusicLedMode::CoverOne, display: crate::settings::MusicDisplayStyle::Off.into(), alice_preset: Default::default(), sensitivity: 100, smoothness: 0 });
         st.frame();
         assert_eq!(st.midi.ring_kind, Some(5));
         let sound = crate::music_meter::Sound { bands: [0.8; crate::music_meter::BANDS], loud: 0.9, kick: 1.0, dt: 0.033, ..Default::default() };

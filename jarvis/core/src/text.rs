@@ -149,7 +149,8 @@ impl Engine {
                     if p.is_classic() && p.effective_llm_engine() == "local" {
                         return Ok("Локальный режим: команда не распознана.".into());
                     }
-                    let (context, defs) = self.tools.prepare_except(skip_plugin.as_deref()).await;
+                    // Чат и Telegram детским режимом не ограничены, даже если рядом идёт голосовой разговор.
+                    let (context, defs) = crate::tools::ASKED.scope(text.to_string(), self.tools.prepare_except(skip_plugin.as_deref())).await;
                     let instructions = format!(
                         "{}{}{}\n{context}",
                         self.instructions(&s, &p),
@@ -233,7 +234,7 @@ impl Engine {
             if p.is_classic() && p.effective_llm_engine() == "local" {
                 return Ok("Локальный режим: команда не распознана.".into());
             }
-            let (context, defs) = self.tools.prepare_except(skip_plugin.as_deref()).await;
+            let (context, defs) = crate::tools::ASKED.scope(text.to_string(), self.tools.prepare_except(skip_plugin.as_deref())).await;
             let instructions = format!(
                 "{}{}{}\n{context}",
                 self.instructions(&s, &p),

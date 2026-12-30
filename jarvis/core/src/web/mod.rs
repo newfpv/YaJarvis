@@ -208,6 +208,7 @@ pub fn router(app: App) -> Router {
         .route("/api/update/install", post(update::install))
         .route("/api/update/upload", put(update::upload).layer(DefaultBodyLimit::max(jarvis_station::MAX_BINARY as usize)))
         .route("/api/stats", get(diagnostics::stats))
+        .route("/api/health", get(diagnostics::health))
         .route("/api/logs", get(diagnostics::logs))
         .route("/api/logs/hardware", get(diagnostics::hardware))
         .route("/api/logs/report", get(diagnostics::report))

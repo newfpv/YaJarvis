@@ -26,6 +26,7 @@
   import { getPanel } from "#state/panelContext.js";
   import { S } from "#state/panelState.js";
   import Chart from "./Chart/Chart.svelte";
+  import Health from "./Health/Health.svelte";
   import styles from "./Charts.module.css";
 
   let range = $state(selectedRange);
@@ -91,6 +92,7 @@
   <SettingSelect label="Период графиков" value={range} options={ranges} onchange={selectRange} />
 </header>
 
+<Health />
 {#if loadError}
   <p class="err" role="alert">{loadError}</p>
 {/if}

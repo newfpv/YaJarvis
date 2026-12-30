@@ -65,6 +65,7 @@ mod mic_stats;
 mod gemini;
 mod gemini_agent;
 mod heard;
+mod health;
 mod gemini_pool;
 mod ha_scene;
 mod voice_error;

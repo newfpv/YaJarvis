@@ -311,6 +311,18 @@ impl Kws {
         self.near_wake
     }
 
+    /// Пороги уверенности для чувствительности 1–10, только для чтения.
+    pub fn thresholds(&self) -> Option<[f32; 10]> {
+        let mut out = [0f32; 10];
+        if self.h.thresholds.len() != out.len() {
+            return None;
+        }
+        for (dst, &src) in out.iter_mut().zip(&self.h.thresholds) {
+            *dst = src as f32;
+        }
+        Some(out)
+    }
+
     pub fn feed_with_tuning(&mut self, pcm: &[i16], tuning: Option<crate::WakeTuning>) -> bool {
         self.near_wake = None;
         self.buf.extend(pcm.iter().map(|&s| s as f32 / 32768.0));
@@ -454,5 +466,14 @@ mod tests {
         let peak_py = tv.probs.iter().cloned().fold(0.0, f64::max);
         eprintln!("кадров {}, макс. расхождение {maxd:.5}, пик Rust {peak:.3} / Python {peak_py:.3}, {:?} на {:.1} с звука", got.len(), el, tv.pcm.len() as f64 / 16000.0);
         assert!(maxd < 0.01, "Rust и Python расходятся: {maxd}");
+    }
+
+    #[test]
+    fn thresholds_match_the_header() {
+        let kws = Kws::load(include_bytes!("../../../models/wake.bin"), Box::new(|| 5)).unwrap();
+        let read = kws.thresholds().unwrap();
+        for (a, b) in read.iter().zip(&kws.h.thresholds) {
+            assert_eq!(*a, *b as f32);
+        }
     }
 }

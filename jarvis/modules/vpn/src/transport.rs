@@ -13,6 +13,7 @@ use std::{
     sync::{Arc, LazyLock},
 };
 use tokio::{io::AsyncWriteExt, net::TcpStream};
+use x509_parser::prelude::{FromDer, X509Certificate};
 
 static ROOTS: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| {
     Arc::new(RootCertStore::from_iter(
@@ -43,15 +44,14 @@ fn tls_config_with_roots(config: &Config, roots: Arc<RootCertStore>) -> Result<A
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
         .map_err(|_| "Не настроить TLS VPN")?;
-    let mut tls = if config.insecure {
-        builder
+    let mut tls = match server_verifier(config, roots.clone(), provider) {
+        Some(verifier) => builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Insecure(provider)))
-            .with_no_client_auth()
-    } else {
-        builder
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth(),
+        None => builder
             .with_root_certificates(roots)
-            .with_no_client_auth()
+            .with_no_client_auth(),
     };
     if config.websocket || (matches!(config.upstream, Upstream::Http { .. }) && config.tls) {
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -219,6 +219,127 @@ pub(crate) async fn dial_command(
         .map_err(|e| sanitize_err("vless", &e, &redact))?;
     // Do not await the VLESS response here: some servers send it only after the first payload.
     Ok(Box::new(VlessIo::new(io)))
+}
+
+/// Своя проверка сертификата узла; None — обычная по корням и SNI.
+/// pcs и vcn сильнее allowInsecure: так делает Xray.
+pub(crate) fn server_verifier(
+    config: &Config,
+    roots: Arc<RootCertStore>,
+    provider: Arc<CryptoProvider>,
+) -> Option<Arc<dyn ServerCertVerifier>> {
+    if !config.pinned_sha256.is_empty() || !config.verify_names.is_empty() {
+        Some(Arc::new(PeerCheck {
+            pins: config.pinned_sha256.clone(),
+            names: config.verify_names.clone(),
+            roots,
+            provider,
+        }) as Arc<dyn ServerCertVerifier>)
+    } else if config.insecure {
+        Some(Arc::new(Insecure(provider)) as Arc<dyn ServerCertVerifier>)
+    } else {
+        None
+    }
+}
+
+fn is_ca(cert: &CertificateDer<'_>) -> bool {
+    X509Certificate::from_der(cert.as_ref()).is_ok_and(|(_, parsed)| parsed.is_ca())
+}
+
+fn certificate_rejected() -> reality_tls::Error {
+    reality_tls::Error::InvalidCertificate(
+        reality_tls::CertificateError::ApplicationVerificationFailure,
+    )
+}
+
+/// pinnedPeerCertSha256 и verifyPeerCertByName как в Xray. Совпал отпечаток конечного
+/// сертификата — принимаем его без цепочки и имени. Совпал отпечаток CA из присланной
+/// цепочки — проверяем цепочку только до этого CA. Имена из vcn заменяют SNI при проверке,
+/// в ClientHello SNI остаётся прежним. Подпись рукопожатия проверяется всегда.
+#[derive(Debug)]
+struct PeerCheck {
+    pins: Vec<[u8; 32]>,
+    names: Vec<ServerName<'static>>,
+    roots: Arc<RootCertStore>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl PeerCheck {
+    fn pinned(&self, cert: &CertificateDer<'_>) -> bool {
+        let hash = ring::digest::digest(&ring::digest::SHA256, cert.as_ref());
+        self.pins.iter().any(|pin| pin[..] == *hash.as_ref())
+    }
+}
+
+impl ServerCertVerifier for PeerCheck {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, reality_tls::Error> {
+        let mut roots = self.roots.clone();
+        if !self.pins.is_empty() {
+            if self.pinned(end_entity) {
+                return Ok(ServerCertVerified::assertion());
+            }
+            let ca = intermediates
+                .iter()
+                .find(|cert| self.pinned(cert) && is_ca(cert))
+                .ok_or_else(certificate_rejected)?;
+            let mut pinned = RootCertStore::empty();
+            pinned.add(ca.clone())?;
+            roots = Arc::new(pinned);
+        }
+        let webpki = reality_tls::client::WebPkiServerVerifier::builder_with_provider(
+            roots,
+            self.provider.clone(),
+        )
+        .build()
+        .map_err(|_| certificate_rejected())?;
+        if self.names.is_empty() {
+            return webpki.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now);
+        }
+        let mut last = certificate_rejected();
+        for name in &self.names {
+            match webpki.verify_server_cert(end_entity, intermediates, name, ocsp_response, now) {
+                Ok(verified) => return Ok(verified),
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
+    }
+    fn verify_tls12_signature(
+        &self,
+        msg: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &reality_tls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, reality_tls::Error> {
+        reality_tls::crypto::verify_tls12_signature(
+            msg,
+            cert,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+    fn verify_tls13_signature(
+        &self,
+        msg: &[u8],
+        cert: &CertificateDer<'_>,
+        signature: &reality_tls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, reality_tls::Error> {
+        reality_tls::crypto::verify_tls13_signature(
+            msg,
+            cert,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<reality_tls::SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
 }
 
 #[derive(Debug)]

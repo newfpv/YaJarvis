@@ -184,6 +184,36 @@ impl Ear {
     }
 }
 
+/// Как сказали последнюю реплику. Смотрим, пока приходят её слова: к началу ответа в памяти может
+/// остаться один шорох комнаты, а он похож на шёпот.
+#[derive(Default)]
+pub struct Question {
+    /// Реплика и длина её расшифровки.
+    seen: (i64, usize),
+    voice: bool,
+    level: Option<f32>,
+    how: String,
+}
+
+impl Question {
+    /// `hushed` — разговор уже идёт шёпотом.
+    pub fn hear(&mut self, turn: (i64, usize), ear: &Ear, hushed: bool) {
+        // Начали в голос — конец той же фразы шёпотом уже не станет, а расшифровка может и опоздать.
+        if turn.1 == 0 || turn == self.seen || turn.0 == self.seen.0 && self.voice {
+            return;
+        }
+        self.seen = turn;
+        self.voice = ear.meter.whispering(hushed) == Some(false);
+        self.level = ear.level().filter(|_| !self.voice);
+        self.how = ear.meter.describe();
+    }
+
+    /// Громкость шёпота (`None` — голос) и описание для журнала. Слов этой реплики не было — судим по микрофону.
+    pub fn whisper(&self, turn: i64, ear: &Ear) -> (Option<f32>, String) {
+        if turn != 0 && turn == self.seen.0 { (self.level, self.how.clone()) } else { (ear.level(), ear.meter.describe()) }
+    }
+}
+
 fn gain(level: f32) -> f32 {
     (SPEECH / level.max(1.0)).clamp(1.0, MOST)
 }
@@ -296,6 +326,30 @@ mod tests {
         assert_eq!(ear.level(), None, "заговорили в голос");
         assert!(ear.first(0).is_none());
         assert!(ear.wake(false).is_none(), "разговор начали кнопкой");
+    }
+
+    /// Мини 2, 28.12: спросили в голос, поиск занял 8 с, и вместо вопроса остался шорох комнаты.
+    #[test]
+    fn a_long_search_does_not_turn_a_voice_into_a_whisper() {
+        let voice: Vec<i16> = (0..RATE * 2).map(|i| {
+            let t = i as f32 / RATE as f32 * std::f32::consts::TAU * 130.0;
+            if i % (RATE * 3 / 10) < RATE / 5 { ((1..12).map(|k| (t * k as f32).sin() / k as f32).sum::<f32>() * 300.0) as i16 } else { 0 }
+        }).collect();
+        let (mut ear, mut question) = (Ear::default(), Question::default());
+        hear(&mut ear, &voice, false, true);
+        question.hear((1, 20), &ear, false);
+        for _ in 0..4 { hear(&mut ear, &whisper(60.0), false, true); }
+        assert_eq!(ear.meter.whispering(false), Some(true), "шорох неотличим от шёпота");
+        question.hear((1, 21), &ear, false);
+        assert_eq!(question.whisper(1, &ear).0, None, "точка в расшифровке пришла позже");
+        // Колонка ответила, следующий вопрос — новая реплика.
+        ear.hear(&[9000; 320], true, false, false, true);
+        hear(&mut ear, &whisper(60.0), false, true);
+        question.hear((2, 5), &ear, false);
+        assert!(question.whisper(2, &ear).0.is_some(), "следующий вопрос правда шёпотом");
+        hear(&mut ear, &voice, false, true);
+        question.hear((2, 15), &ear, true);
+        assert_eq!(question.whisper(2, &ear).0, None, "заговорили в голос");
     }
 
     #[test]

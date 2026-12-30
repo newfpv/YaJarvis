@@ -1,6 +1,6 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
-  import { canRoundSensor, formatNumber, isNumericSensor } from "./model.js";
+  import { canRoundSensor, roundHint } from "./model.js";
   import {
     KINDS, KIND_LABEL, LIGHT_PRESETS, POWER, TYPED, catOf, details, domain, effectsOf,
     hasBrightness, hasColor, hasColorTemp, hasEffects, hexToRgb, iconOf, isOn,
@@ -41,15 +41,7 @@
   let d = $derived(e ? domain(e) : "");
   let on = $derived(e ? isOn(e) : false);
   let typed = $derived(TYPED.includes(d));
-  let numericSensor = $derived(isNumericSensor(e));
   let canRound = $derived(canRoundSensor(e));
-  let unitSuffix = $derived(e?.attributes?.unit_of_measurement ? ` ${e.attributes.unit_of_measurement}` : "");
-  let roundPreview = $derived.by(() => {
-    if (!numericSensor) return "";
-    const rounded = formatNumber(e.state, true);
-    const exact = formatNumber(e.state, e.display_precision === 0);
-    return rounded !== exact ? `В панели и голосом: ${rounded}${unitSuffix} вместо ${exact}${unitSuffix}` : "";
-  });
   let bright = $state(0);
   let colorHex = $state("#ffc46b");
   let minKelvin = $derived(e?.attributes?.min_color_temp_kelvin || 2000);
@@ -269,7 +261,7 @@
               onchange={(ev) => onsave({ round: ev.currentTarget.checked })}>
             <span class="tr"></span>
             <span><b>Округлять до целых</b>
-              <small>{roundPreview || "Показывать и озвучивать целое число без десятых"}</small></span>
+              <small>{roundHint(e)}</small></span>
           </label>
         {/if}
 

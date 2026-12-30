@@ -1,9 +1,10 @@
 //! Вокруг будильника: за несколько минут включить свет и открыть шторы, после выключения —
 //! короткая сводка. Всё выключено, пока не настроено; ворота, гараж и замок не трогаем.
+//! Здесь же события будильника для сценариев умного дома.
 
 use crate::timers::{Item, Kind, Timers};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::{Duration, Instant}};
+use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
 
 const WEEKDAYS: [&str; 7] = ["понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье"];
 const MONTHS: [&str; 12] = ["января", "февраля", "марта", "апреля", "мая", "июня",
@@ -149,17 +150,36 @@ async fn say_summary(timers: Arc<Timers>, store: crate::settings::Store, plugins
     }
 }
 
+/// Сценарии «за N минут до будильника»: у каждого N своё окно. Возвращает N, которым пора.
+pub fn scenario_leads(watches: &mut HashMap<u16, Watch>, leads: &[u16], items: &[Item], now: i64) -> Vec<u16> {
+    watches.retain(|m, _| leads.contains(m));
+    leads.iter().copied().filter(|m| watches.entry(*m).or_default().prepare(items, now, i64::from(*m) * 60)).collect()
+}
+
 pub fn start(timers: Arc<Timers>, store: crate::settings::Store, plugins: Arc<crate::plugins::Host>,
     engine: Arc<crate::engine::Engine>) {
     tokio::spawn(async move {
         let mut watch = Watch::default();
+        let mut scenario_watches: HashMap<u16, Watch> = HashMap::new();
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let (prep, config) = store.with(|s| (s.alarm_prep.clone(), s.home_assistant.clone()));
             let items = timers.display_items().0;
             let ringing = timers.ringing_item();
-            if watch.dismissed(ringing.as_ref(), &items, Instant::now()) && prep.summary {
+            let dismissed = watch.dismissed(ringing.as_ref(), &items, Instant::now());
+            if dismissed && prep.summary {
                 tokio::spawn(say_summary(timers.clone(), store.clone(), plugins.clone(), engine.clone()));
+            }
+            if let Some(home) = crate::home::get() {
+                if dismissed {
+                    home.fire_event(crate::home::scenarios::ALARM_DISMISSED, 0);
+                }
+                let leads = home.alarm_leads();
+                let now = store.with(|s| s.now()).timestamp().as_second();
+                for minutes in scenario_leads(&mut scenario_watches, &leads, &items, now) {
+                    log::info!("перед будильником: сценарии за {minutes} мин");
+                    home.fire_event(crate::home::scenarios::ALARM_BEFORE, minutes);
+                }
             }
             let lead = i64::from(prep.minutes) * 60;
             if !prep.devices.is_empty() && watch.prepare(&items, store.with(|s| s.now()).timestamp().as_second(), lead) {
@@ -192,6 +212,21 @@ mod tests {
         assert!(!Watch::default().prepare(&off, 10_000 - 900, 900));
         // следующий день того же будильника готовится снова
         assert!(w.prepare(&[alarm("a", 96_400)], 96_400 - 900, 900));
+    }
+
+    #[test]
+    fn scenario_leads_fire_each_in_its_own_window() {
+        let mut w = HashMap::new();
+        let items = [alarm("a", 10_000)];
+        let leads = [5, 10];
+        assert!(scenario_leads(&mut w, &leads, &items, 10_000 - 601).is_empty());
+        assert_eq!(scenario_leads(&mut w, &leads, &items, 10_000 - 600), [10]);
+        assert!(scenario_leads(&mut w, &leads, &items, 10_000 - 590).is_empty(), "только один раз");
+        assert_eq!(scenario_leads(&mut w, &leads, &items, 10_000 - 300), [5]);
+        assert!(scenario_leads(&mut w, &leads, &items, 10_000 - 290).is_empty());
+        // сценарий убрали — его окно забыто
+        assert!(scenario_leads(&mut w, &[5], &items, 10_000 - 280).is_empty());
+        assert_eq!(w.len(), 1);
     }
 
     #[test]

@@ -805,6 +805,24 @@ impl Timers {
             .unwrap_or_else(|| "Активных будильников нет.".into())
     }
 
+    /// «Сколько до напоминания»: ближайшее из активных, а при id или названии — подходящее.
+    fn until_reminder(&self, id: Option<&str>, label: &str, now: i64) -> String {
+        let items: Vec<Item> = self.list().into_iter()
+            .filter(|i| i.kind == Kind::Reminder && i.active()).collect();
+        let wanted = format!(" {} ", norm(label));
+        let found = items.iter()
+            .filter(|i| id.is_none_or(|v| v == i.id)
+                && (label.is_empty() || format!(" {} ", norm(&i.label)).contains(&wanted)))
+            .min_by_key(|i| i.deadline());
+        let Some(item) = found.or_else(|| items.iter().min_by_key(|i| i.deadline())) else {
+            return "Напоминаний нет.".into();
+        };
+        self.show_item(item);
+        let reply = format!("До напоминания «{}» осталось {}.",
+            item.label, format_duration_spoken_ru(item.remaining(now)));
+        if found.is_some() { reply } else { format!("Такого напоминания нет. Ближайшее: {reply}") }
+    }
+
     pub fn start<F>(self: &Arc<Self>, tz_fn: impl Fn() -> jiff::Zoned + Send + 'static, on_fire: F)
     where
         F: Fn(Item) + Send + Sync + 'static,
@@ -1062,6 +1080,8 @@ impl Timers {
                 self.control(act,&label,now_u)
             }
             "remaining" if args["kind"] == "alarm" => self.until_alarm(now_u),
+            "remaining" if args["kind"] == "reminder" =>
+                self.until_reminder(args["id"].as_str().filter(|v| !v.is_empty()), &label, now_u),
             "remaining" => self.control(act,&label,now_u),
             "snooze" => {
                 if self.ringing_dismiss_mode().is_some_and(|m| !m.allows_voice()) { return ALARM_BUTTON_ONLY_REPLY.into(); }
@@ -1698,10 +1718,19 @@ fn parse_clock_slice(words: &[&str]) -> Option<(u8, u8, usize)> {
     ((0..24).contains(&h) && (0..60).contains(&m)).then_some((h as u8, m as u8, used))
 }
 
+/// Просят разбудить: «разбуди», «можешь разбудить», но не «чтобы никого не разбудить» (#598).
+fn asks_to_wake(words: &[&str]) -> bool {
+    words.iter().enumerate().any(|(i, w)| w.starts_with("разбуд") && !i.checked_sub(1).is_some_and(|i| words[i] == "не"))
+}
+
 /// Возвращает `true`, если во фразе просят именно разбудить / поставить будильник, а не таймер.
 pub fn wants_alarm_not_timer(text: &str) -> bool {
     let n = norm(text);
-    let asks_wake = n.contains("разбуд") || n.contains("будильник");
+    let words: Vec<&str> = n.split_whitespace().collect();
+    // «Не надо будильник», «без будильника».
+    let alarm = words.iter().enumerate().any(|(i, w)| w.contains("будильник")
+        && !words[i.saturating_sub(2)..i].iter().any(|w| matches!(*w, "не" | "без")));
+    let asks_wake = asks_to_wake(&words) || alarm;
     let asks_timer = n.contains("таймер") || n.contains("засек");
     asks_wake && !asks_timer
 }
@@ -1987,7 +2016,7 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     }
 
     // Будильник: "разбуди ...", "поставь будильник на ..."
-    if object.first() == Some(&"будильник") || words.iter().any(|w| matches!(*w, "разбуди" | "разбудить")) {
+    if object.first() == Some(&"будильник") || words.iter().any(|w| matches!(*w, "разбуди" | "разбудить")) && asks_to_wake(&words) {
         let repeat_days = if clean.contains("по будням") || clean.contains("в будни") {
             vec![0, 1, 2, 3, 4]
         } else if clean.contains("по выходным") || clean.contains("в выходные") {
@@ -2384,6 +2413,38 @@ mod tests {
             assert!(t.dismiss());
             assert!(t.display_items().1.is_none());
         }
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// #484: remaining с kind=reminder отвечал «Подходящих таймеров нет.», и модель ставила дубль.
+    #[test]
+    fn schedule_remaining_reports_the_nearest_reminder() {
+        let p = std::env::temp_dir().join(format!("remaining-{}.json", rand_hex(6)));
+        let z = test_now();
+        let t = Timers::open(&p);
+        let ask = |args: Value| t.handle_tool(&args, &z);
+        assert_eq!(ask(json!({"action":"remaining", "kind":"reminder"})), "Напоминаний нет.");
+
+        ask(json!({"action":"set_timer", "minutes":1}));
+        assert_eq!(ask(json!({"action":"remaining", "kind":"reminder"})), "Напоминаний нет.");
+
+        ask(json!({"action":"set_reminder", "seconds":900, "label":"Позвонить маме"}));
+        ask(json!({"action":"set_reminder", "seconds":330, "label":"Проверить рис"}));
+        let nearest = "До напоминания «Проверить рис» осталось 5 минут 30 секунд.";
+        assert_eq!(ask(json!({"action":"remaining", "kind":"reminder"})), nearest);
+
+        // Модель может назвать напоминание не слово в слово или прислать id.
+        let mum = "До напоминания «Позвонить маме» осталось 15 минут.";
+        assert_eq!(ask(json!({"action":"remaining", "kind":"reminder", "label":"маме"})), mum);
+        let id = t.list().into_iter().find(|i| i.label == "Позвонить маме").unwrap().id;
+        assert_eq!(ask(json!({"action":"remaining", "kind":"reminder", "id":id})), mum);
+
+        // Чужое название не выдаём за найденное, но и не прячем то, что стоит.
+        assert_eq!(ask(json!({"action":"remaining", "kind":"reminder", "label":"полить цветы"})),
+            format!("Такого напоминания нет. Ближайшее: {nearest}"));
+
+        // Вопрос про таймер по-прежнему отвечает про таймер.
+        assert_eq!(ask(json!({"action":"remaining", "kind":"timer"})), "Таймер — осталось 1 минута.");
         let _ = std::fs::remove_file(p);
     }
 
@@ -2883,6 +2944,11 @@ mod tests {
 
         assert!(wants_alarm_not_timer("Jarvis, разбуди меня через 10 часов."));
         assert!(!wants_alarm_not_timer("поставь таймер на 10 часов"));
+        // #598: «не разбудить» — не просьба разбудить.
+        let quiet = "Включи песню так, чтобы не разбудить человека, который спит. Важно его не разбудить.";
+        assert!(!wants_alarm_not_timer(quiet) && parse_voice_command(quiet, &now_1300).is_none());
+        assert!(!wants_alarm_not_timer("не надо будильник ставить, включи музыку"));
+        assert!(wants_alarm_not_timer("разбуди меня в 7 утра") && wants_alarm_not_timer("не забудь поставить будильник на 7"));
 
         let p = std::env::temp_dir().join(format!("jarvis-timers-relalarm-{}.json", rand_hex(6)));
         let t = Timers::open(&p);

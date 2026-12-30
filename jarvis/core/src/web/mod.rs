@@ -17,6 +17,7 @@ mod console;
 pub(crate) mod diagnostics;
 pub(crate) mod firmware_info;
 mod device;
+mod wake_check;
 mod wake_profiles;
 mod yandex_login;
 mod training;
@@ -192,6 +193,7 @@ pub fn router(app: App) -> Router {
         .route("/api/train/model/restore", post(device::restore))
         .route_layer(middleware::from_fn_with_state(app.clone(), wake_profiles::require_plugin));
     let api = Router::new().merge(training)
+        .merge(wake_check::routes())
         .route("/api/state", get(state::state))
         .route("/api/hw/battery", post(device::battery))
         .route("/api/sounds", get(system_sounds::list))
@@ -211,6 +213,7 @@ pub fn router(app: App) -> Router {
         .route("/api/stats", get(diagnostics::stats))
         .route("/api/storage", get(storage::get))
         .route("/api/storage/clear", post(storage::clear))
+        .route("/api/health", get(diagnostics::health))
         .route("/api/logs", get(diagnostics::logs))
         .route("/api/logs/hardware", get(diagnostics::hardware))
         .route("/api/logs/report", get(diagnostics::report))

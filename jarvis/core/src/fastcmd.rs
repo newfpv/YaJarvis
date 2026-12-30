@@ -1003,10 +1003,28 @@ pub fn no_schedule_action(text: &str) -> bool {
             .iter().any(|phrase| format!(" {n} ").contains(&format!(" {phrase} ")))
 }
 
+re!(RESTART_SELF, concat!(r"^(?:пожалуйста )?(?:перезапустись|перезагрузись|(?:перезапусти|перезагрузи) (?:себя|джарвиса?))",
+    r"(?: пожалуйста)?$"));
+
+/// «Перезагрузись» (#607): перезапустить самого Джарвиса. Только целая фраза: колонку, роутер и лампу это не трогает.
+pub fn restarts_self(text: &str) -> bool {
+    RESTART_SELF.is_match(&norm_text(text))
+}
+
 pub fn wake_confusion(text: &str) -> bool {
     let n = norm_text(text);
     matches!(n.split_whitespace().next(), Some("жара" | "жарюсь" | "жарится" | "жарю"))
         && !n.split_whitespace().any(|w| matches!(w, "джарвис" | "jarvis"))
+}
+
+#[test]
+fn only_jarvis_himself_is_restarted_by_voice() {
+    for text in ["Перезагрузись", "перезапустись, пожалуйста", "Перезагрузи себя", "перезапусти Джарвиса"] {
+        assert!(restarts_self(text), "{text}");
+    }
+    for text in ["перезагрузи роутер", "перезагрузи колонку", "перезапусти таймер", "он сказал перезагрузись", "как перезагрузить Джарвиса", "перезапусти песню"] {
+        assert!(!restarts_self(text), "{text}");
+    }
 }
 
 #[test]

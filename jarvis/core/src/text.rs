@@ -74,6 +74,9 @@ impl Engine {
             if let Some(action) = self.timers.stopwatch.command(command) {
                 return Ok(self.timers.stopwatch.apply(action));
             }
+            if fastcmd::restarts_self(command) {
+                return Ok(self.restart_soon().into());
+            }
             if fastcmd::no_schedule_action(command) {
                 return Ok("Ничего не менял.".into());
             }

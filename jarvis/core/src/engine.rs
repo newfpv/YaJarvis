@@ -4167,6 +4167,24 @@ impl Engine {
         Ok(())
     }
 
+    /// «Перезагрузись»: сначала договариваем ответ, потом перезапускаемся.
+    pub(crate) fn restart_soon(self: &Arc<Self>) -> &'static str {
+        if !crate::watchdog::supervised() {
+            return "Сам перезапуститься не могу: меня некому поднять обратно.";
+        }
+        let e = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            let asked = Instant::now();
+            while (e.talking() || e.saying.load(Ordering::Relaxed)) && asked.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            log::info!("перезапуск: попросили голосом или в чате");
+            crate::watchdog::restart();
+        });
+        "Перезапускаюсь. Вернусь через несколько секунд."
+    }
+
     fn instructions(&self, s: &Settings, p: &Profile) -> String {
         self.instructions_with_wake(s, p, &self.listener.phrase())
     }
@@ -6546,14 +6564,14 @@ impl Engine {
 
     /// Законченная фраза человека: «стоп», команды плагинов, Алисе и умному дому — сами, без модели.
     #[cfg_attr(not(test), allow(dead_code))]
-    fn handle(&self, x: &Arc<dyn Session>, text: &str, from: &str) -> HandleResult {
+    fn handle(self: &Arc<Self>, x: &Arc<dyn Session>, text: &str, from: &str) -> HandleResult {
         let p = self.store.get().active_profile();
         let speaker = crate::bio::SpeakerSlot::ready(None);
         self.handle_with_phrase(x, text, from, &self.listener.phrase(), &p, &speaker)
     }
 
     fn handle_with_phrase(
-        &self,
+        self: &Arc<Self>,
         x: &Arc<dyn Session>,
         text: &str,
         from: &str,
@@ -6589,6 +6607,12 @@ impl Engine {
             x.dialog().block_followups();
             note("секундомер", &answer);
             return HandleResult::DoneSayIsolated(answer);
+        }
+        if fastcmd::restarts_self(&cmd) {
+            quiet();
+            let answer = self.restart_soon();
+            note("перезапуск", answer);
+            return HandleResult::DoneSay(answer.into());
         }
         if fastcmd::no_schedule_action(&cmd) {
             quiet();

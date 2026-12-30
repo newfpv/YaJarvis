@@ -761,6 +761,31 @@ pub fn install(
         })?)?;
         api.set("led", table)?;
     }
+    if m.permissions.iter().any(|p| p == "display") {
+        let table = lua.create_table()?;
+        table.set("capabilities", lua.create_function(|lua, ()| {
+            let kind = crate::led::clock_kind();
+            // Без часов поля `kind` нет вовсе: null в Lua — истина.
+            lua.to_value(&match kind {
+                Some(kind) => json!({"supported": true, "kind": kind, "digits": 4}),
+                None => json!({"supported": false, "digits": 0}),
+            })
+        })?)?;
+        // Не чаще двух раз в секунду и не дольше 15 с за раз: часы не должны стать экраном плагина.
+        let last: Arc<Mutex<Option<Instant>>> = Arc::default();
+        table.set("show", lua.create_function(move |_, (text, ms): (String, Option<f64>)| {
+            let now = Instant::now();
+            let mut last = last.lock().unwrap();
+            if last.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(500)) {
+                return Ok(false);
+            }
+            *last = Some(now);
+            let ms = ms.filter(|ms| ms.is_finite()).unwrap_or(5000.0).clamp(1000.0, 15000.0);
+            let text: String = text.chars().take(64).collect();
+            Ok(crate::led::show_on_clock(&text, Duration::from_millis(ms as u64)))
+        })?)?;
+        api.set("display", table)?;
+    }
     if m.permissions.iter().any(|p| p == "spectrum") {
         let table = lua.create_table()?;
         table.set(

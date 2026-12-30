@@ -284,6 +284,8 @@ struct Midi {
     // До выхода из Mode::Alarm не показываем волны будильника после остановки таймера.
     timer_signal: bool,
     title: Option<crate::led_midi::TrackTitle>,
+    /// Короткий показ на часах: текст плагина или температура.
+    note: Option<ClockNote>,
     /// На дисплее отсчёт таймера самой Алисы (#291).
     alice_timer: bool,
     playback: PlaybackDisplayState,
@@ -304,6 +306,39 @@ struct Midi {
     ringing: Option<Option<Arc<crate::led_pattern::LedPattern>>>,
     /// Что сейчас на кольце: при смене — плавный переход, а не рывок.
     ring_kind: Option<u8>,
+}
+
+/// Короткий показ ждёт свободных часов не дольше этого, потом он уже не нужен.
+const NOTE_WAIT: Duration = Duration::from_secs(30);
+
+/// Короткий показ на часах. Время показа идёт с первого видимого кадра: пока часы заняты
+/// громкостью, таймером или разговором, показ ждёт.
+struct ClockNote {
+    text: crate::led_midi::TrackTitle,
+    lasts: Duration,
+    shown: Option<Instant>,
+    expires: Instant,
+}
+
+impl ClockNote {
+    fn alive(&self, now: Instant) -> bool {
+        self.shown.map_or(now < self.expires, |at| now < at + self.lasts)
+    }
+
+    /// Кадр показа; первый кадр запускает его время и строку с начала.
+    fn frame(&mut self, now: Instant, level: u8) -> Option<crate::led_midi::Frame> {
+        if !self.alive(now) { return None; }
+        if self.shown.is_none() {
+            self.shown = Some(now);
+            self.text.restart(now);
+        }
+        Some(self.text.frame(now, level))
+    }
+}
+
+/// Часы заняты своим: таймер, секундомер, превью, звонок. Погашенные часы показ не зажигает.
+fn note_clock_busy(r: &ClockReading) -> bool {
+    r.brightness == 0 || r.timer || r.preview || r.timer_elapsed.is_some()
 }
 
 struct PlaybackDisplay {
@@ -342,9 +377,18 @@ impl PlaybackDisplayState {
         self.active.as_ref().is_some_and(|pd| pd.progress.text.is_some())
     }
 
+    /// Текст от плагина бежит строкой: часы надо перерисовывать чаще раза в секунду.
+    fn scrolls(&self) -> bool {
+        self.has_custom_text() && self.active.as_ref().and_then(|pd| pd.scroll.as_ref()).is_some_and(|s| s.scrolls())
+    }
+
     fn view(&self, style: crate::music::PluginDisplayMode, now: Instant) -> Option<crate::led_midi::ClockView> {
         let pd = self.active.as_ref()?;
         if let Some(text) = pd.progress.text.as_deref() {
+            // Длинный текст бежит строкой на всех часах, а не обрезается до четырёх знаков.
+            if let Some(scroll) = pd.scroll.as_ref().filter(|s| s.scrolls()) {
+                return Some(crate::led_midi::ClockView::Text(scroll.mask(now)));
+            }
             return crate::led_midi::text_digits_mask(text).map(crate::led_midi::ClockView::Text);
         }
         let eff_style = pd.progress.style_override.unwrap_or(style);
@@ -378,6 +422,7 @@ impl PlaybackDisplayState {
 enum Shown {
     Volume,
     Weather,
+    Note,
     Ringing,
     Face,
     Equalizer,
@@ -1696,6 +1741,8 @@ impl St {
         } else {
             None
         };
+        let note_level = reading.as_ref().filter(|r| !self.note_blocked() && !note_clock_busy(r))
+            .map(|r| gamma_brightness(f64::from(r.brightness) / 100.0, 100) as u8);
         let Some(display) = &mut self.midi.display else { return false };
         let had = display.pending();
         let show_time=reading.as_ref().is_some_and(|r|r.preview || r.timer);
@@ -1759,6 +1806,13 @@ impl St {
             if display.pending() {
                 display.discard();
             }
+            return true;
+        }
+        // Короткий показ на часах важнее музыки, но уступает всему, что выше.
+        if let Some(level) = note_level
+            && let Some(frame) = self.midi.note.as_mut().and_then(|note| note.frame(now, level))
+            && display.live(xfade.blend(Shown::Note, frame, clock, now), now)
+        {
             return true;
         }
         // Эквалайзер, бегущая строка или прогресс / текст от плагина.
@@ -2217,6 +2271,13 @@ impl St {
             // A failed commit must not mark any individual digit as current.
             for c in &mut self.clock { c.last = -1; }
         }
+        if self.segment_clock_display() && !self.note_blocked() && !note_clock_busy(&time) {
+            let level = gamma_brightness(f64::from(time.brightness) / 100.0, 100) as u8;
+            if let Some(frame) = self.midi.note.as_mut().and_then(|note| note.frame(now, level)) {
+                self.draw_segment_clock_frame(&frame);
+                return;
+            }
+        }
         let ClockReading {hh,mm,brightness,dot,..} = time;
         let has_center_dash = self.clock.iter().any(|c| c.color == "m1" || c.color == "m2");
         let (mask, show_colon, show_dash) = match progress_view {
@@ -2283,6 +2344,16 @@ impl St {
                 screen.finish_face(now);
             }
         }
+        // Короткий показ: после громкости, глазок и разговора, но раньше музыки.
+        if let Some(t) = time.as_ref().filter(|t| !self.note_blocked() && !note_clock_busy(t)) {
+            let level = clock_brightness(f64::from(t.brightness) / 100.0, 255, self.dim) as u8;
+            if let Some(frame) = self.midi.note.as_mut().and_then(|note| note.frame(now, 1)) {
+                let mask = std::array::from_fn(|digit| std::array::from_fn(|i| frame[digit * 7 + i] > 0));
+                let screen = self.station3.as_mut().unwrap();
+                if frame[36] > 0 { screen.clock(&mask, false, level) } else { screen.custom(&mask, false, level) }
+                return;
+            }
+        }
         let progress_view = time.as_ref().and_then(|t| {
             (!t.timer && !t.preview && t.timer_elapsed.is_none() && (eff_style.is_progress() || has_custom))
                 .then(|| self.midi.playback.view(eff_style, now))
@@ -2326,6 +2397,47 @@ impl St {
         })
     }
 
+    /// Какие часы есть для короткого показа: четыре семисегментных знакоместа или матрица Станции 3.
+    fn note_kind(&self) -> Option<&'static str> {
+        if self.station3.is_some() {
+            Some("matrix")
+        } else if self.midi.display.is_some() || self.mini2_display() || self.segment_clock_display() {
+            Some("segments")
+        } else {
+            None
+        }
+    }
+
+    /// Короткий показ ждёт: громкость, будильник, ошибка, выключенный микрофон, разговор
+    /// и таймер Алисы на часах важнее.
+    fn note_blocked(&self) -> bool {
+        self.off || self.mode != Mode::Off || self.muted || self.vol_flash.is_some() || self.midi.alice_timer
+    }
+
+    /// Новый короткий показ сменяет прежний. false — на этой колонке показать нечем.
+    fn set_note(&mut self, text: &str, lasts: Duration) -> bool {
+        if self.off || self.note_kind().is_none() { return false; }
+        let now = Instant::now();
+        let Some(text) = crate::led_midi::TrackTitle::text(text, now) else { return false };
+        if self.midi.show.as_ref().is_some_and(|show| show.note()) {
+            self.end_show();
+        }
+        self.midi.note = Some(ClockNote { text, lasts, shown: None, expires: now + NOTE_WAIT });
+        true
+    }
+
+    /// Мини 2: короткий показ идёт разовой анимацией, она закрывает и потом возвращает цифры Алисы.
+    fn start_mini2_note(&mut self, now: Instant) {
+        if self.midi.note.is_none() || self.midi.show.is_some() || !self.mini2_display() || self.note_blocked()
+            || self.read_clock().is_some_and(|r| note_clock_busy(&r))
+        {
+            return;
+        }
+        if let Some(note) = self.midi.note.take().filter(|note| note.alive(now)) {
+            self.start_show(crate::led_mini2::Show::text(note.text, note.lasts));
+        }
+    }
+
     /// Часы Plum с нумерованными сегментами a0..g3: на них можно показать число громкости.
     fn segment_clock_display(&self) -> bool {
         !self.clock_one_based && self.clock.iter().filter(|c| plum_segment_index(&c.color).is_some()).count() >= 7
@@ -2335,7 +2447,9 @@ impl St {
         self.frames += 1;
         let rewrite = self.frames % 60 == 0;
         for c in &mut self.clock {
-            let v = match plum_segment_index(&c.color) {
+            // двоеточие нужно короткому показу времени; число громкости его не зажигает
+            let colon = match c.color.as_str() { "p3" => Some(36), "q3" => Some(41), _ => None };
+            let v = match plum_segment_index(&c.color).or(colon) {
                 Some(i) => {
                     let pct = frame[i];
                     if pct == 0 {
@@ -2507,6 +2621,11 @@ impl St {
             self.end_show();
             return None;
         };
+        // Текст уступает часы и таймеру Джарвиса.
+        if show.note() && (self.note_blocked() || self.read_clock().is_some_and(|r| note_clock_busy(&r))) {
+            self.end_show();
+            return None;
+        }
         let frame = show.frame(at);
         if let Some(frame) = &frame {
             let level = self.show_level(show.over_alice);
@@ -2591,6 +2710,9 @@ impl St {
     fn frame(&mut self) {
         let now = Instant::now();
         self.expire_plugin_ring(now);
+        if self.midi.note.as_ref().is_some_and(|note| !note.alive(now)) {
+            self.midi.note = None;
+        }
         self.dim = self.ambient_dim(now);
         if let Some(display) = &mut self.midi.display {
             display.set_dim(self.dim);
@@ -2706,6 +2828,7 @@ impl St {
             }
         }
         if self.mode == Mode::Off {
+            self.start_mini2_note(now);
             if let Some(clock_busy) = self.draw_show(now) {
                 if !clock_busy && !self.clock.is_empty() { self.draw_clock_time(); }
                 return;
@@ -3054,7 +3177,10 @@ impl Leds {
                             }
                             let clock_animation = st.midi.display.as_ref().is_some_and(|d| d.pending())
                                 || st.station3.as_ref().is_some_and(|s| s.animating() || s.face_active());
-                            let scene = st.lamp.is_some() || st.ring_clip.is_some() || st.weather.is_some() || st.midi.show.is_some();
+                            let scene = st.lamp.is_some() || st.ring_clip.is_some() || st.weather.is_some() || st.midi.show.is_some()
+                                || st.midi.note.is_some();
+                            // Текст плагина бежит шагами по знакоместу: часто рисовать незачем, а без часов — и вовсе.
+                            let text_runs = st.midi.playback.scrolls() && st.note_kind().is_some();
                             // В режиме Off продолжаем обновлять панель до конца затухания.
                             let station2_exit = st.station2.as_ref().is_some_and(|p| p.exiting());
                             if station2_exit || clock_animation || st.orion_music() || st.dialogue_face().is_some() || scene || st.mood.is_some() || ((!st.muted || st.logo_muted()) && st.midi.music_active()) || st.midi.fading() {
@@ -3089,6 +3215,12 @@ impl Leds {
                                     let (guard, _) = inner.wake.wait_timeout(st, wait).unwrap();
                                     st = guard;
                                 }
+                                continue;
+                            }
+                            if text_runs {
+                                st.frame();
+                                let wait = st.next_frame_wait(Duration::from_millis(150));
+                                st = inner.wake.wait_timeout(st, wait).unwrap().0;
                                 continue;
                             }
                             let auto = st.auto_dim && st.ambient.available();
@@ -3248,7 +3380,7 @@ impl Leds {
                 let scroll = if same_chapter {
                     st.midi.playback.active.take().and_then(|old| old.scroll)
                 } else if let Some(text) = p.text.as_deref() {
-                    crate::led_midi::TrackTitle::new(text, now)
+                    crate::led_midi::TrackTitle::text(text, now)
                 } else {
                     match (p.chapter, p.chapters) {
                         (Some(c), Some(t)) if c > 99 || t > 99 => {
@@ -3851,6 +3983,26 @@ pub fn ring_swipe(forward: bool) {
     inner.wake.notify_one();
 }
 
+/// Короткий показ на часах: до четырёх знаков стоит, длиннее бежит строкой, потом снова часы.
+/// Громкость, таймер, будильник, разговор и выключенный микрофон важнее: до 30 с показ их ждёт.
+/// false — на этой колонке часов нет или подсветка выключена.
+pub fn show_on_clock(text: &str, lasts: Duration) -> bool {
+    let Some(inner) = GLOBAL.get().and_then(std::sync::Weak::upgrade) else { return false };
+    let shown = inner.st.lock().unwrap().set_note(text, lasts);
+    if shown {
+        inner.wake.notify_one();
+    }
+    shown
+}
+
+/// Какие часы у колонки для короткого показа: `"segments"`, `"matrix"` или `None`.
+pub fn clock_kind() -> Option<&'static str> {
+    GLOBAL.get().and_then(std::sync::Weak::upgrade).and_then(|inner| inner.st.lock().unwrap().note_kind())
+}
+
+/// Температура на часах без кольца держится столько же, сколько на Мини 2.
+const WEATHER_NOTE: Duration = Duration::from_secs(6);
+
 /// Ответ про погоду (текст плагина погоды): анимация погоды на кольце и температура на дисплее.
 pub fn show_weather_text(text: &str) {
     let Some((weather, temp)) = crate::led_scene::weather_from_text(text) else { return };
@@ -3861,7 +4013,15 @@ pub fn show_weather_text(text: &str) {
         inner.wake.notify_one();
         return;
     }
-    if st.midi.ring.is_none() || st.off {
+    // Без кольца Миди (Мини 3, Лайт 2, Станция 3) — только температура коротким показом.
+    if st.midi.ring.is_none() {
+        if let Some(t) = temp && st.set_note(&format!("{t}°"), WEATHER_NOTE) {
+            log::info!("подсветка: температура {t}° на часах");
+            inner.wake.notify_one();
+        }
+        return;
+    }
+    if st.off {
         return;
     }
     let pattern = weather.pattern();
@@ -5176,6 +5336,43 @@ mod tests {
     }
 
     #[test]
+    fn station3_note_waits_for_dialogue_and_timer() {
+        let dir = std::env::temp_dir().join(format!("orion-note-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fb = dir.join("fb1");
+        for (attr, value) in [("name", "YNDX LED screen"), ("virtual_size", "21,12"), ("stride", "63"), ("fb1", "")] {
+            std::fs::write(dir.join(attr), value).unwrap();
+        }
+        let mut st = state_with_clock(vec![]);
+        st.station3 = station3::Screen::open("station3", &dir, &fb);
+        let source = |timer| -> ClockSource { Box::new(move || Some(ClockReading {
+            hh: 12, mm: 34, brightness: 80, auto_ceiling: 100, dot: None,
+            timer, preview: false, timer_elapsed: None,
+        })) };
+        st.clock_fn = Some(source(false));
+        st.draw_station3_clock(None);
+        let clock = std::fs::read(&fb).unwrap();
+        assert_eq!(st.note_kind(), Some("matrix"));
+        assert!(st.set_note("-5°", Duration::from_secs(6)));
+        st.mode = Mode::Listening;
+        st.draw_station3_clock(None);
+        assert!(st.station3.as_ref().unwrap().face_active());
+        st.mode = Mode::Off;
+        st.station3.as_mut().unwrap().cancel_face();
+        st.clock_fn = Some(source(true));
+        st.draw_station3_clock(None);
+        assert!(st.midi.note.as_ref().unwrap().shown.is_none());
+        st.clock_fn = Some(source(false));
+        st.draw_station3_clock(None);
+        assert!(st.midi.note.as_ref().unwrap().shown.is_some());
+        assert_ne!(std::fs::read(&fb).unwrap(), clock);
+        st.midi.note.as_mut().unwrap().shown = Some(Instant::now() - Duration::from_secs(7));
+        st.draw_station3_clock(None);
+        assert_eq!(std::fs::read(&fb).unwrap(), clock);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn orion_eq_yields_to_volume_and_dialogue_then_returns_to_clock() {
         use crate::settings::MusicDisplayStyle::OrionSpectrum;
         let dir = std::env::temp_dir().join(format!("eq-{}", crate::settings::rand_hex(6)));
@@ -5892,6 +6089,160 @@ mod tests {
         std::thread::sleep(Duration::from_millis(40));
         assert_eq!(draw(&mut st), 255);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn clock_note_waits_for_a_free_clock_and_then_runs_its_own_time() {
+        let t0 = Instant::now();
+        let mut note = ClockNote {
+            text: crate::led_midi::TrackTitle::text("привет", t0).unwrap(),
+            lasts: Duration::from_secs(5), shown: None, expires: t0 + NOTE_WAIT,
+        };
+        // Часы были заняты 20 с: показ ещё ждёт и потом идёт свои 5 с целиком.
+        assert!(note.alive(t0 + Duration::from_secs(20)));
+        assert!(note.frame(t0 + Duration::from_secs(20), 50).is_some());
+        assert!(note.alive(t0 + Duration::from_secs(24)));
+        assert!(note.frame(t0 + Duration::from_secs(25), 50).is_none());
+        // Не дождался за 30 с — уже не нужен.
+        let late = ClockNote { shown: None, expires: t0 + NOTE_WAIT, ..note };
+        assert!(!late.alive(t0 + NOTE_WAIT));
+    }
+
+    #[test]
+    fn midi_note_yields_to_volume_timer_dialogue_mute_and_alices_timer() {
+        let dir = std::env::temp_dir().join(format!("note-midi-{}", crate::settings::rand_hex(6)));
+        let mut st = state_with_clock(vec![]);
+        st.midi.display = Some(crate::led_midi::tests::file_display(&dir));
+        let timer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bright = Arc::new(std::sync::atomic::AtomicU8::new(100));
+        let (own, level) = (timer.clone(), bright.clone());
+        st.clock_fn = Some(Box::new(move || Some(ClockReading {
+            hh: 5, mm: 31, brightness: level.load(std::sync::atomic::Ordering::Relaxed), dot: None,
+            timer: own.load(std::sync::atomic::Ordering::Relaxed), preview: false, auto_ceiling: 100, timer_elapsed: None,
+        })));
+        assert_eq!(st.note_kind(), Some("segments"));
+        assert!(st.set_note("8888", Duration::from_secs(5)));
+        let waits = |st: &mut St| {
+            if !st.render_display(None) { st.draw_clock_time(); }
+            st.midi.note.as_ref().unwrap().shown.is_none()
+        };
+        st.vol_flash = Some(VolumeFlash::new(5.0, None, Instant::now()));
+        assert!(waits(&mut st), "громкость");
+        st.vol_flash = None;
+        for mode in [Mode::Listening, Mode::Speaking, Mode::Alarm, Mode::Error] {
+            st.mode = mode;
+            assert!(waits(&mut st), "{mode:?}");
+        }
+        st.mode = Mode::Off;
+        st.muted = true;
+        assert!(waits(&mut st), "микрофон");
+        st.muted = false;
+        st.midi.alice_timer = true;
+        assert!(waits(&mut st), "таймер Алисы");
+        st.midi.alice_timer = false;
+        timer.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(waits(&mut st), "свой таймер");
+        timer.store(false, std::sync::atomic::Ordering::Relaxed);
+        bright.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(waits(&mut st), "погашенные часы");
+        bright.store(100, std::sync::atomic::Ordering::Relaxed);
+        assert!(!waits(&mut st));
+        // После плавного перехода горят все цифры «8888», которых нет в 5:31.
+        std::thread::sleep(Duration::from_millis(450));
+        st.render_display(None);
+        assert!(read_int(&dir.join("e2")) > 0 && read_int(&dir.join("b2")) > 0 && read_int(&dir.join("g4")) > 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Мини 2: показ идёт разовой анимацией и уступает часы таймеру и разговору.
+    #[cfg(unix)]
+    #[test]
+    fn mini2_note_gives_the_clock_back_to_timer_and_dialogue() {
+        let dir = std::env::temp_dir().join(format!("mini2-note-{}", crate::settings::rand_hex(6)));
+        let names: Vec<String> = (1..=4).flat_map(|d| "abcdefg".chars().map(move |s| format!("{s}{d}")))
+            .chain(["plus1", "plus2", "minus", "degree"].map(String::from)).collect();
+        let clock: Vec<Chan> = names.iter().map(|seg| {
+            let folder = dir.join(format!("mini2:white:clock-{seg}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("brightness");
+            std::fs::write(&path, "0").unwrap();
+            Chan { path, color: seg.clone(), color_idx: 3, max: 255, group: 0, last: -1, trig: String::new() }
+        }).collect();
+        let mut st = state_with_clock(clock);
+        let timer = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let own = timer.clone();
+        st.clock_fn = Some(Box::new(move || Some(ClockReading {
+            hh: 12, mm: 34, brightness: 100, dot: None, timer: own.load(std::sync::atomic::Ordering::Relaxed),
+            preview: false, auto_ceiling: 100, timer_elapsed: None,
+        })));
+        let lit = |seg: &str| read_int(&dir.join(format!("mini2:white:clock-{seg}/brightness"))) > 0;
+        assert!(st.mini2_display());
+        assert!(st.set_note("8888", Duration::from_secs(5)));
+        st.frame();
+        assert!(st.midi.show.as_ref().is_some_and(|show| show.note()) && st.midi.note.is_none());
+        // у «2» в 12:34 сегмента f нет, у «8» есть
+        assert!(lit("f2"));
+        timer.store(true, std::sync::atomic::Ordering::Relaxed);
+        st.frame();
+        assert!(st.midi.show.is_none() && !lit("f2"));
+        timer.store(false, std::sync::atomic::Ordering::Relaxed);
+        // В разговоре показ ждёт.
+        st.mode = Mode::Listening;
+        assert!(st.set_note("8888", Duration::from_secs(5)));
+        st.frame();
+        assert!(st.midi.show.is_none() && st.midi.note.is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn segment_clock_shows_a_note_with_colon_and_returns_to_time() {
+        let dir = std::env::temp_dir().join(format!("note-plum-{}", crate::settings::rand_hex(6)));
+        let names: Vec<String> = (0..4).flat_map(|d| "abcdefg".chars().map(move |c| format!("{c}{d}")))
+            .chain(["p3", "q3"].map(String::from)).collect();
+        let clock = names.iter().map(|seg| {
+            let folder = dir.join(format!("plum_white_clock_{seg}"));
+            std::fs::create_dir_all(&folder).unwrap();
+            let path = folder.join("brightness");
+            std::fs::write(&path, "0").unwrap();
+            Chan { path, color: seg.clone(), color_idx: 3, max: 255, group: 0, last: -1, trig: String::new() }
+        }).collect();
+        let mut st = state_with_clock(clock);
+        st.clock_one_based = false;
+        st.clock_fn = Some(Box::new(|| Some(ClockReading {
+            hh: 12, mm: 34, brightness: 100, dot: None, timer: false, preview: false, auto_ceiling: 100, timer_elapsed: None,
+        })));
+        let lit = |seg: &str| read_int(&dir.join(format!("plum_white_clock_{seg}/brightness"))) > 0;
+        assert!(st.set_note("5:00", Duration::from_secs(5)));
+        // В разговоре часы остаются за ним: на них время 12:34, «2» во втором разряде.
+        st.mode = Mode::Listening;
+        st.draw_clock_time();
+        assert!(lit("b1") && !lit("c1"));
+        // Свободно: пусто, «5», двоеточие, «00».
+        st.mode = Mode::Off;
+        st.draw_clock_time();
+        assert!(!lit("a0") && !lit("g0") && lit("c1") && !lit("b1") && lit("p3") && lit("q3") && lit("a3"));
+        st.midi.note.as_mut().unwrap().shown = Some(Instant::now() - Duration::from_secs(6));
+        st.draw_clock_time();
+        assert!(lit("b0") && lit("b1") && !lit("c1"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn long_plugin_text_scrolls_on_every_clock() {
+        let now = Instant::now();
+        let text = "Глава первая";
+        let state = PlaybackDisplayState {
+            style: crate::music::PluginDisplayMode::default(),
+            active: Some(PlaybackDisplay {
+                progress: crate::music::PlaybackProgress { text: Some(text.into()), ..Default::default() },
+                updated_at: now, cycle_start: now, scroll: crate::led_midi::TrackTitle::text(text, now),
+            }),
+            last_drawn: None,
+        };
+        assert!(state.scrolls());
+        let style = state.effective_style();
+        assert_ne!(state.view(style, now), state.view(style, now + Duration::from_secs(3)));
+        assert_ne!(state.view(style, now + Duration::from_secs(3)), crate::led_midi::text_digits_mask(text).map(crate::led_midi::ClockView::Text));
     }
 
     /// Часы из файлов: сегменты a1..g4, как у Мини 3 и Лайт с часами.

@@ -1158,6 +1158,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clock_display_needs_permission_and_is_rate_limited() {
+        let source = r#"return {tools={{name='probe',description='x',parameters={type='object'},handler=function()
+            if not jarvis.display then return {permitted=false} end
+            local caps = jarvis.display.capabilities()
+            assert(type(caps.supported)=='boolean' and (caps.digits==4) == caps.supported and (caps.kind~=nil) == caps.supported)
+            local first = jarvis.display.show('привет мир', 99999)
+            assert(type(first)=='boolean')
+            -- второй вызов в ту же секунду отклоняется
+            assert(jarvis.display.show('25:00')==false)
+            return {permitted=true}
+        end}}}"#;
+        for allowed in [false, true] {
+            let permissions = if allowed { vec!["tools", "display"] } else { vec!["tools", "led.rgb"] };
+            let (host, dir) = fixture(source, permissions).await;
+            let response: Value = serde_json::from_str(&host.call_tool("probe", "{}").await.unwrap()).unwrap();
+            assert_eq!(response, json!({"permitted": allowed}));
+            host.stop_all().await;
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
     async fn spectrum_and_udp_need_permissions() {
         let (host, dir) = fixture(r#"return {tools={{name='probe',description='x',parameters={type='object'},handler=function()
             return {music = jarvis.music ~= nil, udp = jarvis.udp ~= nil, plugins = jarvis.plugins ~= nil}
@@ -2458,7 +2480,7 @@ mod tests {
             end
             return {
                 tools = {{ name = 'names', description = 'x', parameters = {}, handler = function() return names end }} }"#;
-        let all = ["tools", "say", "storage", "network", "timers", "ask", "transcribe", "station_diagnostics", "spectrum", "dialog", "udp", "plugins"];
+        let all = ["tools", "say", "storage", "network", "timers", "ask", "transcribe", "station_diagnostics", "spectrum", "dialog", "udp", "plugins", "display"];
         let (host, dir) = fixture(src, all.to_vec()).await;
         let names: Vec<String> = serde_json::from_str(&host.call_tool("names", "{}").await.unwrap()).unwrap();
         let doc = include_str!("../../../../docs/PLUGIN-AGENT.md");

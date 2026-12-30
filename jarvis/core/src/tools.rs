@@ -1058,6 +1058,9 @@ impl Tools {
             defs.push(def("show_mood"));
         }
         defs.extend(lamp_def(crate::led::lamps()));
+        if crate::ambilight::available() {
+            defs.push(def("set_ambilight"));
+        }
         defs.extend(self.host.tools_except(skip_plugin));
         if self.has_token() && self.use_ch("yandex") && self.has_catalog().await {
             defs.push(def("smart_home"));
@@ -1072,6 +1075,7 @@ impl Tools {
             || crate::multiroom::house::matches(text)
             || self.local_vacuum_room(text)
             || crate::led::lamp_wanted(text)
+            || crate::ambilight::wanted(text)
             || crate::delayed::matches(text, &self.store.now())
             || crate::home::get().is_some_and(|h| crate::home::manage::matches(&h, text))
             || self.timers.as_ref().is_some_and(|tm| self.store.with(|s|
@@ -1081,7 +1085,7 @@ impl Tools {
     /// Модель и локальный разбор слышат одну фразу. Для таймеров и ночника решаем, кто её выполняет,
     /// иначе таймер ставится дважды. Возвращает готовый ответ модели, если команда уже у колонки.
     pub(crate) async fn taken_by_speaker(&self, name: &str, args: &str) -> Option<String> {
-        if !matches!(name, "schedule" | "delayed_action" | "set_lamp") {
+        if !matches!(name, "schedule" | "delayed_action" | "set_lamp" | "set_ambilight") {
             return None;
         }
         let ctx = self.session_ctx.lock().unwrap().clone()?;
@@ -1156,7 +1160,7 @@ impl Tools {
         }
         // Просьбу с отсрочкой модель не должна выполнить сейчас другим инструментом.
         if matches!(name, "home_assistant" | "xiaomi_home" | "smart_life" | "smart_home" | "home_control"
-                | "alice_command" | "music_control" | "set_lamp" | "speaker_scenario")
+                | "alice_command" | "music_control" | "set_lamp" | "set_ambilight" | "speaker_scenario")
             && self.session_ctx.lock().unwrap().as_ref()
                 .is_some_and(|c| crate::delayed::matches(&(c.user_turn)().text, &self.store.now()))
         {
@@ -1236,6 +1240,9 @@ impl Tools {
                 },
                 Err(why) => format!("Не получилось: {why}."),
             };
+        }
+        if name == "set_ambilight" {
+            return crate::ambilight::tool(&a);
         }
         if name == "show_mood" {
             let Some(mood) = crate::led_face::Mood::parse(&field("mood")) else {

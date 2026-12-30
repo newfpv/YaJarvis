@@ -665,6 +665,17 @@ impl Classic {
             self.dialog.finish_turn("");
             return Ok(());
         }
+        if let Some(answer) = crate::ambilight::voice(command) {
+            self.dialog.annotate("подсветка", &answer);
+            if self.dialog.user_turns()==1 {
+                self.play_confirmation(context,command,generation).await?;
+                self.dialog.request_close();
+            } else {
+                self.speak(context, &answer, generation).await?;
+            }
+            self.dialog.finish_turn("");
+            return Ok(());
+        }
         if let Some((owner,answer))=context.host.voice_prefix_command(command).await {
             self.dialog.annotate(&owner,&answer);
             self.speak(context,&answer,generation).await?;

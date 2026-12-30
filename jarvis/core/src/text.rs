@@ -113,6 +113,10 @@ impl Engine {
                 *iot_sound.lock().unwrap() = Some(command.to_string());
                 return Ok(answer)
             }
+            if let Some(answer)=crate::ambilight::voice(command) {
+                *iot_sound.lock().unwrap() = Some(command.to_string());
+                return Ok(answer)
+            }
             if let Some(question) = fastcmd::clarification(command) {
                 return Ok(question.into());
             }

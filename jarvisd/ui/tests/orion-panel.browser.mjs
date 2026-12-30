@@ -1,0 +1,327 @@
+// Run from the repository root with Playwright and its Chromium installed:
+// node --test jarvisd/ui/tests/orion-panel.browser.mjs
+import { after, before, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { createServer } from 'vite';
+import { svelte } from '@sveltejs/vite-plugin-svelte';
+
+const { chromium } = createRequire(import.meta.url)('playwright');
+const mock = {
+  name: 'orion-fixture', enforce: 'pre',
+  resolveId(id) {
+    if (['#helpers/core.js', '#helpers/ask.js', '#state/panelState.js'].includes(id)) return '\0fixture';
+  },
+  load(id) { if (id === '\0fixture') return `
+    export const S = { speaker: { model_id: window.model, clock_display: true }, settings: { led: { music_display:'orion_wave' } } };
+    export const speaker = { subscribe(fn) { fn(null); return () => {}; } };
+    export function jelly() {}
+    export function ask() {}
+    export function toast() {}
+    export function reload() {}
+    export async function api(method, url, body) {
+      if (url === '/api/settings') { window.eq = body; return {}; }
+      if (url === '/api/ambilight' && method === 'GET') {
+        window.loads++;
+        return { values: window.values, enabled: true, running: true };
+      }
+      if (method !== 'POST' || !url.startsWith('/api/ambilight/')) throw Error(url);
+      const action = url.split('/').pop();
+      const data = body.value ? JSON.parse(body.value) : body;
+      window.calls.push({ action, data });
+      if (window.fail && action === 'settings') { window.fail = false; throw Error('offline'); }
+      if (action === 'settings') {
+        if (window.writing) window.overlap = true;
+        window.writing = true;
+        if (window.delay) await new Promise(resolve => setTimeout(resolve, 200));
+        window.writing = false;
+        window.values = {...window.values,...body};
+        return {values:window.values};
+      }
+      if (body.step !== 'data') throw Error('missing data');
+      if (action === 'preset-list') return { message: JSON.stringify(data.name ? { music_shape: 'solid', music_anim_colors: ['#123456','#abcdef'], brightness: .9 } : ['Моя']) };
+      if (action === 'music-meter') {
+        if (window.reading) window.overlap = true;
+        window.reading = true;
+        await new Promise(resolve => setTimeout(resolve, 320));
+        window.reading = false;
+        return { message: '{"available":false}' };
+      }
+      return { message: 'OK' };
+    }`; },
+};
+let server, browser;
+before(async () => {
+  server = await createServer({ resolve: { alias: { '#components': process.cwd() + '/jarvisd/ui/src/components' } }, cacheDir: tmpdir() + '/orion-panel-vite', configFile: false, optimizeDeps: { entries: [] }, plugins: [mock, svelte({ configFile: false })], server: { host: '127.0.0.1' } });
+  await server.listen();
+  browser = await chromium.launch({ executablePath: process.env.CHROMIUM });
+});
+after(async () => {
+  await browser?.close();
+  await server?.close();
+});
+
+async function open(t, values = {}, model = 'station3') {
+  const page = await browser.newPage({ viewport: { width: 360, height: 800 } });
+  t.after(() => page.close());
+  page.setDefaultNavigationTimeout(60000);
+  page.setDefaultTimeout(5000);
+  await page.route('**/fixture.html', async route => route.fulfill({ contentType: 'text/html',
+    body: await server.transformIndexHtml('/fixture.html', `
+      <body><div class="app" id="app"><aside class="side"></aside><div class="settings-frame">
+        <main class="view settings-list pinned-page" data-route="speaker" id="view"></main>
+      </div></div><script type="module">
+        import '/jarvisd/ui/src/app.css';
+        import '/jarvisd/ui/src/interface.css';
+        import '/jarvisd/ui/src/preferences.css';
+        import { mount } from 'svelte';
+        window.calls = []; window.loads = 0;
+        window.model = ${JSON.stringify(model)};
+        window.values = {enabled:true,...${JSON.stringify(values)}};
+        const { default: Panel } = await import('/jarvisd/ui/src/routes/speaker/components/Lighting/Lighting.svelte');
+        mount(Panel, {target: document.querySelector('main'), props: { clockFields: () => {} }});
+      </script>`)
+  }));
+  await page.goto(server.resolvedUrls.local[0] + 'fixture.html');
+  await page.locator('#led-clock-music-display').waitFor({state:'attached',timeout:60000});
+  if (model === 'station3') await page.locator('.amb nav').waitFor();
+  return page;
+}
+
+const button = (p, name) => p.getByRole('button', { name, exact: true });
+const writes = p => p.evaluate(() => calls.filter(c => c.action === 'settings').map(c => c.data));
+
+test('daily controls save scoped changes, report failure and retry', async t => {
+  const p = await open(t);
+  assert.deepEqual(await p.locator('.amb nav button').allTextContents(), ['Свет', 'Музыка', 'Редактор', 'Настройки']);
+  await p.evaluate(() => window.fail = true);
+  await button(p, 'Дыхание').click();
+  await button(p, 'Повторить').click();
+  await button(p, 'Настройки').click();
+  await p.getByRole('slider', { name: /Яркость/ }).press('ArrowRight');
+  await p.waitForFunction(() => document.body.innerText.includes('В настройках · Дыхание'));
+  await button(p, 'Свет').click();
+  await button(p, 'Свои зоны').click();
+  await button(p, 'Настройки').click();
+  await p.getByText('Цвета зон', {exact:true}).click();
+  await button(p, 'Залить градиентом').click();
+  const patches = await writes(p);
+  assert.deepEqual(patches.slice(0, 4), [{scene:'breathe'}, {scene:'breathe'}, {brightness:.26}, {scene:'static'}]);
+  assert.equal(JSON.parse(patches[4].zones).length, 12);
+  assert.equal(await p.evaluate(() => document.body.scrollWidth <= innerWidth), true);
+});
+
+test('standard mode, animated effects and legacy return scene remain independent', async t => {
+  const p = await open(t, {scene: 'music', idle_scene: 'night'});
+  await button(p, 'Музыка').click();
+  await button(p, 'Настройки').click();
+  await p.getByText('На паузе вернётся сцена «Ночник»').waitFor();
+  await button(p, 'Музыка').click();
+  await button(p, 'Неон').click();
+  await button(p, 'Свои цвета').click();
+  await button(p, 'Настройки').click();
+  await button(p, '+ Добавить цвет').click();
+  const patches = await writes(p);
+  assert.equal(patches[0].music_shape, 'alternating');
+  assert.equal(patches[0].music_sync, 'beat');
+  assert.equal(patches[0].auto_music, true);
+  assert.deepEqual(patches[1], { music_shape: 'legacy', music_colors: 'custom' });
+  assert.equal(JSON.parse(patches[2].music_palette).length, 4);
+  assert.equal(await button(p, 'Удалить').count(), 0);
+  assert.equal(await button(p, 'Переименовать').count(), 0);
+});
+
+test('copy to a draft, save and activate separately without importing global brightness', async t => {
+  const p = await open(t);
+  await button(p, 'Музыка').click();
+  await button(p, 'Действия: Моя').click();
+  await button(p, 'Копия').click();
+  const name = p.getByLabel('Имя эффекта');
+  assert.notEqual(await name.inputValue(), 'Моя');
+  await name.fill('Новая');
+  await button(p, 'Свет').click();
+  await button(p, 'Редактор').click();
+  assert.equal(await name.inputValue(), 'Новая');
+  await button(p, 'В мои эффекты').click();
+  await p.waitForFunction(() => calls.some(c => c.action === 'preset-save'));
+  assert.deepEqual(await writes(p), []);
+  const save = await p.evaluate(() => calls.find(c => c.action === 'preset-save').data);
+  assert.equal(save.settings.music_sync, 'beat');
+  assert.equal(save.name, 'Новая');
+  assert.equal(save.settings.brightness, .25);
+  await button(p, 'Для музыки').click();
+  const [effect] = await writes(p);
+  assert.equal(effect.music_shape, 'solid');
+  assert.equal(effect.auto_music, true);
+  assert.equal('brightness' in effect, false);
+  await button(p, 'Музыка').click();
+  p.once('dialog', d => d.accept('Другое'));
+  await button(p, 'Действия: Моя').click();
+  await button(p, 'Переименовать').click();
+  p.once('dialog', d => d.dismiss());
+  await button(p, 'Действия: Моя').click();
+  await button(p, 'Удалить').click();
+  assert.equal(await p.evaluate(() => calls.some(c => c.action === 'preset-delete')), false);
+  p.once('dialog', d => d.accept());
+  await button(p, 'Действия: Моя').click();
+  await button(p, 'Удалить').click();
+  assert.deepEqual(await p.evaluate(() => calls.filter(c => ['preset-rename', 'preset-delete'].includes(c.action))), [
+    {action: 'preset-rename', data: {name: 'Моя', new_name: 'Другое'}}, {action: 'preset-delete', data: {name: 'Моя'}},
+  ]);
+});
+
+test('only a music trial polls; no concurrent reads, stop on tab change', async t => {
+  const p = await open(t);
+  await button(p, 'Редактор').click();
+  await button(p, 'Без музыки').click();
+  await p.waitForFunction(() => calls.some(c => c.action === 'preview-start' && c.data.mode === 'silent'));
+  const count = () => p.evaluate(() => calls.filter(c => c.action === 'music-meter').length);
+  assert.equal(await count(), 0);
+  await button(p, 'С музыкой').click();
+  await p.waitForFunction(() => calls.filter(c => c.action === 'music-meter').length >= 2);
+  await button(p, 'Свет').click();
+  await p.waitForFunction(() => calls.filter(c => c.action === 'preview-stop').length === 2);
+  const stopped = await count();
+  await p.waitForTimeout(700);
+  assert.equal(await count(), stopped);
+  assert.equal(await p.evaluate(() => !!window.overlap), false);
+  assert.deepEqual(await writes(p), []);
+});
+
+test('settings serialize across slow responses without reloading the panel', async t => {
+  const p = await open(t);
+  await p.evaluate(() => window.delay = true);
+  await button(p, 'Дыхание').click();
+  await button(p, 'Ночник').click();
+  await p.waitForFunction(() => values.scene === 'night');
+  assert.equal(await p.evaluate(() => !!window.overlap), false);
+  assert.equal(await p.evaluate(() => window.loads), 1);
+  assert.equal(await button(p,'Ночник').getAttribute('aria-pressed'),'true');
+});
+
+test('rear scenes are independent of the front EQ and absent on other models', async t => {
+  const p = await open(t);
+  const eq = p.locator('#led-clock-music-display');
+  await button(p,'Поток').click();
+  assert.equal(await eq.inputValue(),'orion_wave');
+  await eq.selectOption('orion_mirror');
+  assert.deepEqual(await p.evaluate(() => window.eq), {led:{music_display:'orion_mirror'}});
+  assert.deepEqual(await writes(p), [{scene:'flow'}]);
+  const other = await open(t,{},'mini3pro');
+  assert.equal(await other.locator('.amb').count(),0);
+  assert.equal(await other.evaluate(() => window.loads),0);
+});
+
+test('using a saved draft shows its name; editing it no longer claims the saved identity', async t => {
+  const p = await open(t);
+  await button(p, 'Музыка').click();
+  await button(p, 'Действия: Моя').click();
+  await button(p, 'Изменить').click();
+  await button(p, 'Для музыки').click();
+  assert.equal(await button(p, 'Моя').getAttribute('aria-pressed'), 'true');
+  await button(p, 'Редактор').click();
+  await p.getByText('Настройки анимации').click();
+  await p.getByRole('slider', { name: /Скорость/ }).press('ArrowRight');
+  assert.equal((await writes(p)).length, 1);
+  await button(p, 'Для музыки').click();
+  assert.equal(await button(p, 'Моя').getAttribute('aria-pressed'), 'false');
+});
+test('daily tabs are palettes only, with lazy named colors and separate settings', async t => {
+  const p = await open(t);
+  assert.equal(await p.evaluate(() => calls.some(c => c.action === 'preset-list')), false);
+  for (const width of [320,390,960,1440]) {
+    await p.setViewportSize({width,height:800});
+    for (const tab of ['Свет','Музыка','Настройки','Редактор']) {
+      await button(p,tab).click();
+      assert.ok(await p.locator('.amb').evaluate(n => n.scrollWidth <= n.clientWidth), `${tab} ${width}`);
+      if (process.env.ORION_SHOTS) {
+        await p.locator('.amb nav').evaluate(n => n.scrollIntoView({block:'start'}));
+        await p.screenshot({path: `${process.env.ORION_SHOTS}/${width}-${tab}.png`});
+      }
+      if (tab === 'Настройки') {
+        await p.getByRole('slider',{name:/Яркость/}).waitFor();
+        await p.getByText('Диагностика').waitFor();
+      } else if (tab === 'Редактор') {
+        await p.getByText('Настройки анимации').click();
+      } else {
+        if (tab === 'Музыка') {
+          await button(p,'Моя').scrollIntoViewIfNeeded();
+          await p.waitForFunction(() => [...document.querySelectorAll('.grid i')].some(i => i.style.background.includes('18, 52, 86')));
+        }
+        assert.equal(await p.locator('.amb input:not([type=checkbox]), .amb select').count(),0);
+        assert.equal(await button(p,'Изменить').count(),0);
+        assert.ok(await p.locator('.grid i').count() >= 5);
+      }
+      assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth),`${tab} ${width}`);
+    }
+  }
+  assert.deepEqual(await writes(p),[]);
+});
+
+test('trials and presets stay separate from active settings', async t => {
+  const p = await open(t);
+  await button(p,'Музыка').click();
+  await button(p,'Неон').click();
+  await button(p,'Настройки').click();
+  await p.getByLabel('Яркость', {exact:true}).selectOption('energy');
+  await button(p,'Редактор').click();
+  await p.getByText('Настройки анимации').click();
+  const mode = p.getByLabel('Яркость');
+  assert.equal(await mode.inputValue(),'beat');
+  await mode.selectOption('energy');
+  await button(p,'С музыкой').click();
+  await p.getByLabel('Имя эффекта').fill('Новая');
+  await button(p,'В мои эффекты').click();
+  await p.waitForFunction(() => calls.some(c => c.action === 'preset-save'));
+  const payloads = await p.evaluate(() => calls.filter(c => ['preview-start','preset-save'].includes(c.action)).map(c => c.data.settings));
+  assert.equal(payloads.length,2);
+  for (const payload of payloads) assert.equal(payload.music_sync, 'energy');
+  const patches = await writes(p);
+  assert.equal(patches[0].music_sync,'beat');
+  assert.deepEqual(patches.slice(1),[{music_sync:'energy'}]);
+});
+
+test('JSON import and export affect the draft only', async t => {
+  const p = await open(t);
+  await button(p,'Редактор').click();
+  await p.getByLabel('Имя эффекта').fill('Луна');
+  const event = p.waitForEvent('download');
+  await button(p,'Экспорт JSON').click();
+  const download = await event;
+  await p.getByLabel('Имя эффекта').fill('');
+  await p.locator('.amb input[type=file]').setInputFiles(await download.path());
+  await p.waitForFunction(() => document.querySelector('.amb .name').value === 'Луна');
+  assert.deepEqual(await writes(p),[]);
+  assert.equal(await p.evaluate(() => calls.some(c => c.action === 'preset-save')),false);
+});
+
+test('changing a named effect updates the same trial, not the original or active scene', async t => {
+  const p = await open(t);
+  await button(p,'Музыка').click();
+  await button(p,'Действия: Моя').click();
+  await button(p,'Изменить').click();
+  await button(p,'Без музыки').click();
+  await p.getByLabel('Движение').selectOption('wave');
+  await p.waitForFunction(() => calls.filter(c => c.action === 'preview-start').length === 2);
+  await button(p,'Стоп').click();
+  await button(p,'В мои эффекты').click();
+  await p.getByText(/Это имя уже занято/).waitFor();
+  await p.getByLabel('Имя эффекта').fill('Новая волна');
+  await button(p,'В мои эффекты').click();
+  const [start,update,stop,save] = await p.evaluate(() => calls
+    .filter(c => c.action.startsWith('preview-') || c.action === 'preset-save').map(c => c.data));
+  assert.equal(start.id, update.id);
+  assert.equal(start.id, stop.id);
+  assert.equal(save.name,'Новая волна');
+  assert.equal(save.settings.music_motion,'wave');
+  assert.deepEqual(save.settings,update.settings);
+  assert.deepEqual(await writes(p),[]);
+});
+
+test('off scene blocks both station trials even with the power toggle on', async t => {
+  const p = await open(t,{scene:'off'});
+  await button(p,'Редактор').click();
+  assert.ok(await button(p,'Без музыки').isDisabled());
+  assert.ok(await button(p,'С музыкой').isDisabled());
+});

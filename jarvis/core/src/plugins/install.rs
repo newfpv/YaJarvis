@@ -156,7 +156,7 @@ fn inspect_archive<R: Read + std::io::Seek>(zr: &mut zip::ZipArchive<R>) -> Resu
     }
     drop(mf);
     let m: Manifest = serde_json::from_slice(&mf_bytes).map_err(|e| format!("plugin.json: {e}"))?;
-    if super::modules::is_embedded(&m.id) {
+    if m.id == super::RETIRED_AMBILIGHT || super::modules::is_embedded(&m.id) {
         return Err(format!("«{}» уже встроен в ядро Джарвиса", m.id));
     }
     m.validate()?;
@@ -480,7 +480,7 @@ impl Host {
         if m.kind == "module" && !(official && source == "core") {
             return Err("Rust-модуль выбирается из официального каталога".into());
         }
-        if super::modules::is_embedded(&m.id) {
+        if m.id == super::RETIRED_AMBILIGHT || super::modules::is_embedded(&m.id) {
             return Err(format!("«{}» уже встроен в ядро Джарвиса", m.id));
         }
         let official_pkg = official

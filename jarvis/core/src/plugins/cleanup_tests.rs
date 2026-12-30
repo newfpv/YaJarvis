@@ -41,6 +41,19 @@ fn files(dir: &Path) -> Vec<String> {
     out
 }
 
+#[test]
+fn native_ambilight_skips_old_package_without_destroying_presets() {
+    let dir = temp();
+    let id = "orion-ambilight";
+    lua_package(&dir, id, id, KEEPS_A_NOTE);
+    put(&dir, "plugins/orion-ambilight/data/presets.json", "{}");
+    let host = Host::new(dir.clone(), Hooks::default());
+    host.scan();
+    assert!(!host.inner.lock().unwrap().plugins.contains_key(id));
+    assert!(dir.join("plugins/orion-ambilight/data/presets.json").is_file());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn removal_leaves_nothing_of_a_lua_plugin() {
     let dir = temp();

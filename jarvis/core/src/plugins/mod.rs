@@ -19,6 +19,10 @@ mod process;
 mod ring;
 mod official;
 pub(crate) mod modules;
+
+// Do not run or reinstall the retired renderer. Its data is migration input,
+// not an embedded voice package to be deleted by the generic cleanup.
+const RETIRED_AMBILIGHT: &str = "orion-ambilight";
 #[cfg(feature = "native-plugins")]
 mod native_addon;
 #[cfg(feature = "lua")]
@@ -1556,6 +1560,7 @@ impl Host {
                     continue;
                 }
                 let dir = e.path();
+                if name == RETIRED_AMBILIGHT { continue; }
                 if modules::is_embedded(&name) {
                     log::info!("плагины: {name} теперь встроен в ядро — удаляю старый пакет");
                     for path in [dir, self.dir().join(format!("{name}.tmp")), self.dir().join(format!("{name}.old"))] {
@@ -1614,6 +1619,7 @@ impl Host {
             let ids: Vec<String> = g.state.keys().cloned().collect();
             for id in ids {
                 // папку плагина удалили — забыть (кроме отметки «удалён руками» и отложенного восстановления бэкапа)
+                if id == RETIRED_AMBILIGHT { continue; }
                 if modules::is_embedded(&id)
                     || (!g.plugins.contains_key(&id)
                         && !g.state[&id].removed
@@ -1624,7 +1630,7 @@ impl Host {
             }
             if readable {
                 self.sweep_data(|id| {
-                    g.plugins.contains_key(id) || pending_restore.contains(id) || self.dir().join(format!("{id}.old")).exists()
+                    id == RETIRED_AMBILIGHT || g.plugins.contains_key(id) || pending_restore.contains(id) || self.dir().join(format!("{id}.old")).exists()
                 });
             }
             self.save(&g);

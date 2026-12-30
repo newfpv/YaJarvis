@@ -179,6 +179,8 @@ pub(crate) enum Signal {
     Changed { device: String, property: String, value: Value },
     Button { device: String, action: String },
     Run { id: String, reason: String },
+    /// Событие колонки: будильник, двойное касание.
+    Event { kind: &'static str, minutes: u16 },
 }
 
 pub struct Home {
@@ -268,7 +270,7 @@ impl Home {
         for id in store.devices.keys().cloned().collect::<Vec<_>>() {
             split_keys(&mut store.devices, &id);
         }
-        let scenarios: Vec<Scenario> = std::fs::read(dir.join("home-scenarios.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let scenarios: Vec<Scenario> = std::fs::read(dir.join("home-scenarios.json")).map(|b| scenarios::from_file(&b)).unwrap_or_default();
         let h = Arc::new(Self {
             ezsp: AtomicBool::new(ezsp),
             dir,
@@ -418,7 +420,7 @@ impl Home {
         let _one = self.saving.lock().unwrap();
         if self.frozen.load(Ordering::SeqCst) { return; }
         let list = self.scenarios.lock().unwrap().clone();
-        if let Ok(b) = serde_json::to_vec_pretty(&list) {
+        if let Ok(b) = serde_json::to_vec_pretty(&scenarios::to_file(&list)) {
             let _ = write_atomic(&self.dir.join("home-scenarios.json"), &b, 0o600);
         }
     }
@@ -687,6 +689,21 @@ impl Home {
         let s = self.scenarios.lock().unwrap().iter().find(|s| s.id == id).cloned().ok_or("сценарий не найден")?;
         self.signal(Signal::Run { id: id.into(), reason: reason.into() });
         Ok(s.name)
+    }
+
+    /// За сколько минут до будильника ждут сценарии. Спрашивают раз в секунду, поэтому без копии списка.
+    pub fn alarm_leads(&self) -> Vec<u16> {
+        scenarios::alarm_leads(&self.scenarios.lock().unwrap())
+    }
+
+    /// Событие колонки для сценариев. true — хотя бы один сценарий сейчас выполнит свои условия.
+    pub fn fire_event(&self, kind: &'static str, minutes: u16) -> bool {
+        let ready = self.hooks.get().is_some_and(|hooks| {
+            let now = (hooks.now)();
+            scenarios::event_targets(&self.scenarios(), kind, minutes).iter().any(|s| scenarios::conditions_hold(self, s, &now))
+        });
+        self.signal(Signal::Event { kind, minutes });
+        ready
     }
 
     /// Фразы голосовых сценариев (для быстрого пути и подсказок распознаванию).

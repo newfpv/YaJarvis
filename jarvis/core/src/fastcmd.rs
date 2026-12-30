@@ -1031,11 +1031,36 @@ pub fn home_weather(text: &str) -> Option<&'static str> {
 
 pub fn no_schedule_action(text: &str) -> bool {
     let n = norm_text(text);
-    (n.contains("таймер") || n.contains("будильник") || n.contains("напомин"))
+    let words: Vec<&str> = n.split_whitespace().collect();
+    // «Не надо мне будильник ставить» (#598). «Мне больше не нужен будильник» — просьба убрать его, она не сюда.
+    let unwanted = words.windows(2).enumerate().any(|(i, w)| matches!(w, ["не", "надо" | "нужно"]) && {
+        let next = &words[i + 2..words.len().min(i + 6)];
+        next.iter().any(|w| w.starts_with("таймер") || w.starts_with("будильник") || w.starts_with("напоминан"))
+            && next.iter().any(|w| matches!(*w, "ставить" | "заводить" | "создавать" | "устанавливать" | "включать"))
+    });
+    unwanted || (n.contains("таймер") || n.contains("будильник") || n.contains("напомин"))
         && ["не ставь", "не поставь", "не устанавливай", "не заводи", "не запускай",
             "не отменяй", "не выключай", "не удаляй", "не трогай", "не нужно ставить",
             "не надо ставить", "не надо отменять", "не создавай", "не включай"]
             .iter().any(|phrase| format!(" {n} ").contains(&format!(" {phrase} ")))
+}
+
+/// Есть ли во фразе одно из слов без «не» перед ним.
+fn asks_any(text: &str, verbs: &[&str]) -> bool {
+    let n = norm_text(text);
+    let words: Vec<&str> = n.split_whitespace().collect();
+    words.iter().enumerate().any(|(i, w)| verbs.contains(w) && (i == 0 || words[i - 1] != "не"))
+}
+
+/// Расписание просят не трогать. В «не ставь таймер, поставь будильник на 7» есть и просьба о нём.
+pub fn keeps_schedule(text: &str) -> bool {
+    no_schedule_action(text) && !asks_any(text, &["поставь", "заведи", "установи", "создай", "запусти", "разбуди",
+        "напомни", "засеки", "отмени", "удали", "убери", "сбрось", "перенеси", "продли"])
+}
+
+/// Просят только этого. В «не надо ставить будильник, включи музыку» есть и другая просьба: решает модель.
+pub fn only_no_schedule_action(text: &str) -> bool {
+    keeps_schedule(text) && !asks_any(text, &["включи", "выключи", "сделай", "найди", "расскажи", "открой", "закрой", "покажи"])
 }
 
 pub fn wake_confusion(text: &str) -> bool {
@@ -1083,6 +1108,16 @@ fn context_does_not_change_home_or_timer_intent() {
     assert_eq!(home_weather("какая сегодня погода"), Some("погода сегодня"));
     assert!(no_schedule_action("Джарвис, не ставь таймер на пять минут"));
     assert!(!no_schedule_action("Отмени таймер на пять минут"));
+    assert!(no_schedule_action("не надо мне будильник ставить") && only_no_schedule_action("не надо мне будильник ставить"));
+    assert!(only_no_schedule_action("Джарвис, не ставь таймер на пять минут") && only_no_schedule_action("не поставь случайно таймер, не включай будильник"));
+    let both = "не надо будильник ставить, включи музыку";
+    assert!(keeps_schedule(both) && !only_no_schedule_action(both), "музыку просили, а расписание не трогаем");
+    for text in ["не ставь таймер, поставь будильник на 7", "не надо ставить будильник, разбуди меня в 8", "не ставь новый таймер, удали старый"] {
+        assert!(!keeps_schedule(text) && !only_no_schedule_action(text), "{text}");
+    }
+    for text in ["мне больше не нужен будильник", "не нужен будильник на завтра", "не нужно напоминание о встрече, удали его"] {
+        assert!(!no_schedule_action(text), "просят убрать: {text}");
+    }
     assert!(wake_confusion("Жарюсь на солнце. Жара сегодня сильная."));
     assert!(!wake_confusion("Джарвис, жара сегодня сильная?"));
 }

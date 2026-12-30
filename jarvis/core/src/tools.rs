@@ -1123,7 +1123,9 @@ impl Tools {
             return "Имя послышалось: обращались не к тебе. Ничего не делай и молчи.".into();
         }
         if self.session_ctx.lock().unwrap().as_ref().is_some_and(|c| crate::multiroom::house::matches(&(c.user_turn)().text)){
-            return "Команду для другой колонки обрабатывает Джарвис. Ничего не выполняй повторно.".into()
+            // Не «для другой колонки»: местный разбор берёт и свои команды, например «включи музыку»,
+            // а модель по такому ответу переспрашивала, какую колонку включить (#464).
+            return "Команду обрабатывает колонка. Не повторяй действие, не переспрашивай и не озвучивай подтверждение.".into()
         }
         if name.ends_with("telegram_send") && crate::multiroom::house::linked() {
             let ctx = self.session_ctx.lock().unwrap().clone();
@@ -1618,7 +1620,7 @@ impl Tools {
                     tokio::time::sleep(Duration::from_millis(40)).await;
                     turn = (ctx.user_turn)();
                 }
-                if fastcmd::no_schedule_action(&turn.text) || fastcmd::wake_confusion(&turn.text) {
+                if fastcmd::keeps_schedule(&turn.text) || fastcmd::wake_confusion(&turn.text) {
                     return "Ничего не менял. События остались как были.".into();
                 }
             }
@@ -2126,6 +2128,31 @@ mod tests {
             assert_eq!(tools.call("set_lamp", args).await.contains("послышалось"), !named);
             assert!(!chat().await.contains("послышалось"));
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #464: команду колонок выполняет локальный разбор. Модели нельзя говорить, что она «для другой
+    /// колонки»: фраза могла быть и для этой, и модель переспрашивала «Какую колонку включить?».
+    #[tokio::test]
+    async fn speaker_command_refusal_does_not_invite_a_question() {
+        let dir = std::env::temp_dir().join(format!("jarvis-house-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let tools = Tools::new(Host::new(dir.clone(), crate::plugins::Hooks::default()), store);
+        let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+        ctx.user_turn = Arc::new(|| crate::session::UserTurnSnapshot {
+            turn_id: 1,
+            text: "какие колонки дома".into(),
+            user_turns: 1,
+            recent: vec![],
+            since_last_user_chunk: Duration::from_secs(1),
+            user_finalized: true,
+            turn_complete: true,
+            has_recent_input: true,
+        });
+        let _guard = tools.enter_voice_session(ctx);
+        assert_eq!(tools.call("play_music", r#"{"query":"музыка"}"#).await,
+            "Команду обрабатывает колонка. Не повторяй действие, не переспрашивай и не озвучивай подтверждение.");
         let _ = std::fs::remove_dir_all(dir);
     }
 

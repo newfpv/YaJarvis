@@ -181,6 +181,9 @@
       <SettingSelect id="prep-summary" label="Сводка после выключения" value={prep.summary} disabled={prepBusy}
         onchange={(summary) => savePrep({ summary })} />
     </div>
+    <div class="row sub">
+      <small>Музыка, фразы и любые устройства до и после будильника — в <a href="/home-assistant">сценариях умного дома</a>. Если включить и то и другое, сработают оба.</small>
+    </div>
   </div>
 </section>
 

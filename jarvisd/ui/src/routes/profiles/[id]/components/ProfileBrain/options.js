@@ -56,6 +56,8 @@ const liveModels = [
 export const geminiTextModels = [
   ["", "Автоматически"],
   ["gemini-3.8-flash", "Gemini 3.8 Flash"],
+  ["gemini-3.6-flash", "Gemini 3.6 Flash"],
+  ["gemini-3.5-flash", "Gemini 3.5 Flash"],
   ["gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite"],
   ["gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite"],
   ["gemini-2.5-flash", "Gemini 2.5 Flash"],

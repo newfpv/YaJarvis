@@ -412,7 +412,7 @@ fn write_fd_all(fd: i32, mut data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn spawn_pty_session(
     data_dir: &std::path::Path,
     cols: u16,
@@ -583,7 +583,7 @@ pub async fn create(State(app): State<App>, body: Option<Json<CreateReq>>) -> Re
     let req = body.map(|Json(v)| v).unwrap_or_default();
     let (cols, rows) = clamp_size(req.cols, req.rows);
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let evicted = evict_stale_or_oldest();
         if !evicted.is_empty() {
@@ -620,7 +620,7 @@ pub async fn create(State(app): State<App>, body: Option<Json<CreateReq>>) -> Re
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = (app, cols, rows, req.ssh);
         reply(
@@ -681,21 +681,14 @@ pub async fn stream(Query(query): Query<HashMap<String, String>>) -> Response {
             st.sent_exit = true;
             return Ok(Some((Bytes::from(format_sse_exit(code)), st)));
         }
-        loop {
-            match tokio::time::timeout(PING_EVERY, st.rx.recv()).await {
-                Ok(Some(ConsoleEvent::Data(chunk))) => {
-                    return Ok(Some((Bytes::from(format_sse_data(&chunk)), st)));
-                }
-                Ok(Some(ConsoleEvent::Exit(code))) => {
-                    if !st.sent_exit {
-                        st.sent_exit = true;
-                        return Ok(Some((Bytes::from(format_sse_exit(code)), st)));
-                    }
-                    return Ok(None);
-                }
-                Ok(None) => return Ok(None),
-                Err(_) => return Ok(Some((Bytes::from_static(b": ping\n\n"), st))),
+        match tokio::time::timeout(PING_EVERY, st.rx.recv()).await {
+            Ok(Some(ConsoleEvent::Data(chunk))) => Ok(Some((Bytes::from(format_sse_data(&chunk)), st))),
+            Ok(Some(ConsoleEvent::Exit(code))) if !st.sent_exit => {
+                st.sent_exit = true;
+                Ok(Some((Bytes::from(format_sse_exit(code)), st)))
             }
+            Ok(Some(ConsoleEvent::Exit(_)) | None) => Ok(None),
+            Err(_) => Ok(Some((Bytes::from_static(b": ping\n\n"), st))),
         }
     }));
 

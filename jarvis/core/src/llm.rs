@@ -380,6 +380,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
                         continue;
                     }
                     let wait = gemini_text_timeout(cands[i + 1..].iter().any(|c| c.model != cand.model));
+                    crate::gemini::apply_thinking(&mut body, &cand.model, &p.gemini_thinking_level);
                     check_prompt_access(access)?;
                     let (mut sent, mut emitted) = send_llm_request(&provider, id, json!({"op":"text","key":&cand.key,"model":&cand.model,"body":body}), wait, on_delta.as_ref()).await;
                     // квоту съел поиск Google: повторяем тот же запрос без поиска, инструменты остаются
@@ -431,7 +432,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
                     None => return Err("Все ключи Gemini в лимите".into()),
                 }
             } else {
-                gemini_text_without_pool(&provider, key, &gemini_models, &body, access, on_delta.as_ref()).await?
+                gemini_text_without_pool(&provider, key, &gemini_models, body, &p.gemini_thinking_level, access, on_delta.as_ref()).await?
             }
         } else {
             send_llm_request(&provider, id, json!({"op":"text","key":key,"model":model,"timeout":answer_limit().as_secs(),"body":body}), answer_limit(), on_delta.as_ref()).await.0?
@@ -509,13 +510,14 @@ async fn run_tool(tools: &Tools, defs: &[Value], call: &Call) -> Result<String, 
 }
 
 /// Без пула ключей: один ключ, модели по порядку, на перегрузке переходим к следующей.
-async fn gemini_text_without_pool(provider: &crate::plugins::Runtime, key: &str, models: &[String], body: &Value, access: Option<&crate::plugins::dialog_access::PromptAccess>, on_delta: Option<&tokio::sync::mpsc::UnboundedSender<String>>) -> Result<Value, String> {
+async fn gemini_text_without_pool(provider: &crate::plugins::Runtime, key: &str, models: &[String], mut body: Value, thinking_level: &str, access: Option<&crate::plugins::dialog_access::PromptAccess>, on_delta: Option<&tokio::sync::mpsc::UnboundedSender<String>>) -> Result<Value, String> {
     let private = access.is_some();
     let mut last = String::from("Нет текстовой модели Gemini");
     for (i, model) in models.iter().enumerate() {
         let wait = gemini_text_timeout(i + 1 < models.len());
+        crate::gemini::apply_thinking(&mut body, model, thinking_level);
         check_prompt_access(access)?;
-        match send_llm_request(provider, "gemini", json!({"op":"text","key":key,"model":model,"body":body}), wait, on_delta).await {
+        match send_llm_request(provider, "gemini", json!({"op":"text","key":key,"model":model,"body":&body}), wait, on_delta).await {
             (Ok(value), _) => return Ok(value),
             (Err(err), false) if gemini_overloaded(&err) => {
                 log::warn!("Gemini (текст): {model} не ответила ({}). Пробую следующую модель.", prompt_error(err.clone(), private).chars().take(120).collect::<String>());

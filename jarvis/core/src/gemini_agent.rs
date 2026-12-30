@@ -173,7 +173,6 @@ fn generate_content_models(primary: &str) -> Vec<String> {
         primary.trim(),
         crate::llm::GEMINI_TEXT_MODEL,
         crate::llm::GEMINI_TEXT_FALLBACK,
-        "gemini-2.5-flash",
     ] {
         if !candidate.is_empty() && !out.iter().any(|m| m == candidate) {
             out.push(candidate.to_string());
@@ -906,7 +905,6 @@ mod tests {
             vec![
                 "gemini-3.8-flash".to_string(),
                 "gemini-3.5-flash-lite".to_string(),
-                "gemini-2.5-flash".to_string(),
             ]
         );
         assert_eq!(
@@ -915,7 +913,6 @@ mod tests {
                 "gemini-custom".to_string(),
                 "gemini-3.8-flash".to_string(),
                 "gemini-3.5-flash-lite".to_string(),
-                "gemini-2.5-flash".to_string(),
             ]
         );
     }

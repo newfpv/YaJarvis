@@ -649,7 +649,7 @@ impl Player {
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         unsafe {
             use std::os::unix::process::CommandExt;
             let parent_pid = std::process::id() as libc::pid_t;

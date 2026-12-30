@@ -2,39 +2,59 @@ import { api } from "#helpers/core.js";
 import { mergeFields } from "#helpers/pluginOptions.js";
 export { optionList } from "#helpers/pluginOptions.js";
 
-/** Живая страница плагина: спрашивает его при открытии и после каждой правки полей. */
+/** Живая страница плагина: спрашивает его при открытии, после каждой правки полей, после действия и по `refresh_s`. */
 export function livePage(installed, draft) {
   let view = $state.raw(null);
   let error = $state("");
   let values = $state.raw({});
   let timer = 0;
+  let tick = 0;
   let turn = 0;
+  let busy = false;
+  let again = false;
+  let stopped = false;
   let asked = "";
   let before = {};
 
   const url = () => `/api/plugins/${encodeURIComponent(installed().id)}/page`;
+  const live = () => !stopped && installed()?.live_page && installed().running;
   /** Пароли плагин знает и так, в запрос они не идут. */
   function current() {
     const secret = new Set((installed().settings || []).filter((f) => f.type === "password").map((f) => f.key));
     return Object.fromEntries(Object.entries($state.snapshot(draft())).filter(([key]) => !secret.has(key)));
   }
-  function show(page) {
+  /** `quiet` — обновление без правки: значения не трогаем, иначе затёрли бы то, что человек сейчас печатает. */
+  function show(page, quiet) {
     view = page;
+    if (quiet) return;
     values = Object.fromEntries(Object.entries(page?.fields || {}).filter(([, f]) => "value" in f).map(([key, f]) => [key, f.value]));
     // Свою же подстановку назад не спрашиваем, иначе плагин и панель ходили бы по кругу.
     before = { ...current(), ...values };
     asked = JSON.stringify([before, installed().values]);
   }
 
-  async function load(changed) {
+  /** Следующее обновление по таймеру, если плагин его просил. На скрытой вкладке и у выключенного плагина не спрашиваем. */
+  function arm() {
+    clearTimeout(tick);
+    const every = Number(view?.refresh_s);
+    if (every > 0) tick = setTimeout(() => (document.hidden || timer || busy || !live() ? arm() : load("", true)), every * 1000);
+  }
+
+  async function load(changed, quiet = false) {
     const mine = ++turn;
+    busy = true;
     try {
       const page = await api("POST", url(), { values: current(), changed });
       if (mine !== turn) return;
-      show(page);
+      show(page, quiet);
       error = "";
     } catch (e) {
       if (mine === turn) error = e.message;
+    } finally {
+      if (mine === turn) {
+        busy = false;
+        if (again && live()) { again = false; load("", true); } else arm();
+      }
     }
   }
 
@@ -52,8 +72,14 @@ export function livePage(installed, draft) {
       const changed = Object.keys(now).find((k) => JSON.stringify(now[k]) !== JSON.stringify(before[k])) || "";
       before = now;
       clearTimeout(timer);
-      timer = setTimeout(() => load(first ? "" : changed), first ? 0 : 350);
+      timer = setTimeout(() => { timer = 0; load(first ? "" : changed); }, first ? 0 : 350);
     },
-    stop() { clearTimeout(timer); turn++; },
+    /** Действие плагина закончилось: подписи и подсказки могли поменяться. */
+    refresh() {
+      if (!live() || timer) return;
+      if (busy) again = true;
+      else load("", true);
+    },
+    stop() { stopped = true; clearTimeout(timer); clearTimeout(tick); turn++; },
   };
 }

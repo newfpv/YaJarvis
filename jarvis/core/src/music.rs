@@ -251,6 +251,25 @@ fn default_query(provider: &str) -> &'static str {
     }
 }
 
+/// Сколько ждать музыку Алисы после просьбы голосом: она сначала отвечает, потом включает.
+pub(crate) const ALICE_START_WAIT: Duration = Duration::from_secs(12);
+/// О том, что музыка играет, мы знаем только из журналов Алисы, поэтому не утверждаем, что её нет.
+pub(crate) const ALICE_NOT_PLAYING: &str = "Попросил Алису, но музыки пока не слышно.";
+
+/// true, как только playing() сработал; false, если за window так и не сработал.
+pub(crate) async fn wait_until(window: Duration, playing: impl Fn() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + window;
+    loop {
+        if playing() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// «Моя волна» без уточнений: это подборка Яндекс Музыки, в других сервисах такого запроса нет.
 pub(crate) fn wave_query(query: &str) -> bool {
     matches!(fastcmd::strip_lead(&fastcmd::norm_text(query)).as_str(),
@@ -587,6 +606,12 @@ impl Music {
 
     pub(crate) fn alice_playing(&self) -> bool {
         self.alice.lock().unwrap().playing()
+    }
+
+    /// Ждёт, пока заиграет Алиса, не дольше window. Ждём асинхронно и без
+    /// start_lock: кнопки и другие команды в это время работают.
+    pub(crate) async fn wait_alice_start(&self, window: Duration) -> bool {
+        wait_until(window, || self.alice_playing()).await
     }
 
     pub(crate) fn local_playing(&self) -> bool {
@@ -927,12 +952,19 @@ impl Music {
 
     /// Play при пустом плеере. Обычный play с текстом остаётся совместимым со
     /// старыми плагинами, новые могут выбрать собственную подборку по autoplay.
+    /// Кнопка панели: Алиса получает просьбу молча.
     pub async fn start_default(&self, host: &Host) -> Result<(), String> {
+        self.start_default_as(host, false).await.map(|_| ())
+    }
+
+    /// aloud — просьба голосом: Алиса отвечает вслух, как на «Алиса, включи музыку».
+    /// Ok(true) — просьба ушла Алисе, а заиграло ли, ещё неизвестно (см. wait_alice_start).
+    pub async fn start_default_as(&self, host: &Host, aloud: bool) -> Result<bool, String> {
         let _guard = self.start_lock.try_lock().map_err(|_| "Музыка уже запускается")?;
         crate::multiroom::house::local_start("start", false).await?;
         // Между отрисовкой кнопки и нажатием состояние могло измениться.
         if self.local_playing() {
-            return Ok(());
+            return Ok(false);
         }
         let preferred = self.preferred.get().map(|f| f()).unwrap_or_default();
         // На паузе не основной источник: просят музыку, а не продолжение старого трека.
@@ -941,13 +973,14 @@ impl Music {
         if (self.state().paused && !other_paused) || self.use_alice() {
             // Основной источник продолжаем, даже если Алису остановили позже него.
             let main = self.active_provider_id().filter(|id| *id == preferred && self.state().paused);
-            return self.transport_with_source(host, main.as_deref(), "resume", Value::Null).await;
+            return self.transport_with_source(host, main.as_deref(), "resume", Value::Null).await.map(|_| false);
         }
         if preferred == "alice" {
-            tokio::task::spawn_blocking(|| crate::alice::text("включи музыку", true))
+            log::info!("музыка: прошу Алису включить музыку (silent={})", !aloud);
+            tokio::task::spawn_blocking(move || crate::alice::text("включи музыку", !aloud))
                 .await
                 .map_err(|e| format!("Алиса недоступна: {e}"))??;
-            return Ok(());
+            return Ok(true);
         }
         let mut providers = host.music_providers();
         providers.sort_by_key(|provider| {
@@ -966,7 +999,7 @@ impl Music {
         for provider in providers {
             let args = json!({"query":default_query(&provider.id),"autoplay":true});
             match self.call_resolved(host, provider, "play", args, true).await {
-                Ok(_) => return Ok(()),
+                Ok(_) => return Ok(false),
                 Err(error) => {
                     // Stop отменяет весь запуск, в том числе переход к другому сервису.
                     if cancel.has_changed().unwrap_or(true) || self.state().active || self.playing() {
@@ -3708,6 +3741,26 @@ fn merge_histories(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn alice_start_wait_ends_when_music_starts_or_after_the_window() {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // #159: ждём музыку Алисы не дольше окна и выходим сразу, как она заиграла.
+        let playing = Arc::new(AtomicBool::new(false));
+        let flag = playing.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        assert!(wait_until(Duration::from_secs(5), || playing.load(Ordering::SeqCst)).await);
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        let t0 = Instant::now();
+        assert!(!wait_until(Duration::from_millis(400), || false).await);
+        assert!(t0.elapsed() >= Duration::from_millis(400));
+        assert!(!Music::default().wait_alice_start(Duration::from_millis(100)).await);
+    }
+
     #[tokio::test]
     async fn now_playing_names_the_artist_and_album() {
         use super::*;

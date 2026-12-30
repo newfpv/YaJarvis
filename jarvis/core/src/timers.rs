@@ -1698,10 +1698,19 @@ fn parse_clock_slice(words: &[&str]) -> Option<(u8, u8, usize)> {
     ((0..24).contains(&h) && (0..60).contains(&m)).then_some((h as u8, m as u8, used))
 }
 
+/// Просят разбудить: «разбуди», «можешь разбудить», но не «чтобы никого не разбудить» (#598).
+fn asks_to_wake(words: &[&str]) -> bool {
+    words.iter().enumerate().any(|(i, w)| w.starts_with("разбуд") && !i.checked_sub(1).is_some_and(|i| words[i] == "не"))
+}
+
 /// Возвращает `true`, если во фразе просят именно разбудить / поставить будильник, а не таймер.
 pub fn wants_alarm_not_timer(text: &str) -> bool {
     let n = norm(text);
-    let asks_wake = n.contains("разбуд") || n.contains("будильник");
+    let words: Vec<&str> = n.split_whitespace().collect();
+    // «Не надо будильник», «без будильника».
+    let alarm = words.iter().enumerate().any(|(i, w)| w.contains("будильник")
+        && !words[i.saturating_sub(2)..i].iter().any(|w| matches!(*w, "не" | "без")));
+    let asks_wake = asks_to_wake(&words) || alarm;
     let asks_timer = n.contains("таймер") || n.contains("засек");
     asks_wake && !asks_timer
 }
@@ -1987,7 +1996,7 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     }
 
     // Будильник: "разбуди ...", "поставь будильник на ..."
-    if object.first() == Some(&"будильник") || words.iter().any(|w| matches!(*w, "разбуди" | "разбудить")) {
+    if object.first() == Some(&"будильник") || words.iter().any(|w| matches!(*w, "разбуди" | "разбудить")) && asks_to_wake(&words) {
         let repeat_days = if clean.contains("по будням") || clean.contains("в будни") {
             vec![0, 1, 2, 3, 4]
         } else if clean.contains("по выходным") || clean.contains("в выходные") {
@@ -2883,6 +2892,11 @@ mod tests {
 
         assert!(wants_alarm_not_timer("Jarvis, разбуди меня через 10 часов."));
         assert!(!wants_alarm_not_timer("поставь таймер на 10 часов"));
+        // #598: «не разбудить» — не просьба разбудить.
+        let quiet = "Включи песню так, чтобы не разбудить человека, который спит. Важно его не разбудить.";
+        assert!(!wants_alarm_not_timer(quiet) && parse_voice_command(quiet, &now_1300).is_none());
+        assert!(!wants_alarm_not_timer("не надо будильник ставить, включи музыку"));
+        assert!(wants_alarm_not_timer("разбуди меня в 7 утра") && wants_alarm_not_timer("не забудь поставить будильник на 7"));
 
         let p = std::env::temp_dir().join(format!("jarvis-timers-relalarm-{}.json", rand_hex(6)));
         let t = Timers::open(&p);

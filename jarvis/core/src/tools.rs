@@ -1613,7 +1613,7 @@ impl Tools {
                     tokio::time::sleep(Duration::from_millis(40)).await;
                     turn = (ctx.user_turn)();
                 }
-                if fastcmd::no_schedule_action(&turn.text) || fastcmd::wake_confusion(&turn.text) {
+                if fastcmd::keeps_schedule(&turn.text) || fastcmd::wake_confusion(&turn.text) {
                     return "Ничего не менял. События остались как были.".into();
                 }
             }

@@ -74,7 +74,7 @@ impl Engine {
             if let Some(action) = self.timers.stopwatch.command(command) {
                 return Ok(self.timers.stopwatch.apply(action));
             }
-            if fastcmd::no_schedule_action(command) {
+            if fastcmd::only_no_schedule_action(command) {
                 return Ok("Ничего не менял.".into());
             }
             if crate::bluetooth::asks_status(command) {

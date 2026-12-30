@@ -6590,7 +6590,7 @@ impl Engine {
             note("секундомер", &answer);
             return HandleResult::DoneSayIsolated(answer);
         }
-        if fastcmd::no_schedule_action(&cmd) {
+        if fastcmd::only_no_schedule_action(&cmd) {
             quiet();
             let answer = "Ничего не менял.";
             note("таймер", answer);

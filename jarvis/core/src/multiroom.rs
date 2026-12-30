@@ -944,7 +944,12 @@ impl PluginOutput {
                 if drained { *slot = None; }
             }
             if mixer.is_some() {
-                return Ok(json!({"active": slot.is_some(), "paced": true, "pcm": "", "volume_override": false}));
+                return Ok(json!({
+                    "active": slot.is_some(),
+                    "paced": true,
+                    "pcm": "",
+                    "volume_override": slot.as_ref().is_some_and(|s| s.volume_lease.is_some()),
+                }));
             }
             let mut resp = json!({
                 "active": slot.is_some(),

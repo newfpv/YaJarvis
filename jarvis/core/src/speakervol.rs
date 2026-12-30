@@ -437,73 +437,130 @@ pub fn set_volume_percent_from_sync(pct: i64) -> Result<i64, String> {
 struct VolumeOverrideTracker {
     leases: usize,
     saved_pct: Option<i64>,
-    active_pct: i64,
+    desired_pct: Option<i64>,
+    applied_pct: Option<i64>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum VolumeOverrideAction {
+    /// Запомнить текущую громкость (если ещё не запомнена) и применить `target`.
+    Apply { target: i64, save_current: bool },
+    /// Вернуть ранее сохранённую громкость после освобождения последнего lease.
+    Restore(i64),
+    /// Ничего применять не нужно.
+    None,
 }
 
 impl VolumeOverrideTracker {
-    fn acquire(&mut self, current_pct: Option<i64>, target_pct: i64) -> Option<i64> {
+    fn acquire(&mut self, target_pct: i64) -> i64 {
         let target = normalize_volume_percent(target_pct);
-        if self.leases == 0 {
-            self.saved_pct = current_pct;
-            self.leases = 1;
-            self.active_pct = target;
-            Some(target)
-        } else {
-            self.leases += 1;
-            if self.active_pct != target {
-                self.active_pct = target;
-                Some(target)
-            } else {
-                None
-            }
-        }
+        self.leases += 1;
+        self.desired_pct = Some(target);
+        target
     }
 
-    fn update(&mut self, target_pct: i64) -> Option<i64> {
+    fn update(&mut self, target_pct: i64) -> i64 {
         let target = normalize_volume_percent(target_pct);
-        if self.leases == 0 || self.active_pct == target {
-            return None;
+        if self.leases > 0 {
+            self.desired_pct = Some(target);
         }
-        self.active_pct = target;
-        Some(target)
+        target
     }
 
-    fn release(&mut self) -> Option<i64> {
+    fn release(&mut self) {
         if self.leases == 0 {
-            return None;
+            return;
         }
         self.leases -= 1;
         if self.leases == 0 {
-            self.saved_pct.take()
-        } else {
-            None
+            self.desired_pct = None;
         }
+    }
+
+    /// Вычисляет следующий идемпотентный шаг для сериализованного blocking-воркера.
+    /// Гарантирует отсутствие гонок порядка при быстром `acquire -> set_target -> release`.
+    fn next_action(&mut self) -> VolumeOverrideAction {
+        if self.leases > 0 {
+            let Some(target) = self.desired_pct else {
+                return VolumeOverrideAction::None;
+            };
+            if self.applied_pct == Some(target) {
+                return VolumeOverrideAction::None;
+            }
+            let save_current = self.applied_pct.is_none() && self.saved_pct.is_none();
+            VolumeOverrideAction::Apply { target, save_current }
+        } else if self.applied_pct.is_some() {
+            self.applied_pct = None;
+            match self.saved_pct.take() {
+                Some(pct) => VolumeOverrideAction::Restore(pct),
+                None => VolumeOverrideAction::None,
+            }
+        } else {
+            self.saved_pct = None;
+            VolumeOverrideAction::None
+        }
+    }
+
+    fn mark_applied(&mut self, current_before: Option<i64>, target: i64) {
+        if self.saved_pct.is_none() {
+            self.saved_pct = current_before;
+        }
+        self.applied_pct = Some(target);
     }
 }
 
 static PLUGIN_VOLUME_OVERRIDE: Mutex<VolumeOverrideTracker> = Mutex::new(VolumeOverrideTracker {
     leases: 0,
     saved_pct: None,
-    active_pct: 0,
+    desired_pct: None,
+    applied_pct: None,
 });
+static PLUGIN_VOLUME_FLUSH: Mutex<()> = Mutex::new(());
 
-/// RAII-аренда независимой громкости для аудиопотока плагина (`music.pcm` + право `music.volume`).
+/// RAII-аренда независимой громкости для аудиопотока плагина (`music.pcm` / `music.volume.*`).
 /// При завершении потока, смене режима или падении процесса плагина автоматически возвращает
-/// исходную громкость колонки.
+/// исходную громкость колонки. Во время активного lease громкостью управляет источник потока
+/// (ночной режим не убавляет громкость поверх lease).
 pub struct VolumeLease {
     target_pct: i64,
 }
 
-fn spawn_apply_volume(pct: i64, action: &'static str) {
-    let run = move || {
-        if let Err(err) = apply_volume_percent(pct) {
-            log::warn!("music.volume: не удалось {action} громкость ({pct}%): {err}");
+fn flush_volume_override() {
+    let _serial = PLUGIN_VOLUME_FLUSH.lock().unwrap();
+    loop {
+        let action = PLUGIN_VOLUME_OVERRIDE.lock().unwrap().next_action();
+        match action {
+            VolumeOverrideAction::None => break,
+            VolumeOverrideAction::Apply { target, save_current } => {
+                let current_before = if save_current { speaker_percent() } else { None };
+                match apply_volume_percent(target) {
+                    Ok(_) => {
+                        PLUGIN_VOLUME_OVERRIDE
+                            .lock()
+                            .unwrap()
+                            .mark_applied(current_before, target);
+                    }
+                    Err(err) => {
+                        log::warn!("music.volume: не удалось выставить громкость ({target}%): {err}");
+                        break;
+                    }
+                }
+            }
+            VolumeOverrideAction::Restore(pct) => {
+                if let Err(err) = apply_volume_percent(pct) {
+                    log::warn!("music.volume: не удалось вернуть громкость ({pct}%): {err}");
+                    break;
+                }
+            }
         }
-    };
+    }
+}
+
+fn schedule_volume_override_flush() {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn_blocking(run);
+        handle.spawn_blocking(flush_volume_override);
     } else {
-        std::thread::spawn(run);
+        std::thread::spawn(flush_volume_override);
     }
 }
 
@@ -513,33 +570,24 @@ impl VolumeLease {
     }
 
     pub fn set_target(&mut self, target_pct: i64) {
-        let target = normalize_volume_percent(target_pct);
-        let apply = PLUGIN_VOLUME_OVERRIDE.lock().unwrap().update(target);
+        let target = PLUGIN_VOLUME_OVERRIDE.lock().unwrap().update(target_pct);
         self.target_pct = target;
-        if let Some(pct) = apply {
-            spawn_apply_volume(pct, "обновить");
-        }
+        schedule_volume_override_flush();
     }
 }
 
 impl Drop for VolumeLease {
     fn drop(&mut self) {
-        let restore = PLUGIN_VOLUME_OVERRIDE.lock().unwrap().release();
-        if let Some(pct) = restore {
-            spawn_apply_volume(pct, "вернуть");
-        }
+        PLUGIN_VOLUME_OVERRIDE.lock().unwrap().release();
+        schedule_volume_override_flush();
     }
 }
 
 /// Захватить временное переопределение громкости колонки для потока плагина.
-/// Первый активный lease запоминает текущую громкость, последний — восстанавливает её.
+/// Первый активный lease запоминает текущую громкость (в blocking-потоке), последний — восстанавливает её.
 pub fn acquire_volume_override(target_pct: i64) -> VolumeLease {
-    let target = normalize_volume_percent(target_pct);
-    let current = speaker_percent();
-    let apply = PLUGIN_VOLUME_OVERRIDE.lock().unwrap().acquire(current, target);
-    if let Some(pct) = apply {
-        spawn_apply_volume(pct, "выставить");
-    }
+    let target = PLUGIN_VOLUME_OVERRIDE.lock().unwrap().acquire(target_pct);
+    schedule_volume_override_flush();
     VolumeLease { target_pct: target }
 }
 
@@ -2881,15 +2929,40 @@ mod voice_step_tests {
     #[test]
     fn volume_override_tracker_saves_updates_and_restores_on_last_release() {
         let mut tracker = VolumeOverrideTracker::default();
-        assert_eq!(tracker.acquire(Some(35), 100), Some(100));
-        // Второй lease сохраняет исходные 35% и меняет активный уровень на 80%.
-        assert_eq!(tracker.acquire(Some(100), 80), Some(80));
-        assert_eq!(tracker.update(80), None);
-        assert_eq!(tracker.update(97), Some(95));
+        // Быстрый acquire + release до запуска воркера — никаких лишних операций и гонок.
+        assert_eq!(tracker.acquire(100), 100);
+        tracker.release();
+        assert_eq!(tracker.next_action(), VolumeOverrideAction::None);
+
+        // Нормальный цикл: первый lease запоминает 35% и ставит 100%.
+        assert_eq!(tracker.acquire(100), 100);
+        assert_eq!(
+            tracker.next_action(),
+            VolumeOverrideAction::Apply { target: 100, save_current: true }
+        );
+        tracker.mark_applied(Some(35), 100);
+        assert_eq!(tracker.next_action(), VolumeOverrideAction::None);
+
+        // Второй lease меняет активный уровень на 80%, не перезаписывая сохранённые 35%.
+        assert_eq!(tracker.acquire(80), 80);
+        assert_eq!(
+            tracker.next_action(),
+            VolumeOverrideAction::Apply { target: 80, save_current: false }
+        );
+        tracker.mark_applied(None, 80);
+        assert_eq!(tracker.update(97), 95);
+        assert_eq!(
+            tracker.next_action(),
+            VolumeOverrideAction::Apply { target: 95, save_current: false }
+        );
+        tracker.mark_applied(None, 95);
+
         // Первый release не восстанавливает громкость, пока жив второй lease.
-        assert_eq!(tracker.release(), None);
+        tracker.release();
+        assert_eq!(tracker.next_action(), VolumeOverrideAction::None);
         // Последний release возвращает исходные 35%.
-        assert_eq!(tracker.release(), Some(35));
-        assert_eq!(tracker.release(), None);
+        tracker.release();
+        assert_eq!(tracker.next_action(), VolumeOverrideAction::Restore(35));
+        assert_eq!(tracker.next_action(), VolumeOverrideAction::None);
     }
 }

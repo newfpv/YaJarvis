@@ -805,6 +805,24 @@ impl Timers {
             .unwrap_or_else(|| "Активных будильников нет.".into())
     }
 
+    /// «Сколько до напоминания»: ближайшее из активных, а при id или названии — подходящее.
+    fn until_reminder(&self, id: Option<&str>, label: &str, now: i64) -> String {
+        let items: Vec<Item> = self.list().into_iter()
+            .filter(|i| i.kind == Kind::Reminder && i.active()).collect();
+        let wanted = format!(" {} ", norm(label));
+        let found = items.iter()
+            .filter(|i| id.is_none_or(|v| v == i.id)
+                && (label.is_empty() || format!(" {} ", norm(&i.label)).contains(&wanted)))
+            .min_by_key(|i| i.deadline());
+        let Some(item) = found.or_else(|| items.iter().min_by_key(|i| i.deadline())) else {
+            return "Напоминаний нет.".into();
+        };
+        self.show_item(item);
+        let reply = format!("До напоминания «{}» осталось {}.",
+            item.label, format_duration_spoken_ru(item.remaining(now)));
+        if found.is_some() { reply } else { format!("Такого напоминания нет. Ближайшее: {reply}") }
+    }
+
     pub fn start<F>(self: &Arc<Self>, tz_fn: impl Fn() -> jiff::Zoned + Send + 'static, on_fire: F)
     where
         F: Fn(Item) + Send + Sync + 'static,
@@ -1062,6 +1080,8 @@ impl Timers {
                 self.control(act,&label,now_u)
             }
             "remaining" if args["kind"] == "alarm" => self.until_alarm(now_u),
+            "remaining" if args["kind"] == "reminder" =>
+                self.until_reminder(args["id"].as_str().filter(|v| !v.is_empty()), &label, now_u),
             "remaining" => self.control(act,&label,now_u),
             "snooze" => {
                 if self.ringing_dismiss_mode().is_some_and(|m| !m.allows_voice()) { return ALARM_BUTTON_ONLY_REPLY.into(); }
@@ -2384,6 +2404,38 @@ mod tests {
             assert!(t.dismiss());
             assert!(t.display_items().1.is_none());
         }
+        let _ = std::fs::remove_file(p);
+    }
+
+    /// #484: remaining с kind=reminder отвечал «Подходящих таймеров нет.», и модель ставила дубль.
+    #[test]
+    fn schedule_remaining_reports_the_nearest_reminder() {
+        let p = std::env::temp_dir().join(format!("remaining-{}.json", rand_hex(6)));
+        let z = test_now();
+        let t = Timers::open(&p);
+        let ask = |args: Value| t.handle_tool(&args, &z);
+        assert_eq!(ask(json!({"action":"remaining", "kind":"reminder"})), "Напоминаний нет.");
+
+        ask(json!({"action":"set_timer", "minutes":1}));
+        assert_eq!(ask(json!({"action":"remaining", "kind":"reminder"})), "Напоминаний нет.");
+
+        ask(json!({"action":"set_reminder", "seconds":900, "label":"Позвонить маме"}));
+        ask(json!({"action":"set_reminder", "seconds":330, "label":"Проверить рис"}));
+        let nearest = "До напоминания «Проверить рис» осталось 5 минут 30 секунд.";
+        assert_eq!(ask(json!({"action":"remaining", "kind":"reminder"})), nearest);
+
+        // Модель может назвать напоминание не слово в слово или прислать id.
+        let mum = "До напоминания «Позвонить маме» осталось 15 минут.";
+        assert_eq!(ask(json!({"action":"remaining", "kind":"reminder", "label":"маме"})), mum);
+        let id = t.list().into_iter().find(|i| i.label == "Позвонить маме").unwrap().id;
+        assert_eq!(ask(json!({"action":"remaining", "kind":"reminder", "id":id})), mum);
+
+        // Чужое название не выдаём за найденное, но и не прячем то, что стоит.
+        assert_eq!(ask(json!({"action":"remaining", "kind":"reminder", "label":"полить цветы"})),
+            format!("Такого напоминания нет. Ближайшее: {nearest}"));
+
+        // Вопрос про таймер по-прежнему отвечает про таймер.
+        assert_eq!(ask(json!({"action":"remaining", "kind":"timer"})), "Таймер — осталось 1 минута.");
         let _ = std::fs::remove_file(p);
     }
 

@@ -603,7 +603,7 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
         return Ok(Value::String("Секундомер обрабатывает колонка. Не ставь таймер и не повторяй подтверждение.".into()));
     }
     if crate::multiroom::house::matches(command) {
-        return Ok(Value::String("Команда для домашней колонки уже обрабатывается локально. Не вызывай сервисы и не подтверждай отправку.".into()));
+        return Ok(Value::String("Команду обрабатывает колонка. Не вызывай сервисы, не переспрашивай и не подтверждай отправку.".into()));
     }
     let t0 = Instant::now();
     log::info!("ChatGPT: делегирование в бэкенд ({} симв.)", task.chars().count());

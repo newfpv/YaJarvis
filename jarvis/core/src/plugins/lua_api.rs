@@ -291,8 +291,9 @@ impl Fetcher {
         let mut content_type = None;
         let body = if let Some(b) = given("body") {
             let s = b.as_str().ok_or_else(|| fail("HTTP body должен быть строкой"))?;
-            if s.len() > 1024 * 1024 {
-                return Err(fail("HTTP body больше 1 МБ"));
+            // Как у body_base64: плагин распознавания кладёт фразу в JSON, а 45 с речи — это 1,9 МБ.
+            if s.len() > 3 * 1024 * 1024 {
+                return Err(fail("HTTP body больше 3 МБ"));
             }
             s.as_bytes().to_vec()
         } else if let Some(b) = given("body_base64") {

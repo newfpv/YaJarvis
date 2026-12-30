@@ -1350,7 +1350,7 @@ mod tests {
             for redirect in [false, true] {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = [0; 4096];
-                socket.read(&mut request).await.unwrap();
+                assert!(socket.read(&mut request).await.unwrap() > 0);
                 let bytes = if redirect {
                     "HTTP/1.1 302 Found\r\nLocation: http://forbidden.invalid/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 } else {
@@ -1986,6 +1986,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// #512: самую длинную фразу classic (45 с) плагин распознавания должен суметь отправить
+    /// строкой `body`, например внутри JSON.
+    #[tokio::test]
+    async fn stt_plugin_posts_the_longest_phrase() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+        let app = axum::Router::new()
+            .route("/stt", axum::routing::post(|body: axum::body::Bytes| async move { body.len().to_string() }))
+            .layer(axum::extract::DefaultBodyLimit::disable());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let source = format!(
+            r#"local function post(body)
+                return jarvis.fetch('http://{addr}/stt', {{ method = 'POST', body = body }}).body
+            end
+            return {{ transcribe = function(req)
+                if req.oversize then return {{ text = post(string.rep('a', 3 * 1024 * 1024 + 1)) }} end
+                return {{ text = post(jarvis.json.encode({{ audio = req.audio_b64 }})) }}
+            end }}"#
+        );
+        let dir = std::env::temp_dir().join(format!("jarvis-lua-stt-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins/demo");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("main.lua"), source).unwrap();
+        std::fs::write(plugin.join("plugin.json"), json!({"id":"demo","name":"Lua STT","version":"1","kind":"lua",
+            "category":"assistant","main":"main.lua","provides":["stt"],"permissions":["network"],
+            "network_allow":["127.0.0.1"]}).to_string()).unwrap();
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        let wav = vec![0u8; 44 + 45 * 16_000 * 2];
+        let audio_b64 = B64.encode(&wav);
+        let sent = audio_b64.len() + r#"{"audio":""}"#.len();
+        let answer = host.plugin_stt("demo", json!({ "audio_b64": audio_b64 })).await.unwrap();
+        assert_eq!(answer["text"], sent.to_string());
+
+        let error = host.plugin_stt("demo", json!({ "oversize": true })).await.unwrap_err();
+        assert!(error.contains("HTTP body больше 3 МБ"), "{error}");
+        host.stop_all().await;
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn ask_and_transcribe_respect_permissions() {
         let (host_none, dir_none) = fixture("jarvis.ask('x'); return {}", vec![]).await;
@@ -2488,7 +2530,9 @@ mod tests {
         };
         let first = page(json!({"kind": "", "dish": "", "people": 3})).await;
         assert_eq!(first["fields"]["kind"], json!({"options": [{"value": "Завтрак", "label": "Завтрак"}, {"value": "Ужин", "label": "Ужин"}], "value": "Завтрак"}));
-        assert_eq!(first["fields"]["people"]["hint"], "Понадобится: Яйца 6 шт., Молоко 150 мл");
+        assert_eq!(first["fields"]["people"]["hint"], "Понадобится:\n• Яйца 6 шт.\n• Молоко 150 мл");
+        assert_eq!(first["fields"]["dish"]["tone"], "ok");
+        assert_eq!(host.list()[0]["settings"][1]["row"], "pick");
         // Сменили раздел: прежнего блюда в нём нет, плагин подставил своё.
         let dinner = page(json!({"kind": "Ужин", "dish": "omelette"})).await;
         assert_eq!((&dinner["fields"]["dish"]["value"], &dinner["fields"]["dish"]["hint"]), (&json!("pasta"), &json!("Готовится 20 мин")));

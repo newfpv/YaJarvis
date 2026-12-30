@@ -428,8 +428,12 @@ async fn discover() -> io::Result<()> {
                             && let Some(n)=NET.lock().unwrap().as_mut()
                             && n.home.key==expected{
                                 p.text_notes = capability == NOTE_CAPABILITY;
-                                n.peers.insert(p.who.id.clone(),p);
-                                log::info!("ЯДОМ: защищённое соединение с колонкой установлено");
+                                let before=n.peers.insert(p.who.id.clone(),p);
+                                // Маяки по Wi-Fi теряются, и соседа проверяем заново почти каждую минуту: в журнал
+                                // только новый или пропадавший, иначе строка занимает его половину.
+                                if before.is_none_or(|old|old.seen.elapsed()>Duration::from_secs(600)){
+                                    log::info!("ЯДОМ: защищённое соединение с колонкой установлено");
+                                }
                         }
                     });
                 }

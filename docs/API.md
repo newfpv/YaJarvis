@@ -153,6 +153,7 @@ curl -b jarvis.cookie -X PUT -H 'X-Jarvis: 1' -H 'Content-Type: application/json
 | `POST /api/plugins/{id}/auto-update` | `{"on": true}`: обновлять этот плагин сообщества ночью |
 | `POST /api/plugins/{id}/enable` | `{"on": true}` |
 | `POST /api/plugins/{id}/settings` | Поля настроек плагина |
+| `POST /api/plugins/{id}/page` | `{"values": {...}, "changed": "ключ"}`: живая страница плагина. Ответ `{"fields": {...}}`, с `0.11.10` ещё `refresh_s`, если плагин просит обновлять её сам |
 | `DELETE /api/plugins/{id}` | Удалить |
 
 ## Что может измениться

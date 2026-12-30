@@ -1,8 +1,10 @@
 <script>
   import { onDestroy } from "svelte";
   import { api } from "#helpers/core.js";
+  import RichHint from "#components/RichHint.svelte";
 
-  let { id, actions, dynamic = false, settings } = $props();
+  // onDone — действие закончилось без вопроса: страница плагина может обновить подсказки.
+  let { id, actions, dynamic = false, settings, onDone } = $props();
   let panel = $state(null);
   let visible = $derived(dynamic ? actions.filter(a => panel?.visible?.includes(a.id)) : actions);
   let revision = 0;
@@ -59,20 +61,23 @@
       }
     } finally {
       busy = false;
-      if (!prompt) await refresh();
+      if (!prompt) {
+        await refresh();
+        if (!lifetime.signal.aborted) onDone?.();
+      }
     }
   }
 </script>
 
 <div class="cn-body plg-form" aria-busy={busy}>
-  {#if dynamic}<p class="note" role="status">{panel?.message || "Проверяю состояние…"}</p>{/if}
+  {#if dynamic}<p class="note rich" role="status"><RichHint text={panel?.message || "Проверяю состояние…"} /></p>{/if}
   <div class="row">
     {#each visible as action (action.id)}
       <button class="btn sm" type="button" disabled={busy} onclick={() => send(action.id)}>{action.label}</button>
     {/each}
   </div>
   {#if message || busy}
-    <p class="note" role="status">{busy ? "Подождите…" : message}</p>
+    <p class="note rich" role="status"><RichHint text={busy ? "Подождите…" : message} /></p>
   {/if}
   {#if prompt}
     <form class="f" onsubmit={(e) => { e.preventDefault(); send(active, prompt.step, value); }}>

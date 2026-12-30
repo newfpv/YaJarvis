@@ -1221,6 +1221,10 @@ h1 { font-size: 34px; line-height: 40px; }
 .plg-form { display: grid; gap: 14px; }
 .cn-av.warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
 .note.bad { color: var(--bad); }
+/* Подсказки и сообщения плагинов: переносы строк из текста и цвет по tone. */
+.rich { white-space: pre-line; overflow-wrap: anywhere; }
+.tone-ok { --tone: var(--ok); } .tone-warn { --tone: var(--warn); } .tone-bad { --tone: var(--bad); } .tone-acc { --tone: var(--acc-ink); }
+:is(.tone-ok, .tone-warn, .tone-bad, .tone-acc) { color: var(--tone); }
 .lnk { color: var(--acc-ink); text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; }
 
 /* ---------- знакомство ---------- */

@@ -953,6 +953,7 @@ pub struct Settings {
     /// Слово `wake_profile` уже назначено ассистенту (раньше оно срабатывало и без этого).
     pub wake_profile_bound: bool,
     /// Какому ассистенту его назначила колонка. Пусто — человек добавил слово сам, и смена «активной фразы» его не уберёт.
+    #[serde(deserialize_with = "nd")]
     pub wake_profile_owner: String,
     pub wake_check: bool,
     pub wake_sensitivity: i64,
@@ -1359,19 +1360,30 @@ impl Settings {
         jiff::Timestamp::now().to_zoned(tz)
     }
 
-    pub fn dnd(&self) -> bool { self.modes.dnd && self.modes.quiet(&self.now()) }
+    pub fn dnd_at(&self, ts: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> bool {
+        crate::clock_sync::is_timestamp_set(ts) && self.modes.dnd && self.modes.quiet(&ts.to_zoned(tz.clone()))
+    }
 
-    pub fn is_night_in(&self, tz: &jiff::tz::TimeZone) -> bool {
-        if !self.night.enabled {
+    pub fn dnd(&self) -> bool {
+        let tz = jiff::tz::TimeZone::get(&self.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
+        self.dnd_at(jiff::Timestamp::now(), &tz)
+    }
+
+    pub fn is_night_at(&self, ts: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> bool {
+        if !self.night.enabled || !crate::clock_sync::is_timestamp_set(ts) {
             return false;
         }
         let (Some(from), Some(to)) = (hhmm(&self.night.from), hhmm(&self.night.to)) else { return false };
         if from == to {
             return false;
         }
-        let t = jiff::Timestamp::now().to_zoned(tz.clone());
+        let t = ts.to_zoned(tz.clone());
         let now = t.hour() as i64 * 60 + t.minute() as i64;
         if from < to { now >= from && now < to } else { now >= from || now < to }
+    }
+
+    pub fn is_night_in(&self, tz: &jiff::tz::TimeZone) -> bool {
+        self.is_night_at(jiff::Timestamp::now(), tz)
     }
 
     /// Сейчас ночь по расписанию (интервал может переходить через полночь).
@@ -2420,6 +2432,13 @@ mod tests {
         assert!(s.alice_music_enabled());
     }
 
+    /// Так поле записывала неофициальная сборка 0.11.8.6: с ошибкой здесь ядро не запустится.
+    #[test]
+    fn null_wake_profile_owner_is_read_as_empty() {
+        let s: Settings = serde_json::from_str(r#"{"wake_profile_owner": null}"#).unwrap();
+        assert_eq!(s.wake_profile_owner, "");
+    }
+
     #[test]
     fn classic_gemini_defaults_fill_stt_and_tts_models() {
         let mut s: Settings = serde_json::from_str(
@@ -2432,6 +2451,32 @@ mod tests {
         assert_eq!(p.effective_tts_engine(), "gemini");
         assert_eq!(p.stt_model, GEMINI_STT_DEFAULT_MODEL);
         assert_eq!(p.tts_model, GEMINI_TTS_DEFAULT_MODEL);
+    }
+
+    #[test]
+    fn night_and_dnd_stay_off_when_clock_is_unsynced() {
+        let mut s = Settings::default();
+        s.timezone = "Europe/Moscow".into();
+        s.night.enabled = true;
+        s.night.from = "23:00".into();
+        s.night.to = "08:00".into();
+        s.modes.dnd = true;
+        s.modes.from = "23:00".into();
+        s.modes.to = "08:00".into();
+        let tz = jiff::tz::TimeZone::get("Europe/Moscow").unwrap();
+        let parse = |raw: &str| raw.parse::<jiff::Timestamp>().unwrap();
+
+        let boot_1970 = parse("1970-01-01T00:00:11Z"); // 03:00 MSK
+        assert!(!s.is_night_at(boot_1970, &tz));
+        assert!(!s.dnd_at(boot_1970, &tz));
+
+        let real_night = parse("2026-12-29T21:00:00Z"); // 00:00 MSK
+        assert!(s.is_night_at(real_night, &tz));
+        assert!(s.dnd_at(real_night, &tz));
+
+        let real_evening = parse("2026-12-29T19:09:07Z"); // 22:09 MSK
+        assert!(!s.is_night_at(real_evening, &tz));
+        assert!(!s.dnd_at(real_evening, &tz));
     }
 }
 

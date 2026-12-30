@@ -1020,6 +1020,37 @@ fn hears_name(p: &Profile) -> bool {
     !p.is_classic() && p.engine != "chatgpt"
 }
 
+/// Тихая речь в записи: заметно громче фона самой записи и не короче полсекунды. Ровный шум и щелчки не в счёт.
+/// Возвращает громкость голоса и фона и `need` отсчётов, где речи больше всего.
+fn quiet_speech(pcm: &[i16], need: usize) -> (f32, f32, Option<&[i16]>) {
+    const FRAME: usize = RATE / 50;
+    let rms: Vec<f32> = pcm.chunks_exact(FRAME)
+        .map(|f| (f.iter().map(|&v| f32::from(v) * f32::from(v)).sum::<f32>() / FRAME as f32).sqrt())
+        .collect();
+    if rms.is_empty() {
+        return (0.0, 0.0, None);
+    }
+    let mut sorted = rms.clone();
+    sorted.sort_by(f32::total_cmp);
+    let (floor, voice) = (sorted[sorted.len() / 10], sorted[sorted.len() * 9 / 10]);
+    if voice < 20.0 || voice < floor * 3.0 {
+        return (voice, floor, None);
+    }
+    let level = (floor * 2.2).max(voice * 0.25);
+    let speech: Vec<usize> = rms.iter().map(|&v| usize::from(v > level)).collect();
+    let window = (need / FRAME).min(speech.len());
+    let (mut now, mut best, mut start) = (speech[..window].iter().sum::<usize>(), 0, 0);
+    for i in 0..=speech.len() - window {
+        if i > 0 {
+            now = now + speech[i + window - 1] - speech[i - 1];
+        }
+        if now > best {
+            (best, start) = (now, i);
+        }
+    }
+    (voice, floor, (best >= 25).then(|| &pcm[start * FRAME..(start + window) * FRAME]))
+}
+
 pub fn loud(pcm: &[i16]) -> bool {
     pcm.iter().any(|&v| !(-600..=600).contains(&v))
 }
@@ -1697,6 +1728,7 @@ impl Engine {
         self.leds.show(Mode::Listening, "#2563eb", 65, Duration::from_secs(9));
         let mut deadline = Instant::now() + Duration::from_secs(5);
         let (mut pcm, mut audible) = (Vec::with_capacity(NEED), 0);
+        let mut all: Vec<i16> = Vec::with_capacity(RATE * 5);
         let result = loop {
             if pcm.len() >= NEED || Instant::now() >= deadline {
                 break Ok(());
@@ -1705,6 +1737,7 @@ impl Engine {
                 break Err(BUSY);
             }
             let Ok(frame) = rx.recv_timeout(Duration::from_millis(200)) else { continue };
+            all.extend_from_slice(&frame);
             let voiced = loud(&frame);
             if pcm.is_empty() {
                 if !voiced {
@@ -1723,7 +1756,10 @@ impl Engine {
         }
         result?;
         if audible < RATE / 2 {
-            return Err("Слишком тихо: говорите 2–3 секунды ближе к колонке".into());
+            // Тихий микрофон до порога `loud` не дотягивает, даже когда говорят рядом (#520).
+            let (voice, floor, speech) = quiet_speech(&all, NEED);
+            log::info!("образец голоса: громкой речи нет (голос {voice:.0}, фон {floor:.0}), тихая {}", if speech.is_some() { "есть" } else { "не нашлась" });
+            pcm = speech.ok_or("Слишком тихо: говорите 2–3 секунды ближе к колонке")?.to_vec();
         }
         self.bio.analyze(&pcm)
     }
@@ -9448,6 +9484,35 @@ mod tests {
         assert!(!super::should_wake_interrupt(true, true, false, Some(now - ms(800)), 0.72, now));
         // Уверенный оклик после окна сходимости — перебиваем.
         assert!(super::should_wake_interrupt(true, true, false, Some(now - ms(800)), 0.92, now));
+    }
+
+    #[test]
+    fn quiet_voice_sample_is_taken_but_noise_is_not() {
+        use super::{RATE, loud, quiet_speech};
+        let need = RATE * 5 / 2;
+        // Пять секунд: тон с этой громкостью в эти доли секунды, вокруг фон.
+        let make = |voice: f32, floor: i16, spoken: &dyn Fn(usize) -> bool| -> Vec<i16> {
+            (0..RATE * 5).map(|i| {
+                let noise = if i % 2 == 0 { floor } else { -floor };
+                let tone = (i as f32 * std::f32::consts::TAU * 180.0 / RATE as f32).sin() * voice;
+                noise + if spoken(i) { tone as i16 } else { 0 }
+            }).collect()
+        };
+        // Говорят со второй по четвёртую секунду, слогами: 0,2 с звука, 0,1 с паузы.
+        let words = |i: usize| (RATE * 2..RATE * 9 / 2).contains(&i) && i % (RATE * 3 / 10) < RATE / 5;
+        let speech = make(300.0, 8, &words);
+        assert!(!loud(&speech), "прежний порог такую речь не слышал");
+        let (voice, floor, sample) = quiet_speech(&speech, need);
+        let sample = sample.expect("тихая речь");
+        assert_eq!(sample.len(), need);
+        assert!(voice > 150.0 && floor < 10.0, "{voice} {floor}");
+        assert!(sample[..RATE / 2].iter().any(|v| v.abs() > 100), "речь начинается сразу");
+        // Ровный шум, тишина, щелчок и слишком короткое слово — не образец.
+        assert!(quiet_speech(&make(0.0, 200, &|_| false), need).2.is_none());
+        assert!(quiet_speech(&make(0.0, 3, &|_| false), need).2.is_none());
+        assert!(quiet_speech(&make(500.0, 8, &|i| i % (RATE * 2) < RATE / 25), need).2.is_none());
+        assert!(quiet_speech(&make(300.0, 8, &|i| i < RATE * 2 / 5), need).2.is_none());
+        assert!(quiet_speech(&[], need).2.is_none());
     }
 
     #[tokio::test]

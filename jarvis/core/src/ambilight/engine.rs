@@ -12,13 +12,11 @@ pub fn collapse24(f: &Frame24) -> Frame {
     })
 }
 
-/// For beat and energy sync, `audio.kick` is the normalized envelope, not raw telemetry.
+/// Smooth music renderer shared by every custom animation. Brightness is a
+/// continuous mix of band energy and level, with a soft kick accent on top;
+/// motion only gently modulates that base. Nothing switches between on/off.
 /// Logical ordering only: pixels 2*z and 2*z+1 correspond to zone z.
 pub fn render24(s: &Settings, t: f64, audio: &Spectrum) -> Frame24 {
-    render24_with_hit_level(s, t, audio, audio.level)
-}
-
-fn render24_with_hit_level(s: &Settings, t: f64, audio: &Spectrum, hit_level: f64) -> Frame24 {
     let effective = s.effective(audio);
     if effective.scene != "music" || effective.music_shape == "legacy" {
         let f = render(s, t, audio);
@@ -37,25 +35,34 @@ fn render24_with_hit_level(s: &Settings, t: f64, audio: &Spectrum, hit_level: f6
     }
     let phase = t * s.music_speed;
     let r = s.music_react;
+    let gain = s.music_sensitivity.clamp(0., 1.);
+    let energy_sync = s.music_sync == "energy";
+    let beat = audio.kick.clamp(0., 1.);
     std::array::from_fn(|i| {
+        let zone = i / 2;
         let x = i as f64 / 23.;
+        let xz = zone as f64 / 12.;
         let pos = match s.music_shape.as_str() {
             "symmetry" => 1. - (2. * x - 1.).abs(),
             "solid" => 0.,
             _ => x,
         };
-        let signal = (audio.bands[i / 2] * 0.6
-            + audio.peaks[i / 2] * 0.12
-            + audio.bass * 0.1 * (1. - x)
-            + audio.kick * 0.4
+        let energy = (audio.bands[zone] * 0.6
+            + audio.peaks[zone] * 0.12
+            + audio.bass * 0.1 * (1. - xz)
             + audio.level * 0.12)
             .clamp(0., 1.);
-        let reaction = (signal * s.music_sensitivity).clamp(0., 1.);
-        let beat = audio.kick;
         let motion = s.music_motion.as_str();
+        // Gentle, continuous motion: never a square on/off step.
+        let motion_gain = match motion {
+            "wave" => 0.82 + 0.18 * (phase * 2. - xz * 6.28).sin(),
+            "breathe" => 0.82 + 0.18 * (phase * 2.).sin(),
+            "flash" => 0.82 + 0.18 * (0.5 - 0.5 * (phase * 4.).cos()),
+            _ => 1.,
+        };
         let shifted = match motion {
-            "flow" => (pos + phase * 0.1 + 0.25 * r * beat).rem_euclid(1.),
-            "spectrum" => (pos + phase * 0.05 + 0.35 * r * reaction).rem_euclid(1.),
+            "flow" => (pos + phase * 0.1).rem_euclid(1.),
+            "spectrum" => (pos + phase * 0.05 + 0.35 * r * energy).rem_euclid(1.),
             _ => pos,
         };
         let c = match s.music_shape.as_str() {
@@ -67,7 +74,7 @@ fn render24_with_hit_level(s: &Settings, t: f64, audio: &Spectrum, hit_level: f6
                 } else {
                     0
                 };
-                colors[(i / 2 + offset) % colors.len()]
+                colors[(zone + offset) % colors.len()]
             }
             "rainbow" => sample_palette(
                 &[
@@ -89,26 +96,9 @@ fn render24_with_hit_level(s: &Settings, t: f64, audio: &Spectrum, hit_level: f6
                 })
             }
         };
-        let base = match motion {
-            "wave" => 0.5 + 0.5 * (phase * 2. - x * 6.28).sin(),
-            "breathe" => 0.5 + 0.5 * (phase * 2.).sin(),
-            "flash" if (phase * 4.).sin() < 0. => 0.1,
-            _ => 1.,
-        };
-        let contrast = if matches!(motion, "wave" | "breathe") {
-            1. - 0.35 * (1. - beat) * (1. - base)
-        } else {
-            1.
-        };
-        let gain = s.music_sensitivity.min(1.);
-        let k = if s.music_sync == "energy" {
-            // Only the background follows level changes between counted hits.
-            let loud = |level: f64| (level * s.music_sensitivity).clamp(0., 1.);
-            let pulse = beat * (0.20 + 0.50 * loud(hit_level)) * contrast;
-            (1. - r) * base + r * (0.30 * loud(audio.level) + pulse) * gain
-        } else {
-            (1. - r) * base + r * ((beat * gain).clamp(0., 1.) * contrast)
-        };
+        // "energy" matches the classic renderer; "beat" only accents hits more.
+        let k_audio = energy * motion_gain + if energy_sync { 0.4 * beat } else { 0.55 * beat };
+        let k = ((1. - r) * motion_gain + r * (k_audio * gain).clamp(0., 1.)).clamp(0., 1.);
         c.map(|v| {
             ((v as f64 / 255.).powf(s.gamma) * s.brightness * k * 255.)
                 .round()
@@ -178,33 +168,43 @@ pub struct Engine {
 impl Engine {
     pub fn frame24(&mut self, s: &Settings, t: f64, a: &Spectrum) -> Frame24 {
         let last = self.last_t;
-        let old = self.frame(s, t, a);
-        if !s.enabled || s.effective_scene(a) == "off" || !t.is_finite() || t < 0. {
+        let effective = s.effective(a);
+        if effective.scene != "music" || effective.music_shape == "legacy" {
+            let old = self.frame(s, t, a);
+            return std::array::from_fn(|i| old[i / 2]);
+        }
+        let dt = last.map(|v| (t - v).max(0.)).unwrap_or(0.);
+        self.pulse *= (-dt / 0.18).exp();
+        if s.enabled
+            && effective.scene == "music"
+            && a.playing
+            && a.available
+            && !a.missing_beat_count
+        {
+            if self.last_t.is_some_and(|last| t < last) {
+                self.last_count = None;
+            }
+            if self.last_count.is_some_and(|n| a.beat_count > n) {
+                self.pulse = 1.;
+            }
+            self.last_count = Some(a.beat_count);
+        } else {
+            self.pulse = 0.;
+            // Counters from before a pause/API outage are not new beat edges.
+            self.last_count = None;
+        }
+        self.last_t = Some(t);
+        if !s.enabled || !t.is_finite() || t < 0. {
             self.previous24 = [[0.; 3]; 24];
             return [[0; 3]; 24];
         }
-        if s.effective_scene(a) != "music" || s.music_shape == "legacy" {
-            let result = std::array::from_fn(|i| old[i / 2]);
-            self.previous24 = result.map(|c| c.map(f64::from));
-            return result;
-        }
         let mut audio = a.clone();
-        if s.beat_locked() {
-            // No RGB low-pass: the first frame observing an edge must be the peak.
-            audio.kick = self
-                .beat
-                .map_or(0., |hit| (-(t - hit.time) / hit.tau).exp());
-            let hit_level = self.beat.map_or(audio.level, |hit| hit.level);
-            let result = render24_with_hit_level(s, t, &audio, hit_level);
-            self.previous24 = result.map(|c| c.map(f64::from));
-            return result;
-        }
         audio.kick = audio.kick.max(self.pulse);
         let target = render24(s, t, &audio);
         let alpha = if last.is_none() || s.music_smooth == 0. {
             1.
         } else {
-            1. - (-(t - last.unwrap()).max(0.) / s.music_smooth).exp()
+            1. - (-dt / s.music_smooth.max(0.06)).exp()
         };
         for (i, pixel) in target.iter().enumerate() {
             for (j, value) in pixel.iter().enumerate() {
@@ -605,3 +605,78 @@ mod music;
 mod render;
 #[cfg(test)]
 mod settings;
+
+#[cfg(test)]
+mod parity_export {
+    use super::*;
+    use serde_json::{Map, Value, json};
+
+    fn settings(v: Value) -> Settings {
+        Settings::parse(&v).unwrap()
+    }
+
+    #[test]
+    #[ignore]
+    fn emit_ui_vectors() {
+        let path = std::env::var("ORION_VECTORS_OUT").expect("ORION_VECTORS_OUT");
+        let mut out = Map::new();
+        let silent = Spectrum {
+            available: true,
+            playing: true,
+            ..Default::default()
+        };
+        for shape in ["alternating", "symmetry"] {
+            let s = settings(json!({
+                "enabled": true, "scene": "music", "auto_music": false,
+                "brightness": 1., "gamma": 1., "music_shape": shape,
+                "music_motion": "static",
+                "music_anim_colors": ["#00d9ff", "#ff25a8", "#35006d"],
+                "music_react": 0.
+            }));
+            out.insert(shape.into(), json!(render24(&s, 0., &silent)));
+        }
+        for sync in ["beat", "energy"] {
+            for (motion, react, kick) in [
+                ("wave", 0.5, 0.4),
+                ("breathe", 0.5, 0.4),
+                ("wave", 1., 0.),
+                ("wave", 1., 1.),
+                ("breathe", 1., 1.),
+                ("flash", 1., 0.),
+                ("flash", 1., 1.),
+                ("flow", 1., 1.),
+                ("spectrum", 1., 1.),
+                ("spectrum", 0., 1.),
+                ("spectrum", 0.5, 0.),
+                ("spectrum", 0.5, 1.),
+                ("wave", 0., 1.),
+            ] {
+                let s = settings(json!({
+                    "music_sync": sync, "enabled": true, "scene": "music",
+                    "auto_music": false, "brightness": 0.7, "gamma": 2.2,
+                    "music_shape": "gradient", "music_motion": motion,
+                    "music_anim_colors": ["#ff0080", "#0022ff", "#10ff10"],
+                    "music_speed": 1.3, "music_react": react,
+                    "music_sensitivity": 1., "music_smooth": 0.
+                }));
+                let a = Spectrum {
+                    available: true,
+                    playing: true,
+                    bands: std::array::from_fn(|i| 0.1 + i as f64 * 0.05),
+                    peaks: std::array::from_fn(|i| 0.05 + i as f64 * 0.03),
+                    bass: 0.4,
+                    level: 0.5,
+                    kick,
+                    ..Default::default()
+                };
+                let key = format!("{sync}:{motion}:{react}:{kick}");
+                out.insert(key, json!(collapse24(&render24(&s, 1.3, &a))));
+            }
+        }
+        std::fs::write(
+            path,
+            serde_json::to_string_pretty(&Value::Object(out)).unwrap(),
+        )
+        .unwrap();
+    }
+}

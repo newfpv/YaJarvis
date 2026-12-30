@@ -2,22 +2,20 @@
   let { settings, onchange } = $props();
   let beat = $derived(settings.music_sync !== 'energy');
   let fields = $derived([
-    ['music_speed', 'Скорость', .05, 4, .05, '×0,05 — медленно, ×1 — обычно, ×4 — вчетверо быстрее.'],
-    ['music_react', 'Реакция', 0, 1, .05, '0 — анимация идёт сама, 1 — яркость полностью зависит от музыки.'],
-    ['music_sensitivity', 'Чувствительность', 0, beat ? 1 : 4, .05, beat
-      ? '0 — без вспышек, 1 — полная яркость на сильном ударе.'
-      : '×0 — без сигнала, ×1 — обычный уровень, ×4 — усиление тихих звуков.'],
-    ['music_smooth', 'Затухание, с', .06, 1, .01, '0,06 с — короткая вспышка, 1 с — свет гаснет медленно.'],
+    ['music_speed', 'Скорость', .05, 4, .05, 'Скорость движения цветов и волн.'],
+    ['music_react', 'Реакция', 0, 1, .05, '0 — анимация идёт сама, 1 — яркость следует за музыкой.'],
+    ['music_sensitivity', 'Чувствительность', 0, 1, .05, '0 — без отклика, 1 — обычный отклик.'],
+    ['music_smooth', 'Сглаживание, с', .06, 1, .01, '0,06 с — отзывчиво, 1 с — плавно.'],
   ]);
 </script>
 
-  <label>Яркость
-    <select aria-label="Яркость" value={settings.music_sync} onchange={e => onchange({ music_sync: e.currentTarget.value })}>
+  <label>Характер реакции
+    <select aria-label="Характер реакции" value={settings.music_sync} onchange={e => onchange({ music_sync: e.currentTarget.value })}>
       <option value="beat">По ударам</option>
       <option value="energy">По энергии</option>
     </select>
   </label>
-  <small>{beat ? 'Свет вспыхивает в ритм и гаснет между ударами.' : 'Вспышки в такт ударам. На дропах свет ярче, в брейках — тусклее.'}</small>
+  <small>{beat ? 'Свет плавно горит и ярче вспыхивает на ударах.' : 'Свет плавно горит: ярче на громких частях, тише в паузах.'}</small>
 {#each fields as [key, title, min, max, step, hint]}
   {@const value = Math.min(max, Math.max(min, settings[key]))}
   <label for={`orion-${key}`}>{title} <output>{value}</output></label>

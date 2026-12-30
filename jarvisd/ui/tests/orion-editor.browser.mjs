@@ -87,38 +87,43 @@ test('simulation pauses, seeks and changes source without editing settings', asy
   await page.waitForFunction(() => document.querySelector('#orion-seek').valueAsNumber < 60);
   assert.deepEqual(await page.evaluate(() => patches), []);
 });
-test('trial measures only station audio and flashes only on new beats', async t => {
+test('trial measures only station audio, glows smoothly and accents new beats', async t => {
   const page = await open(t);
   const sample = { available: true, playing: true, level: .42, kick: 1, beat_count: 7 };
   const send = patch => page.evaluate(m => update({}, m), { ...sample, ...patch });
   const beat = page.getByText('Удар', { exact: true });
   const light = page.locator('.zone i').first();
-  await send({ level: 0, kick: 0 });
-  await page.waitForFunction(() => document.querySelector('.zone i').style.backgroundColor === 'rgb(0, 0, 0)');
+  const color = () => light.evaluate(node => node.style.backgroundColor);
   await send({});
   await page.waitForTimeout(100);
-  assert.equal(await light.evaluate(node => node.style.backgroundColor), 'rgb(0, 0, 0)', 'a stale kick is not a new beat');
+  const base = await color();
+  assert.notEqual(base, 'rgb(0, 0, 0)', 'steady music keeps a smooth glow');
   assert.equal(await page.locator('meter').getAttribute('value'), '0.42');
   assert.equal(await page.locator('#orion-seek').count(), 0);
-  assert.equal(await beat.isVisible(), false);
+  assert.equal(await beat.isVisible(), false, 'a stale kick is not a new beat');
+  await send({ kick: 0 });
+  await page.waitForTimeout(80);
+  assert.equal(await color(), base, 'kick without a counter edge does not flash');
   await send({ beat_count: 8, kick: 0 });
   assert.equal(await beat.isVisible(), true);
-  assert.notEqual(await light.evaluate(node => node.style.backgroundColor), 'rgb(0, 0, 0)');
+  await page.waitForTimeout(80);
+  assert.notEqual(await color(), base, 'a new beat brightens the glow');
   await beat.waitFor({ state: 'hidden' });
   await send({ beat_count: 8 });
   assert.equal(await beat.isVisible(), false);
-  await page.waitForFunction(() => document.querySelector('.zone i').style.backgroundColor === 'rgb(0, 0, 0)');
+  await page.waitForTimeout(150);
+  assert.notEqual(await color(), 'rgb(0, 0, 0)', 'the glow returns between beats');
   await send({ playing: false, beat_count: 9 });
   assert.equal(await beat.isVisible(), false);
   assert.match(await page.locator('body').innerText(), /Нет воспроизведения/);
   await page.evaluate(() => update({}, { available: false }));
   assert.equal(await page.locator('meter').count(), 0);
   assert.match(await page.locator('body').innerText(), /недоступен/);
-  assert.equal(await light.evaluate(node => node.style.backgroundColor), 'rgb(0, 0, 0)');
+  assert.equal(await color(), 'rgb(0, 0, 0)');
   await page.evaluate(() => update({}, null));
   assert.equal(await page.locator('#orion-seek').count(), 1);
 });
-test('energy flashes on counter edges and follows the level without RGB smoothing', async t => {
+test('energy follows the level and accents counter edges smoothly', async t => {
   const page = await open(t);
   const values = await page.evaluate(async () => {
     const sample = async (beat_count, level, kick) => {
@@ -131,16 +136,14 @@ test('energy flashes on counter edges and follows the level without RGB smoothin
       await sample(8, 0, 1), await sample(9, .1, 0), await sample(9, 1, 1),
       await sample(undefined, 0, 1), await sample(10, 0, 1)];
   });
-  // Same animation tick: only the floor changes when the counter stays put.
-  assert.deepEqual(values, [0, 77, 255, 179, 71, 140, 0, 0].map(v => `rgb(${v}, 0, 0)`));
+  assert.deepEqual(values, [0, 184, 255, 102, 120, 255, 0, 0].map(v => `rgb(${v}, 0, 0)`));
 });
-
-for (const mode of ['beat', 'energy']) test(`live ${mode} decay edits only affect the next beat`, async t => {
+for (const mode of ['beat', 'energy']) test(`live ${mode} smoothing edit does not revive an expired hit`, async t => {
   const page = await open(t);
   await page.evaluate(music_sync => update({ music_sync }), mode);
   await page.setViewportSize({ width: 360, height: 800 });
   await page.getByText('Настройки анимации').click();
-  const decay = page.locator('#orion-music_smooth');
+  const smooth = page.locator('#orion-music_smooth');
   const send = count => page.evaluate(beat_count => update({}, { available: true, playing: true, beat_count }), count);
   const color = () => page.locator('.zone i').first().evaluate(node => node.style.backgroundColor);
   const dark = 'rgb(0, 0, 0)';
@@ -148,12 +151,10 @@ for (const mode of ['beat', 'energy']) test(`live ${mode} decay edits only affec
   await send(2);
   assert.notEqual(await color(), dark);
   await page.waitForFunction(() => document.querySelector('.zone i').style.backgroundColor === 'rgb(0, 0, 0)');
-  await decay.press('End');
-  assert.equal(await color(), dark, 'longer decay must not revive an expired beat');
+  await smooth.press('End');
+  assert.equal(await color(), dark, 'changing smoothing must not revive an expired hit');
   await send(3);
-  await decay.press('Home');
-  await page.waitForTimeout(500);
-  assert.notEqual(await color(), dark, 'the new beat retains its long decay');
+  assert.notEqual(await color(), dark, 'a new beat glows again');
 });
 test('live beat mode ignores kick when the counter disappears', async t => {
   const page = await open(t);
@@ -178,18 +179,20 @@ test('construction emits only edited animation fields and follows replacement se
   await page.getByLabel('Количество цветов').selectOption('2');
   assert.equal(await colors.count(), 2);
   for (const [label, key, values] of [
-    ['Форма', 'music_shape', ['legacy', 'gradient', 'symmetry', 'alternating', 'rainbow', 'solid']],
+    ['Форма', 'music_shape', ['gradient', 'symmetry', 'alternating', 'rainbow', 'solid']],
     ['Движение', 'music_motion', ['static', 'wave', 'breathe', 'flow', 'flash', 'spectrum']],
   ]) {
+    assert.deepEqual(await page.getByLabel(label, { exact: true }).locator('option').evaluateAll(os => os.map(o => o.value)), values);
     for (const value of values) {
       await page.getByLabel(label, { exact: true }).selectOption(value);
       assert.deepEqual(await page.evaluate(() => patches.at(-1)), { [key]: value });
-      if (value === 'legacy') assert.match(await page.locator('body').innerText(), /Предпросмотр недоступен/);
     }
   }
+  assert.deepEqual(await page.getByLabel('Движение', { exact: true }).locator('option').allTextContents(),
+    ['Без движения', 'Волна', 'Дыхание', 'Течение', 'Пульсация', 'Спектр']);
   await page.getByText('Настройки анимации').click();
-  await page.getByLabel('Яркость').selectOption('energy');
-  for (const [key, max] of Object.entries({ music_speed: 4, music_react: 1, music_sensitivity: 4, music_smooth: 1 })) {
+  await page.getByLabel('Характер реакции').selectOption('energy');
+  for (const [key, max] of Object.entries({ music_speed: 4, music_react: 1, music_sensitivity: 1, music_smooth: 1 })) {
     const slider = page.locator('#orion-' + key);
     await slider.press('Home');
     await slider.press('End');
@@ -223,18 +226,21 @@ test('recovery requires consent and excludes global and unrelated settings', asy
   await page.reload();
   assert.equal(await page.getByText('Восстановить черновик').count(), 0);
 });
-test('beat controls show effective limits but preserve energy values', async t => {
+test('reaction controls share limits across modes and keep hints', async t => {
   const page = await open(t);
   await page.evaluate(() => update({ music_sensitivity: 3, music_smooth: 0 }));
   await page.getByText('Настройки анимации').click();
-  const sync = page.getByLabel('Яркость');
+  const sync = page.getByLabel('Характер реакции');
   assert.equal(await sync.inputValue(), 'beat');
   const sensitivity = page.locator('#orion-music_sensitivity');
   assert.equal(await sensitivity.inputValue(), '1');
-  assert.equal(await page.getByRole('slider',{name:/Затухание/}).inputValue(), '0.06');
+  const smooth = page.getByRole('slider', { name: /Сглаживание/ });
+  assert.equal(await smooth.inputValue(), '0.06');
+  assert.match(await page.locator('body').innerText(), /Свет плавно горит и ярче вспыхивает на ударах/);
   await sync.selectOption('energy');
-  assert.equal(await sensitivity.inputValue(), '3');
-  assert.equal(await page.getByRole('slider',{name:/Затухание/}).inputValue(), '0.06');
-  assert.match(await page.locator('body').innerText(), /дропах.*брейках/);
-  assert.deepEqual(await page.evaluate(() => patches), [{music_sync:'energy'}]);
+  assert.equal(await sensitivity.inputValue(), '1');
+  assert.equal(await smooth.inputValue(), '0.06');
+  assert.match(await page.locator('body').innerText(), /Свет плавно горит: ярче на громких частях, тише в паузах/);
+  assert.match(await page.locator('body').innerText(), /0 — без отклика, 1 — обычный отклик/);
+  assert.deepEqual(await page.evaluate(() => patches), [{ music_sync: 'energy' }]);
 });

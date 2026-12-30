@@ -77,37 +77,28 @@ fn engine_outputs_same_custom_frame_for_preview_and_runtime() {
     assert_eq!(engine.frame24(&s, 0., &audio()), render24(&s, 0., &audio()));
 }
 #[test]
-fn energy_uses_level_without_rgb_lag_or_band_triggers() {
+fn energy_glow_follows_bands_and_level_with_soft_beat_accent() {
     let mut s = settings("gradient", "static");
     s.music_react = 1.;
     s.music_sync = "energy".into();
     s.music_smooth = 0.5;
     s.music_sensitivity = 1.;
-    let mut hot = audio();
-    hot.bands = [1.; 12];
-    hot.kick = 1.;
-    hot.missing_beat_count = false;
-    let mut engine = Engine::default();
-    assert_eq!(engine.frame24(&s, 0., &hot), [[0; 3]; 24]);
-    hot.level = 1.;
-    assert_eq!(engine.frame24(&s, 0.04, &hot)[0], [77, 0, 38]);
-    hot.beat_count = 1;
-    assert_eq!(engine.frame24(&s, 0.08, &hot)[0], [255, 0, 128]);
-    s.music_smooth = 0.;
-    hot.level = 0.;
-    let tail = engine.frame24(&s, 0.58, &hot);
-    assert_eq!(tail[0], [66, 0, 33]); // 0.70 / e: frozen hit level and decay, no background
-    hot.beat_count = 2;
-    assert_eq!(engine.frame24(&s, 0.59, &hot)[0], [51, 0, 26]);
-    assert_eq!(engine.frame24(&s, 0.65, &hot)[0], [19, 0, 9]);
+    let mut a = audio();
+    a.bands = [1.; 12];
+    // Band energy alone keeps the strip glowing; level adds a little more.
+    assert_eq!(render24(&s, 0., &a)[0], [153, 0, 77]);
+    a.level = 1.;
+    assert_eq!(render24(&s, 0., &a)[0], [184, 0, 92]);
+    // A hit is a soft accent on top of the continuous glow.
+    a.level = 0.;
+    a.kick = 1.;
+    assert_eq!(render24(&s, 0., &a)[0], [255, 0, 128]);
+    // Sensitivity 0 removes the audio response, not the glow floor? It scales
+    // the reactive part, so with react=1 the output goes dark.
     s.music_sensitivity = 0.;
-    hot.level = 1.;
-    hot.beat_count = 3;
-    assert_eq!(engine.frame24(&s, 0.66, &hot), [[0; 3]; 24]);
-    s.music_sensitivity = 1.;
-    s.enabled = false;
-    assert_eq!(engine.frame24(&s, 0.68, &hot), [[0; 3]; 24]);
+    assert_eq!(render24(&s, 0., &a)[0], [0, 0, 0]);
 }
+
 #[test]
 fn unreactive_motion_keeps_rgb_smoothing() {
     let mut s = settings("gradient", "static");
@@ -180,17 +171,22 @@ fn zero_reaction_ignores_kick_for_every_motion() {
     }
 }
 #[test]
-fn reactive_flash_is_driven_by_beats_not_clock() {
+fn flash_is_a_smooth_pulse_that_still_accentuates_hits() {
     let mut s = settings("gradient", "flash");
+    s.music_react = 0.;
+    // Even without audio, flash is a gentle oscillation, never a 0.1/1 step.
+    let low = render24(&s, 0., &audio())[0][0];
+    let high = render24(&s, 0.9, &audio())[0][0];
+    assert!(low >= 209 && high > low, "low={low} high={high}");
+    // With reaction on, a kick brightens the pulse at the same moment.
     s.music_react = 1.;
-    s.music_smooth = 0.;
     let mut quiet = audio();
     quiet.bands = [0.5; 12];
     let mut hit = quiet.clone();
     hit.kick = 1.;
-    assert_eq!(render24(&s, 0., &quiet), render24(&s, 0.9, &quiet));
     assert_ne!(render24(&s, 0.9, &quiet), render24(&s, 0.9, &hit));
 }
+
 #[test]
 fn settings_reject_invalid_custom_values() {
     for v in [

@@ -100,9 +100,10 @@ test('daily controls save scoped changes, report failure and retry', async t => 
   await button(p, 'Повторить').click();
   await button(p, 'Настройки').click();
   await p.getByRole('slider', { name: /Яркость/ }).press('ArrowRight');
-  await p.waitForFunction(() => document.body.innerText.includes('В настройках · Дыхание'));
+  await p.getByText('Фон · Дыхание').waitFor();
+  await p.getByText('Сохранено', {exact:true}).waitFor();
   await button(p, 'Свет').click();
-  await button(p, 'Свои зоны').click();
+  await button(p, 'Цвета зон').click();
   await button(p, 'Настройки').click();
   await p.getByText('Цвета зон', {exact:true}).click();
   await button(p, 'Залить градиентом').click();
@@ -119,7 +120,7 @@ test('standard mode, animated effects and legacy return scene remain independent
   await p.getByText('На паузе вернётся сцена «Ночник»').waitFor();
   await button(p, 'Музыка').click();
   await button(p, 'Неон').click();
-  await button(p, 'Свои цвета').click();
+  await button(p, 'Своя палитра').click();
   await button(p, 'Настройки').click();
   await button(p, '+ Добавить цвет').click();
   const patches = await writes(p);
@@ -264,10 +265,10 @@ test('trials and presets stay separate from active settings', async t => {
   await button(p,'Музыка').click();
   await button(p,'Неон').click();
   await button(p,'Настройки').click();
-  await p.getByLabel('Яркость', {exact:true}).selectOption('energy');
+  await p.getByLabel('Характер реакции', {exact:true}).selectOption('energy');
   await button(p,'Редактор').click();
   await p.getByText('Настройки анимации').click();
-  const mode = p.getByLabel('Яркость');
+  const mode = p.getByLabel('Характер реакции');
   assert.equal(await mode.inputValue(),'beat');
   await mode.selectOption('energy');
   await button(p,'С музыкой').click();
@@ -324,4 +325,60 @@ test('off scene blocks both station trials even with the power toggle on', async
   await button(p,'Редактор').click();
   assert.ok(await button(p,'Без музыки').isDisabled());
   assert.ok(await button(p,'С музыкой').isDisabled());
+});
+
+test('music tab is one gallery of equal effects with descriptions and matching swatches', async t => {
+  const p = await open(t);
+  await button(p, 'Музыка').click();
+  await p.getByRole('heading', { name: 'Светомузыка' }).waitFor();
+  assert.equal(await p.getByText('Стандартная светомузыка', { exact: true }).count(), 0);
+  assert.equal(await p.getByText(/Анимации ·/).count(), 0);
+  assert.equal(await p.getByRole('heading', { name: 'Готовые' }).count(), 1);
+  const grid = p.locator('.amb section').first().locator('.grid');
+  const cards = grid.locator('button.card');
+  assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(n => n.getAttribute('aria-label'))),
+    ['Обложка трека', 'Тёплый свет', 'Цвета зон', 'Своя палитра', 'Неон', 'Закат', 'Пульс', 'Радуга']);
+  assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(n => n.querySelector('small')?.textContent.trim())),
+    ['Цвета обложки, плавно под музыку', 'Янтарное свечение без резких вспышек', '12 ваших цветов из вкладки «Свет»',
+      '1–6 цветов, выбранных вами', 'Голубой и розовый, мягкая пульсация', 'Оранжевый к фиолетовому, плавное течение',
+      'Фиолетовая волна в такт музыке', 'Плавный перелив радуги']);
+  assert.equal(await grid.locator('.card-effect').count(), 4);
+  assert.equal(await grid.locator('.more').count(), 4);
+  const swatches = await cards.evaluateAll(nodes => Object.fromEntries(nodes.map(n => [n.getAttribute('aria-label'), n.querySelector('i').style.background])));
+  assert.match(swatches['Обложка трека'], /103, 58, 196/);
+  assert.match(swatches['Тёплый свет'], /255, 87, 43/);
+  assert.match(swatches['Тёплый свет'], /255, 212, 136/);
+  assert.match(swatches['Цвета зон'], /255, 112, 48/);
+  assert.match(swatches['Цвета зон'], /0, 96, 128/);
+  assert.match(swatches['Своя палитра'], /255, 90, 42/);
+  assert.equal(swatches['Своя палитра'].split('123, 44, 255').length - 1, 2);
+  assert.match(swatches['Неон'], /0, 217, 255/);
+  assert.match(swatches['Неон'], /255, 37, 168/);
+  assert.match(swatches['Закат'], /255, 179, 71/);
+  assert.match(swatches['Закат'], /142, 45, 226/);
+  assert.match(swatches['Пульс'], /53, 0, 109/);
+  assert.match(swatches['Радуга'], /255, 0, 0/);
+  assert.match(swatches['Радуга'], /255, 0, 255/);
+});
+
+test('light scenes have descriptions and static scene is Цвета зон', async t => {
+  const p = await open(t);
+  const cards = p.locator('.amb section').first().locator('button.card');
+  assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(n => n.getAttribute('aria-label'))),
+    ['Свеча', 'Дыхание', 'Поток', 'Ночник', 'Цвета зон']);
+  assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(n => n.querySelector('small')?.textContent.trim())),
+    ['Живое пламя, тёплый свет', 'Плавное свечение выбранным цветом', 'Цвета зон медленно перетекают',
+      'Тусклый оранжевый свет', '12 ваших цветов без движения']);
+});
+
+test('settings shows saving state, separates music and palette, and has no duplicate scene select', async t => {
+  const p = await open(t, { music_shape: 'legacy', music_colors: 'custom' });
+  await button(p, 'Настройки').click();
+  await p.getByText('Сохранено', { exact: true }).waitFor();
+  await p.getByRole('heading', { name: 'Музыка · Своя палитра' }).waitFor();
+  await p.getByText('Выберите анимацию во вкладке «Музыка», чтобы настроить скорость и реакцию.').waitFor();
+  await p.getByRole('heading', { name: 'Своя палитра', exact: true }).waitFor();
+  await p.getByText('Быстрые палитры', { exact: true }).waitFor();
+  assert.equal(await p.getByText('Режим', { exact: true }).count(), 0);
+  for (const name of ['Тепло', 'Неон', 'Закат', 'Океан']) assert.equal(await button(p, `Палитра ${name}`).count(), 1);
 });

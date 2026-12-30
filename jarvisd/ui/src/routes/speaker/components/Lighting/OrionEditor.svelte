@@ -7,16 +7,15 @@
 
   let { settings, onchange, meter = null } = $props();
   const shapes = {
-    legacy: 'Классика', gradient: 'Градиент', symmetry: 'Симметрия',
+    gradient: 'Градиент', symmetry: 'Симметрия',
     alternating: 'Чередование', rainbow: 'Радуга', solid: 'Один цвет',
   };
   const motions = {
     static: 'Без движения', wave: 'Волна', breathe: 'Дыхание',
-    flow: 'Течение', flash: 'Вспышки', spectrum: 'Спектр',
+    flow: 'Течение', flash: 'Пульсация', spectrum: 'Спектр',
   };
   let sync = $derived(settings.music_sync ?? 'beat');
   let colors = $derived(settings.music_anim_colors);
-  let legacy = $derived(settings.music_shape === 'legacy');
 
   const storageKey = 'orion-panel-editor-v1';
   let recovery = $state.raw(null);
@@ -90,7 +89,7 @@
     return { level, hit_level: hit?.level, kick, bands: Array(12).fill(level), peaks: Array(12).fill(0), bass: 0 };
   });
   let target = $derived(render({ ...settings, music_sync: sync }, trial ? liveTime : clock, audio));
-  let pixels = $derived(legacy || (trial && !playing) ? dark : target);
+  let pixels = $derived(trial && !playing ? dark : target);
 
   $effect(() => {
     liveTime = 0;
@@ -129,9 +128,7 @@
         oninput={e => edit({ music_anim_colors: colors.with(i, e.currentTarget.value) })} />
     {/each}
   </div>
-  {#if legacy}
-    <small>Предпросмотр недоступен для классической формы. Выберите другую форму.</small>
-  {:else if settings.music_shape === 'rainbow'}
+  {#if settings.music_shape === 'rainbow'}
     <small>Радуга использует свои цвета.</small>
   {:else if settings.music_shape === 'solid'}
     <small>Основной цвет — первый в палитре.</small>
@@ -152,12 +149,10 @@
       {/each}
     </div>
   </div>
-  {#if !legacy}
-    <details>
-      <summary>Настройки анимации</summary>
-      <OrionReaction {settings} onchange={edit} />
-    </details>
-  {/if}
+  <details>
+    <summary>Настройки анимации</summary>
+    <OrionReaction {settings} onchange={edit} />
+  </details>
   <div class="monitor">
     {#if trial}
       <strong>Сигнал колонки</strong>

@@ -11,9 +11,11 @@
 
   let { values } = $props();
   const scenes = [
-    ["candle", "Свеча", "#ffb060,#943510"], ["breathe", "Дыхание", "#9960ff,#ffc8f4"],
-    ["flow", "Поток", "#ff7030,#8620c0,#00a8cb"], ["night", "Ночник", "#342145,#9772bf"],
-    ["static", "Свои зоны", "#00b887,#ffe59f,#ec6a6a"],
+    ["candle", "Свеча", "Живое пламя, тёплый свет", "#ffb060,#943510"],
+    ["breathe", "Дыхание", "Плавное свечение выбранным цветом", "#9960ff,#ffc8f4"],
+    ["flow", "Поток", "Цвета зон медленно перетекают", "#ff7030,#8620c0,#00a8cb"],
+    ["night", "Ночник", "Тусклый оранжевый свет", "#342145,#9772bf"],
+    ["static", "Цвета зон", "12 ваших цветов без движения", "#00b887,#ffe59f,#ec6a6a"],
   ];
   const legacy = [["music", "Светомузыка"], ["off", "Выключено"]];
   const title = key => [...scenes, ...legacy].find(([id]) => id === (key === "palette" ? "static" : key))?.[1];
@@ -79,20 +81,23 @@
   ];
 
   const sources = [
-    ["cover", "Обложка трека"], ["warm", "Тёплый свет"], ["palette", "Цвета зон"], ["custom", "Свои цвета"],
+    ["cover", "Обложка трека", "Цвета обложки, плавно под музыку"],
+    ["warm", "Тёплый свет", "Янтарное свечение без резких вспышек"],
+    ["palette", "Цвета зон", "12 ваших цветов из вкладки «Свет»"],
+    ["custom", "Своя палитра", "1–6 цветов, выбранных вами"],
   ];
   const builtins = [
-    ["Неон", "alternating", "flash", ["#00d9ff", "#ff25a8"]],
-    ["Закат", "gradient", "flow", ["#ffb347", "#ff5e62", "#8e2de2"]],
-    ["Пульс", "symmetry", "wave", ["#35006d", "#ab44ff", "#e4b7ff"]],
-    ["Радуга", "rainbow", "flow", ["#ff0080", "#0000ff"]],
-  ].map(([name, music_shape, music_motion, music_anim_colors]) => ({
-    name, settings: animation({ music_shape, music_motion, music_anim_colors }),
+    ["Неон", "Голубой и розовый, мягкая пульсация", "alternating", "flash", ["#00d9ff", "#ff25a8"]],
+    ["Закат", "Оранжевый к фиолетовому, плавное течение", "gradient", "flow", ["#ffb347", "#ff5e62", "#8e2de2"]],
+    ["Пульс", "Фиолетовая волна в такт музыке", "symmetry", "wave", ["#35006d", "#ab44ff", "#e4b7ff"]],
+    ["Радуга", "Плавный перелив радуги", "rainbow", "flow", ["#ff0080", "#0000ff"]],
+  ].map(([name, desc, music_shape, music_motion, music_anim_colors]) => ({
+    name, desc, settings: animation({ music_shape, music_motion, music_anim_colors }),
   }));
   const signature = settings => JSON.stringify(animation(settings));
   let standard = $derived(current.music_shape === "legacy");
   let active = $derived(builtins.find(item => signature(item.settings) === signature(current)));
-  let effectName = $derived(standard ? sources.find(([key]) => current.music_colors === key)[1]
+  let effectName = $derived(standard ? sources.find(([key]) => current.music_colors === key)?.[1]
     : namedEffect || active?.name || `${SHAPES.find(([key]) => key === current.music_shape)[1]} · ${MOTIONS.find(([key]) => key === current.music_motion)[1]}`);
 
   function chooseSource(music_colors) {
@@ -115,6 +120,7 @@
   }
   function openEditor(settings, name = "") {
     draft = animation(settings);
+    if (draft.music_shape === "legacy") draft = { ...draft, music_shape: "gradient" };
     origin = name ? { name, signature: signature(settings) } : null;
     presetName = name;
     message = "";
@@ -390,7 +396,7 @@
   <div class="row">
     <div class="grow">
       <strong>{status.split("\n")[0] || "Статус недоступен"}</strong>
-      <small>{saving ? "Сохраняем…" : `В настройках · ${current.enabled ? title(scene) : "Выключено"}`}</small>
+      <small>{saving ? "Сохраняем…" : "Сохранено"}</small>
     </div>
     <label>{current.enabled ? "Вкл" : "Выкл"}
       <input type="checkbox" role="switch" aria-label="Включить подсветку" checked={current.enabled}
@@ -409,21 +415,30 @@
     <section>
       <h3>Фоновая сцена</h3>
       <div class="grid">
-        {#each scenes as [key, name, colors]}
-          <button aria-pressed={scene === key} onclick={() => edit({ scene: key })}>
-            <i style:background={`linear-gradient(100deg,${key === "static" || key === "flow" ? current.zones.join(",") : key === "breathe" ? `#16141e,${current.color}` : colors})`}></i>{name}
+        {#each scenes as [key, name, desc, colors]}
+          <button class="card" aria-label={name} aria-pressed={scene === key} onclick={() => edit({ scene: key })}>
+            <i style:background={`linear-gradient(100deg,${key === "static" || key === "flow" ? current.zones.join(",") : key === "breathe" ? `#16141e,${current.color}` : colors})`}></i>
+            <strong>{name}</strong><small>{desc}</small>
           </button>
         {/each}
       </div>
     </section>
   {:else if tab === "Музыка"}
     <section>
-      <h3>Анимации · {effectName}</h3>
+      <h3>Светомузыка</h3>
+      <h4>Готовые</h4>
       <div class="grid">
+        {#each sources as [key, name, desc]}
+          <button class="card" aria-label={name} aria-pressed={standard && current.music_colors === key} onclick={() => chooseSource(key)}>
+            <i style:background={`linear-gradient(100deg,${sourceColors[key]})`}></i>
+            <strong>{name}</strong><small>{desc}</small>
+          </button>
+        {/each}
         {#each builtins as item}
           <div class="card-effect">
-            <button disabled={busy} aria-pressed={!namedEffect && active === item} onclick={() => use(item.settings)}>
-              <i style:background={`linear-gradient(100deg,${palette(item.settings)})`}></i>{item.name}
+            <button class="card" disabled={busy} aria-label={item.name} aria-pressed={!namedEffect && active === item} onclick={() => use(item.settings)}>
+              <i style:background={`linear-gradient(100deg,${palette(item.settings)})`}></i>
+              <strong>{item.name}</strong><small>{item.desc}</small>
             </button>
             {@render operations(item.name, item.settings)}
           </div>
@@ -436,8 +451,9 @@
         {#key names}
           {#each names as name (name)}
             <div class="card-effect" use:lazyPalette={name}>
-              <button disabled={busy} aria-pressed={namedEffect === name} onclick={() => load(name, "use")}>
-                <i style:background={`linear-gradient(100deg,${palette(swatches.get(name))})`}></i>{name}
+              <button class="card" disabled={busy} aria-label={name} aria-pressed={namedEffect === name} onclick={() => load(name, "use")}>
+                <i style:background={`linear-gradient(100deg,${palette(swatches.get(name))})`}></i>
+                <strong>{name}</strong><small>Ваша анимация</small>
               </button>
               {@render operations(name, null)}
             </div>
@@ -449,16 +465,6 @@
       {#if message}<p role="status">{message}</p><button disabled={busy} onclick={() => library(list)}>Обновить список</button>{/if}
       <button class="link" onclick={() => openEditor({ music_shape: "gradient", music_motion: "flow" })}>+ Создать анимацию</button>
     </section>
-    <section>
-      <h3>Стандартная светомузыка</h3>
-      <div class="grid">
-        {#each sources as [key, name]}
-          <button aria-pressed={standard && current.music_colors === key} onclick={() => chooseSource(key)}>
-            <i style:background={`linear-gradient(100deg,${sourceColors[key]})`}></i>{name}
-          </button>
-        {/each}
-      </div>
-    </section>
   {:else if tab === "Настройки"}
     <section>
       <h3>Подсветка</h3>
@@ -468,16 +474,19 @@
       {@render automatic()}
     </section>
     <section>
-      <h3>При музыке · {effectName}</h3>
+      <h3>Музыка · {effectName}</h3>
       {#if !standard}
         <small>Меняется активная анимация, не черновик и не сохранённая копия.</small>
         <OrionReaction settings={current} onchange={edit} />
       {:else}
-        <small>Чтобы настроить реакцию на звук, выберите анимацию во вкладке «Музыка».</small>
+        <small>Выберите анимацию во вкладке «Музыка», чтобы настроить скорость и реакцию.</small>
       {/if}
       {#if standard && current.music_colors === "cover"}<p>Если обложки нет, используются цвета зон.</p>{/if}
-      {#if standard && current.music_colors === "custom"}
-        <p>Своя палитра · от 1 до 6 цветов</p>
+    </section>
+    {#if standard && current.music_colors === "custom"}
+      <section>
+        <h3>Своя палитра</h3>
+        <small>От 1 до 6 цветов. Они меняют светомузыку «Своя палитра».</small>
         <div class="amb-presets">
           {#each current.music_palette as color, i}
             <span>
@@ -492,13 +501,14 @@
             <button onclick={() => edit({ music_palette: [...current.music_palette, "#ffffff"] })}>+ Добавить цвет</button>
           {/if}
         </div>
+        <div class="row"><span class="amb-label">Быстрые палитры</span></div>
         <div class="amb-presets">
           {#each MUSIC_PRESETS as preset}
             <button aria-label={`Палитра ${preset.name}`} onclick={() => edit({ music_palette: preset.colors })}>{preset.name}</button>
           {/each}
         </div>
-      {/if}
-    </section>
+      </section>
+    {/if}
     <section>
       <h3>Фон · {title(background)}</h3>
       {#if ["candle", "breathe", "flow"].includes(background)}
@@ -567,7 +577,7 @@
             <button class="btn sm" type="button" onclick={applyGradient}>Залить градиентом</button>
           </div>
           {#if zoneNote}<p class="amb-zone-note">{zoneNote}</p>{/if}
-          <p class="amb-note">Полоса показана как задняя сторона колонки: зона 0 — верх, зона 11 — низ. Цвета зон использует сцена «Свои зоны», а также «Поток цветов» и светомузыка в режиме цветов подсветки.</p>
+          <p class="amb-note">Полоса показана как задняя сторона колонки: зона 0 — верх, зона 11 — низ. Цвета зон используют сцена «Цвета зон», «Поток» и светомузыка «Цвета зон».</p>
         </div>
       </div>
     </details>
@@ -581,10 +591,6 @@
           onchange={e => { if (e.currentTarget.value) edit({ [key]: e.currentTarget.valueAsNumber }); e.currentTarget.value = current[key]; }}></label>
         <small>{key === "fps" ? "20 кадров/с — ниже нагрузка, 30 кадров/с — плавнее движение." : "Число от 0 до 100002 задаёт рисунок мерцания, не его силу."}</small>
       {/each}
-      <label>Режим<select value={scene} onchange={e => edit({ scene: e.currentTarget.value })}>
-        {#each [...scenes, ...legacy] as [key, name]}<option value={key}>{name}</option>{/each}
-      </select></label>
-      <small>Выберите фон, постоянную светомузыку или отключите сцену.</small>
     </section>
     <section>
       <h3>Диагностика</h3>
@@ -634,6 +640,7 @@
   .row, label { min-height: 46px; justify-content: space-between; }
   .grow, input[type=range] { flex: 1; min-width: 70px; }
   h3 { font-size: 15px; margin: 0 0 10px; }
+  h4 { font-size: 13px; margin: 0 0 8px; color: var(--fg2); font-weight: 600; }
   small, p, summary, .amb-strip-label { display: block; color: var(--fg2); font-size: 13px; white-space: pre-line; }
   summary { cursor: pointer; line-height: 44px; display: list-item; }
   button, select, input { font: inherit; color: inherit; min-width: 0; accent-color: var(--acc); }
@@ -647,8 +654,12 @@
   nav { padding: 4px; background: var(--bg); border-radius: 15px; margin: 10px 0; gap: 3px; }
   nav button { flex: auto; font-size: 13px; font-weight: 600; background: transparent; padding: 6px 2px; }
   section { border-bottom: 1px solid var(--line2); padding: 10px 0 14px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(128px,1fr)); gap: 6px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(190px,1fr)); gap: 6px; }
   .grid button { padding: 9px 3px; }
+  button.card { display: flex; flex-direction: column; align-items: stretch; gap: 2px; text-align: left; padding: 9px; }
+  button.card i { margin: 0 0 6px; }
+  button.card strong { font-size: 13px; font-weight: 600; line-height: 1.2; }
+  button.card small { font-size: 11.5px; line-height: 1.25; white-space: normal; }
   i { display: block; height: 18px; border-radius: 8px; margin: 0 6px 8px; }
   .amb-editor { display: grid; grid-template-columns: 58px minmax(0, 1fr); gap: 14px; }
   .amb-strip-wrap { text-align: center; }

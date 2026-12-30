@@ -747,13 +747,17 @@ impl Tools {
         if fastcmd::youtube_request(text) || fastcmd::clarification(text).is_some() {
             return None;
         }
+        // Иначе «включи плейлист» проходит как «включи <устройство>» после отказа alice_skill_for_opts.
+        let bare = fastcmd::strip_lead(&fastcmd::norm_text(text));
+        if fastcmd::music_intent(&bare) {
+            return None;
+        }
         if self.direct_home_owns(text).await {
             return None;
         }
         if let Some(b) = fastcmd::home_command_local(text) {
             return Some(b);
         }
-        let bare = fastcmd::strip_lead(&fastcmd::norm_text(text));
         if bare.is_empty() || bare.split_whitespace().count() > 9 || !self.has_token() {
             return None;
         }
@@ -2014,6 +2018,25 @@ pub(crate) fn normalize_play_music_query(query: &str, user_text: Option<&str>) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn plugin_music_does_not_fall_back_to_alice_home() {
+        let dir = std::env::temp_dir().join(format!("jarvis-music-home-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let tools = Tools::new(Host::new(dir.clone(), crate::plugins::Hooks::default()), store);
+
+        for text in ["включи новогодний плейлист", "Джарвис, включи музыку", "дальше", "поставь на паузу"] {
+            assert_eq!(fastcmd::alice_skill_for(text, false), None, "{text}");
+            assert_eq!(tools.home_command(text).await, None, "{text}");
+        }
+        assert!(fastcmd::alice_skill_for("включи музыку", true).is_some());
+        assert!(fastcmd::alice_skill_for("поставь таймер на пять минут", false).is_some());
+        for text in ["включи свет", "включи обогреватель", "запусти сценарий вечер"] {
+            assert_eq!(tools.home_command(text).await.as_deref(), Some(text), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn home_light_events_from_commands_and_tool_args() {

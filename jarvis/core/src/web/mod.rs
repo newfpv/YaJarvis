@@ -39,6 +39,7 @@ mod plugins;
 mod remote_access;
 mod standalone;
 mod storage;
+mod mic_test;
 mod system_sounds;
 pub(crate) use standalone::set_no_alice;
 pub mod state;
@@ -436,6 +437,7 @@ pub fn router(app: App) -> Router {
         .route("/api/people/{id}/memory/clear", post(people::memory_clear))
         .route("/api/people/{id}/settings", post(people::settings))
         .route("/api/hw/room-eq", post(standalone::room_eq))
+        .route("/api/hw/mic-test", post(mic_test::start))
         .route("/api/hw/vqe", get(standalone::vqe_get))
         .route("/api/hw/loopback", post(standalone::hw_loopback))
         .route("/api/standalone/no-alice", post(standalone::no_alice))

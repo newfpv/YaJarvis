@@ -84,6 +84,7 @@
   import House from "./House.svelte";
   import VoiceGlobal from "./VoiceGlobal.svelte";
   import Rooms from "./Rooms.svelte";
+  import MicTest from "./MicTest.svelte";
   import SystemSounds from "./SystemSounds.svelte";
   import HearingWizard from "./HearingWizard.svelte";
   import BluetoothCard from "./BluetoothCard/BluetoothCard.svelte";
@@ -670,18 +671,20 @@
     (value) => saveToggle("counteractivation_enabled", value, "Защита от ложных срабатываний включена", "Защита от ложных срабатываний выключена"),
     "Отличает живой голос от телевизора. Нужен модуль jarvis-bio.")}
   <div class="f">
-    <label for="mic-check">Микрофоны</label>
-    <button id="mic-check" type="button" class="btn" onclick={checkMics}>Проверить</button>
+    <label for={settings.standalone_no_alice ? "mic-check" : "mic-sample"}>Микрофоны</label>
+    {#if settings.standalone_no_alice}<button id="mic-check" type="button" class="btn" onclick={checkMics}>Проверить</button>{/if}
     <small>
       {#if vqe?.mic_health?.length}
         {#each vqe.mic_health as value,i}<span class:err={value<0.5}>{i ? " · " : ""}№{i+1} {Math.round(value*100)}%</span>{/each}{#if vqe.degraded || vqe.mic_health.some(v=>v<0.5)}<span class="err"> · низкая оценка, повторите проверку во время речи</span>{/if}
-      {:else}Штатная оценка микрофонов сейчас недоступна.{/if}
+      {:else if !settings.standalone_no_alice}При включённой Алисе нет отдельных оценок микрофонов. Проверьте голос по общему сигналу ниже.
+      {:else}Служба обработки звука пока не передала оценки микрофонов. Доступна проверка голоса ниже.{/if}
       {#if state.speaker?.mics?.levels?.length}
         {@const mics = state.speaker.mics}
         Всего: {mics.levels.length}{#if mics.broken?.length}, <b class="err">похоже, не работает №{mics.broken.join(", №")}</b>{/if}{#if mics.ambient_spl != null} · шум в комнате ≈ {Math.round(mics.ambient_spl)} дБ{/if}.
       {/if}
     </small>
   </div>
+  <MicTest />
   {#if !state.speaker.wake_model}
     <p class="note">Модель слова ещё не установлена — пока Джарвиса можно позвать только кнопкой «Поговорить» на главной.</p>
   {/if}

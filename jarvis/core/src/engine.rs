@@ -1130,9 +1130,12 @@ fn quiet_speech(pcm: &[i16], need: usize) -> (f32, f32, Option<&[i16]>) {
     }
     (voice, floor, (best >= 25).then(|| &pcm[start * FRAME..(start + window) * FRAME]))
 }
+pub(crate) const VOICE_PEAK: i16 = 600;
+pub(crate) const VOICE_MIN: usize = RATE / 2;
+pub(crate) const VOICE_WINDOW: usize = RATE * 5 / 2;
 
 pub fn loud(pcm: &[i16]) -> bool {
-    pcm.iter().any(|&v| !(-600..=600).contains(&v))
+    pcm.iter().any(|&v| !(-VOICE_PEAK..=VOICE_PEAK).contains(&v))
 }
 
 const PLAYBACK_TAIL_GRACE: Duration = Duration::from_millis(250);
@@ -1851,6 +1854,11 @@ impl Drop for WakeRecording {
 }
 
 impl Engine {
+    pub(crate) fn try_recording(self: &Arc<Self>) -> Option<WakeRecording> {
+        self.recording_word.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok().map(|_| WakeRecording(self.clone()))
+    }
+
     pub fn recording_word(self: &Arc<Self>) -> WakeRecording {
         self.recording_word.store(true, Ordering::Release);
         WakeRecording(self.clone())
@@ -1858,15 +1866,12 @@ impl Engine {
 
     /// 2,5 с речи для голосового образца или проверки: ждёт начало речи до 5 с, кольцо синее.
     pub fn capture_voice(self: &Arc<Self>) -> Result<crate::bio::BioAnalysis, String> {
-        const NEED: usize = RATE * 5 / 2;
+        const NEED: usize = VOICE_WINDOW;
         const BUSY: &str = "Остановите разговор или музыку и попробуйте ещё раз";
         if !self.bio.available() {
             return Err("Модуль биометрии jarvis-bio недоступен на этой системе".into());
         }
-        if self.recording_word.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            return Err("Уже идёт запись".into());
-        }
-        let _recording = WakeRecording(self.clone());
+        let _recording = self.try_recording().ok_or("Уже идёт запись")?;
         let busy = || self.talking() || self.player.playing() || self.music.playing();
         if busy() {
             return Err(BUSY.into());
@@ -1902,7 +1907,7 @@ impl Engine {
             self.leds.set(Mode::Off);
         }
         result?;
-        if audible < RATE / 2 {
+        if audible < VOICE_MIN {
             // Тихий микрофон до порога `loud` не дотягивает, даже когда говорят рядом (#520).
             let (voice, floor, speech) = quiet_speech(&all, NEED);
             log::info!("образец голоса: громкой речи нет (голос {voice:.0}, фон {floor:.0}), тихая {}", if speech.is_some() { "есть" } else { "не нашлась" });

@@ -155,6 +155,7 @@ pub struct UserTurnSnapshot {
 
 /// Учёт хода разговора; есть в сессии каждого движка.
 pub struct Dialog {
+    pub(crate) trace: Option<crate::lat::LiveTrace>,
     pub(crate) deferred: crate::deferred::Inbox,
     journal: Arc<Journal>,
     route: String,
@@ -193,6 +194,7 @@ pub fn last_sentence(s: &str) -> &str {
 impl Dialog {
     pub fn new(journal: Arc<Journal>, route: &str, model: &str) -> Dialog {
         Dialog {
+            trace: None,
             deferred: Default::default(),
             journal,
             route: route.into(),
@@ -433,6 +435,9 @@ impl Dialog {
 
     fn finish_turn_locked(&self, st: &mut DState) {
         if st.turn != 0 {
+            if let Some(trace) = &self.trace {
+                trace.finish_turn(st.turn_user.chars().count(), st.turn_bot.chars().count());
+            }
             if let Some(row) = st.addressed.back_mut().filter(|row| row.journal == st.turn) {
                 row.seal(&st.turn_bot);
             }
@@ -459,6 +464,7 @@ impl Dialog {
         } else if st.turn == 0 || st.turn_complete || st.turn_bot_t0.is_some_and(|t| now - t > Duration::from_millis(1500)) {
             self.next_turn(st);
         }
+        if let Some(trace) = &self.trace { trace.transcript(); }
         if st.turn_user.is_empty() {
             st.user_turns += 1;
         }
@@ -594,6 +600,7 @@ impl Dialog {
             self.next_turn(&mut st);
         }
         if st.turn_bot_t0.is_none() {
+            if let Some(trace) = &self.trace { trace.output_text(); }
             st.turn_bot_t0 = Some(Instant::now());
             // модель начала отвечать: дальше в записи — уже следующая реплика человека
             if let Some((_, pos)) = self.heard_pos() {

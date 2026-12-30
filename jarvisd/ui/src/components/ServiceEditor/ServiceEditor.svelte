@@ -70,7 +70,7 @@
 <p class="cn-about">{service.about}{service.more ? ". " + service.more : ""}</p>
 <div class="cn-body" bind:this={body}>
   {#if service.keyField}
-    <KeySettings {service} state={snapshot} {action} {keydown} />
+    <KeySettings {service} state={snapshot} {action} {keydown} {refresh} />
   {:else if id === "homeassistant"}
     <HomeAssistant state={snapshot} {refresh} bind:this={homeAssistant} />
   {:else if id === "vpn"}

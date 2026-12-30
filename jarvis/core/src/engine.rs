@@ -1258,6 +1258,12 @@ fn hides_answer_echo(barge_enabled: bool, answer_sounds: bool) -> bool {
     !barge_enabled && answer_sounds
 }
 
+/// Сколько молчать о той же неполадке. Ненастроенная колонка срабатывает и на телевизор:
+/// повторять «Джарвис не настроен» на каждое срабатывание незачем (#478).
+fn failure_notice_gap(kind: crate::voice_error::FailureKind) -> Duration {
+    Duration::from_secs(if kind == crate::voice_error::FailureKind::MissingConfig { 600 } else { 20 })
+}
+
 /// Голое «дальше» без музыки (и без паузы) — «продолжай рассказ», а не следующий трек:
 /// музыкальный плагин ответил бы «Очередь закончилась» и оборвал разговор (#461).
 /// Первая же фраза «Джарвис, дальше» — команда: её ждут Алиса и плагины.
@@ -3587,6 +3593,11 @@ impl Engine {
             SpotAction::DismissTimer => {
                 self.dismiss_timer(phrase);
             }
+            SpotAction::EndChat if fastcmd::stop_pauses_music(phrase, self.store.with(|s| s.stop_pauses_music)) => {
+                log::info!("Джарвис: «{phrase}» — стоп и музыке: так выбрано в настройках (встроенный распознаватель)");
+                self.stop_voice(&format!("сказали «{phrase}»"));
+                self.journal.note("стоп", phrase, "");
+            }
             SpotAction::EndChat => {
                 log::info!("Джарвис: «{phrase}» — разговор закрыт, музыка не тронута (встроенный распознаватель)");
                 self.end_chat(&format!("сказали «{phrase}»"));
@@ -4290,10 +4301,9 @@ impl Engine {
             }
         }
         if include_memory {
-            match &self.tools.memory {
+            match self.tools.dialog_memory(s, &p.id) {
                 Some(m) => {
-                    let scope = crate::memory::memory_scope(&self.store, s, &p.id);
-                    text += &crate::memory::instructions_with(&m.scoped(scope.as_deref()), p.engine == "chatgpt", &s.context);
+                    text += &crate::memory::instructions_with(&m, p.engine == "chatgpt", &s.context);
                 }
                 None => {
                     let h = self.journal.history();
@@ -4481,17 +4491,6 @@ impl Engine {
         }))
     }
 
-    fn chat_thread(&self, scope: Option<&str>) -> String {
-        if let Some(m) = &self.tools.memory {
-            return m.scoped(scope).thread();
-        }
-        std::fs::read(self.data.join("chatgpt-chat.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .and_then(|v| v.get("id").and_then(|x| x.as_str()).map(String::from))
-            .unwrap_or_default()
-    }
-
     /// Чем шептать ответ: синтез Gemini тем же голосом. У других движков голос свой, и чужим шёпотом
     /// он не заменяется.
     fn whisper_synth(&self, s: &Settings, p: &Profile) -> Option<crate::hushed::Synth> {
@@ -4532,7 +4531,7 @@ impl Engine {
             None => instructions,
         };
         let isolated = opening.filter(|o| o.prompt.is_some());
-        let hints = {
+        let mut hints = {
             let st = self.st.lock().unwrap();
             // Имя шёпотом могло послышаться, и подсказка про not_for_me нужна при любой настройке.
             // На вопрос плагина отвечают без имени: проверять обращение незачем.
@@ -4540,6 +4539,9 @@ impl Engine {
                 + if st.misheard { rules::MISHEARD } else if st.in_phrase.is_some() { rules::MENTIONED } else { "" }
                 + if s.whisper_reply { rules::WHISPER_RULES } else { "" } + if st.whispered { rules::WHISPER_NOW } else { "" }
         };
+        if opening.is_none() && self.music.alice.lock().unwrap().radio_playing() {
+            hints.push_str("\nПри начале разговора на этой колонке играло радио через Алису. Текущее состояние уточняй командой «что играет» через music_control.");
+        }
         if p.is_classic() {
             if let Some(o) = isolated {
                 // В Classic вопрос уже есть в истории как реплика ассистента.
@@ -4634,6 +4636,7 @@ impl Engine {
             );
         }
         let dot = p.engine == "chatgpt" && !p.chatgpt_dot_id.is_empty();
+        let (memory, thread) = chatgpt::voice_memory(&self.tools, s, &p.id);
         chatgpt::ChatGptSession::open(
             &self.rt,
             chatgpt::Open {
@@ -4642,13 +4645,13 @@ impl Engine {
                 speaker,
                 host: self.host.clone(),
                 voice: p.voice.clone(),
-                thread: if dot || direct_answer || p.live_delegate().is_some() { serde_json::Value::Null } else { self.chat_thread(s.memory.separate.then_some(p.id.as_str())).into() },
+                thread: if dot || direct_answer || p.live_delegate().is_some() { serde_json::Value::Null } else { thread },
                 instructions: if direct_answer { "Только распознай реплику. Не отвечай и не делегируй задачи.".into() }
                     else if dot { String::new() } else { context(self.voice_instructions_with_wake(s, p, phrase) + &hints) },
                 brain: (!dot && !direct_answer).then(|| self.brain(p, opening)),
                 timers: Some(self.timers.clone()),
                 journal: self.journal.clone(),
-                memory: self.tools.memory.as_ref().map(|m| m.scoped(s.memory.separate.then_some(p.id.as_str()))),
+                memory,
                 proxy: Some(self.proxy.clone()),
             },
         )
@@ -5258,7 +5261,7 @@ impl Engine {
         let mut last = self.last_error_notice.lock().unwrap();
         if let Some((prev_key, at)) = last.as_ref()
             && *prev_key == key
-            && now.saturating_duration_since(*at) < Duration::from_secs(20)
+            && now.saturating_duration_since(*at) < failure_notice_gap(failure.kind)
         {
             return false;
         }
@@ -5273,6 +5276,8 @@ impl Engine {
             return;
         }
         log::warn!("{}", failure.log_line());
+        // Мигаем всегда: видно, что колонка услышала, даже когда фразу она уже говорила.
+        self.leds.flash_error();
         if !self.should_announce_failure(&failure, Instant::now()) {
             return;
         }
@@ -5487,7 +5492,9 @@ impl Engine {
             "classic"
         } else {
             match p.engine.as_str() {
-                "" | "live" => "openai",
+                // Движок ещё не выбран: это не OpenAI, и фраза об ошибке должна говорить именно об этом (#478).
+                "" => "none",
+                "live" => "openai",
                 "eleven_realtime" => "elevenlabs",
                 id => id,
             }
@@ -6121,6 +6128,11 @@ impl Engine {
             }
             if x.dialog().close_requested() || stop_session_flag.load(Ordering::SeqCst) {
                 let is_stop = x.dialog().stop_requested() || stop_session_flag.load(Ordering::SeqCst);
+                // Модель закрыла разговор инструментом раньше, чем колонка разобрала «стоп»:
+                // музыку ставим на паузу здесь, иначе голос замолчит, а она продолжит играть.
+                if is_stop && fastcmd::stop_pauses_music(&x.dialog().user_turn_snapshot().text, self.store.with(|s| s.stop_pauses_music)) {
+                    self.pause_music_with_stop();
+                }
                 self.player.stop(true);
                 self.player.wait_released(Duration::from_millis(1500));
                 if is_stop {
@@ -6704,7 +6716,7 @@ impl Engine {
                 note("секундомер", &reply);
                 return HandleResult::DoneSay(reply);
             }
-            if fastcmd::is_stop_all(&cmd) {
+            if fastcmd::stop_pauses_music(&cmd, self.store.with(|s| s.stop_pauses_music)) {
                 self.stop_voice("голосовая команда «стоп»");
             } else {
                 quiet();
@@ -6724,7 +6736,7 @@ impl Engine {
             note("Bluetooth", &answer);
             return HandleResult::DoneSay(answer);
         }
-        if let Some((id, answer)) = self.rt.block_on(self.host.voice_prefix_command(&cmd)) {
+        if let Some((id, answer)) = self.rt.block_on(self.host.voice_prefix_command(&cmd, &profile.id)) {
             quiet();
             note(&id, &answer);
             return HandleResult::DoneSay(answer);
@@ -7872,6 +7884,15 @@ impl Engine {
     }
 
     /// Прервать разговор и поставить активную музыку на паузу (голосовая команда «стоп»).
+    /// Музыка на паузу вслед за «стоп», когда разговор закрывает тот, кто вызвал.
+    fn pause_music_with_stop(&self) {
+        if self.alarm_blocks_voice() { return; }
+        log::info!("музыка: пауза вместе с концом разговора");
+        self.music.cancel_voice_resume();
+        let (music, host) = (self.music.clone(), self.host.clone());
+        self.rt.spawn(async move { music.pause_all(&host).await; });
+    }
+
     pub fn stop_voice(&self, reason: &str) {
         if self.alarm_blocks_voice() { return; }
         self.music.cancel_voice_resume();
@@ -8999,6 +9020,12 @@ mod tests {
         assert!(engine.should_announce_failure(&f, t0));
         assert!(!engine.should_announce_failure(&f, t0 + std::time::Duration::from_secs(5)));
         assert!(engine.should_announce_failure(&f, t0 + std::time::Duration::from_secs(21)));
+        // «Не настроен» повторяем не чаще раза в десять минут: колонка срабатывает и на телевизор.
+        let unset = crate::voice_error::classify("none", crate::voice_error::Stage::Config, "Выберите голосовой движок", None, false);
+        let t1 = t0 + std::time::Duration::from_secs(100);
+        assert!(engine.should_announce_failure(&unset, t1));
+        assert!(!engine.should_announce_failure(&unset, t1 + std::time::Duration::from_secs(300)));
+        assert!(engine.should_announce_failure(&unset, t1 + std::time::Duration::from_secs(601)));
         f.expected = true;
         assert!(!engine.should_announce_failure(&f, t0 + std::time::Duration::from_secs(50)));
         let _ = std::fs::remove_dir_all(dir);

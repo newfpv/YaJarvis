@@ -115,7 +115,7 @@ impl Host {
     }
 
     /// The caller already has a transcript. Do not start STT or forward the audio.
-    pub async fn voice_prefix_command(&self, text: &str) -> Option<(String, String)> {
+    pub async fn voice_prefix_command(&self, text: &str, profile: &str) -> Option<(String, String)> {
         let text = crate::fastcmd::norm_text(text);
         let (id, prefix, owner) = {
             let g = self.inner.lock().unwrap();
@@ -128,7 +128,7 @@ impl Host {
                 Some((id.clone(), prefix.clone(), p.rt.as_ref().filter(|rt| rt.running())?.clone()))
             })?
         };
-        let reply = owner.request("voice.command", json!({"source":"assistant","phrase":prefix,"text":text}),
+        let reply = owner.request("voice.command", json!({"source":"assistant","phrase":prefix,"text":text,"profile":profile}),
             std::time::Duration::from_secs(15)).await;
         match reply {
             Ok(v) if v["status"] == "declined" => None,
@@ -170,7 +170,10 @@ mod tests {
                 "main":"main.lua","wake_phrase":word,"command_prefixes":["включи песню"],"permissions":["commands"],"provides":["stt","local_stt"]}).to_string()).unwrap();
             std::fs::write(path.join("main.lua"), r#"return {
                 transcribe=function(req) return {text="команда"} end,
-                voice_command=function(req) return {status="handled",answer=req.text} end
+                voice_command=function(req)
+                    local reply = req.profile and (req.profile .. ":" .. req.text) or req.text
+                    return {status="handled",answer=reply}
+                end
             }"#).unwrap();
         }
         let host = Host::new(dir.clone(), Hooks::default());
@@ -189,15 +192,17 @@ mod tests {
         assert_eq!(r["answer"], "трек");
         assert!(host.command("трек").await.is_none());
         let prefixes = vec!["включи песню".to_string()];
-        assert!(host.voice_prefix_command("включи песню лето").await.is_none());
+        assert!(host.voice_prefix_command("включи песню лето", "p2").await.is_none());
         host.set_voice_prefixes("music", prefixes.clone()).unwrap();
         assert!(host.set_voice_prefixes("other", prefixes).is_err());
-        assert_eq!(host.voice_prefix_command("включи песню Лето").await,
-            Some(("music".into(), "включи песню лето".into())));
-        assert!(host.voice_prefix_command("включи свет").await.is_none());
-        assert!(host.voice_prefix_command("включи песнюшку").await.is_none());
+        assert_eq!(host.voice_prefix_command("включи песню Лето", "p2").await,
+            Some(("music".into(), "p2:включи песню лето".into())));
+        assert_eq!(host.voice_prefix_command("включи песню Лето", "p1").await,
+            Some(("music".into(), "p1:включи песню лето".into())));
+        assert!(host.voice_prefix_command("включи свет", "p2").await.is_none());
+        assert!(host.voice_prefix_command("включи песнюшку", "p2").await.is_none());
         host.set_voice_prefixes("music", Vec::new()).unwrap();
-        assert!(host.voice_prefix_command("включи песню лето").await.is_none());
+        assert!(host.voice_prefix_command("включи песню лето", "p2").await.is_none());
         host.set_wake_access("music", None).unwrap();
         assert!(host.wake_recipient(&music).is_none());
         assert!(host.wake_target("домой").is_some());

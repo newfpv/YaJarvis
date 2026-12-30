@@ -2417,12 +2417,16 @@ impl Host {
         Self::scenario_target(p).filter(|rt| matches!(rt, Runtime::Process(_))).cloned()
     }
 
-    /// Разослать событие жизненного цикла диалога всем запущенным подписчикам без блокировки.
+    /// Разослать событие всем запущенным подписчикам без блокировки. dialog.* — всем с правом events,
+    /// остальные типы (speaker.volume) — только тем, кто назвал тип в permissions: старые плагины их не ждут.
     pub fn emit_event(&self, payload: Value) {
+        let kind = payload.get("type").and_then(Value::as_str).unwrap_or_default();
+        let wanted = |m: &Manifest| kind.starts_with("dialog.") || m.permissions.iter().any(|p| p == kind);
         let runtimes: Vec<Runtime> = {
             let g = self.inner.lock().unwrap();
             g.plugins
                 .values()
+                .filter(|p| wanted(&p.manifest))
                 .filter_map(|p| p.rt.clone())
                 .filter(|rt| rt.running())
                 .collect()

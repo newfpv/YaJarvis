@@ -49,6 +49,7 @@ enum Playback {
 #[derive(Default)]
 pub struct AliceMusic {
     id: String,
+    radio: bool,
     track: Track,
     pos: f64,
     playback: Option<Playback>,
@@ -67,6 +68,8 @@ impl AliceMusic {
         #[derive(Deserialize)]
         struct Event {
             id: String,
+            #[serde(default, rename = "analyticsContextName")]
+            context: Option<String>,
             #[serde(default)]
             reason: String,
         }
@@ -82,12 +85,21 @@ impl AliceMusic {
         let Ok(ev) = serde_json::from_str::<Event>(payload.trim()) else {
             return (false, None);
         };
-        if !track_id(&ev.id) {
+        // Radio uses station slugs, not Yandex Music track IDs.
+        let radio = ev.context.as_deref() == Some("radio");
+        if radio {
+            if ev.id.is_empty() || ev.id.len() > 128
+                || !ev.id.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+            {
+                return (false, None);
+            }
+        } else if !track_id(&ev.id) {
             return (false, None);
         }
         let now = Instant::now();
         if event == "track_finished" {
-            if ev.id == self.id {
+            if ev.id == self.id && radio == self.radio {
+                if radio { log::info!("Алиса: радио остановлено"); }
                 if ev.reason == "cancel" {
                     self.pause();
                 } else {
@@ -97,11 +109,15 @@ impl AliceMusic {
             }
             return (false, None);
         }
-        let changed = self.id != ev.id;
+        let changed = self.id != ev.id || radio != self.radio;
         let started = changed || !self.playing();
         if changed {
             self.id = ev.id;
+            self.radio = radio;
             self.track = Track::default();
+            if radio {
+                self.track.title = format!("Радио · {}", self.id.replace('_', " "));
+            }
             self.pos = 0.0;
         } else if matches!(self.playback, Some(Playback::Paused(at)) if at.elapsed() >= Duration::from_secs(7200))
         {
@@ -110,7 +126,8 @@ impl AliceMusic {
         if started {
             self.playback = Some(Playback::Playing(now));
         }
-        (started, changed.then(|| self.id.clone()))
+        if started && radio { log::info!("Алиса: включено радио"); }
+        (started, (changed && !radio).then(|| self.id.clone()))
     }
 
     pub fn media_log(&mut self, line: &str) -> bool {
@@ -118,7 +135,10 @@ impl AliceMusic {
             return false;
         };
         let id = stream
-            .split(|c: char| !(c.is_ascii_digit() || c == ':'))
+            .split(|c: char| {
+                if self.radio { c.is_ascii_whitespace() || c == ']' }
+                else { !(c.is_ascii_digit() || c == ':') }
+            })
             .next()
             .unwrap_or("");
         if id.is_empty() || id != self.id || self.playback.is_none() {
@@ -172,6 +192,10 @@ impl AliceMusic {
         if dur > 0.0 { pos.min(dur) } else { pos }
     }
 
+    pub fn radio_playing(&self) -> bool {
+        self.radio && self.playing()
+    }
+
     pub fn playing(&self) -> bool {
         matches!(self.playback, Some(Playback::Playing(_)))
     }
@@ -214,11 +238,16 @@ impl AliceMusic {
         } else {
             &self.track.title
         };
+        let link = if self.radio {
+            String::new()
+        } else {
+            format!("https://music.yandex.ru/track/{}",self.id.split(':').next().unwrap_or(""))
+        };
         json!({"source":"yandex", "playing":self.playing(), "paused":!self.playing(),
             "track":{"ID":self.id,"Title":title,"Author":self.track.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ")},
             "pos":self.position(), "dur":self.duration(), "cover":cover,
             "album":self.track.albums.first().map(|a| a.title.as_str()).unwrap_or(""),
-            "link":format!("https://music.yandex.ru/track/{}",self.id.split(':').next().unwrap_or(""))})
+            "link":link})
     }
 
     pub fn description(&self) -> String {
@@ -277,7 +306,7 @@ impl AliceMusic {
     }
 
     pub fn set_track(&mut self, id: &str, track: Track) {
-        if self.id == id {
+        if !self.radio && self.id == id {
             self.track = track;
         }
     }
@@ -287,7 +316,7 @@ impl AliceMusic {
     }
 
     pub fn apply_iohub_meta(&mut self, id: &str, meta: Track) {
-        if !track_id(id) || meta.title.is_empty() {
+        if self.radio || !track_id(id) || meta.title.is_empty() {
             return;
         }
         if self.id.is_empty() {
@@ -344,6 +373,26 @@ pub async fn lookup(id: &str) -> Option<Track> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radio_streams_follow_alice_without_music_lookup() {
+        let mut music = AliceMusic::default();
+        let start = r#"event=track_start, payload={"analyticsContextName":"radio","id":"new_radio"}"#;
+        assert_eq!(music.main_log(start), (true, None));
+        assert!(music.radio_playing());
+        assert!(music.description().contains("new radio"));
+        assert_eq!(music.snapshot()["link"], "");
+        music.media_log("[audio stream=new_radio mark=abc live] Notification: Paused");
+        assert!(!music.playing());
+        assert!(music.media_log("[audio stream=new_radio live] Notification: Resumed"));
+        music.main_log(r#"event=track_finished, payload={"id":"other","analyticsContextName":"radio"}"#);
+        assert!(music.playing());
+        music.main_log(r#"event=track_finished, payload={"id":"new_radio","analyticsContextName":"radio","reason":"cancel"}"#);
+        assert!(!music.playing());
+        assert_eq!(music.main_log(r#"event=track_start, payload={"id":"unknown"}"#), (false, None));
+        assert_eq!(music.main_log(r#"event=track_start, payload={"id":"42"}"#), (true, Some("42".into())));
+        assert!(!music.radio_playing());
+    }
 
     #[test]
     fn now_playing_names_the_artist() {

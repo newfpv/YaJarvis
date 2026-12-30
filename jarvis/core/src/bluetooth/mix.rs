@@ -20,6 +20,10 @@ pub(crate) fn mixes(pcm: &str) -> bool {
 /// и модель примет его хвост за реплику человека.
 pub(crate) const DELAY: Duration = Duration::from_millis(700);
 
+/// Колонка столько не принимает звук — считаем, что её нет.
+/// BlueZ ждёт ответ колонки на AVDTP Start до 6 с, поэтому запас должен быть больше этого ожидания.
+const STUCK: Duration = Duration::from_secs(8);
+
 const PLAYING: u8 = 0;
 const CANCELLED: u8 = 1;
 const FINISHED: u8 = 2;
@@ -96,8 +100,6 @@ mod imp {
     const LINGER: Duration = Duration::from_secs(2);
     /// Звук открыт, но столько молчит (музыка на паузе): колонку больше не держим.
     const IDLE: Duration = Duration::from_secs(15);
-    /// Колонка столько не принимает звук — считаем, что её нет.
-    const STUCK: Duration = Duration::from_secs(3);
 
     struct Source {
         input: File,
@@ -414,5 +416,17 @@ mod imp {
             mixed(&mut [&mut click]);
             assert!(click.drained.is_some());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixer_waits_longer_than_bluez_a2dp_start() {
+        // BlueZ в bluetoothd обрывает AVDTP Start через 6 с. Если микшер сдаётся раньше,
+        // медленная колонка ещё открывает поток, а YaJarvis уже пишет timed out.
+        assert!(STUCK > Duration::from_secs(6));
     }
 }

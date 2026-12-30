@@ -31,7 +31,7 @@ impl Engine {
         }
         if !crate::multiroom::house::matches(command) && fastcmd::is_stop(command) {
             let e = self.clone();
-            let all = fastcmd::is_stop_all(command);
+            let all = fastcmd::stop_pauses_music(command, self.store.with(|s| s.stop_pauses_music));
             let _ = tokio::task::spawn_blocking(move || {
                 if all {
                     e.stop_voice("написали стоп")
@@ -124,9 +124,21 @@ impl Engine {
             if let Some(question) = fastcmd::clarification(command) {
                 return Ok(question.into());
             }
-            match self.host.command_outcome(command, skip_plugin.as_deref()).await {
-                crate::plugins::CommandOutcome::Handled(answer) => return Ok(answer),
-                crate::plugins::CommandOutcome::Passthrough => {
+            match self.host.command_outcome_detail(command, skip_plugin.as_deref()).await {
+                (crate::plugins::CommandOutcome::Handled(answer), by) => {
+                    // Музыкальный плагин мог сам включить музыку быстрой командой: как и в голосовом
+                    // пути, ядро должно подхватить его состояние, иначе spectrum и управление плеером
+                    // не видят воспроизведение.
+                    if let Some((id, state)) = by
+                        && self.host.music_provider(&id).is_some()
+                    {
+                        let music = self.music.clone();
+                        let host = self.host.clone();
+                        tokio::spawn(async move { music.adopt_from_command(&host, &id, state).await });
+                    }
+                    return Ok(answer);
+                }
+                (crate::plugins::CommandOutcome::Passthrough, _) => {
                     if p.is_classic() && p.effective_llm_engine() == "local" {
                         return Ok("Локальный режим: команда не распознана.".into());
                     }
@@ -149,7 +161,7 @@ impl Engine {
                     ))
                     .await;
                 }
-                crate::plugins::CommandOutcome::None => {}
+                (crate::plugins::CommandOutcome::None, _) => {}
             }
             if let Some(answer) = self.music.control(&self.host, command).await {
                 return Ok(answer);

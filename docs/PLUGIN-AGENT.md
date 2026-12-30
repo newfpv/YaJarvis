@@ -117,7 +117,7 @@
 - `live_page` (`true`, `0.11.9+`): плагин сам дополняет страницу своих настроек. Нужна функция `page_render`, подробности ниже, в разделе «Живая страница плагина».
 - `widgets`: виджеты для главной страницы панели, до восьми. Объявление, функции `widget_render` и `widget_action` и готовый пример — в [WIDGETS.md](WIDGETS.md).
 - `provides`: массив из `tools`, `commands`, `events`, `llm`, `stt`, `local_stt`, `tts`, `music`, `realtime`, `panel_state`, `dialog_answer` (`realtime` — только Rust с `api: 2`, `0.11.2+`; `panel_state` и `dialog_answer` — только Rust с `api: 2`, `0.11.9+`). (`local_stt` — только для локального/LAN STT-распознавателя; НЕ указывай `vpn`, `youtube`, `homeassistant`, `xiaomi`, `smartlife`, `yandexhome`.)
-- `permissions` (для Lua): массив из `led.rgb` (см. описание нового API ниже), `tools`, `commands`, `events`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`, а с `0.11.2+` ещё `plugins`, `spectrum`, `udp`, с `0.11.6+` ещё `dialog`, с `0.11.9+` ещё `dialog.start` и `dialog.prompt` (разговор первым, см. ниже), с `0.11.10+` ещё `display` (короткий показ на часах, см. ниже). Для Rust `api: 2` в `permissions` указывают `plugins`, `spectrum`, `say`, `dialog`, `dialog.start`, `dialog.prompt`, `dialog.listen`, `dialog.rephrase`, `dialog.context`, `dialog.complete`, `network` — права обратных вызовов (для записи RGB нужно отдельное `led.rgb`; `network` возвращает маршрут `«Плагины»`: `{}` напрямую, `{socks,user,pass}` через VPN или `{error}`).
+- `permissions` (для Lua): массив из `led.rgb` (см. описание нового API ниже), `tools`, `commands`, `events`, `say`, `network`, `storage`, `timers`, `ask`, `transcribe`, а с `0.11.2+` ещё `plugins`, `spectrum`, `udp`, с `0.11.6+` ещё `dialog`, с `0.11.9+` ещё `dialog.start` и `dialog.prompt` (разговор первым, см. ниже), с `0.11.10+` ещё `speaker.volume` (событие о громкости, см. `events`) и `display` (короткий показ на часах, см. ниже). Для Rust `api: 2` в `permissions` указывают `plugins`, `spectrum`, `say`, `dialog`, `dialog.start`, `dialog.prompt`, `dialog.listen`, `dialog.rephrase`, `dialog.context`, `dialog.complete`, `network` — права обратных вызовов (для записи RGB нужно отдельное `led.rgb`; `network` возвращает маршрут `«Плагины»`: `{}` напрямую, `{socks,user,pass}` через VPN или `{error}`).
 - **Что видит владелец колонки перед установкой (`0.11.9+`).** Ядро читает манифест и сам код и показывает окно «Плагин получит доступ», как при установке приложения на телефоне. Без согласия плагин не ставится.
   - Права берутся из `permissions`, `provides`, `network_allow` и настроек с паролями. Проси только то, что нужно: каждое лишнее право попадёт в это окно.
   - Вызовы `jarvis.*` в Lua сверяются с `permissions`. Вызов без права попадает в список «Нашлось в коде» с пометкой, что автор о нём не написал. Работать он всё равно не будет.
@@ -236,6 +236,8 @@
     - `"dialog.speaking_start"`
     - `"dialog.speaking_end"` (`interrupted`: boolean)
     - `"dialog.ended"` (`reason`: `"stop"|"idle"|"alice"|"false_wake"|"command"|"error"`)
+    - `"speaker.volume"` (`0.11.10+`, только с правом `speaker.volume` в `permissions` вдобавок к `events`): громкость колонки изменилась — кнопками, голосом, из панели или через Алису. Поля `percent` (0–100) и `max` (`true` на 100 %). Не чаще раза в секунду: при повороте колёсика придут первое и последнее значение. Подъём громкости будильника, приглушение музыки под разговор, объявления со своей громкостью и «умная громкость» событий не дают. Пример: [`plugins/examples/lua-loud`](../plugins/examples/lua-loud).
+    - Без отдельного права `on_event` получает только `dialog.*`. Новые типы подключаются так же, поэтому всегда проверяйте `ev.type`.
   - `"say"`: `jarvis.say(text)` (до 600 символов).
     - `jarvis.sound("gong.mp3")` (`0.11.9+`) -> `true` или `false, reason`: сыграть звук из папки плагина. MP3, WAV или Ogg Opus, файл до 1 МБ, звучит не дольше 30 с. `reason`: `"busy"` — идёт разговор, звонок или будильник; `"quiet"` — ночной режим.
   - Уборка перед удалением (`0.11.6+`): если в возвращённой таблице есть `on_uninstall = function() ... end`, ядро вызовет её, когда пользователь удаляет плагин (до 5 с). Здесь можно отозвать токен на сервере. Всё, что лежит в `jarvis.store`, и папку плагина ядро сотрёт само. Обновление, переустановка из файла и выключение плагина эту функцию не вызывают, данные остаются. Rust-плагин с `api: 2` получает запрос `uninstall`.
@@ -433,7 +435,7 @@ strip = true
 | `configure` | `Plugin::configure(&self, settings)` | обновить внутренний `RwLock`/`Mutex` | **5 с** |
 | `"command"` | `params`: JSON-строка (нормализованная фраза) | `Ok(json!("Ответ"))`, `{ handled, answer, state? }`, `{ passthrough: true }` или `Ok(Value::Null)` | **2 с** |
 | `"event"` | `{ type, ts, profile, engine, ... }` | `Ok(Value::Null)` (при `provides`/`permissions` `"events"`) | **2 с** |
-| `"voice.command"` | `{ source, phrase, text }` | `{ status: "handled"\|"declined"\|"failed", answer? }` | **15–20 с** |
+| `"voice.command"` | `{ source, phrase, text, profile? }` | `{ status: "handled"\|"declined"\|"failed", answer? }` | **15–20 с** |
 | `"panel.action"` | `{ action, step, value }` | `{ message }` или `{ prompt: { step, type, label, options? } }` | **21 с** |
 | `"tool"` | `params`: `{"name": "...", "arguments": {...}, "caller"?: "id", "request_id"?: "..."}` (`caller`/`request_id` есть, когда зовёт другой плагин, `0.11.2+`) | `Ok(json!("Ответ"))`, любой JSON или `Err(msg)` | **15 с** (от плагинов: их `timeout_ms`, до 60 с) |
 | `"llm.chat"` | `{ messages, model, tools }` | строка или `{ text, tool_calls }` | **30 с** |
@@ -732,5 +734,7 @@ jobs:
    - `build.sh` / CI подставляет `"arch": "armv7"` в `jarvis-plugin-armv7.zip` и `"arch": "arm64"` в `jarvis-plugin-arm64.zip`.
 4. **Инструкция для пользователя в конце ответа**:
    - напомни создать **новый публичный репозиторий (не форк!)** с именем `yajarvis-<id>`, добавить в **About -> Topics** темы `yajarvis-plugin` и `yajarvis-<category>`, держать актуальный `plugin.json` на теге релиза и опубликовать обычный **GitHub Release** (не Draft / не Pre-release) с `jarvis-plugin.zip` или `jarvis-plugin-arm64.zip` / `jarvis-plugin-armv7.zip`.
+
+При `init.info.voice_command_profile == true` команда `voice.command` с `source: "assistant"` содержит `profile` — ID ассистента, который ведёт этот разговор (Classic и Live). Это не ID говорящего человека. Lua получает то же поле в `voice_command(req)`. При отдельном слове плагина (`source: "keyword"`) ассистент не выбирался, поля нет. Учитывайте отсутствие поля и в старых сборках.
 
 Для голосового доступа объявите `command_prefixes` для запросов после штатного вызова (`voice.command` 15 с), `wake_phrase` для отдельного слова из словаря станции или оба поля, и реализуйте `voice.command` (Rust) / `voice_command` (Lua с правом `commands`). Используйте `local_stt` только для распознавателя на устройстве или в домашней сети.

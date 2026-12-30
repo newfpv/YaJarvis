@@ -499,7 +499,8 @@ fn info(store: &settings::Store) -> Value {
     store.with(|s| {
         let p = s.active_profile();
         json!({"city": s.city, "timezone": s.timezone, "room": s.speaker_room, "language": s.language,
-               "model": hardware::station_model().id, "assistant": p.name, "dialog_prompt": true, "dialog_rephrase": true, "dialog_cancel_announcement": true})
+               "model": hardware::station_model().id, "assistant": p.name, "voice_command_profile": true,
+               "dialog_prompt": true, "dialog_rephrase": true, "dialog_cancel_announcement": true})
     })
 }
 
@@ -695,6 +696,17 @@ async fn run(f: Flags, store: settings::Store) {
     };
     let host = plugins::Host::new(f.data.clone(), hooks);
     let _ = host_cell.set(Arc::downgrade(&host));
+    {
+        // Громкость меняют и из потоков без tokio: рассылаем через рантайм.
+        let (host, rt) = (Arc::downgrade(&host), tokio::runtime::Handle::current());
+        speakervol::set_volume_event(move |percent| {
+            let Some(host) = host.upgrade() else { return };
+            let ts = jiff::Timestamp::now().as_millisecond();
+            rt.spawn(async move {
+                host.emit_event(json!({"type": "speaker.volume", "ts": ts, "percent": percent, "max": percent >= 100}));
+            });
+        });
+    }
     {
         let (host, proxy, store) = (host.clone(), proxy.clone(), store.clone());
         let installing = std::env::var_os("JARVIS_INSTALL_MODULE").is_some();

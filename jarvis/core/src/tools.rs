@@ -747,13 +747,17 @@ impl Tools {
         if fastcmd::youtube_request(text) || fastcmd::clarification(text).is_some() {
             return None;
         }
+        // Иначе «включи плейлист» проходит как «включи <устройство>» после отказа alice_skill_for_opts.
+        let bare = fastcmd::strip_lead(&fastcmd::norm_text(text));
+        if fastcmd::music_intent(&bare) {
+            return None;
+        }
         if self.direct_home_owns(text).await {
             return None;
         }
         if let Some(b) = fastcmd::home_command_local(text) {
             return Some(b);
         }
-        let bare = fastcmd::strip_lead(&fastcmd::norm_text(text));
         if bare.is_empty() || bare.split_whitespace().count() > 9 || !self.has_token() {
             return None;
         }
@@ -779,6 +783,13 @@ impl Tools {
             }
         }
         false
+    }
+
+    /// Та же область, что у начальных инструкций и архива реплик.
+    pub(crate) fn dialog_memory(&self, s: &crate::settings::Settings, profile_id: &str) -> Option<Arc<crate::memory::Memory>> {
+        let root = self.memory.as_ref()?;
+        let scope = crate::memory::memory_scope(&self.store, s, profile_id);
+        Some(root.scoped(scope.as_deref()))
     }
 
     fn time_context(&self) -> String {
@@ -1042,9 +1053,8 @@ impl Tools {
             defs.push(def("recall_conversation"));
             defs.push(def("edit_memory"));
         }
-        if self.store.with(|s| s.context.dynamic_via_tool) {
-            defs.push(def("get_context"));
-        }
+        // Время из инструкций стареет, а без него модель выдумывает и час, и день недели (#515).
+        defs.push(def(if self.store.with(|s| s.context.dynamic_via_tool) { "get_context" } else { "get_time" }));
         if self.has_active_wake_review() {
             defs.push(def("review_current_wake"));
         }
@@ -1190,6 +1200,9 @@ impl Tools {
             };
         }
         let field = |k: &str| a.get(k).and_then(Value::as_str).unwrap_or("").trim().to_string();
+        if name == "get_time" {
+            return self.time_context();
+        }
         if name == "get_context" {
             let section = field("section");
             let time = self.time_context();
@@ -1202,30 +1215,30 @@ impl Tools {
                     trimmed.to_string()
                 }
             };
-            let mem_out = || {
-                let dialog = self.store.dialog_profile_id();
-                let scope = self.store.with(|s| s.memory.separate.then(|| dialog.unwrap_or_else(|| s.active_profile().id)));
-                self.memory
-                    .as_ref()
-                    .filter(|m| m.enabled())
-                    .map(|m| m.scoped(scope.as_deref()).context(crate::memory::KEEP_CHARS))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "Память пуста или выключена.".to_string())
+            match section.as_str() {
+                "time" => return time,
+                "home" => return home_out.await,
+                _ => {}
+            }
+            // За время запроса к умному дому мог начаться другой разговор.
+            // Выбираем область заранее, а разрешение на чтение проверяем в context().
+            let memory = {
+                let s = self.store.get();
+                let pid = self.store.dialog_profile_id().unwrap_or_else(|| s.active_profile().id);
+                self.dialog_memory(&s, &pid)
             };
-            return match section.as_str() {
-                "time" => time,
-                "home" => home_out.await,
-                "memory" => mem_out(),
-                _ => {
-                    let h = home_out.await;
-                    let m = mem_out();
-                    [time, h, m]
-                        .into_iter()
-                        .filter(|s| !s.trim().is_empty())
-                        .collect::<Vec<_>>()
-                        .join("\n\n")
-                }
-            };
+            let mem_out = || memory.as_ref()
+                .map(|m| m.context(crate::memory::KEEP_CHARS))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Память пуста или выключена.".to_string());
+            if section == "memory" {
+                return mem_out();
+            }
+            return [time, home_out.await, mem_out()]
+                .into_iter()
+                .filter(|s| !s.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
         }
         if name == "set_lamp" {
             let wanted = match field("lamp").as_str() {
@@ -1421,7 +1434,12 @@ impl Tools {
                     crate::plugins::clip(u, 80)
                 );
             }
-            return m(normalized).await;
+            let reply = m(normalized).await;
+            // Короткая просьба «останови музыку» — это и конец разговора: возвращаться к прежней теме незачем.
+            if matches!(reply.as_str(), "Пауза." | "Выключил.") && user_text.as_deref().is_some_and(crate::fastcmd::only_music_stop) {
+                self.request_close_after_reply();
+            }
+            return reply;
         }
         if matches!(name, "recall_conversation" | "edit_memory")
             && let Some(m) = self.memory.as_ref().filter(|m| m.enabled()) {
@@ -2032,6 +2050,25 @@ pub(crate) fn normalize_play_music_query(query: &str, user_text: Option<&str>) -
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn plugin_music_does_not_fall_back_to_alice_home() {
+        let dir = std::env::temp_dir().join(format!("jarvis-music-home-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let tools = Tools::new(Host::new(dir.clone(), crate::plugins::Hooks::default()), store);
+
+        for text in ["включи новогодний плейлист", "Джарвис, включи музыку", "дальше", "поставь на паузу"] {
+            assert_eq!(fastcmd::alice_skill_for(text, false), None, "{text}");
+            assert_eq!(tools.home_command(text).await, None, "{text}");
+        }
+        assert!(fastcmd::alice_skill_for("включи музыку", true).is_some());
+        assert!(fastcmd::alice_skill_for("поставь таймер на пять минут", false).is_some());
+        for text in ["включи свет", "включи обогреватель", "запусти сценарий вечер"] {
+            assert_eq!(tools.home_command(text).await.as_deref(), Some(text), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn home_light_events_from_commands_and_tool_args() {
         assert_eq!(home_event_from_text("Включи свет на кухне"), Some("home_on"));
@@ -2058,6 +2095,37 @@ mod tests {
         for command in ["выключи свет", "Джарвис, сделай потеплее", "приглуши торшер", "какая температура в спальне", "подними шторы"] {
             assert!(unless_talking(command, slow(5500)).await.is_some(), "{command}");
         }
+    }
+
+    /// «Останови музыку» посреди разговора: модель ставит паузу, и разговор закрывается.
+    #[tokio::test]
+    async fn a_short_music_stop_closes_the_talk_after_the_reply() {
+        let dir = std::env::temp_dir().join(format!("jarvis-tools-mstop-{}", crate::settings::rand_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let mut tools = Tools::new(Host::new(dir.clone(), crate::plugins::Hooks::default()), store);
+        tools.music_ctl = Some(Arc::new(|command: String| {
+            Box::pin(async move { if command.contains("пауз") || command.contains("останов") { "Пауза.".to_string() } else { "Следующий трек.".to_string() } })
+        }));
+        for (said, command, closes) in [
+            ("Джарвис, останови музыку", "останови музыку", true),
+            ("поставь на паузу", "пауза", true),
+            ("останови музыку и расскажи анекдот про кота", "останови музыку", false),
+            ("следующий трек", "следующий трек", false),
+        ] {
+            let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut ctx = test_voice_ctx({ let f = closed.clone(); Arc::new(move || f.store(true, std::sync::atomic::Ordering::SeqCst)) }, None);
+            let text = said.to_string();
+            ctx.user_turn = Arc::new(move || crate::session::UserTurnSnapshot {
+                recent: Vec::new(), turn_id: 1, text: text.clone(), user_turns: 2, turn_complete: true, user_finalized: true,
+                since_last_user_chunk: Duration::from_millis(400), has_recent_input: false,
+            });
+            let _guard = tools.enter_voice_session(ctx);
+            let reply = tools.call("music_control", &json!({"command": command}).to_string()).await;
+            assert!(!reply.is_empty());
+            assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), closes, "{said}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn test_voice_ctx(
@@ -2209,7 +2277,7 @@ mod tests {
 
     #[test]
     fn defs_load() {
-        for n in ["get_battery_status", "home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "get_context", "review_current_wake", "not_for_me", "end_conversation", "schedule", "bluetooth", "show_mood", "show_eyes", "set_lamp", "delayed_action"] {
+        for n in ["get_battery_status", "home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "get_context", "get_time", "review_current_wake", "not_for_me", "end_conversation", "schedule", "bluetooth", "show_mood", "show_eyes", "set_lamp", "delayed_action"] {
             assert_eq!(super::def(n)["name"], n, "{n}");
         }
         // Вопрос о громкости не должен её менять (#417): у чтения нет параметров, у установки уровень обязателен.
@@ -2802,6 +2870,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn get_context_respects_personal_and_guest_memory() {
+        let dir = std::env::temp_dir().join(format!("jarvis-getctx-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        store.update(|s| -> std::io::Result<()> {
+            s.context.dynamic_via_tool = true;
+            s.memory.people = true;
+            Ok(())
+        }).unwrap();
+        let root = crate::memory::Memory::load(dir.join("memory.json"), Box::new(|| true), Box::new(jiff::Zoned::now));
+        root.add("Планета", "Нептун");
+        root.scoped(Some("person/a")).add("Планета", "Сатурн");
+        root.scoped(Some("person/b")).add("Планета", "Юпитер");
+        let mut tools = Tools::new(Host::new(dir.clone(), crate::plugins::Hooks::default()), store.clone());
+        tools.memory = Some(root.clone());
+        store.set_dialog_profile(Some("main".into()));
+        store.set_dialog_voice_active(true);
+        let speaker = crate::bio::SpeakerMatch {
+            id: "a".into(), name: "А".into(), profile_id: "main".into(), score: 0.95,
+            confident: true, memory: true, auto_assistant: false,
+        };
+        for (who, expected) in [
+            (None, None),
+            (Some(speaker.clone()), Some("Сатурн")),
+            (Some(crate::bio::SpeakerMatch { id: "b".into(), ..speaker.clone() }), Some("Юпитер")),
+            (Some(crate::bio::SpeakerMatch { confident: false, ..speaker.clone() }), None),
+            (Some(crate::bio::SpeakerMatch { memory: false, ..speaker }), None),
+        ] {
+            store.set_dialog_speaker(who);
+            for args in [r#"{"section":"memory"}"#, r#"{"section":"all"}"#] {
+                let reply = tools.call("get_context", args).await;
+                for planet in ["Нептун", "Сатурн", "Юпитер"] {
+                    assert_eq!(reply.contains(planet), expected == Some(planet), "{args}, {expected:?}: {reply}");
+                }
+            }
+        }
+        store.update(|s| -> std::io::Result<()> {
+            s.memory.people = false;
+            s.memory.separate = true;
+            Ok(())
+        }).unwrap();
+        store.set_dialog_profile(Some("other".into()));
+        root.scoped(Some("other")).add("Планета", "Марс");
+        let reply = tools.call("get_context", r#"{"section":"memory"}"#).await;
+        assert!(reply.contains("Марс") && !reply.contains("Нептун"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn dynamic_via_tool_moves_time_to_get_context() {
         let dir = std::env::temp_dir().join(format!("jarvis-getctx-{}", crate::settings::rand_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2812,6 +2929,8 @@ mod tests {
         let default_ctx = tools.context().await;
         assert!(default_ctx.contains("Сейчас "));
         assert!(!tools.definitions().await.iter().any(|d| d["name"] == "get_context"));
+        assert!(tools.definitions().await.iter().any(|d| d["name"] == "get_time"));
+        assert!(tools.call("get_time", "{}").await.starts_with("Сейчас "));
 
         store
             .update(|s| -> std::io::Result<()> {

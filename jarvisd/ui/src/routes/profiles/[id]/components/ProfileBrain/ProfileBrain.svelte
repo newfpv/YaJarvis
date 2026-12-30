@@ -468,6 +468,15 @@
       {#if profile.tts_engine !== "none"}
         {@render stageModel("tts", "Модель озвучки", ttsKind, models.tts[ttsKind])}
       {/if}
+      {#if profile.tts_engine === "gemini" && S.settings?.gemini_tts_stream_allowed}
+        <div class="f">
+          <label for="p-gemini-tts-stream">Использовать потоковый TTS</label>
+          <SettingSelect id="p-gemini-tts-stream" label="Использовать потоковый TTS"
+            value={Boolean(profile.gemini_tts_stream)}
+            onchange={(next) => onedit({ gemini_tts_stream: next })} />
+          <small>Озвучивает ответ по предложениям по мере генерации. Увеличивает число обращений к Gemini TTS.</small>
+        </div>
+      {/if}
     {/if}
     {#if engineReady && ttsProvider === "elevenlabs"}
       <div class="f" id="p-el-voices-bar">

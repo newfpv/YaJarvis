@@ -6590,6 +6590,12 @@ impl Engine {
             note("секундомер", &answer);
             return HandleResult::DoneSayIsolated(answer);
         }
+        if fastcmd::resets_theme(&cmd) {
+            quiet();
+            let answer = self.store.reset_panel_theme();
+            note("панель", answer);
+            return HandleResult::DoneSay(answer.into());
+        }
         if fastcmd::no_schedule_action(&cmd) {
             quiet();
             let answer = "Ничего не менял.";

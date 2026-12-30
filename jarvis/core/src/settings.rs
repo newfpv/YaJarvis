@@ -1722,6 +1722,19 @@ impl Store {
     pub fn alice_wake_channels(&self) -> bool { self.hot.alice_wake_channels.load(Ordering::Relaxed) }
     pub fn mic_boost_db(&self) -> i64 { self.hot.mic_boost_db.load(Ordering::Relaxed) }
     pub fn mic_gain_db(&self) -> i64 { self.hot.mic_gain_db.load(Ordering::Relaxed) }
+    /// Стандартная тема панели — ответ голосом. Свои темы остаются в списке.
+    pub fn reset_panel_theme(&self) -> &'static str {
+        if self.with(|s| matches!(s.panel.theme.active.as_str(), "" | "default") && s.panel.theme.overrides.is_empty()) {
+            return "У панели и так стандартная тема.";
+        }
+        let saved = self.update(|s| {
+            s.panel.theme.active = "default".into();
+            s.panel.theme.overrides.clear();
+            s.panel.theme.revision = s.panel.theme.revision.saturating_add(1);
+            Ok::<(), std::io::Error>(())
+        });
+        if saved.is_ok() { "Вернул панели стандартную тему." } else { "Не получилось сохранить тему." }
+    }
     pub fn wake_sensitivity(&self) -> i64 { self.hot.wake_sensitivity.load(Ordering::Relaxed) }
     pub fn wake_sensitivity_music(&self) -> i64 { self.hot.wake_sensitivity_music.load(Ordering::Relaxed) }
     pub fn wake_sensitivity_reply(&self) -> i64 { self.hot.wake_sensitivity_reply.load(Ordering::Relaxed) }

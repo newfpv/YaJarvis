@@ -28,9 +28,10 @@ test("a second question waits for the first one", async () => {
 });
 
 test("the button says what will happen", () => {
-  assert.deepEqual(askLabels({ text: "Удалить «Свет»?" }), { ok: "Удалить", danger: true });
-  assert.deepEqual(askLabels({ text: "Выйти из ChatGPT на колонке?" }), { ok: "Выйти", danger: false });
-  assert.deepEqual(askLabels({ text: "Есть правки. Уйти?", ok: "Уйти" }), { ok: "Уйти", danger: false });
+  assert.deepEqual(askLabels({ text: "Удалить «Свет»?" }), { ok: "Удалить", no: "Отмена", danger: true });
+  assert.deepEqual(askLabels({ text: "Выйти из ChatGPT на колонке?" }), { ok: "Выйти", no: "Отмена", danger: false });
+  assert.deepEqual(askLabels({ text: "Есть правки. Уйти?", ok: "Уйти" }), { ok: "Уйти", no: "Отмена", danger: false });
+  assert.equal(askLabels({ text: "Подключить стили?", no: "Только цвета" }).no, "Только цвета");
 });
 
 test("the panel never uses browser windows", () => {

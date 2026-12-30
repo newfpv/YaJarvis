@@ -1667,6 +1667,11 @@ impl Tools {
                 } else {
                     crate::timers::DismissMode::Both
                 };
+                // Явный вопрос о заданной длительности нельзя подменять остатком
+                // или любым действием изменения, даже если модель выбрала неверный action.
+                if let Some(text) = user_text.as_deref().filter(|t| crate::timers::asks_timer_duration(t)) {
+                    sched_args = json!({"action":"duration", "kind":"timer", "label":text});
+                }
                 normalize_timer_shift(&mut sched_args, user_text.as_deref(), &now);
                 let reply = tm.handle_tool_with(&sched_args, &now, default_dismiss);
                 // «Хорошо, напомню» — и разговор закрывается; текст напоминания озвучится в фоне

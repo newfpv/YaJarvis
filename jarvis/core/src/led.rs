@@ -1908,7 +1908,7 @@ impl St {
     // У экрана и кольца отдельные выключатели. При отключённом кольце
     // состояние диалога по-прежнему приходит в phase.
     fn dialogue_face(&self) -> Option<Mode> {
-        if self.muted || !self.eyes || (self.midi.display.is_none() && self.station3.is_none()) { return None; }
+        if self.muted || !self.eyes || (self.midi.display.is_none() && self.station3.is_none() && !self.segment_clock_display()) { return None; }
         let mode = if self.off && self.mode == Mode::Off { self.phase } else { self.mode };
         (mode != Mode::Off).then_some(mode)
     }
@@ -2450,8 +2450,13 @@ impl St {
     }
 
     fn draw_segment_clock_frame(&mut self, frame: &crate::led_midi::Frame) {
+        self.draw_segment_clock_frame_rw(frame, false);
+    }
+
+    fn draw_segment_clock_frame_rw(&mut self, frame: &crate::led_midi::Frame, minute_edge: bool) {
         self.frames += 1;
-        let rewrite = self.frames % 60 == 0;
+        // В начале минуты прошивка рисует свои цифры, а кеш сегментов об этом не знает.
+        let rewrite = minute_edge || self.frames % 12 == 0;
         for c in &mut self.clock {
             // двоеточие нужно короткому показу времени; число громкости его не зажигает
             let colon = match c.color.as_str() { "p3" => Some(36), "q3" => Some(41), _ => None };
@@ -2468,6 +2473,50 @@ impl St {
             };
             c.write_segment(v, rewrite);
         }
+    }
+
+    fn segment_clock_expression(&mut self, now: Instant) -> Option<crate::led_face::Expression> {
+        use crate::led_face::Expression;
+        if !self.segment_clock_display() || !self.eyes || self.muted || self.wave {
+            self.midi.expression = None;
+            return None;
+        }
+        if self.mood.is_some_and(|m| now >= m.until) {
+            self.mood = None;
+        }
+        let mode = if self.off && self.mode == Mode::Off { self.phase } else { self.mode };
+        if mode == Mode::Off {
+            let expr = self.mood.map(|show| Expression::Mood(show.mood));
+            if expr.is_none() {
+                self.midi.expression = None;
+            }
+            return expr;
+        }
+        if matches!(mode, Mode::Alarm | Mode::Error) {
+            return Some(Expression::Mode(mode));
+        }
+        Some(self.mood.map(|show| Expression::Mood(show.mood)).unwrap_or(Expression::Mode(mode)))
+    }
+
+    fn draw_segment_clock_face(
+        &mut self,
+        expression: crate::led_face::Expression,
+        now: Instant,
+        voice: Option<f64>,
+        minute_edge: bool,
+    ) {
+        let dt = self.midi.tick.replace(now)
+            .map_or(1.0 / 60.0, |last| now.saturating_duration_since(last).as_secs_f64().clamp(0.001, 0.1));
+        let since = match self.midi.expression {
+            Some((shown, at)) if shown == expression => now.saturating_duration_since(at).as_secs_f64(),
+            _ => {
+                self.midi.expression = Some((expression, now));
+                self.midi.face.reset();
+                0.0
+            }
+        };
+        let frame = self.midi.face.frame(expression, since, dt, voice, self.hear, self.bright_k.clamp(0.35, 1.0));
+        self.draw_segment_clock_frame_rw(&frame, minute_edge);
     }
 
     fn draw_mini2_frame(&mut self, frame: &crate::led_midi::Frame) {
@@ -2528,6 +2577,14 @@ impl St {
 
     /// Старая анимация состояний на часах — когда глазки выключены.
     fn draw_clock_mode(&mut self, t: f64, minute_edge: bool) {
+        if self.segment_clock_display() && self.eyes && !self.muted && !self.wave {
+            let now = Instant::now();
+            if let Some(expression) = self.segment_clock_expression(now) {
+                let voice = (self.mode == Mode::Speaking).then(|| self.speech_level(t));
+                self.draw_segment_clock_face(expression, now, voice, minute_edge);
+                return;
+            }
+        }
         if self.mini2_display() && let Some(anim) = crate::led_mini2::mode_clock(self.mode) {
             // Будильник виден, даже если подсветка почти погашена.
             let bright = if self.mode == Mode::Alarm { self.bright_k.max(0.6) } else { self.bright_k };
@@ -2884,7 +2941,23 @@ impl St {
                     self.midi_music_frame(sound);
                 }
             }
-            if !display_playing && !self.clock.is_empty() { self.draw_clock_time(); }
+            if !display_playing && !self.clock.is_empty() {
+                let mut drew_face = false;
+                if self.segment_clock_display() && self.dialogue_face().is_some()
+                    && let Some(expression) = self.segment_clock_expression(now)
+                {
+                    let reading = self.read_clock();
+                    let blocked = reading.as_ref().is_some_and(|r| r.timer || r.preview || r.timer_elapsed.is_some());
+                    if !blocked {
+                        self.draw_segment_clock_face(expression, now, None, minute_edge(unix_now()));
+                        drew_face = true;
+                    }
+                }
+                if !drew_face {
+                    self.midi.expression = if self.segment_clock_display() { None } else { self.midi.expression };
+                    self.draw_clock_time();
+                }
+            }
             return;
         }
         self.level = self.level * 0.6 + self.target * 0.4;
@@ -3314,7 +3387,7 @@ impl Leds {
             "eyes_enabled": st.eyes,
             "eye_style": if st.wave { "wave" } else if st.midi.face.small { "small" } else { "big" },
             "alice_animations": st.firmware,
-            "eyes_visible": st.midi.xfade.kind == Some(Shown::Face) || st.station3.as_ref().is_some_and(|s| s.face_active()),
+            "eyes_visible": st.midi.xfade.kind == Some(Shown::Face) || st.station3.as_ref().is_some_and(|s| s.face_active()) || (st.segment_clock_display() && st.midi.expression.is_some()),
             "display_clip": st.midi.display.as_ref().and_then(|d| d.owner()).is_some(),
             "color_matrix": !st.matrix.is_identity(),
             "station2_panel": st.station2.is_some(),
@@ -4205,7 +4278,7 @@ impl Inner {
         if !force {
             st.phase = mode;
             st.preview_style = None;
-            if st.off && (st.midi.display.is_some() || st.station3.is_some()) { self.wake.notify_one(); }
+            if st.off && (st.midi.display.is_some() || st.station3.is_some() || st.segment_clock_display()) { self.wake.notify_one(); }
         }
         if st.mode == Mode::Off && mode != Mode::Off && !force {
             let s = (self.source)();
@@ -5961,6 +6034,50 @@ mod tests {
         assert!(lit("b0") && lit("c0") && lit("f0") && lit("g0") && !lit("a0"));
         assert!(lit("a1") && lit("f1") && !lit("g1"));
         assert!(!lit("a2") && !lit("a3"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plum_clock_shows_eyes_when_listening() {
+        let dir = std::env::temp_dir().join(format!("jarvis-plum-eyes-{}", crate::settings::rand_hex(6)));
+        let mut clock = Vec::new();
+        for d in 0..4 {
+            for p in ['a', 'b', 'c', 'd', 'e', 'f', 'g'] {
+                let seg = format!("{p}{d}");
+                let folder = dir.join(format!("plum_white_clock_{seg}"));
+                std::fs::create_dir_all(&folder).unwrap();
+                let path = folder.join("brightness");
+                std::fs::write(&path, "0").unwrap();
+                clock.push(Chan { path, color: seg, color_idx: 3, max: 255, group: 0, last: -1, trig: String::new() });
+            }
+        }
+        let mut st = state_with_clock(clock);
+        st.clock_one_based = false;
+        st.eyes = true;
+        st.wave = false;
+        st.muted = false;
+        st.mode = Mode::Listening;
+        st.phase = Mode::Listening;
+        assert_eq!(st.dialogue_face(), Some(Mode::Listening));
+        st.draw_clock_mode(0.1, false);
+        assert_eq!(st.midi.expression.map(|(e, _)| e), Some(crate::led_face::Expression::Mode(Mode::Listening)));
+        let any_lit = st.clock.iter().any(|c| read_int(&c.path) > 0);
+        assert!(any_lit);
+
+        // When ring is disabled (st.off), listening phase still draws eyes in Mode::Off branch.
+        st.off = true;
+        st.mode = Mode::Off;
+        st.phase = Mode::Listening;
+        st.frame();
+        assert_eq!(st.midi.expression.map(|(e, _)| e), Some(crate::led_face::Expression::Mode(Mode::Listening)));
+
+        // Turning eyes off or switching to wave disables dialogue_face on Plum.
+        st.wave = true;
+        assert!(st.segment_clock_expression(Instant::now()).is_none());
+        assert!(st.midi.expression.is_none());
+        st.wave = false;
+        st.eyes = false;
+        assert_eq!(st.dialogue_face(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

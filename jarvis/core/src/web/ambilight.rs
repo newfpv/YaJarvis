@@ -34,7 +34,7 @@ async fn values() -> Result<Json<Value>, Error> {
     Ok(Json(active()?.values()))
 }
 
-// Settings operations may sync to flash. Keep them off the async executor.
+// Settings and preset operations may sync to flash. Keep them off the async executor.
 async fn apply(
     f: impl FnOnce(&Runtime) -> Result<Value, String> + Send + 'static,
 ) -> Result<Json<Value>, Error> {

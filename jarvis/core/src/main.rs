@@ -836,7 +836,7 @@ async fn run(f: Flags, store: settings::Store) {
 
         l
     };
-    if leds.music_available() || leds.clock_display_available() {
+    if leds.music_available() || leds.clock_display_available() || leds.ambilight_available() {
         tokio::spawn(music_art::follow(music.clone(), store.clone(), host.clone(), proxy.clone(), leds.clone()));
     }
     if leds.music_available() {

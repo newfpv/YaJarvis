@@ -115,3 +115,35 @@ test('rear-light load and save failures can be retried; other models never reque
   assert.equal(await power(other).count(), 0);
   assert.deepEqual(await other.evaluate(() => requests), []);
 });
+
+test('background scenes and automatic music write independent legacy settings', async t => {
+  const p = await open(t, { values: { enabled: true, scene: 'static', auto_music: false } });
+  for (const name of ['Свеча', 'Ночник', 'Дыхание', 'Поток', 'Цвета зон']) await button(p, name).click();
+  await button(p, 'Музыка').click();
+  for (const name of ['Цвета зон', 'Обложка трека', 'Тёплый свет', 'Своя палитра']) await button(p, name).click();
+  await button(p, 'Настройки').click();
+  await p.getByRole('switch', { name: /Светомузыка при воспроизведении/ }).check();
+  await p.getByRole('heading', { name: 'Своя палитра', exact: true }).waitFor();
+  await button(p, '+ Добавить цвет').click();
+  await p.getByLabel('Цвет 4', { exact: true }).fill('#123456');
+  await p.getByText('Сохранено', { exact: true }).waitFor();
+  assert.deepEqual(await writes(p), [
+    ...['candle', 'night', 'breathe', 'flow', 'static'].map(scene => ({ scene })),
+    ...['palette', 'cover', 'warm', 'custom'].map(music_colors => ({ music_colors, music_shape: 'legacy' })),
+    { auto_music: true },
+    { music_palette: JSON.stringify(['#ff5a2a', '#2a8cff', '#7b2cff', '#ffffff']) },
+    { music_palette: JSON.stringify(['#ff5a2a', '#2a8cff', '#7b2cff', '#123456']) },
+  ]);
+  assert.equal(await button(p, 'Редактор').count(), 0);
+  assert.deepEqual(await p.evaluate(() => [...new Set(requests.map(r => r.url))]), ['/api/ambilight', '/api/ambilight/settings']);
+});
+
+test('legacy music scene can change its pause scene without switching out of music', async t => {
+  const p = await open(t, { values: { enabled: true, scene: 'music', idle_scene: 'night' } });
+  await button(p, 'Настройки').click();
+  const idle = p.getByLabel('Сцена на паузе');
+  assert.equal(await idle.inputValue(), 'night');
+  await idle.selectOption('flow');
+  await p.getByText('На паузе вернётся сцена «Поток»').waitFor();
+  assert.deepEqual(await writes(p), [{ idle_scene: 'flow' }]);
+});

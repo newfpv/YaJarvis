@@ -276,6 +276,8 @@ impl AliceMusic {
             "like" if args["liked"].as_bool() == Some(false) => "убери лайк",
             "like" => "поставь лайк",
             "dislike" => "поставь дизлайк",
+            "dont_recommend" if args["kind"].as_str() == Some("artist") => "не рекомендуй этого исполнителя",
+            "dont_recommend" => "не рекомендуй этот трек",
             "seek" => {
                 let delta = args["delta"]
                     .as_f64()
@@ -426,6 +428,14 @@ mod tests {
         assert_eq!(music.command("like", &serde_json::json!({"liked": true})).unwrap(), "поставь лайк");
         assert_eq!(music.command("like", &serde_json::json!({"liked": false})).unwrap(), "убери лайк");
         assert_eq!(music.command("dislike", &Value::Null).unwrap(), "поставь дизлайк");
+        assert_eq!(
+            music.command("dont_recommend", &json!({"kind": "artist"})).unwrap(),
+            "не рекомендуй этого исполнителя"
+        );
+        assert_eq!(
+            music.command("dont_recommend", &json!({"kind": "track"})).unwrap(),
+            "не рекомендуй этот трек"
+        );
     }
 
     #[test]

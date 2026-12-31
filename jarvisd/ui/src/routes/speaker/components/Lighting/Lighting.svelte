@@ -318,6 +318,7 @@
           <label for="led-enabled">Подсветка во время разговора</label>
           <SettingSelect id="led-enabled" label="Подсветка во время разговора" value={enabled} disabled={!!saving}
             onchange={(next) => toggle(next, "enabled", (v) => enabled = v, "Подсветка включена", "Подсветка выключена")} />
+          <small>Цвета из профилей ассистентов применяются, только когда подсветка включена.</small>
         </div>
         {#if enabled}
           {#if station2}

@@ -117,6 +117,33 @@ impl Drop for Core {
     }
 }
 
+fn open_log(runtime: &Path) -> io::Result<fs::File> {
+    let active = runtime.join("jarvisd.log");
+    let rotated = runtime.join("jarvisd.log.1");
+    let mut options = fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        let _ = fs::set_permissions(&rotated, fs::Permissions::from_mode(0o600));
+    }
+    let open_private = || {
+        let output = options.open(&active)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = output.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        Ok::<_, io::Error>(output)
+    };
+    let output = open_private()?;
+    if output.metadata()?.len() > 1 << 20 && fs::rename(&active, rotated).is_ok() {
+        return open_private();
+    }
+    Ok(output)
+}
+
 fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
     let binary = data.join(CORE);
     let marker = data.join(PENDING);
@@ -148,11 +175,7 @@ fn supervise(data: &Path, runtime: &Path) -> io::Result<()> {
         };
         remove(&ready)?;
         remove(&port_file)?;
-        let log = runtime.join("jarvisd.log");
-        if fs::metadata(&log).is_ok_and(|m| m.len() > 1 << 20) {
-            let _ = fs::rename(&log, runtime.join("jarvisd.log.1"));
-        }
-        let output = fs::OpenOptions::new().create(true).append(true).open(log)?;
+        let output = open_log(runtime)?;
         let mut command = Command::new(&binary);
         command
             .arg("-data")
@@ -381,6 +404,38 @@ mod tests {
         let pid = child.id() as libc::pid_t;
         drop(Core(child));
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "ядро осталось без присмотра");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_permissions_are_private_on_creation_upgrade_and_rotation() {
+        use std::{io::Write, os::unix::fs::PermissionsExt};
+
+        let dir = env::temp_dir().join(format!("jarvis-sup-log-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let active = dir.join("jarvisd.log");
+        let rotated = dir.join("jarvisd.log.1");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        open_log(&dir).unwrap().write_all(b"first\n").unwrap();
+        assert_eq!(mode(&active), 0o600);
+        fs::write(&rotated, b"older\n").unwrap();
+        for path in [&active, &rotated] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        drop(open_log(&dir).unwrap());
+        assert_eq!(mode(&active), 0o600);
+        assert_eq!(mode(&rotated), 0o600);
+        assert_eq!(fs::read(&rotated).unwrap(), b"older\n");
+
+        let oversized = vec![b'x'; (1 << 20) + 1];
+        fs::write(&active, &oversized).unwrap();
+        open_log(&dir).unwrap().write_all(b"next\n").unwrap();
+        assert_eq!(mode(&active), 0o600);
+        assert_eq!(mode(&rotated), 0o600);
+        assert_eq!(fs::read(&active).unwrap(), b"next\n");
+        assert_eq!(fs::read(&rotated).unwrap(), oversized);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -40,6 +40,7 @@
 #include <unistd.h>
 
 #include "flac_fix.h"
+#include "tts_timings_fix.h"
 
 typedef void *(*vqe_output_fn)(void *, unsigned int, unsigned int, const float **, size_t *);
 typedef int (*alsa_open_fn)(void **, const char *, int, int);
@@ -301,7 +302,7 @@ static int write_code(unsigned char *at, const unsigned char *bytes, size_t len)
     return 0;
 }
 
-/* Потоков ещё нет: конструктор идёт до main, настройки с сервера придут позже. */
+/* Потоков ещё нет: конструктор идёт до main, настройки и директивы с сервера придут позже. */
 static void fix_flac_format(void) {
     struct ff_image image = {0};
     struct ff_patch patch;
@@ -314,6 +315,16 @@ static void fix_flac_format(void) {
             break;
         case FF_UNKNOWN: result = "flac unknown_code\n"; break;
         default: result = "flac not_needed\n"; break;
+    }
+    append_diag_line(result, strlen(result));
+
+    switch (tt_find(image.segs, image.count, sizeof(void *) == 8, &patch)) {
+        case FF_FOUND:
+            result = write_code((unsigned char *)(image.base + patch.vaddr), patch.bytes, patch.len) == 0
+                ? "tts_timings fixed\n" : "tts_timings write_failed\n";
+            break;
+        case FF_UNKNOWN: result = "tts_timings unknown_code\n"; break;
+        default: result = "tts_timings not_needed\n"; break;
     }
     append_diag_line(result, strlen(result));
 }

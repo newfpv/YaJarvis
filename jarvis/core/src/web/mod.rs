@@ -27,6 +27,7 @@ mod homeassistant;
 mod home;
 mod home_vendor;
 mod keys;
+mod mcp;
 mod memory;
 mod music;
 mod people;
@@ -38,6 +39,8 @@ mod theme_style;
 mod plugins;
 mod remote_access;
 mod standalone;
+mod storage;
+mod mic_test;
 mod system_sounds;
 pub(crate) use standalone::set_no_alice;
 pub mod state;
@@ -71,6 +74,7 @@ pub struct Web {
     pub plugins: Arc<Host>,
     pub proxy: Arc<Proxy>,
     pub engine: Arc<crate::engine::Engine>,
+    pub mcp: Arc<crate::mcp::Mcp>,
     pub timers: Arc<crate::timers::Timers>,
     pub bio: Arc<crate::bio::BioStore>,
     pub data_dir: PathBuf,
@@ -84,6 +88,7 @@ pub struct Web {
     pub(crate) ha_announce_lock: Arc<tokio::sync::Mutex<()>>,
     wake_update:Arc<tokio::sync::Mutex<()>>,
     pub(crate) sale_prep_lock: Arc<tokio::sync::Mutex<()>>,
+    sessions: auth::Sessions,
     fails: Mutex<HashMap<IpAddr, auth::Fail>>,
     reset_at: Mutex<Option<Instant>>,
 }
@@ -112,12 +117,15 @@ impl Web {
             sale_prep_lock: sale_prep_lock.clone(),
         };
         let wifi_setup = crate::wifi_ap::WifiSetupManager::new(engine.clone(), mdns.clone(), maintenance);
+        let sessions = auth::Sessions::open(&data_dir);
+        let mcp = engine.tools.mcp.clone().unwrap_or_else(|| crate::mcp::Mcp::new(store.clone(), proxy.clone(), &data_dir));
         Arc::new(Web {
-            store, plugins, proxy, engine, timers, bio, data_dir, telemetry, updater, wifi_setup, mdns, tls,
+            store, plugins, proxy, mcp, engine, timers, bio, data_dir, telemetry, updater, wifi_setup, mdns, tls,
             ha_announce_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             ha_announce_lock: Arc::default(),
             wake_update: Arc::default(),
             sale_prep_lock,
+            sessions,
             started: Instant::now(), fails: Mutex::default(), reset_at: Mutex::default(),
         })
     }
@@ -211,6 +219,8 @@ pub fn router(app: App) -> Router {
         .route("/api/update/install", post(update::install))
         .route("/api/update/upload", put(update::upload).layer(DefaultBodyLimit::max(jarvis_station::MAX_BINARY as usize)))
         .route("/api/stats", get(diagnostics::stats))
+        .route("/api/storage", get(storage::get))
+        .route("/api/storage/clear", post(storage::clear))
         .route("/api/health", get(diagnostics::health))
         .route("/api/logs", get(diagnostics::logs))
         .route("/api/logs/hardware", get(diagnostics::hardware))
@@ -284,6 +294,9 @@ pub fn router(app: App) -> Router {
         .route("/api/smartlife/qr", get(home_vendor::smartlife_qr))
         .route("/api/smartlife/refresh", post(home_vendor::smartlife_refresh))
         .route("/api/smartlife", axum::routing::delete(home_vendor::smartlife_logout))
+        .route("/api/mcp", get(mcp::list).post(mcp::add))
+        .route("/api/mcp/{id}", put(mcp::change).delete(mcp::remove))
+        .route("/api/mcp/{id}/refresh", post(mcp::refresh))
         .route("/api/plugins", get(plugins::list))
         .route("/api/plugins/catalog", get(plugins::catalog))
         .route("/api/plugins/install", post(plugins::install))
@@ -430,6 +443,7 @@ pub fn router(app: App) -> Router {
         .route("/api/people/{id}/memory/clear", post(people::memory_clear))
         .route("/api/people/{id}/settings", post(people::settings))
         .route("/api/hw/room-eq", post(standalone::room_eq))
+        .route("/api/hw/mic-test", post(mic_test::start))
         .route("/api/hw/vqe", get(standalone::vqe_get))
         .route("/api/hw/loopback", post(standalone::hw_loopback))
         .route("/api/standalone/no-alice", post(standalone::no_alice))
@@ -527,6 +541,38 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr
 }
 
 const FALLBACK_PORTS: &[u16] = &[8088, 8081, 8090];
+/// Запасной порт, на который панель однажды ушла. После перезагрузки ядро стартует раньше прошивки
+/// и застало бы 8080 свободным: адрес, показанный при установке, перестал бы открываться (#369).
+const KEPT_PORT_FILE: &str = "panel-port";
+
+fn kept_port(data_dir: &std::path::Path) -> Option<u16> {
+    let raw = std::fs::read_to_string(data_dir.join(KEPT_PORT_FILE)).ok()?;
+    raw.trim().parse().ok().filter(|port| FALLBACK_PORTS.contains(port))
+}
+
+/// Панель на запасном порту. Если 8080 вскоре свободен, его держало прежнее ядро
+/// при обновлении, а не прошивка: порт забываем, и в следующий раз панель вернётся на 8080.
+async fn settle_port(data_dir: std::path::PathBuf, host: String, waits: [std::time::Duration; 2]) {
+    for wait in waits {
+        tokio::time::sleep(wait).await;
+        if tokio::net::TcpListener::bind(format!("{host}:8080")).await.is_err() {
+            return;
+        }
+    }
+    remember_port(&data_dir, 8080, false);
+}
+
+/// Записывает запасной порт или забывает его.
+fn remember_port(data_dir: &std::path::Path, port: u16, fallback: bool) {
+    let path = data_dir.join(KEPT_PORT_FILE);
+    if fallback {
+        if kept_port(data_dir) != Some(port) {
+            let _ = jarvis_station::atomic(&path, port.to_string().as_bytes());
+        }
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
 
 fn normalize_bind(addr: &str) -> String {
     if addr.starts_with(':') { format!("0.0.0.0{addr}") } else { addr.to_string() }
@@ -551,14 +597,14 @@ fn system_needs_8080(model_id: &str, no_alice: bool, root: &std::path::Path) -> 
 
 /// Панель может быть привязана к адресу Wi-Fi, а после включения колонки сеть поднимается позже ядра (#205).
 /// Выходить нельзя: вместе с панелью перезапускался бы и голос.
-async fn bind_listener(addr: &str, explicit: bool, no_alice: bool) -> std::io::Result<(tokio::net::TcpListener, u16, bool)> {
+async fn bind_listener(addr: &str, explicit: bool, no_alice: bool, kept: Option<u16>) -> std::io::Result<(tokio::net::TcpListener, u16, bool)> {
     let reserved = system_needs_8080(crate::hardware::station_model().id, no_alice, std::path::Path::new("/"));
     if reserved && !explicit {
         log::info!("веб-настройки: порт 8080 нужен прошивке, панель откроется на запасном");
     }
     let mut waiting = false;
     loop {
-        match bind_listener_for(addr, explicit, reserved).await {
+        match bind_listener_for(addr, explicit, reserved, kept).await {
             Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => {
                 if !waiting {
                     waiting = true;
@@ -576,9 +622,16 @@ async fn bind_listener(addr: &str, explicit: bool, no_alice: bool) -> std::io::R
     }
 }
 
-async fn bind_listener_for(addr: &str, explicit: bool, reserved: bool) -> std::io::Result<(tokio::net::TcpListener, u16, bool)> {
+async fn bind_listener_for(addr: &str, explicit: bool, reserved: bool, kept: Option<u16>) -> std::io::Result<(tokio::net::TcpListener, u16, bool)> {
     let primary = normalize_bind(addr);
     let host = primary.rsplit_once(':').map(|(h, _)| h).unwrap_or("0.0.0.0");
+    if !explicit
+        && primary.ends_with(":8080")
+        && let Some(port) = kept
+        && let Ok(listener) = tokio::net::TcpListener::bind(format!("{host}:{port}")).await
+    {
+        return Ok((listener, port, true));
+    }
     if !explicit && reserved && primary.ends_with(":8080") {
         for &port in FALLBACK_PORTS {
             if let Ok(listener) = tokio::net::TcpListener::bind(format!("{host}:{port}")).await {
@@ -982,7 +1035,19 @@ async fn audio_bridge_set_output(State(app): State<App>, Json(v): Json<Value>) -
 }
 
 pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> {
-    let (listener, port, fallback) = bind_listener(addr, explicit, app.data_dir.join("no-alice").exists()).await?;
+    let kept = if explicit { None } else { kept_port(&app.data_dir) };
+    let no_alice = app.data_dir.join("no-alice").exists();
+    let (listener, port, fallback) = bind_listener(addr, explicit, no_alice, kept).await?;
+    if !explicit {
+        remember_port(&app.data_dir, port, fallback);
+        let reserved = system_needs_8080(crate::hardware::station_model().id, no_alice, std::path::Path::new("/"));
+        // Проверяем при каждом запуске: в прошлый раз колонку могли перезагрузить раньше срока.
+        let primary = normalize_bind(addr);
+        if fallback && !reserved && primary.ends_with(":8080") {
+            let host = primary.rsplit_once(':').map_or("0.0.0.0".into(), |(host, _)| host.to_string());
+            tokio::spawn(settle_port(app.data_dir.clone(), host, [60, 240].map(std::time::Duration::from_secs)));
+        }
+    }
     remote_access::restore(&app.data_dir).await;
     crate::multiroom::restore(&app).await;
     crate::multiroom::house::start(&app);
@@ -999,7 +1064,9 @@ pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> 
     update::automatic(app.clone());
     app.mdns.start(port);
     let domain = app.mdns.active_domain();
-    if fallback {
+    if fallback && kept == Some(port) {
+        log::info!("веб-настройки: панель на прежнем запасном порту, http(s)://<ip колонки>:{port} и http(s)://{domain}:{port}");
+    } else if fallback {
         log::warn!("веб-настройки: порт 8080 занят другим процессом, панель открыта на http(s)://<ip колонки>:{port} и http(s)://{domain}:{port}");
     } else {
         log::info!("веб-настройки: http(s)://<ip колонки>:{port} и http(s)://{domain}");
@@ -1018,7 +1085,7 @@ mod tests {
     #[tokio::test]
     async fn bind_listener_waits_for_an_address_that_is_not_up_yet() {
         // 203.0.113.0/24 — адреса для примеров, на машине их нет: раньше ядро сразу выходило.
-        let wait = tokio::time::timeout(std::time::Duration::from_millis(200), bind_listener("203.0.113.1:0", true, false));
+        let wait = tokio::time::timeout(std::time::Duration::from_millis(200), bind_listener("203.0.113.1:0", true, false, None));
         assert!(wait.await.is_err());
     }
 
@@ -1028,19 +1095,66 @@ mod tests {
         let busy_port = busy.local_addr().unwrap().port();
         let addr = format!("127.0.0.1:{busy_port}");
         // Явно заданный порт не подменяется.
-        assert!(bind_listener(&addr, true, false).await.is_err());
+        assert!(bind_listener(&addr, true, false, None).await.is_err());
         // Автовыбор при занятом порте уходит на запасной свободный порт.
-        let (listener, bound_port, fallback) = bind_listener(&addr, false, false).await.unwrap();
+        let (listener, bound_port, fallback) = bind_listener(&addr, false, false, None).await.unwrap();
         assert!(fallback);
         assert!(FALLBACK_PORTS.contains(&bound_port));
         drop(listener);
         drop(busy);
 
         // Порт, который нужен прошивке, пропускаем заранее.
-        let (street_listener, street_port, street_fallback) = bind_listener_for("127.0.0.1:8080", false, true).await.unwrap();
+        let (street_listener, street_port, street_fallback) = bind_listener_for("127.0.0.1:8080", false, true, None).await.unwrap();
         assert!(street_fallback);
         assert!(FALLBACK_PORTS.contains(&street_port));
         drop(street_listener);
+    }
+
+    #[tokio::test]
+    async fn panel_keeps_the_fallback_port_after_restart() {
+        let root = std::env::temp_dir().join(format!("jarvis-kept-port-{}", crate::settings::rand_hex(4)));
+        std::fs::create_dir_all(&root).unwrap();
+        assert_eq!(kept_port(&root), None);
+        remember_port(&root, 8088, true);
+        assert_eq!(kept_port(&root), Some(8088));
+        std::fs::write(root.join(KEPT_PORT_FILE), "22").unwrap();
+        assert_eq!(kept_port(&root), None, "берём только запасные порты");
+        remember_port(&root, 8081, true);
+        assert_eq!(kept_port(&root), Some(8081));
+        remember_port(&root, 8080, false);
+        assert_eq!(kept_port(&root), None, "панель на 8080 забывает запасной порт");
+
+        // Порт остаётся, если 8080 держит кто-то ещё, и забывается, если заняли его лишь на время.
+        let short = [std::time::Duration::from_millis(1); 2];
+        if let Ok(firmware) = tokio::net::TcpListener::bind("127.0.0.1:8080").await {
+            remember_port(&root, 8081, true);
+            settle_port(root.clone(), "127.0.0.1".into(), short).await;
+            assert_eq!(kept_port(&root), Some(8081));
+            drop(firmware);
+            settle_port(root.clone(), "127.0.0.1".into(), short).await;
+            assert_eq!(kept_port(&root), None);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+
+        // Сохранённый порт занимаем первым, даже если 8080 свободен. С конца списка: соседний тест берёт 8088.
+        let free = FALLBACK_PORTS.iter().rev().copied().find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok());
+        if let Some(port) = free {
+            let (listener, bound, fallback) = bind_listener_for("127.0.0.1:8080", false, false, Some(port)).await.unwrap();
+            assert_eq!((bound, fallback), (port, true));
+            drop(listener);
+        }
+        // Другой адрес панели сохранённый порт не трогает.
+        let (listener, bound, fallback) = bind_listener_for("127.0.0.1:0", false, false, Some(8088)).await.unwrap();
+        assert!(!fallback && bound != 8088);
+        drop(listener);
+
+        // AddrNotAvailable при проверке 8080 не должен стирать сохранённый запасной порт.
+        let root2 = std::env::temp_dir().join(format!("jarvis-kept-port-na-{}", crate::settings::rand_hex(4)));
+        std::fs::create_dir_all(&root2).unwrap();
+        remember_port(&root2, 8088, true);
+        settle_port(root2.clone(), "203.0.113.1".into(), short).await;
+        assert_eq!(kept_port(&root2), Some(8088));
+        std::fs::remove_dir_all(root2).unwrap();
     }
 
     #[test]

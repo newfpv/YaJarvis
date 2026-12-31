@@ -248,7 +248,7 @@
         <small role="status">Распознавание недоступно. Проверьте активацию голосом в настройках колонки.</small>
       {:else}
         {#if word.enabled}
-          <small role="status" style="color:var(--green, #26965a)">● Активно · {word.owner?.name || "для всей колонки"}</small>
+          <small role="status" class="tone-ok">● Активно · {word.owner?.name || "для всей колонки"}</small>
         {:else}
           <small role="status">Слово не активно. Включите его для ассистента.</small>
         {/if}
@@ -469,7 +469,7 @@
   <div class="cx-plug">
     <div class="cx-plug-h">
       <span class="cx-plug-n">{@html icon("puzzle")}<b>О плагине</b></span>
-      <div style="max-width: 100%; width: 8.5rem"><SettingSelect label="Состояние плагина" value={!!installed.enabled} disabled={toggling} onchange={toggle} /></div>
+      <div class="plg-state"><SettingSelect label="Состояние плагина" value={!!installed.enabled} disabled={toggling} onchange={toggle} /></div>
     </div>
     {@render details()}
     {#if installed.error}<p class="note bad">{installed.error}</p>
@@ -505,6 +505,10 @@
     border-top: var(--pref-line, 1px solid var(--line));
     max-width: none;
     padding: 0;
+  }
+  .plg-state {
+    width: 8.5rem;
+    max-width: 100%;
   }
   /* Поля строки делят ширину, галочка занимает сколько нужно. Не влезли — переносятся. */
   .plg-cells {

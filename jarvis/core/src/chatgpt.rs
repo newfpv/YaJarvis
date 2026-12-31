@@ -1,6 +1,8 @@
 //! ChatGPT по подписке: голос (GPT-Live) и «мозг» (Codex) живут в плагине chatgpt, ядро — мост:
 //! звук микрофона уходит плагину (voice.feed), голос и расшифровки приходят событиями voice.event.
 
+pub(crate) mod home;
+
 use crate::{
     journal::Journal,
     plugins::{BoxFut, Host, Runtime, dialog_access::PromptAccess},
@@ -75,7 +77,7 @@ pub struct BrainReply {
 
 pub enum Brain {
     Subscription(Arc<dyn Fn(String) -> BoxFut<Result<BrainReply, String>> + Send + Sync>),
-    Plugin { host: Arc<Host>, id: String, model: String, turn: AtomicUsize },
+    Plugin { host: Arc<Host>, id: String, model: String, turn: AtomicUsize, home: Option<home::LiveHome> },
 }
 
 impl Brain {
@@ -84,7 +86,15 @@ impl Brain {
     }
 
     pub fn plugin_model(host: Arc<Host>, id: &str, model: &str) -> Self {
-        Self::Plugin { host, id: id.to_owned(), model: model.to_owned(), turn: AtomicUsize::new(0) }
+        Self::Plugin { host, id: id.to_owned(), model: model.to_owned(), turn: AtomicUsize::new(0), home: None }
+    }
+
+    pub(crate) fn plugin_with_home(host: Arc<Host>, id: &str, model: &str, tools: Arc<Tools>) -> Self {
+        let mut brain = Self::plugin_model(host, id, model);
+        if let Self::Plugin { home, .. } = &mut brain {
+            *home = Some(home::LiveHome::new(tools));
+        }
+        brain
     }
 
     /// Плагин ведёт собственный диалог. Не передаём историю колонки, настройки
@@ -96,21 +106,59 @@ impl Brain {
     ) -> Result<BrainReply, String> {
         let (host, id, model, turn) = match self {
             Self::Subscription(ask) => return ask(with_history(task)).await,
-            Self::Plugin { host, id, model, turn } => (host, id, model, turn),
+            Self::Plugin { host, id, model, turn, .. } => (host, id, model, turn),
         };
         let current = turn.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let error = "Нет ответа от выбранного помощника. Проверьте подключение.";
-        let query = crate::llm::ask_plugin(host, id, model, "Ответь кратко для озвучивания.",
-            &[], task, None, &[]);
-        let answer = match tokio::time::timeout(Duration::from_secs(35), query).await {
-            Ok(Ok(reply)) => reply.text,
-            // Технические ошибки могут содержать настройки или токены плагина.
+        // Лимит каждого отдельного вызова плагина не меняется.
+        let query = live_plugin_reply(host, id, model, task, || turn.load(Ordering::Acquire) == current);
+        let answer = match tokio::time::timeout(Duration::from_secs(183), query).await {
+            Ok(Ok(reply)) => reply,
+            Err(_) => "Помощник не успел ответить.".to_owned(),
+            // Не произносим технические ошибки плагина.
             _ => error.to_owned(),
         };
         // Перебивание с новой задачей делает прежний голосовой ответ неактуальным.
         let text = if turn.load(Ordering::Acquire) == current { answer } else { String::new() };
         Ok(BrainReply { text, close_dialog: false })
     }
+}
+
+/// Только ответ с явным pending_id разрешает опрос. Исходная команда
+/// отправляется один раз, даже при потере соединения или смене запроса.
+async fn live_plugin_reply(host: &Host, id: &str, model: &str, task: &str, current: impl Fn() -> bool) -> Result<String, ()> {
+    // 24 вызова по 7,5 с у плагина с длинным опросом. Быстрый плагин
+    // тоже не сможет зациклиться до внешнего таймаута.
+    const ATTEMPTS: usize = 24;
+    let mut request = json!({
+        "messages":[{"role":"system","content":"Ответь кратко для озвучивания."},
+                    {"role":"user","content":task}],
+        "tools":[], "live_poll":true
+    });
+    if !model.is_empty() { request["model"] = json!(model); }
+    let mut ticket = String::new();
+    for round in 1..=ATTEMPTS {
+        if !current() { return Ok(String::new()); }
+        let out = host.plugin_chat(id, request, None).await.map_err(|_| ())?;
+        if !current() { return Ok(String::new()); }
+        if out.get("tool_calls").is_some_and(|calls| !calls.is_null() && !calls.as_array().is_some_and(Vec::is_empty)) {
+            return Err(());
+        }
+        let answer = out.as_str().or_else(|| out["text"].as_str()).ok_or(())?.trim();
+        if answer.is_empty() || answer.len() > 32 * 1024 { return Err(()); }
+        let Some(pending) = out.get("pending_id").filter(|v| !v.is_null()) else { return Ok(answer.to_owned()); };
+        let next = pending.as_str().ok_or(())?;
+        if !(16..=80).contains(&next.len())
+            || !next.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            || (!ticket.is_empty() && next != ticket)
+        {
+            return Err(());
+        }
+        if round == ATTEMPTS { return Ok(answer.to_owned()); }
+        if ticket.is_empty() { ticket.push_str(next); }
+        request = json!({"live_poll":true,"poll_id":ticket});
+    }
+    Err(())
 }
 
 static SESSIONS: LazyLock<Mutex<HashMap<String, Weak<ChatGptSession>>>> = LazyLock::new(Mutex::default);
@@ -260,6 +308,11 @@ impl ChatGptSession {
     fn cancel(&self) {
         if let Some(access) = &self.prompt_access { access.close(); }
         self.cancelled.store(true, Ordering::SeqCst);
+        // Не запрашивать следующий статус после закрытия голосовой сессии.
+        if let Some(Brain::Plugin { turn, home, .. }) = &self.brain {
+            if let Some(home) = home { home.close(); }
+            turn.fetch_add(1, Ordering::AcqRel);
+        }
         self.wake.notify_one();
     }
 
@@ -286,7 +339,11 @@ impl ChatGptSession {
             if self.prompt_revoked() { return Err("Разрешение на разговор отозвано".into()); }
             let left = OPEN_TIMEOUT.saturating_sub(t0.elapsed()).max(Duration::from_secs(1));
             let response = if dot_id.is_empty() {
-                n.request("voice.open", json!({"id": self.id, "profile": {"voice": voice, "thread": thread}, "instructions": instructions}), left).await?
+                let mut params = json!({"id": self.id, "profile": {"voice": voice, "thread": thread}, "instructions": instructions});
+                if matches!(self.brain.as_ref(), Some(Brain::Plugin { .. })) {
+                    params["plugin_wait"] = json!(true);
+                }
+                n.request("voice.open", params, left).await?
             } else {
                 // Older plugins must reject the new method instead of calling GPT-Live.
                 if !valid_dot_id(&dot_id) { return Err("Неверный ID Dot".into()); }
@@ -475,6 +532,13 @@ impl Session for ChatGptSession {
         let g = self.done.0.lock().unwrap();
         let _ = self.done.1.wait_timeout_while(g, Duration::from_secs(3), |d| !*d);
     }
+    fn live_home(&self) -> Option<&home::LiveHome> {
+        match self.brain.as_ref()? {
+            Brain::Plugin { home, .. } => home.as_ref(),
+            _ => None,
+        }
+    }
+
     fn dialog(&self) -> &Dialog {
         &self.dialog
     }
@@ -624,9 +688,26 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
         return Ok(Value::String("Команду обрабатывает колонка. Не вызывай сервисы, не переспрашивай и не подтверждай отправку.".into()));
     }
     let t0 = Instant::now();
+    if let Brain::Plugin { home: Some(home), turn, .. } = brain {
+        let outcome = home.delegated(&s.dialog, task).await;
+        if s.cancelled.load(Ordering::SeqCst) || s.dialog.stop_requested() {
+            return Ok(Value::String(String::new()));
+        }
+        match outcome {
+            home::Outcome::Pass => {}
+            home::Outcome::Taken => return Ok(Value::String(String::new())),
+            home::Outcome::Reply(reply) => {
+                turn.fetch_add(1, Ordering::AcqRel);
+                log::info!("GPT-Live → {} за {:.2} с, успех: {}", reply.route, t0.elapsed().as_secs_f64(), reply.ok);
+                return Ok(Value::String(reply.answer));
+            }
+        }
+    }
     log::info!("ChatGPT: делегирование в бэкенд ({} симв.)", task.chars().count());
     let answer = s.dialog.deferred.backend(task, brain.answer(task, |t| s.with_history(t)));
-    let r = match tokio::time::timeout(Duration::from_secs(55), answer).await {
+    // Дать плагину вернуть последнюю реплику до таймаута voice.brain в RTC.
+    let limit = if matches!(brain, Brain::Plugin { .. }) { 186 } else { 55 };
+    let r = match tokio::time::timeout(Duration::from_secs(limit), answer).await {
         Ok(Ok(reply)) => {
             if s.dialog.stop_requested() || s.cancelled.load(Ordering::Acquire) || s.prompt_revoked() {
                 return Ok(Value::String(String::new()));
@@ -645,7 +726,7 @@ pub async fn brain_request(params: Value) -> Result<Value, String> {
             Ok(Value::String(reply_text))
         }
         Ok(Err(e)) => Err(crate::llm::prompt_error(e, s.prompt_access.is_some())),
-        Err(_) => Err("бэкенд не ответил за 55 с".into()),
+        Err(_) => Err(format!("бэкенд не ответил за {limit} с")),
     };
     match &r {
         Ok(_) => log::info!("бэкенд ответил за {:.2} с", t0.elapsed().as_secs_f64()),
@@ -972,9 +1053,27 @@ mod tests {
         }"#).unwrap();
         std::fs::write(plugin.join("main.lua"), r#"return {
             chat = function(req)
+                assert(req.live_poll == true)
+                if req.poll_id then
+                    assert(req.messages == nil and req.tools == nil)
+                    if req.poll_id == "ticket-1111111111" then return "Ready" end
+                    if req.poll_id == "ticket-2222222222" then
+                        return {text="wait",pending_id="ticket-1111111111"}
+                    end
+                    assert(req.poll_id == "ticket-3333333333")
+                    return {text="still waiting",pending_id=req.poll_id}
+                end
                 assert(#req.messages == 2 and req.messages[1].role == "system")
                 assert(req.messages[2].role == "user" and #req.tools == 0 and req.model == nil)
                 local task = req.messages[2].content
+                if task == "slow" then return {text="wait",pending_id="ticket-1111111111"} end
+                if task == "swapped" then return {text="wait",pending_id="ticket-2222222222"} end
+                if task == "forever" then return {text="wait",pending_id="ticket-3333333333"} end
+                if task == "long" then return {text="wait",pending_id=string.rep("a",81)} end
+                if task == "badtype" then return {text="wait",pending_id=true} end
+                if task == "invalid" then return {text="wait",pending_id="not allowed"} end
+                if task == "spoken" then return "pending_id=ticket-1111111111" end
+                if task == "nullpending" then return jarvis.json.decode('{"text":"Done","pending_id":null}') end
                 if task == "err" then error("private error") end
                 if task == "empty" then return "" end
                 if task == "tool" then return {tool_calls={{name="test", id="1", arguments="{}"}}} end
@@ -991,7 +1090,15 @@ mod tests {
             assert!(!reply.close_dialog);
         }
         let unavailable = "Нет ответа от выбранного помощника. Проверьте подключение.";
-        for task in ["err", "empty", "tool"] {
+        assert_eq!(brain.answer("slow", no_history).await.unwrap().text, "Ready");
+        assert_eq!(brain.answer("forever", no_history).await.unwrap().text, "still waiting");
+        assert_eq!(brain.answer("spoken", no_history).await.unwrap().text, "pending_id=ticket-1111111111");
+        assert_eq!(brain.answer("nullpending", no_history).await.unwrap().text, "Done");
+        let visits = std::sync::atomic::AtomicUsize::new(0);
+        let stale = super::live_plugin_reply(&host, "example-llm", "", "slow",
+            || visits.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2).await;
+        assert_eq!(stale.unwrap(), "");
+        for task in ["err", "empty", "tool", "invalid", "long", "badtype", "swapped"] {
             assert_eq!(brain.answer(task, no_history).await.unwrap().text, unavailable);
         }
         host.set_enabled("example-llm", false).await.unwrap();
@@ -1092,7 +1199,7 @@ mod tests {
             person.add("Личное", planet);
             store.set_dialog_speaker(Some(crate::bio::SpeakerMatch {
                 id: id.into(), name: id.into(), profile_id: "main".into(), score: 0.95,
-                confident: true, memory: true, auto_assistant: false,
+                confident: true, memory: true, auto_assistant: false, character: String::new(),
             }));
             let (memory, thread) = voice_memory(&tools, &s, "main");
             assert_eq!(thread, person.thread());

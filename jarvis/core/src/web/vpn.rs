@@ -400,6 +400,113 @@ pub async fn add_subscription(State(app): State<App>, Json(input): Json<Value>) 
     )
 }
 
+static NEXT_SUB_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static SUB_REVS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn sub_rev(id: &str) -> u64 {
+    SUB_REVS.lock().unwrap().get(id).copied().unwrap_or(0)
+}
+
+fn bump_sub_rev(id: &str) -> u64 {
+    let rev = NEXT_SUB_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    SUB_REVS.lock().unwrap().insert(id.to_string(), rev);
+    rev
+}
+
+fn subscription_unchanged(
+    entry: &crate::settings::VpnSubscription,
+    snapshot: &crate::settings::VpnSubscription,
+) -> bool {
+    entry.url == snapshot.url
+        && entry.fingerprint == snapshot.fingerprint
+        && entry.send_hwid == snapshot.send_hwid
+        && entry
+            .nodes
+            .iter()
+            .map(|n| &n.link)
+            .eq(snapshot.nodes.iter().map(|n| &n.link))
+}
+
+#[derive(Debug)]
+enum RefreshCommitError {
+    NotFound,
+    Stale(String),
+    Io(String),
+}
+
+fn apply_refresh_error(
+    store: &crate::settings::Store,
+    snapshot: &crate::settings::VpnSubscription,
+    start_rev: u64,
+    safe_err: &str,
+    req_send_hwid: Option<bool>,
+) {
+    let _ = store.update(|s| -> Result<(), std::io::Error> {
+        if let Some(entry) = s.vpn_subscriptions.iter_mut().find(|x| x.id == snapshot.id)
+            && sub_rev(&snapshot.id) == start_rev
+            && subscription_unchanged(entry, snapshot)
+        {
+            entry.error = safe_err.to_string();
+            if let Some(flag) = req_send_hwid {
+                entry.send_hwid = flag;
+            }
+        }
+        Ok(())
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_refresh_success(
+    store: &crate::settings::Store,
+    snapshot: &crate::settings::VpnSubscription,
+    start_rev: u64,
+    nodes: Vec<crate::settings::VpnSubNode>,
+    now: i64,
+    send_hwid: bool,
+    default_name: &str,
+    header_title: Option<&str>,
+) -> Result<Value, RefreshCommitError> {
+    let mut updated_view = Value::Null;
+    let mut commit_err: Option<RefreshCommitError> = None;
+    let res = store.update(|s| -> Result<(), std::io::Error> {
+        let active_link = s.vless.trim().to_string();
+        let Some(entry) = s.vpn_subscriptions.iter_mut().find(|x| x.id == snapshot.id) else {
+            commit_err = Some(RefreshCommitError::NotFound);
+            return Err(std::io::Error::other("Подписка не найдена"));
+        };
+        if entry.fingerprint != snapshot.fingerprint {
+            commit_err = Some(RefreshCommitError::Stale(
+                "Профиль TLS изменился; обновите подписку снова".into(),
+            ));
+            return Err(std::io::Error::other("stale"));
+        }
+        if sub_rev(&snapshot.id) != start_rev || !subscription_unchanged(entry, snapshot) {
+            commit_err = Some(RefreshCommitError::Stale(
+                "Подписка уже изменилась другим запросом".into(),
+            ));
+            return Err(std::io::Error::other("stale"));
+        }
+        entry.nodes = nodes.clone();
+        entry.updated_at = now;
+        entry.error.clear();
+        entry.send_hwid = send_hwid;
+        if (entry.name.is_empty() || entry.name == default_name)
+            && let Some(t) = header_title
+        {
+            entry.name = t.to_string();
+        }
+        bump_sub_rev(&snapshot.id);
+        updated_view = crate::vpn_sub::subscription_view(entry, &active_link);
+        Ok(())
+    });
+    match (res, commit_err) {
+        (Ok(()), _) => Ok(updated_view),
+        (Err(_), Some(err)) => Err(err),
+        (Err(e), None) => Err(RefreshCommitError::Io(e.to_string())),
+    }
+}
+
 pub async fn refresh_subscription(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -410,9 +517,9 @@ pub async fn refresh_subscription(
     } else {
         serde_json::from_slice::<Value>(&body).ok()
     };
-    let Some(sub) = app
+    let Some((sub, start_rev)) = app
         .store
-        .with(|s| s.vpn_subscriptions.iter().find(|x| x.id == id).cloned())
+        .with(|s| s.vpn_subscriptions.iter().find(|x| x.id == id).cloned().map(|sub| (sub, sub_rev(&id))))
     else {
         return super::reply(StatusCode::NOT_FOUND, json!({"ok": false, "error": "Подписка не найдена"}));
     };
@@ -431,42 +538,34 @@ pub async fn refresh_subscription(
             Ok(res) => res,
             Err(e) => {
                 let safe_err = sanitize_sub_error(e, &sub.url);
-                let _ = app.store.update(|s| -> Result<(), std::io::Error> {
-                    if let Some(entry) = s.vpn_subscriptions.iter_mut().find(|x| x.id == id) {
-                        entry.error = safe_err.clone();
-                        if let Some(flag) = req_send_hwid {
-                            entry.send_hwid = flag;
-                        }
-                    }
-                    Ok(())
-                });
+                apply_refresh_error(&app.store, &sub, start_rev, &safe_err, req_send_hwid);
                 return bad(safe_err);
             }
         };
     let nodes = crate::vpn_sub::validate_nodes(&app.plugins, parsed.links, sub.fingerprint).await;
     let now = jiff::Timestamp::now().as_second();
-    let mut updated_view = Value::Null;
-    if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
-        let active_link = s.vless.trim().to_string();
-        if let Some(entry) = s.vpn_subscriptions.iter_mut().find(|x| x.id == id) {
-            if entry.fingerprint != sub.fingerprint {
-                return Err(std::io::Error::other("Профиль TLS изменился; обновите подписку снова"));
-            }
-            entry.nodes = nodes.clone();
-            entry.updated_at = now;
-            entry.error.clear();
-            entry.send_hwid = send_hwid;
-            if (entry.name.is_empty() || entry.name == default_name)
-                && let Some(t) = &header_title
-            {
-                entry.name = t.clone();
-            }
-            updated_view = crate::vpn_sub::subscription_view(entry, &active_link);
+    let updated_view = match apply_refresh_success(
+        &app.store,
+        &sub,
+        start_rev,
+        nodes,
+        now,
+        send_hwid,
+        &default_name,
+        header_title.as_deref(),
+    ) {
+        Ok(view) => view,
+        Err(RefreshCommitError::NotFound) => {
+            return super::reply(
+                StatusCode::NOT_FOUND,
+                json!({"ok": false, "error": "Подписка не найдена"}),
+            );
         }
-        Ok(())
-    }) {
-        return bad(e.to_string());
-    }
+        Err(RefreshCommitError::Stale(msg)) => {
+            return super::reply(StatusCode::CONFLICT, json!({"ok": false, "error": msg}));
+        }
+        Err(RefreshCommitError::Io(msg)) => return bad(msg),
+    };
     super::reply(
         StatusCode::OK,
         json!({
@@ -483,6 +582,9 @@ pub async fn delete_subscription(State(app): State<App>, Path(id): Path<String>)
         let before = s.vpn_subscriptions.len();
         s.vpn_subscriptions.retain(|x| x.id != id);
         removed = s.vpn_subscriptions.len() < before;
+        if removed {
+            bump_sub_rev(&id);
+        }
         Ok(())
     }) {
         return bad(e.to_string());
@@ -538,6 +640,7 @@ pub async fn subscription_fingerprint(
         }
         entry.fingerprint = fingerprint;
         entry.nodes = nodes;
+        bump_sub_rev(&id);
         if let Some(link) = &next {
             s.vless = link.to_string();
         }
@@ -905,6 +1008,111 @@ mod tests {
         assert!(!res.to_string().contains("secret-uuid-999"));
         assert!(!res.to_string().contains("vless://"));
         let _ = accept.await;
+    }
+
+    #[test]
+    fn stale_refresh_cannot_overwrite_newer_result_error_or_deleted_subscription() {
+        let root = std::env::temp_dir().join(format!(
+            "jarvis-vpn-refresh-{}",
+            crate::settings::rand_hex(8)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::settings::Store::open(root.join("settings.json")).unwrap();
+        let mk_node = |id: &str| crate::settings::VpnSubNode {
+            id: id.into(),
+            link: format!("vless://u@127.0.0.1:443#{id}"),
+            name: id.into(),
+            host: "127.0.0.1".into(),
+            port: 443,
+            network: "tcp".into(),
+            security: "none".into(),
+            sni: String::new(),
+            supported: true,
+            error: String::new(),
+        };
+        let initial = crate::settings::VpnSubscription {
+            id: "sub_rev_test".into(),
+            name: "Main".into(),
+            url: "https://example.test/sub".into(),
+            updated_at: 2000,
+            error: String::new(),
+            send_hwid: false,
+            fingerprint: Default::default(),
+            nodes: vec![mk_node("n0")],
+        };
+        store
+            .update(|s| -> std::io::Result<()> {
+                s.vpn_subscriptions.push(initial.clone());
+                Ok(())
+            })
+            .unwrap();
+
+        // Два параллельных обновления A и B стартуют с одной ревизии.
+        let start_rev = sub_rev(&initial.id);
+        let snap_a = initial.clone();
+        let snap_b = initial.clone();
+        let snap_c = initial.clone();
+
+        // Упавший соседний запрос C выставляет entry.error, но не должен срывать успешный B.
+        apply_refresh_error(&store, &snap_c, start_rev, "transient timeout", None);
+        assert_eq!(store.with(|s| s.vpn_subscriptions[0].error.clone()), "transient timeout");
+
+        // B завершается первым, даже при шаге часов назад (now=1000 < 2000): updated_at берёт реальный now.
+        let view_b = apply_refresh_success(
+            &store,
+            &snap_b,
+            start_rev,
+            vec![mk_node("n_fresh")],
+            1000,
+            false,
+            "Main",
+            None,
+        )
+        .unwrap();
+        assert_eq!(view_b["id"], "sub_rev_test");
+        assert_eq!(store.with(|s| s.vpn_subscriptions[0].updated_at), 1000);
+        assert_eq!(store.with(|s| s.vpn_subscriptions[0].error.clone()), "");
+
+        // Поздний успех A отклоняется как Stale по ревизии и не затирает n_fresh.
+        let res_a = apply_refresh_success(
+            &store,
+            &snap_a,
+            start_rev,
+            vec![mk_node("n_stale")],
+            1000,
+            false,
+            "Main",
+            None,
+        );
+        assert!(matches!(res_a, Err(RefreshCommitError::Stale(_))));
+        assert_eq!(store.with(|s| s.vpn_subscriptions[0].nodes[0].id.clone()), "n_fresh");
+
+        // Поздняя ошибка A не записывается поверх успешного состояния B.
+        apply_refresh_error(&store, &snap_a, start_rev, "network timeout", None);
+        assert_eq!(store.with(|s| s.vpn_subscriptions[0].error.clone()), "");
+
+        // Если подписку удалили во время загрузки -> NotFound вместо 200 null.
+        let snap_before_del = store.with(|s| s.vpn_subscriptions[0].clone());
+        let rev_before_del = sub_rev(&snap_before_del.id);
+        store
+            .update(|s| -> std::io::Result<()> {
+                s.vpn_subscriptions.clear();
+                Ok(())
+            })
+            .unwrap();
+        let res_del = apply_refresh_success(
+            &store,
+            &snap_before_del,
+            rev_before_del,
+            vec![mk_node("n_ghost")],
+            1002,
+            false,
+            "Main",
+            None,
+        );
+        assert!(matches!(res_del, Err(RefreshCommitError::NotFound)));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

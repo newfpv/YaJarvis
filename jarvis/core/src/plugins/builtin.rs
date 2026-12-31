@@ -225,7 +225,17 @@ impl Builtin {
             .map_err(|_| "Провайдер не ответил вовремя".to_string())?
     }
 
+    /// Открыть WebSocket для потокового распознавания речи (`elevenlabs`, `gemini`).
+    pub async fn stt_socket(&self, key: &str, model: &str, language: &str, keyterms: &[String], timeout: Duration) -> Result<jarvis_cloud::Socket, String> {
+        let Self::Cloud(cloud) = self else { return Err("Провайдер не поддерживает потоковое распознавание".into()) };
+        let network = (cloud.services)("network".into(), Value::Null).await?;
+        tokio::time::timeout(timeout, cloud.provider.stt_socket(key, &network, model, language, keyterms)).await
+            .map_err(|_| "Провайдер не ответил вовремя".to_string())?
+    }
+
     /// Execute an in-process streaming LLM request, forwarding text deltas as they arrive.
+    /// The initial `timeout` bounds waiting for the first token; once deltas flow, each token
+    /// extends the deadline by `STREAM_IDLE_TIMEOUT` up to `STREAM_MAX_TOTAL`.
     pub fn request_stream<'a>(
         &'a self,
         method: &'a str,
@@ -234,19 +244,38 @@ impl Builtin {
         on_delta: mpsc::UnboundedSender<String>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'a>> {
         Box::pin(async move {
+            const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+            const STREAM_MAX_TOTAL: Duration = Duration::from_secs(300);
+            let streaming = matches!(
+                self,
+                Self::ChatGpt(_) if method == "codex.request"
+            ) || matches!(
+                self,
+                Self::Cloud(provider) if method == provider.provider.id()
+            );
+            if !streaming {
+                let fut: Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> = match self {
+                    Self::ChatGpt(provider) => Box::pin(provider.request(method, params)),
+                    Self::Cloud(provider) => Box::pin(provider.request(method, params)),
+                };
+                return tokio::time::timeout(timeout, fut)
+                    .await
+                    .map_err(|_| "Провайдер не ответил вовремя".to_string())?;
+            }
+            let (inner_tx, inner_rx) = mpsc::unbounded_channel::<String>();
             let fut: Pin<Box<dyn Future<Output = Result<Value, String>> + Send + '_>> = match self {
-                Self::ChatGpt(provider) if method == "codex.request" => {
-                    Box::pin(provider.codex_stream(params, Some(on_delta)))
-                }
-                Self::ChatGpt(provider) => Box::pin(provider.request(method, params)),
-                Self::Cloud(provider) if method == provider.provider.id() => {
-                    Box::pin(provider.request_stream(params, on_delta))
-                }
-                Self::Cloud(provider) => Box::pin(provider.request(method, params)),
+                Self::ChatGpt(provider) => Box::pin(provider.codex_stream(params, Some(inner_tx))),
+                Self::Cloud(provider) => Box::pin(provider.request_stream(params, inner_tx)),
             };
-            tokio::time::timeout(timeout, fut)
-                .await
-                .map_err(|_| "Провайдер не ответил вовремя".to_string())?
+            run_stream_with_idle_timeout(
+                fut,
+                timeout,
+                STREAM_IDLE_TIMEOUT,
+                STREAM_MAX_TOTAL.max(timeout),
+                on_delta,
+                inner_rx,
+            )
+            .await
         })
     }
 
@@ -277,5 +306,144 @@ impl Builtin {
                 Self::Cloud(provider) => provider.stop(),
             }
         })
+    }
+}
+
+async fn run_stream_with_idle_timeout<F>(
+    fut: F,
+    first_timeout: Duration,
+    idle_timeout: Duration,
+    max_total: Duration,
+    on_delta: mpsc::UnboundedSender<String>,
+    mut inner_rx: mpsc::UnboundedReceiver<String>,
+) -> Result<Value, String>
+where
+    F: Future<Output = Result<Value, String>>,
+{
+    let started = tokio::time::Instant::now();
+    let hard_deadline = started + max_total.max(first_timeout);
+    let mut deadline = (started + first_timeout).min(hard_deadline);
+    let sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(sleep);
+    tokio::pin!(fut);
+    let mut rx_open = true;
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut fut => {
+                while let Ok(delta) = inner_rx.try_recv() {
+                    let _ = on_delta.send(delta);
+                }
+                return res;
+            }
+            delta = inner_rx.recv(), if rx_open => match delta {
+                Some(delta) => {
+                    let _ = on_delta.send(delta);
+                    let next = (tokio::time::Instant::now() + idle_timeout).min(hard_deadline);
+                    if next > deadline {
+                        deadline = next;
+                        sleep.as_mut().reset(deadline);
+                    }
+                }
+                None => rx_open = false,
+            },
+            _ = &mut sleep => {
+                return Err("Провайдер не ответил вовремя".to_string());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stream_timeout_extends_while_deltas_flow() {
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let fut = async move {
+            for i in 0..5 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let _ = in_tx.send(format!("part{i} "));
+            }
+            Ok(json!({"answer": "ok"}))
+        };
+        let res = run_stream_with_idle_timeout(
+            fut,
+            Duration::from_millis(120),
+            Duration::from_millis(120),
+            Duration::from_secs(2),
+            out_tx,
+            in_rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["answer"], "ok");
+        let mut got = Vec::new();
+        while let Ok(d) = out_rx.try_recv() {
+            got.push(d);
+        }
+        assert_eq!(got.len(), 5);
+    }
+
+    #[tokio::test]
+    async fn stream_timeout_fires_on_silent_start_or_midstream_stall() {
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let (_in_tx, in_rx) = mpsc::unbounded_channel();
+        let err = run_stream_with_idle_timeout(
+            std::future::pending::<Result<Value, String>>(),
+            Duration::from_millis(60),
+            Duration::from_millis(60),
+            Duration::from_secs(1),
+            out_tx,
+            in_rx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Провайдер не ответил вовремя");
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let fut = async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = in_tx.send("hello".into());
+            std::future::pending::<Result<Value, String>>().await
+        };
+        let err = run_stream_with_idle_timeout(
+            fut,
+            Duration::from_millis(80),
+            Duration::from_millis(70),
+            Duration::from_secs(1),
+            out_tx,
+            in_rx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Провайдер не ответил вовремя");
+        assert_eq!(out_rx.try_recv().unwrap(), "hello");
+    }
+
+    #[tokio::test]
+    async fn stream_timeout_respects_hard_total_cap() {
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let fut = async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                let _ = in_tx.send("tick".into());
+            }
+        };
+        let err = run_stream_with_idle_timeout(
+            fut,
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            Duration::from_millis(160),
+            out_tx,
+            in_rx,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Провайдер не ответил вовремя");
     }
 }

@@ -239,6 +239,14 @@ pub(crate) fn collect_secrets(s: &crate::settings::Settings) -> Vec<String> {
             push_secret(&mut set, &node.link);
         }
     }
+    for server in &s.mcp_servers {
+        push_secret(&mut set, &server.token);
+        push_secret(&mut set, &server.url);
+        // Ключ бывает и частью адреса: сервер может вернуть его в тексте ошибки.
+        for part in server.url.split(['/', '?', '&', '=']).filter(|part| part.len() >= 12 && part.bytes().any(|b| b.is_ascii_digit()) && !part.contains('.')) {
+            push_secret(&mut set, part);
+        }
+    }
     push_secret(&mut set, &s.password_hash);
     push_secret(&mut set, &s.session_key);
     push_secret(&mut set, &s.ha_bridge_token);
@@ -951,6 +959,8 @@ fn environment_section(data_dir: &Path) -> String {
     let vqe_pid = read("/tmp/jarvisd/vqe.pid");
     let vqe_alive = !vqe_pid.is_empty() && Path::new("/proc").join(&vqe_pid).exists();
     let _ = writeln!(out, "jarvis_vqe_pid: {} alive={}", if vqe_pid.is_empty() { "(нет)" } else { &vqe_pid }, vqe_alive);
+    // Без vqe.ctl ядро не видит jarvis-vqe: выключены «Алиса»/«Яндекс» и проверка микрофонов (#308).
+    let _ = writeln!(out, "vqe_ctl: {}", if crate::vqe_ctl::ctl_path().exists() { "есть" } else { "нет" });
     let leds = sysfs_led_names();
     let _ = writeln!(out, "leds_sysfs: {}", if leds.is_empty() { "(нет)".into() } else { leds.join(", ") });
     let fbs: Vec<String> = sysfs_framebuffers()
@@ -1066,6 +1076,8 @@ pub(crate) struct ReportData {
     pub mic_why: String,
     pub mic_seen: String,
     pub mic_diag: String,
+    /// Сколько секунд назад обновлялся mic.sock.diag: без Алисы он не обновляется (#308).
+    pub mic_diag_age_s: Option<u64>,
     pub leds_available: bool,
     pub wake_model_ready: bool,
     pub speaker_volume: i64,
@@ -1268,7 +1280,11 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
             let _ = writeln!(out, "seen:\n{}", redact_secrets(&data.mic_seen, extra_secrets));
         }
         if !data.mic_diag.is_empty() {
-            let _ = writeln!(out, "diag:\n{}", redact_secrets(&data.mic_diag, extra_secrets));
+            let age = data.mic_diag_age_s.map(|s| format!(" (обновлён {s} с назад)")).unwrap_or_default();
+            let _ = writeln!(out, "diag{age}:\n{}", redact_secrets(&data.mic_diag, extra_secrets));
+            if data.no_alice {
+                let _ = writeln!(out, "note: diag пишет хук внутри Алисы; в режиме без Алисы файл не обновляется");
+            }
         }
         let _ = writeln!(out);
     }
@@ -1336,6 +1352,7 @@ pub async fn report(State(app): State<App>) -> Response {
         ("network".to_string(), network_section(&app, &s)),
         ("plugins_detail".to_string(), plugins_section(&app)),
         ("saved_journal (переживает перезагрузку)".to_string(), crate::logkeep::tail(&app.data_dir, 200)),
+        ("boot_log (запуски колонки, переживает перезагрузку)".to_string(), crate::logkeep::boot_log(&app.data_dir)),
         ("maintenance".to_string(), crate::maintenance::report_section(&app.data_dir)),
         ("runtime".to_string(), runtime_section(&app, &s)),
         ("settings_all".to_string(), settings_section(&s)),
@@ -1356,12 +1373,17 @@ pub async fn report(State(app): State<App>) -> Response {
     sections.push(("health".to_string(), crate::health::report(&crate::health::summary(), app.started.elapsed().as_secs())));
 
     let data_dir = app.data_dir.clone();
-    let (speaker_volume, free_data_mb, mic_seen, mic_diag, jarvis_log, alice_log, media_log, station_ids, fw) =
+    let (speaker_volume, free_data_mb, mic_seen, mic_diag, mic_diag_age_s, jarvis_log, alice_log, media_log, station_ids, fw) =
         tokio::task::spawn_blocking(move || {
             let vol = super::vol();
             let free = crate::plugins::install::free_mb(&data_dir);
             let tap_seen = read_tap_note(Path::new("/tmp/jarvisd/mic.sock.seen"));
             let tap_diag = read_tap_note(Path::new("/tmp/jarvisd/mic.sock.diag"));
+            let tap_diag_age = std::fs::metadata("/tmp/jarvisd/mic.sock.diag")
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .map(|d| d.as_secs());
             let read_tail = |src: &str, max: usize| {
                 tail(&log_path(&data_dir, src), max, "").map_err(|_| "(журнала нет)".to_string())
             };
@@ -1370,6 +1392,7 @@ pub async fn report(State(app): State<App>) -> Response {
                 free,
                 tap_seen,
                 tap_diag,
+                tap_diag_age,
                 read_tail("jarvis", 800),
                 read_tail("alice", 100),
                 read_tail("media", 100),
@@ -1380,7 +1403,7 @@ pub async fn report(State(app): State<App>) -> Response {
             )
         })
         .await
-        .unwrap_or((-1, 0, String::new(), String::new(), Err("(ошибка чтения)".into()), Err("(ошибка чтения)".into()), Err("(ошибка чтения)".into()), vec![], super::firmware_info::FirmwareInfo::default()));
+        .unwrap_or((-1, 0, String::new(), String::new(), None, Err("(ошибка чтения)".into()), Err("(ошибка чтения)".into()), Err("(ошибка чтения)".into()), vec![], super::firmware_info::FirmwareInfo::default()));
 
     if !fw.section.is_empty() {
         sections.insert(0, ("firmware".to_string(), fw.section));
@@ -1400,6 +1423,7 @@ pub async fn report(State(app): State<App>) -> Response {
         mic_why: app.engine.mic.why(),
         mic_seen,
         mic_diag,
+        mic_diag_age_s,
         leds_available: app.engine.leds.available(),
         wake_model_ready: app
             .engine
@@ -1692,6 +1716,7 @@ mod tests {
             mic_why: String::new(),
             mic_seen: "6 0 160".into(),
             mic_diag: "init vqe_sym=1 force_alsa=0 alsa=111".into(),
+            mic_diag_age_s: None,
             leds_available: true,
             wake_model_ready: true,
             speaker_volume: 5,
@@ -1778,7 +1803,8 @@ openai: [REDACTED]"));
             mic_muted: false,
             mic_why: String::new(),
             mic_seen: String::new(),
-            mic_diag: String::new(),
+            mic_diag: "init vqe_sym=1".into(),
+            mic_diag_age_s: Some(90),
             leds_available: true,
             wake_model_ready: true,
             speaker_volume: 5,
@@ -1831,5 +1857,8 @@ openai: [REDACTED]"));
         assert!(report_text.contains("no_alice: true"));
         assert!(report_text.contains("[maind.log (архив — Алиса выключена)]"));
         assert!(!report_text.contains("\n[maind.log]\n"));
+        // Старый diag из прошлого запуска Алисы не выглядит свежим.
+        assert!(report_text.contains("diag (обновлён 90 с назад):\ninit vqe_sym=1"), "{report_text}");
+        assert!(report_text.contains("в режиме без Алисы файл не обновляется"));
     }
 }

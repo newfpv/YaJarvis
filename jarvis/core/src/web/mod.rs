@@ -8,6 +8,7 @@
 //!   - ключи и ссылка VLESS обратно в браузер не отдаются — только «задан, …1234»;
 //!   - строгий CSP, запрет встраивания во фреймы.
 
+mod ambilight;
 pub(crate) mod auth;
 pub(crate) mod backup;
 pub(crate) mod sale_prep;
@@ -202,6 +203,7 @@ pub fn router(app: App) -> Router {
         .route_layer(middleware::from_fn_with_state(app.clone(), wake_profiles::require_plugin));
     let api = Router::new().merge(training)
         .merge(wake_check::routes())
+        .merge(ambilight::routes())
         .route("/api/state", get(state::state))
         .route("/api/hw/battery", post(device::battery))
         .route("/api/sounds", get(system_sounds::list))

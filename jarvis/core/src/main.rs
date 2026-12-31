@@ -49,6 +49,7 @@ mod journal;
 mod rnnt;
 mod offline_voice;
 mod own_voice;
+mod ambilight;
 mod led;
 mod led_face;
 mod led_midi;
@@ -735,6 +736,10 @@ async fn run(f: Flags, store: settings::Store) {
             ..Default::default()
         }
     };
+    #[cfg(target_os = "linux")]
+    if hardware::station_model().id == "station3" {
+        ambilight::init(&f.data);
+    }
     let host = plugins::Host::new(f.data.clone(), hooks);
     let _ = host_cell.set(Arc::downgrade(&host));
     {

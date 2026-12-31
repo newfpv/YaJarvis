@@ -80,6 +80,8 @@ export const settingsIndex = [
   ["Скачать резервную копию", "/security#backup", "бэкап сохранить настройки"],
   ["Восстановить из файла", "/security#backup", "бэкап"],
   ["Положить в копию ключи и пароли", "/security#backup", "бэкап токены секреты"],
+  ["Кеш озвучки", "/storage", "очистить освободить место хранилище"],
+  ["Журналы", "/storage", "очистить освободить место логи хранилище"],
   ["Адрес сервера", "/home-assistant?view=settings&section=Подключение", "home assistant url подключение"],
   ["Долгосрочный токен", "/home-assistant?view=settings&section=Подключение", "home assistant ключ"],
   ["Уборка по комнатам", "/home-assistant?view=settings&section=Уборка", "пылесос комнаты"],
@@ -97,6 +99,7 @@ export const settingsIndex = [
 ];
 
 const sectionNames = {
+  "/storage": "Хранилище",
   "/speaker#alice": "Алиса и Джарвис", "/speaker#audio": "Звук", "/speaker#light": "Свет и часы", "/speaker#house": "Колонки дома",
   "/speaker#bluetooth": "Сеть", "/speaker#modes": "Режимы", "/speaker#wake": "Микрофоны", "/speaker#system": "Система",
   "/memory": "Память", "/connections": "Голос и ИИ", "/security": "Безопасность", "/security#updates": "Обновления",

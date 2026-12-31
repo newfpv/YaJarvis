@@ -1973,6 +1973,16 @@ impl Host {
                 item["models"] = json!(field.options);
                 item["default"] = json!(default);
             }
+            if model_key == "model" && let Some(field) = inner.plugins.get(&id)
+                .and_then(|p| p.manifest.settings.iter().find(|f| f.key=="effort" && f.kind=="select" && !f.options.is_empty())).cloned()
+            {
+                let valid = |v: &&str| field.options.iter().any(|x| x == *v);
+                let saved = inner.settings_of(&id);
+                let value = saved.get("effort").and_then(Value::as_str).filter(valid)
+                    .or_else(||field.default.as_ref().and_then(Value::as_str).filter(valid))
+                    .unwrap_or(&field.options[0]);
+                item["reasoning"] = json!({"options":field.options,"labels":field.option_labels,"value":value});
+            }
             out.push(item);
         }
         out

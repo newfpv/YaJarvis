@@ -1,6 +1,10 @@
 // Отдельные настройки для поиска по панели: [подпись на странице, где она, другие слова].
 // «@» — страница ассистента по умолчанию, четвёртое поле — её вкладка. Подписи должны совпадать с подписями на экране:
 // по ним страница находит строку, прокручивает к ней и подсвечивает.
+// Пятое поле — версия, в которой настройка появилась: после обновления панель отметит её как новую (#253).
+// Третье поле null — настройку не ищем (она на странице внутри раздела), только отмечаем.
+// Шестое поле — что должно быть у колонки, чтобы настройка вообще была на странице (ключ из sidebar.has):
+// без него поиск вёл бы в пустоту, а точка «новое» горела бы зря.
 import { matches } from "./preferences.js";
 
 export const settingsIndex = [
@@ -25,12 +29,13 @@ export const settingsIndex = [
   ["Цвет без обложки", "/speaker#light", "музыка"],
   ["Дисплей во время музыки", "/speaker#light", "экран"],
   ["Анимация во время разговора", "/speaker#light", "экран глаза"],
-  ["Вид глазок", "/speaker#light", "глаза экран"],
-  ["Редактор анимаций", "/speaker#light", "нарисовать экран человечек"],
+  ["Вид глазок", "/speaker#light", "глаза экран", "", undefined, "display"],
+  ["Редактор анимаций", "/speaker#light", "нарисовать экран человечек", "", undefined, "display"],
   ["Имя колонки", "/speaker#house", "переименовать назвать"],
   ["Объединить колонки", "/speaker#house", "дом звонки стереопара"],
   ["Локальный домен", "/speaker#bluetooth", ".local адрес панели"],
   ["Другая сеть Wi-Fi", "/speaker#bluetooth", "вайфай подключить"],
+  ["DNS", "/speaker#bluetooth", "днс сервер имён dhcp роутер", "", undefined, "dns"],
   ["Приём по Bluetooth", "/speaker#bluetooth", "блютуз"],
   ["Блокировка кнопок", "/speaker#modes", "дети"],
   ["Не беспокоить", "/speaker#modes", "тишина уведомления"],
@@ -95,16 +100,22 @@ const sectionNames = {
   "/speaker#alice": "Алиса и Джарвис", "/speaker#audio": "Звук", "/speaker#light": "Свет и часы", "/speaker#house": "Колонки дома",
   "/speaker#bluetooth": "Сеть", "/speaker#modes": "Режимы", "/speaker#wake": "Микрофоны", "/speaker#system": "Система",
   "/memory": "Память", "/connections": "Голос и ИИ", "/security": "Безопасность", "/security#updates": "Обновления",
-  "/security#backup": "Резервная копия", "/home-assistant": "Умный дом", "@": "Ассистент",
+  "/security#backup": "Резервная копия", "/home-assistant": "Умный дом", "/people": "Люди", "@": "Ассистент",
 };
 
 const sectionName = (url) => sectionNames[url.split("?")[0]];
 
 /** Настройки, подходящие под запрос. assistantUrl — страница ассистента по умолчанию. */
-export function findSettings(query, assistantUrl) {
+/** Есть ли настройка на этой колонке. `has` — что колонка умеет; пока это неизвестно, считаем, что есть. */
+export function availableOn(entry, has) {
+  return !entry[5] || !has || Boolean(has[entry[5]]);
+}
+
+export function findSettings(query, assistantUrl, has) {
   if (query.trim().length < 2) return [];
   return settingsIndex
-    .filter(([label, url, keys]) => (url !== "@" || assistantUrl) && matches(query, label, sectionName(url), keys))
+    .filter((entry) => availableOn(entry, has))
+    .filter(([label, url, keys]) => keys !== null && (url !== "@" || assistantUrl) && matches(query, label, sectionName(url), keys))
     .map(([label, url, , tab]) => ({ label, tab, section: sectionName(url), url: url === "@" ? assistantUrl : url }))
     .slice(0, 12);
 }

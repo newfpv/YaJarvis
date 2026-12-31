@@ -19,10 +19,25 @@ test("пустой запрос ничего не добавляет, настр
 
 test("у каждой настройки есть название раздела, повторов нет", () => {
   const seen = new Set();
-  for (const [label, url] of settingsIndex) {
+  for (const [label, url, keys] of settingsIndex) {
     assert.ok(!seen.has(url + label), label);
     seen.add(url + label);
+    // Настройку со страницы внутри раздела поиск не предлагает: ему некуда вести.
+    if (keys === null) {
+      assert.ok(!findSettings(label, "/profiles/p1").some((s) => s.label === label), label);
+      continue;
+    }
     const found = findSettings(label, "/profiles/p1").find((s) => s.label === label);
     assert.ok(found?.section, label);
   }
+});
+
+test("настройку, которой на этой колонке нет, поиск не предлагает", () => {
+  const labels = (has) => findSettings("вид глазок", "/profiles/p1", has).map((s) => s.label);
+  assert.ok(labels({ display: true }).includes("Вид глазок"));
+  assert.ok(!labels({ display: false }).includes("Вид глазок"));
+  // Пока панель не знает, что умеет колонка, ничего не прячем.
+  assert.ok(labels(undefined).includes("Вид глазок"));
+  assert.ok(!findSettings("днс", "", { dns: false }).length);
+  assert.equal(findSettings("днс", "", { dns: true })[0].label, "DNS");
 });

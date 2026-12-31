@@ -1819,6 +1819,7 @@ impl Store {
     pub fn set_dialog_profile(&self, id: Option<String>) {
         if id.is_none() {
             *self.hot.dialog_speaker.write().unwrap() = None;
+            self.hot.dialog_character.write().unwrap().clear();
             self.hot.dialog_voice_active.store(false, Ordering::Release);
         }
         *self.hot.dialog_profile.write().unwrap() = id;
@@ -2431,12 +2432,15 @@ mod tests {
         assert_eq!(store.led_for().listening, "#111111");
 
         store.set_dialog_profile(Some("p2".into()));
+        store.set_dialog_character("c0000kid1".into());
         assert_eq!(store.dialog_profile_id().as_deref(), Some("p2"));
+        assert_eq!(store.dialog_character(), "c0000kid1");
         assert_eq!(store.voice_volume(), 65);
         assert_eq!(store.led_for().listening, "#aaaaaa");
         assert_eq!(store.led_for().brightness, store.get().led.brightness, "яркость кольца общая, не из ассистента");
 
         store.set_dialog_profile(None);
+        assert_eq!(store.dialog_character(), "");
         assert_eq!(store.voice_volume(), 35);
         assert_eq!(store.led_for().listening, "#111111");
 

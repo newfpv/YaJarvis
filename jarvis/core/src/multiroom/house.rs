@@ -50,6 +50,9 @@ struct Home {
     /// Синхронизировать громкость между физическими колонками стереопары/дома.
     #[serde(default)]
     sync_volume: bool,
+    /// На слово активации отвечает одна колонка дома — услышавшая громче (ближайшая).
+    #[serde(default)]
+    wake_arb: bool,
     /// Пользовательский порядок колонок в меню вывода (физические и виртуальные).
     #[serde(default)]
     output_order: Vec<String>,
@@ -60,6 +63,7 @@ struct Peer {
     ip: Ipv4Addr,
     seen: Instant,
     text_notes: bool,
+    wake_arb: bool,
 }
 struct Network {
     home: Home,
@@ -234,6 +238,139 @@ pub(crate) async fn apply_sync_volume_setting(app: &App, enabled: bool) -> Resul
     Ok(())
 }
 
+const WAKE_ARB_CAPABILITY: &str = "wake-arb-v1";
+/// Окно сбора ответов пиров окно перекрывается захватом команды, задержка ответа не растёт.
+const WAKE_ARB_WINDOW_MS: u64 = 400;
+/// Сколько помним своё срабатывание для встречного Wake от пира.
+const WAKE_ARB_RECENT_MS: u64 = 700;
+static LAST_WAKE: Mutex<Option<(Instant, f32, f32, u64)>> = Mutex::new(None);
+
+#[derive(Clone, Debug, PartialEq)]
+struct WakeScore {
+    prob: f32,
+    /// RMS хвоста слова в дБ (тот же буфер, что слушает детектор); микрофоны разных моделей не калибруем.
+    level: f32,
+    id: String,
+}
+
+/// `a` сильнее `b`: уровень округлён до децибела; в том же децибеле решает уверенность, дальше — меньший id.
+/// Квантование вместо попарного окна ±1 дБ: порядок остаётся полным, и ровно одна колонка побеждает.
+fn beats(a: &WakeScore, b: &WakeScore) -> bool {
+    let bucket = |level: f32| (level + 0.5).floor();
+    let (ba, bb) = (bucket(a.level), bucket(b.level));
+    if ba != bb {
+        ba > bb
+    } else if a.prob != b.prob {
+        a.prob > b.prob
+    } else {
+        a.id < b.id
+    }
+}
+
+fn wake_loser(mine: &WakeScore, peers: &[WakeScore]) -> bool {
+    peers.iter().any(|p| beats(p, mine))
+}
+
+/// Ответ на встречный Wake: свои (prob, level) либо нейтральное `ok`; второй флаг — сдаться самому.
+fn wake_reply_for(
+    mine: Option<(f32, f32)>,
+    my_id: &str,
+    peer_id: &str,
+    prob: f32,
+    level: f32,
+) -> (String, bool) {
+    let Some((my_prob, my_level)) = mine else {
+        return ("ok".into(), false);
+    };
+    let me = WakeScore { prob: my_prob, level: my_level, id: my_id.to_string() };
+    let peer = WakeScore { prob, level, id: peer_id.to_string() };
+    (format!("prob={my_prob};level={my_level}"), beats(&peer, &me))
+}
+
+fn parse_wake_reply(s: &str) -> Option<(f32, f32)> {
+    let mut it = s.split(';');
+    let prob = it.next()?.strip_prefix("prob=")?.parse().ok()?;
+    let level = it.next()?.strip_prefix("level=")?.parse().ok()?;
+    Some((prob, level))
+}
+
+fn recent_local_wake() -> Option<(f32, f32, u64)> {
+    LAST_WAKE
+        .lock()
+        .unwrap()
+        .filter(|(at, _, _, _)| at.elapsed() <= Duration::from_millis(WAKE_ARB_RECENT_MS))
+        .map(|(_, p, l, epoch)| (p, l, epoch))
+}
+
+fn wake_incoming_decision(
+    mine: Option<(f32, f32, u64)>,
+    wake_arb_enabled: bool,
+    my_id: &str,
+    peer_id: &str,
+    prob: f32,
+    level: f32,
+) -> (String, Option<u64>) {
+    // Всегда отвечаем собственным замером, чтобы сосед с включённым арбитражем уступил громкой этой колонке.
+    let (reply, surrender) = wake_reply_for(mine.map(|(p, l, _)| (p, l)), my_id, peer_id, prob, level);
+    let epoch = (surrender && wake_arb_enabled).then(|| mine.map(|(_, _, e)| e)).flatten();
+    (reply, epoch)
+}
+
+/// Срабатывание слова записано движком: рассылаем Wake пирам с capability, проигравшая сдаётся молча.
+pub(crate) fn on_wake(prob: f32, level: f32, epoch: u64) {
+    *LAST_WAKE.lock().unwrap() = Some((Instant::now(), prob, level, epoch));
+    let Some(h) = home().filter(|h| h.wake_arb) else { return };
+    let Some(app) = app() else { return };
+    let rt = app.engine.rt.clone();
+    rt.spawn(async move {
+        let mut set = JoinSet::new();
+        for p in peers()
+            .into_iter()
+            .filter(|p| p.wake_arb && p.seen.elapsed() < Duration::from_secs(20))
+        {
+            let id = p.who.id.clone();
+            set.spawn(async move {
+                request(&p, Request::Wake { prob, level }, &[])
+                    .await
+                    .ok()
+                    .and_then(|s| parse_wake_reply(&s))
+                    .map(|(pr, lv)| WakeScore { prob: pr, level: lv, id })
+            });
+        }
+        if set.is_empty() {
+            return;
+        }
+        let mut scores = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(WAKE_ARB_WINDOW_MS);
+        while !set.is_empty() {
+            match tokio::time::timeout_at(deadline, set.join_next()).await {
+                Ok(Some(Ok(Some(s)))) => scores.push(s),
+                Ok(Some(Ok(None) | Err(_))) | Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+        drop(set);
+        let mine = WakeScore { prob, level, id: h.me.id };
+        if wake_loser(&mine, &scores) {
+            app.engine.surrender_wake_arb(epoch);
+        }
+    });
+}
+
+fn set_wake_arb(app: &App, enabled: bool) -> ResultMsg<()> {
+    let mut net = NET.lock().unwrap();
+    let Some(n) = net.as_mut() else {
+        return Err("Сеть недоступна".into());
+    };
+    let mut h = n.home.clone();
+    h.wake_arb = enabled;
+    if save(app, &h).is_err() {
+        return Err("Ошибка записи".into());
+    }
+    n.home = h;
+    Ok(())
+}
+
 pub fn start(app: &App) {
     let path = app.data_dir.join(HOME_FILE);
     let h = match std::fs::read(path) {
@@ -257,6 +394,7 @@ pub fn start(app: &App) {
                 auto: false,
                 left: false,
                 sync_volume: false,
+                wake_arb: false,
                 output_order: vec![],
             };
             if save(app, &h).is_err() {
@@ -437,16 +575,18 @@ async fn discover() -> io::Result<()> {
                     if pending.len()>=8{continue}
                     let expected=n.home.key;
                     pending.spawn(async move{
-                        let mut p=Peer{who,ip,seen:Instant::now(),text_notes:false};
-                        if let Ok(capability)=request(&p,Request::Ping,&[]).await
-                            && let Some(n)=NET.lock().unwrap().as_mut()
-                            && n.home.key==expected{
+                        let mut p=Peer{who,ip,seen:Instant::now(),text_notes:false,wake_arb:false};
+                        if let Ok(capability)=request(&p,Request::Ping,&[]).await{
                                 p.text_notes = capability == NOTE_CAPABILITY;
-                                let before=n.peers.insert(p.who.id.clone(),p);
-                                // Маяки по Wi-Fi теряются, и соседа проверяем заново почти каждую минуту: в журнал
-                                // только новый или пропадавший, иначе строка занимает его половину.
-                                if before.is_none_or(|old|old.seen.elapsed()>Duration::from_secs(600)){
-                                    log::info!("ЯДОМ: защищённое соединение с колонкой установлено");
+                                // Старая колонка на неизвестный Caps молча закрывает одноразовый линк.
+                                p.wake_arb = matches!(request(&p,Request::Caps,&[]).await,Ok(c) if c==WAKE_ARB_CAPABILITY);
+                                if let Some(n)=NET.lock().unwrap().as_mut() && n.home.key==expected{
+                                    let before=n.peers.insert(p.who.id.clone(),p);
+                                    // Маяки по Wi-Fi теряются, и соседа проверяем заново почти каждую минуту: в журнал
+                                    // только новый или пропадавший, иначе строка занимает его половину.
+                                    if before.is_none_or(|old|old.seen.elapsed()>Duration::from_secs(600)){
+                                        log::info!("ЯДОМ: защищённое соединение с колонкой установлено");
+                                    }
                                 }
                         }
                     });
@@ -554,6 +694,8 @@ enum Request {
     SetVolume { key: [u8; 16], percent: i64 },
     SetSyncVolume { key: [u8; 16], enabled: bool },
     Media { key: [u8; 16], op: String },
+    Caps,
+    Wake { prob: f32, level: f32 },
 }
 async fn listen() -> io::Result<()> {
     let socket = TcpListener::bind((Ipv4Addr::UNSPECIFIED, HOME_PORT)).await?;
@@ -583,6 +725,16 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
     };
     let res = match req {
         Request::Ping => Ok(NOTE_CAPABILITY.into()),
+        Request::Caps => Ok(WAKE_ARB_CAPABILITY.into()),
+        Request::Wake { prob, level } => {
+            let mine = recent_local_wake();
+            let arb_on = home().is_some_and(|h| h.wake_arb);
+            let (reply, surrender_epoch) = wake_incoming_decision(mine, arb_on, &h.me.id, &link.peer.id, prob, level);
+            if let Some(epoch) = surrender_epoch {
+                app.engine.surrender_wake_arb(epoch);
+            }
+            Ok(reply)
+        }
         Request::SyncV1(offer) => {
             return timeout(Duration::from_secs(10), library::receive(&app, h, ip, link, offer)).await?;
         }
@@ -2331,7 +2483,7 @@ fn snapshot() -> Value {
         .map(|p| json!({"id":p.who.id,"name":p.who.name,"online":p.seen.elapsed().as_secs()<20,"panel":panel_url(p.ip,p.who.panel_port)}))
         .collect::<Vec<_>>();
     let call=call().map(|c|json!({"name":c.name,"phase":match c.phase.load(Acquire){RING=>"incoming",LIVE=>"live",END=>"ending",_=>"waiting"}}));
-    json!({"name":h.me.name,"note_voice":h.note_voice,"sync_volume":h.sync_volume,"wake":app().as_ref().map(call_wake),"linked":h.key.is_some(),"auto":h.auto,"peers":list,"call":call,"audio":state(),"share":share,
+    json!({"name":h.me.name,"note_voice":h.note_voice,"sync_volume":h.sync_volume,"wake_arb":h.wake_arb,"wake":app().as_ref().map(call_wake),"linked":h.key.is_some(),"auto":h.auto,"peers":list,"call":call,"audio":state(),"share":share,
         "moved":current().is_some_and(|g|*g.output.lock().unwrap()==Output::Remote)})
 }
 pub async fn status() -> Response {
@@ -2435,6 +2587,17 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
             Ok(answer) => result = answer,
             Err(err) => return bad(&err),
         },
+        "wake_arb" => {
+            let enabled = text == "on" || v["enabled"] == true;
+            if let Err(err) = set_wake_arb(&app, enabled) {
+                return bad(&err);
+            }
+            result = if enabled {
+                "Отвечать одной колонкой: включено".into()
+            } else {
+                "Отвечать одной колонкой: выключено".into()
+            };
+        }
         "stop" => {
             match disconnect(&app).await {
                 Ok(answer)=>result=answer,
@@ -3004,7 +3167,7 @@ fn intent_in(text: &str, bluetooth: bool) -> Option<ResultMsg<(Peer, &'static st
             .then(|| Err("Сначала свяжите колонки в настройках дома.".into()));
     };
     let list=peers();
-    let me=Peer{ who:h.me, ip:Ipv4Addr::LOCALHOST, seen:Instant::now(), text_notes:true };
+    let me=Peer{ who:h.me, ip:Ipv4Addr::LOCALHOST, seen:Instant::now(), text_notes:true, wake_arb:false };
     // Объявление на весь дом. Без дома простое «скажи всем…» остаётся разговором с ассистентом.
     if let Some((body, explicit)) = all {
         if h.key.is_some() {
@@ -3363,6 +3526,7 @@ mod tests {
             auto: false,
             left: false,
             sync_volume: false,
+            wake_arb: false,
             output_order: vec![],
         }
     }
@@ -3589,6 +3753,7 @@ mod tests {
             ip: Ipv4Addr::LOCALHOST,
             seen: Instant::now(),
             text_notes: true,
+            wake_arb: false,
         };
         let lite = peer("Лайт", 2);
         let mut network = Network {
@@ -3831,6 +3996,7 @@ mod tests {
             ip: Ipv4Addr::LOCALHOST,
             seen: Instant::now().checked_sub(Duration::from_secs(age)).unwrap_or_else(Instant::now),
             text_notes: true,
+            wake_arb: false,
         };
         let me = peer("Миди", 1, 0);
         let mut list = vec![me.clone(), peer("Старая", 2, 120)];
@@ -3908,6 +4074,7 @@ mod tests {
             ip: Ipv4Addr::LOCALHOST,
             seen: Instant::now(),
             text_notes: true,
+            wake_arb: false,
         };
         let check = |me: &str, other: &str, test: &dyn Fn()| {
             struct Reset;
@@ -4094,5 +4261,77 @@ mod tests {
             assert_eq!(l.read().await.unwrap(), vec![i; 640]);
         }
         task.await.unwrap();
+    }
+    fn score(prob: f32, level: f32, id: &str) -> WakeScore {
+        WakeScore { prob, level, id: id.into() }
+    }
+    #[test]
+    fn wake_arb_louder_wins_then_prob_then_id() {
+        let mine = score(0.9, -20.0, "b");
+        assert!(wake_loser(&mine, &[score(0.1, -18.0, "a")])); // громче на 2 дБ — пир сильнее
+        assert!(!wake_loser(&mine, &[score(0.99, -21.5, "a")])); // тише на децибел — я сильнее
+        assert!(wake_loser(&mine, &[score(0.95, -20.4, "a")])); // тот же децибел — решает prob
+        assert!(!wake_loser(&mine, &[score(0.8, -20.4, "a")]));
+        assert!(wake_loser(&score(0.9, -20.0, "b"), &[score(0.9, -20.0, "a")])); // полный tie — меньший id
+        assert!(!wake_loser(&score(0.9, -20.0, "a"), &[score(0.9, -20.0, "b")]));
+        assert!(!wake_loser(&mine, &[]));
+        // Регрессия цикла на трёх колонках: ровно одна не сдаётся.
+        let (a, b, c) = (score(0.1, -20.0, "a"), score(0.5, -20.4, "b"), score(0.9, -21.2, "c"));
+        let all = [a.clone(), b.clone(), c.clone()];
+        assert!(wake_loser(&a, &all));
+        assert!(!wake_loser(&b, &all));
+        assert!(wake_loser(&c, &all));
+    }
+    #[test]
+    fn wake_reply_and_parse_roundtrip() {
+        assert_eq!(wake_reply_for(None, "me", "peer", 0.9, -20.0), ("ok".into(), false));
+        assert_eq!(
+            wake_reply_for(Some((0.7, -25.0)), "me", "peer", 0.9, -20.0),
+            ("prob=0.7;level=-25".into(), true) // пир громче — сдаюсь, но сообщаю свои
+        );
+        assert_eq!(
+            wake_reply_for(Some((0.7, -15.0)), "me", "peer", 0.9, -20.0),
+            ("prob=0.7;level=-15".into(), false)
+        );
+        assert_eq!(parse_wake_reply("prob=0.7;level=-25"), Some((0.7, -25.0)));
+        assert_eq!(parse_wake_reply("ok"), None);
+        assert_eq!(parse_wake_reply("level=-25;prob=0.7"), None);
+    }
+    #[test]
+    fn wake_arb_half_enabled_reports_score_without_surrendering() {
+        // Если на этой колонке wake_arb выключен, она всё равно отдаёт свой замер,
+        // чтобы сосед с wake_arb=true уступил громкой этой колонке, а сама тихая — не сдаётся.
+        let (reply, surrender) = wake_incoming_decision(Some((0.8, -15.0, 42)), false, "me", "peer", 0.9, -25.0);
+        assert_eq!(reply, "prob=0.8;level=-15");
+        assert_eq!(surrender, None);
+        let (reply, surrender) = wake_incoming_decision(Some((0.7, -28.0, 42)), false, "me", "peer", 0.9, -15.0);
+        assert_eq!(reply, "prob=0.7;level=-28");
+        assert_eq!(surrender, None);
+        // При включённом wake_arb проигравшая колонка уступает строго свой epoch.
+        let (reply, surrender) = wake_incoming_decision(Some((0.7, -28.0, 77)), true, "me", "peer", 0.9, -15.0);
+        assert_eq!(reply, "prob=0.7;level=-28");
+        assert_eq!(surrender, Some(77));
+        // А пир с wake_arb=true, получивший наш более громкий ответ, проигрывает.
+        assert!(wake_loser(&score(0.9, -25.0, "peer"), &[score(0.8, -15.0, "me")]));
+    }
+    #[tokio::test]
+    async fn unknown_request_variant_closes_link_without_answer() {
+        // Компат-основа Caps-зонда: старая колонка на неизвестный вариант молча рвёт линк.
+        let sock = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            incoming(sock.accept().await.unwrap().0, test_home("Маша", 1, 1)).await
+        });
+        let mut l = Link::connect(
+            TcpStream::connect(addr).await.unwrap(),
+            &test_home("Кухня", 1, 2),
+            false,
+        )
+        .await
+        .unwrap();
+        l.send(br#"{"no_such_request":true}"#.to_vec()).await.unwrap();
+        assert!(l.read().await.is_err());
+        let res = tokio::time::timeout(Duration::from_secs(3), task).await;
+        assert!(matches!(res.unwrap(), Ok(Err(_))));
     }
 }

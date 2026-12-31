@@ -305,6 +305,14 @@
       {:else}
         {@render stageModel("stt", "Модель STT", sttKind, models.stt[sttKind])}
       {/if}
+      <div class="f wide">
+        <label for="p-stt-vocab">Словарь STT (необязательно) {@html tip("Редкие слова, имена, ники артистов и термины, которые распознаватель часто путает. Через запятую, точку с запятой или с новой строки; строки с # — комментарии. Работает с ElevenLabs Scribe (v2+, включая потоковый), Google Gemini (обычный и потоковый) и OpenAI.")}</label>
+        <textarea id="p-stt-vocab" rows="3" maxlength="8192"
+          value={profile.stt_vocabulary || ""}
+          placeholder="Например: Теппо, My Mix, WLED"
+          oninput={(e) => onedit({ stt_vocabulary: e.currentTarget.value })}></textarea>
+        <small class="meta">Через запятую, «;» или с новой строки (строки с # игнорируются). До 100 терминов.</small>
+      </div>
       <div class="f">
         <label for="p-llm-engine">2. Текстовая модель (LLM)</label>
         <select id="p-llm-engine" value={profile.llm_engine} onchange={(e) => onedit({ llm_engine: e.currentTarget.value })}>
@@ -465,7 +473,9 @@
           {@render options(providers.tts)}
         </select>
       </div>
-      {#if profile.tts_engine !== "none"}
+      {#if profile.tts_engine === "alice"}
+        <small>Ответы передаются штатной Алисе для озвучки. На колонке должна быть включена Алиса.</small>
+      {:else if profile.tts_engine !== "none"}
         {@render stageModel("tts", "Модель озвучки", ttsKind, models.tts[ttsKind])}
       {/if}
       {#if profile.tts_engine === "gemini" && S.settings?.gemini_tts_stream_allowed}

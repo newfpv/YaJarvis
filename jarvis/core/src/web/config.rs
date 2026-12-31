@@ -75,6 +75,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "memory",
         "context",
         "follow_up_s",
+        "chat_quiet_min",
         "city",
         "timezone",
         "volume",
@@ -331,12 +332,18 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
     next.mic_boost_db = next.mic_boost_db.clamp(MIC_BOOST_DB.0, MIC_BOOST_DB.1);
     next.mic_gain_db = next.mic_gain_db.clamp(MIC_GAIN_DB.0, MIC_GAIN_DB.1);
     next.follow_up_s = next.follow_up_s.clamp(0.0, 30.0);
+    next.chat_quiet_min = next.chat_quiet_min.clamp(1, 30);
     next.volume = next.volume.clamp(0, 100);
     next.music_volume = next.music_volume.clamp(10, 100);
     next.alice_duck_db = next.alice_duck_db.clamp(ALICE_DUCK_DB.0, ALICE_DUCK_DB.1);
     next.room_eq = next.room_eq.map(|v|v.clamp(-6,0));
     next.music_eq = next.music_eq.map(|d| d.clamp(-12, 12));
     next.train_limit_mb = next.train_limit_mb.clamp(1, MAX_TRAIN_LIMIT_MB);
+    if next.memory.provider.starts_with("plugin:") &&
+        (crate::llm::memory_plugin(&next.memory.provider).is_none()
+        || next.memory.model.len() > 160 || next.memory.model.chars().any(char::is_control)) {
+        return Err(invalid("Проверьте идентификатор плагина и модель для памяти"));
+    }
     if next.context.memory_chars != 0 && !(500..=30_000).contains(&next.context.memory_chars) {
         return Err(invalid("Лимит памяти — 0 (стандарт) или от 500 до 30000 символов"));
     }
@@ -405,12 +412,32 @@ async fn apply_dns(app: &App, v: &Value) -> Result<(), String> {
     patch_settings(&mut next, v).map_err(|e| e.to_string())?;
     let data_dir = app.data_dir.clone();
     tokio::task::spawn_blocking(move || {
+        // Режим и серверы панель сохраняет разными запросами: применяем их строго по очереди,
+        // иначе откат одного вернул бы пересыльщику DoH серверы другого.
+        static DNS_APPLY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = DNS_APPLY.lock().unwrap_or_else(|e| e.into_inner());
         let mode = crate::dns::Mode::effective(&next.dns_mode, &next.dns_servers);
         let entries = crate::dns::servers(&next.dns_servers);
+        crate::dns::check_supported(mode, &entries)?;
         if mode == crate::dns::Mode::Custom {
             crate::dns::answers(&entries)?;
         }
-        crate::dns::apply(&data_dir, mode, &entries)
+        // Пересыльщик DoH настраивается до Unbound: проверка после применения идёт уже через него.
+        let doh = crate::dns::wants_doh(mode, &entries);
+        let prev = crate::doh::snapshot();
+        let res = (|| {
+            if doh {
+                crate::doh::configure(&entries, &data_dir)
+                    .map_err(|e| format!("DoH не включился: {e}. Настройка не изменилась."))?;
+            }
+            crate::dns::apply_verified(&data_dir, mode, &entries)
+        })();
+        if res.is_err() && doh {
+            crate::doh::restore(prev);
+        } else if res.is_ok() && !doh {
+            crate::doh::restore(None);
+        }
+        res
     })
     .await
     .map_err(|_| "внутренняя ошибка".to_string())?
@@ -546,8 +573,13 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
     p.llm_plugin = p.llm_plugin.trim().into();
     p.live_delegate_plugin = p.live_delegate_plugin.trim().into();
     p.stt_model = p.stt_model.trim().into();
-    if p.stt_engine == "elevenlabs" && (p.stt_model.contains("realtime") || p.stt_model.ends_with("_live")) {
-        p.stt_model = "scribe_v2".into(); // старая страница панели прислала realtime-модель (#60)
+    p.stt_vocabulary = p.stt_vocabulary.replace('\r', "").trim().into();
+    if p.stt_vocabulary.len() > 8192
+        || p.stt_vocabulary
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return bad("Словарь STT — до 8192 байт без управляющих символов");
     }
     p.llm_model = p.llm_model.trim().into();
     p.gemini_thinking_level = p.gemini_thinking_level.trim().to_ascii_lowercase();
@@ -742,6 +774,9 @@ pub async fn delete_prompt(
     let Some(id) = q.get("id") else {
         return bad("Нужен id");
     };
+    if app.bio.uses_character(id) {
+        return bad("Этот характер выбран у человека в разделе «Люди». Сначала уберите его там");
+    }
     match app.store.update(|s| -> Result<(), std::io::Error> {
         if s.profiles.iter().any(|p| &p.prompt == id) {
             return Err(invalid("Этот характер использует ассистент"));

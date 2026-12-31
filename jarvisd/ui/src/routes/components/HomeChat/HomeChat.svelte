@@ -25,7 +25,7 @@
   let draft = $state("");
   let speak = $state(readVoicePreference());
   let sending = $state(false);
-  const speakerActions = $state({ talk: false, stop: false });
+  const speakerActions = $state({ talk: false, stop: false, chat: false });
   let feed = $state();
   let animate = $state(false);
   let receivedHistory = journal.length > 0;
@@ -60,6 +60,7 @@
       state: speakerState(),
       wakeWord: S.settings.wake_word || "Джарвис",
       talking: S.speaker.talking,
+      chat: S.speaker.chat,
       phase: S.speaker.phase,
       turns: journal,
     };
@@ -149,8 +150,9 @@
     if (speakerActions[action]) return;
     speakerActions[action] = true;
     try {
-      await api("POST", "/api/" + action, undefined, { signal });
+      await api("POST", action === "chat" ? "/api/talk?mode=chat" : "/api/" + action, undefined, { signal });
       if (action === "talk") toast("Слушаю…");
+      if (action === "chat") toast("Режим общения включён. Закончить — «стоп» или «пока»");
     } catch (error) {
       if (!signal.aborted) toast(error.message, true);
     } finally {
@@ -196,6 +198,10 @@
   <button class="ib lg" class:on={speak} id="say-voice" type="button" aria-pressed={speak} onclick={toggleVoice}
     data-tip={speak ? "Ответ прозвучит на колонке. Нажмите, чтобы отвечал только текстом" : "Ответ только текстом. Нажмите, чтобы читал вслух на колонке"}
     aria-label="Читать ответ вслух на колонке">{@html icon(speak ? "voice" : "mute")}</button>
+  {#if snapshot.talking && !snapshot.chat}
+    <button class="ib lg" id="chat-mode" type="button" disabled={speakerActions.chat} onclick={() => controlSpeaker("chat")}
+      data-tip="Режим общения: говорите сколько угодно, разговор не закроется сам" aria-label="Режим общения">{@html icon("repeat")}</button>
+  {/if}
   {#if snapshot.talking}
     <button class="rb" id="stop" type="button" disabled={speakerActions.stop} onclick={() => controlSpeaker("stop")}
       data-tip="Оборвать разговор" aria-label="Стоп">{@html icon("stop", "solid")}</button>

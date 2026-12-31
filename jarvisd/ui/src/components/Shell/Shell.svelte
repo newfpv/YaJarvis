@@ -5,7 +5,7 @@
   import { scrollThumb } from "#helpers/scrollThumb.js";
   import HouseCall from "./HouseCall.svelte";
   import QuickFind from "./QuickFind.svelte";
-  import { onMount, setContext } from "svelte";
+  import { onMount, setContext, untrack } from "svelte";
   import { act, api, icon, observePills, tip, toast } from "#helpers/core.js";
   import { reload } from "#state/panelState.js";
   import { subscribeMusic } from "#state/player.js";
@@ -19,8 +19,9 @@
   let profiles = $derived(sidebar?.profiles || []);
   let page = $derived(navigation?.nav || "home");
   import { destinations as staticDestinations, matches, pluginNav, settingFor } from "#helpers/preferences.js";
-  import { reveal } from "#helpers/reveal.js";
-  import { findSettings } from "#helpers/settingsIndex.js";
+  import { markNew, reveal } from "#helpers/reveal.js";
+  import { findSettings, settingsIndex } from "#helpers/settingsIndex.js";
+  import { newLabels, newSections, openSection, seenNow } from "#helpers/whatsNew.js";
   import { arrangeMenu } from "#helpers/settingsMenu.js";
   import { plCatalog, plLoad, pluginUpdates } from "#state/plugins.js";
   // каталог плагинов, затем вкладки установленных — сразу после него
@@ -79,7 +80,7 @@
   let lastEdited=$state("");
   $effect(()=>{if(page.startsWith("p:")&&page!=="p:new")lastEdited=page.slice(2)});
   let assistant=$derived(profiles.find(p=>p.id===lastEdited)||profiles.find(p=>p.active)||profiles[0]);
-  let found=$derived(findSettings(filter,assistant&&profilePath(assistant.id)));
+  let found=$derived(findSettings(filter,assistant&&profilePath(assistant.id),sidebar?.has));
   onMount(()=>{
     try {
       const saved=JSON.parse(localStorage.getItem(pinKey)||"[]");
@@ -120,6 +121,39 @@
       }
     }
     prevSelected = nextSelected;
+  });
+  // «Новое» после обновления: что человек уже видел, помнит браузер.
+  const seenKey="yajarvis.new.seen";
+  let seen=$state(null);
+  let version=$derived(sidebar?.version || "");
+  let onboarded=$derived(!!sidebar?.onboarded);
+  let fresh=$derived(newSections(settingsIndex,seen,version,sidebar?.has));
+  function keepSeen(next){
+    seen=next;
+    try {localStorage.setItem(seenKey,JSON.stringify(next))}
+    catch {/* память браузера недоступна — пометки вернутся после перезагрузки */}
+  }
+  // Запись создаём, когда состояние колонки уже пришло: иначе давний владелец сошёл бы за новичка.
+  $effect(()=>{
+    if(!version || untrack(()=>seen)?.last===version)return;
+    let saved=untrack(()=>seen);
+    if(!saved){
+      try {saved=JSON.parse(localStorage.getItem(seenKey)||"null")}
+      catch {saved=null}
+    }
+    const next=seenNow(saved,version,onboarded);
+    if(next && next!==untrack(()=>seen))keepSeen(next);
+  });
+  // Раздел открыли: отмечаем в нём новые настройки, а точку у раздела гасим.
+  $effect(()=>{
+    const section=selected;
+    if(!section || !version)return;
+    // Без untrack пометки пропали бы сразу: запись ниже меняет то, от чего они зависят.
+    const labels=untrack(()=>newLabels(settingsIndex,seen,version,section,sidebar?.has));
+    if(!labels.length)return;
+    const stop=markNew(labels);
+    untrack(()=>keepSeen(openSection(seen,section,version)));
+    return stop;
   });
   function closeSettings(){void goto(previous,{replace:true})}
   function keydown(event){
@@ -167,8 +201,18 @@
       else if (travel >= 48 && pos > 72) dockHidden = true;
       else if (travel <= -20) dockHidden = false;
     };
+    // Пока страница едет, нижняя панель телефона не размывает то, что под ней: на слабом телефоне
+    // это главная нагрузка каждого кадра. Через 150 мс после остановки размытие возвращается.
+    let scrollIdle;
     const onWinScroll = () => {
       const doc = document.documentElement;
+      if (!desktop) {
+        doc.classList.add("scrolling");
+        clearTimeout(scrollIdle);
+        scrollIdle = setTimeout(() => doc.classList.remove("scrolling"), 150);
+      } else {
+        doc.classList.remove("scrolling");
+      }
       handleScroll(window, scrollY, doc.scrollHeight - innerHeight);
     };
     const onAnyScroll = (event) => {
@@ -182,10 +226,11 @@
       if (el !== panel && (el.clientHeight < innerHeight * 0.4 || max < 120)) return;
       handleScroll(el, el.scrollTop, max);
     };
-    addEventListener("scroll", onWinScroll, { passive: true });
+    // Прокрутку окна этот же слушатель ловит на document: второй, на window, считал всё дважды.
     document.addEventListener("scroll", onAnyScroll, { passive: true, capture: true });
     return () => {
-      removeEventListener("scroll", onWinScroll);
+      clearTimeout(scrollIdle);
+      document.documentElement.classList.remove("scrolling");
       document.removeEventListener("scroll", onAnyScroll, { capture: true });
     };
   });
@@ -235,7 +280,7 @@
       {#each pins as url (url)}
         {@const entry=destinations.find(d=>d[2]===url)}
         {#if entry && (url!=="/training"||sidebar?.training)}
-          <a href={pinHref(url)} class="pinned-setting" class:on={pinnedHere===url} aria-current={pinnedHere===url?"page":undefined}>{@html icon(entry[3])}{entry[1]}{#if (url === "/plugins" && hasPluginUpdates) || (url === "/security#updates" && sidebar?.updateAvailable) || Boolean(entry[5])}<span class="dot"></span>{/if}</a>
+          <a href={pinHref(url)} class="pinned-setting" class:on={pinnedHere===url} aria-current={pinnedHere===url?"page":undefined}>{@html icon(entry[3])}{entry[1]}{#if (url === "/plugins" && hasPluginUpdates) || (url === "/security#updates" && sidebar?.updateAvailable) || Boolean(entry[5])}<span class="dot"></span>{:else if fresh.has(url)}<span class="dot" role="img" aria-label="Есть новое" title="Есть новое"></span>{/if}</a>
         {/if}
       {/each}
     {/snippet}
@@ -259,18 +304,18 @@
       <a href={profilePath("new")} class="navbtn" id="add-profile">{@html icon("plus")}Новый ассистент</a>
       {#if desktop && pinPos === "bottom"}{@render pinnedLinks()}{/if}
       <div class="nav-sep"></div>
-      <a class="open-preferences" href="/speaker#audio" class:on={modal} data-page="settings">{@html icon("tune")}Настройки{#if sidebar?.updateAvailable || hasPluginUpdates}<span class="dot"></span>{/if}</a>
+      <a class="open-preferences" href="/speaker#audio" class:on={modal} data-page="settings">{@html icon("tune")}Настройки{#if sidebar?.updateAvailable || hasPluginUpdates}<span class="dot"></span>{:else if fresh.size}<span class="dot" role="img" aria-label="Есть новое" title="Есть новое"></span>{/if}</a>
 
     </nav>
     <div class="spacer"></div>
     <button class="navbtn" id="logout" type="button" onclick={logout}>{@html icon("logout")}Выйти</button>
   </aside>
-  {#if active}<QuickFind {profiles} training={sidebar?.training}/>{/if}
+  {#if active}<QuickFind {profiles} training={sidebar?.training} has={sidebar?.has}/>{/if}
   <nav class={["phone-dock", { "dock-hidden": dockHidden }]} aria-label="Быстрый доступ">
     <a href="/" class:on={page==="home"}>{@html icon("grid")}Главная</a>
     <a href="/player" class:on={page==="player"}>{@html icon("music")}Плеер</a>
     <a href="/home-assistant" aria-label="Умный дом" class:on={page==="home-assistant"}>{@html icon("home")}Дом</a>
-    <a href="/speaker" class:on={!!current}>{@html icon("tune")}Настройки{#if sidebar?.updateAvailable || hasPluginUpdates}<span class="dot" role="img" aria-label="Есть обновление"></span>{/if}</a>
+    <a href="/speaker" class:on={!!current}>{@html icon("tune")}Настройки{#if sidebar?.updateAvailable || hasPluginUpdates}<span class="dot" role="img" aria-label="Есть обновление"></span>{:else if fresh.size}<span class="dot" role="img" aria-label="Есть новое"></span>{/if}</a>
     <a id="assistant-picker" href={profilePath(assistant?.id||"new")} class:on={page.startsWith("p:")}>{@html icon("mic")}Ассистент</a>
   </nav>
   <dialog class="assistant-sheet" bind:this={chooser} aria-labelledby="who-title">
@@ -303,7 +348,7 @@
           <h3>{group.title}</h3>
           {#each group.links as [,title,url,glyph,,hasUpdate] (url)}
           <div class="pref-row" class:chosen={selected===url}>
-            <a href={url} class:on={selected===url} aria-current={selected===url?"page":undefined} title={title}>{@html icon(glyph)}<span class="pref-t">{title}</span>{#if (url === "/plugins" && hasPluginUpdates) || (url === "/security#updates" && sidebar?.updateAvailable) || hasUpdate}<span class="dot"></span>{/if}</a>
+            <a href={url} class:on={selected===url} aria-current={selected===url?"page":undefined} title={title}>{@html icon(glyph)}<span class="pref-t">{title}</span>{#if (url === "/plugins" && hasPluginUpdates) || (url === "/security#updates" && sidebar?.updateAvailable) || hasUpdate}<span class="dot"></span>{:else if fresh.has(url)}<span class="dot" role="img" aria-label="Есть новое" title="Есть новое"></span>{/if}</a>
             {#if desktop}
             <button type="button" class="pin-section" aria-pressed={pins.includes(url)}
               aria-label={(pins.includes(url)?"Убрать из меню — ":"Добавить в меню — ")+title}
@@ -375,6 +420,8 @@
   @media(max-width:860px) {
     .phone-dock {position:fixed;z-index:45;bottom:max(10px,env(safe-area-inset-bottom));left:max(10px,env(safe-area-inset-left));right:max(10px,env(safe-area-inset-right));max-width:510px;margin:auto;border-radius:21px;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);background:color-mix(in srgb,var(--card) 82%,transparent);-webkit-backdrop-filter:blur(22px) saturate(165%);backdrop-filter:blur(22px) saturate(165%);border:1px solid var(--soft-line);box-shadow:0 8px 26px #0003;padding:4px;transition:transform .22s ease,opacity .2s ease}
     .phone-dock.dock-hidden {transform:translateY(calc(100% + 28px));opacity:0;pointer-events:none}
+    :global(html.scrolling) .phone-dock,.phone-dock.dock-hidden {-webkit-backdrop-filter:none;backdrop-filter:none}
+    :global(html.scrolling) .phone-dock {background:color-mix(in srgb,var(--card) 94%,transparent)}
     .phone-dock a,.phone-dock button {min-width:0;display:flex;flex-direction:column;gap:4px;justify-content:center;align-items:center;border-radius:16px;min-height:54px;background:transparent;border:none;text-decoration:none;color:var(--fg2);font:650 clamp(9px,2.7vw,12px)/1.3 var(--sans);padding:0}
     .phone-dock :global(.ic) {width:22px;height:22px}
     .phone-dock a {position:relative}

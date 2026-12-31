@@ -4,7 +4,18 @@ function jarvisLoad(point) {
   return Math.min(100, Math.max(0, (point.me + point.me_mem_pct) / 2));
 }
 
-export function readMetrics(system = {}, points = []) {
+// Память колонки — от 87 МБ на Мини 2 до нескольких гигабайт на Станции 3.
+function storage({ disk_total_mb: total, disk_free_mb: free } = {}, points) {
+  const big = total >= 2048;
+  const size = (mb) => (big ? Math.round(mb / 102.4) / 10 : mb);
+  return {
+    id: "disk", label: "Хранилище", value: total && free != null ? size(total - free) : null, unit: big ? "ГБ" : "МБ",
+    total: total ? size(total) : null,
+    series: points.map((p) => (total && p.disk ? total - p.disk : null)),
+  };
+}
+
+export function readMetrics(system = {}, points = [], { showStorage = false } = {}) {
   const { temp_c, mem_total_mb, mem_avail_mb, wifi_dbm } = system;
   const used = mem_total_mb && mem_avail_mb != null ? mem_total_mb - mem_avail_mb : null;
   // The very first sample after boot has no CPU delta.
@@ -21,6 +32,7 @@ export function readMetrics(system = {}, points = []) {
       id: "mem", label: "Память", value: used, unit: "МБ", total: mem_total_mb,
       series: points.map((p) => p.mem),
     },
+    ...(showStorage ? [storage(system, points)] : []),
     {
       id: "cpu", label: "Процессор", value: cpu == null ? null : Math.round(cpu), unit: "%",
       series: deltas.map((p) => p.cpu),

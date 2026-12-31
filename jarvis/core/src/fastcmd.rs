@@ -428,6 +428,21 @@ pub fn home_request(text: &str) -> bool {
     home_like(&n) || HOME_WORDS.is_match(&n) || n.split_whitespace().any(crate::delayed::is_verb)
 }
 
+/// A single immediate device command. Keep questions, media, delayed or mixed
+/// requests with the selected assistant or the speaker's scheduler.
+pub(crate) fn direct_home_command(text: &str) -> bool {
+    let n = norm_text(text);
+    let bare = strip_lead(&n);
+    if bare.split_whitespace().count() > 9 || ALICE_THINGS.is_match(&bare)
+        || bare.split_whitespace().any(|w| matches!(w,
+            "и" | "или" | "а" | "если" | "когда" | "потом" | "не" | "через" | "завтра" | "позже" | "после" | "пока" | "перед"))
+    {
+        return false;
+    }
+    home_command_local(text).is_some()
+        || (bare.starts_with("установи ") && HOME_WORDS.is_match(&bare))
+}
+
 pub fn strip_lead(n: &str) -> String {
     LEAD_RE.replace(n, "").into_owned()
 }

@@ -68,7 +68,7 @@ pub(crate) struct SalePrepReport {
     pub errors: Vec<String>,
 }
 
-const PRESERVE_JARVIS_FILES: &[&str] = &[
+pub(crate) const PRESERVE_JARVIS_FILES: &[&str] = &[
     "jarvisd",
     "jarvis-supervisor",
     "jarvisd.sh",
@@ -93,6 +93,8 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "settings.json",
     "secrets.key",
     "settings.json.tmp",
+    super::auth::SESSIONS_FILE,
+    "panel-sessions.write",
     "speaker-group.json",
     "speaker-home.json",
     "speaker-sync",
@@ -105,13 +107,16 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "chatgpt-chat-archive.jsonl",
     "profile-memory",
     "gemini-quota.json",
+    "mcp-tools.json",
     "timers.json",
     "delayed.json",
     "timers-missed.json",
+    "timers-notes.json",
     "voiceprints.json",
     "libtflite.so",
     "bio_lingware",
     "music-recent.json",
+    "music-blocklist.json",
     "counter.json",
     "restore-plugins.json",
     ".restore-transaction",
@@ -138,6 +143,8 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "speaker-volume",
     "jarvisd.log",
     "jarvisd.prev.log",
+    "boot.log",
+    "panel-port",
     "journal",
     "remote-access.json",
     "wireguard.conf",
@@ -698,6 +705,8 @@ mod tests {
         for secret in [
             "settings.json",
             "secrets.key",
+            super::super::auth::SESSIONS_FILE,
+            "panel-sessions.write",
             "seed.json",
             "chatgpt-chat.json",
             "timers.json",
@@ -759,6 +768,8 @@ mod tests {
         }
         for gone in [
             "settings.json",
+            super::super::auth::SESSIONS_FILE,
+            "panel-sessions.write",
             "seed.json",
             "chatgpt-chat.json",
             "timers.json",

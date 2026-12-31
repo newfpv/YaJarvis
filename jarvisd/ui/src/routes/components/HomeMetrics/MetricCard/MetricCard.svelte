@@ -3,14 +3,15 @@
 
   let { metric } = $props();
   let paths = $derived(sparkPaths(metric.series, 160, 46));
+  const show = (value) => String(value).replace(".", ",");
 </script>
 
 <div class="kpi" id={"k-" + metric.id}>
   <span class="label">{metric.label}</span>
   <div class="value">
-    <b>{metric.value ?? "—"}</b>
+    <b>{metric.value == null ? "—" : show(metric.value)}</b>
     {#if metric.value != null}
-      <span>{#if metric.total}<span class="detail">из {metric.total}&nbsp;</span>{/if}{metric.unit}</span>
+      <span>{#if metric.total}<span class="detail">из {show(metric.total)}&nbsp;</span>{/if}{metric.unit}</span>
     {/if}
   </div>
   {#if paths}

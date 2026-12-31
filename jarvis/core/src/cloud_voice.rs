@@ -82,6 +82,23 @@ impl Default for VoiceOptions {
     }
 }
 
+// A slow handshake can outlast the whole question. Four seconds is a target,
+// never a reason to discard speech. Keep 200 ms before the first signal.
+fn trim_initial_silence(pending: &mut Vec<i16>) -> usize {
+    const RATE: usize = crate::audio::MIC_RATE as usize;
+    let excess = pending.len().saturating_sub(4 * RATE);
+    if excess == 0 {
+        return 0;
+    }
+    let guard = RATE / 5;
+    let threshold = crate::session::quiet_threshold(0);
+    let quiet = pending.iter().take(excess + guard)
+        .take_while(|v| v.unsigned_abs() <= threshold).count();
+    let removed = quiet.saturating_sub(guard);
+    pending.drain(..removed);
+    removed
+}
+
 fn max_samples_per_tick(provider_id: &str, samples_per_tick: usize) -> usize {
     if provider_id == "openai" {
         // OpenAI Realtime rejects append bursts faster than 1.2x real time.
@@ -1090,11 +1107,9 @@ impl Voice {
                         if !started {
                             started = true;
                             if self.id == "openai" {
-                                let max_buf = 4 * crate::audio::MIC_RATE as usize;
                                 let mut pending = self.pending.lock().unwrap();
-                                if pending.len() > max_buf {
-                                    let drop_n = pending.len() - max_buf;
-                                    pending.drain(..drop_n);
+                                if !pending.is_empty() {
+                                    trim_initial_silence(&mut pending);
                                 }
                             }
                             let _ = ready.try_send(Ok(()));
@@ -1867,6 +1882,31 @@ fn eleven_session(profile: &Profile, language: &str, instructions: &str, tools: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slow_connection_keeps_the_wake_word_and_question_in_order() {
+        for (total, onset, end) in [(6790, 1210, 3601), (6030, 3010, 4475), (9000, 0, 6000)] {
+            let mut audio = vec![0i16; total * 16];
+            for (i, sample) in audio[onset*16..end*16].iter_mut().enumerate() {
+                *sample = if i % 2 == 0 { i16::MIN } else { 500 };
+            }
+            let mut queued = Vec::new();
+            for frame in audio.chunks(1280) { queue_mic(&mut queued, frame); }
+            let removed = trim_initial_silence(&mut queued);
+            assert_eq!(removed, (onset * 16).saturating_sub(3200).min((total - 4000) * 16));
+            assert_eq!(queued, audio[removed..]);
+        }
+    }
+
+    #[test]
+    fn initial_silence_trim_is_bounded_and_idempotent() {
+        for ms in [10usize, 4000, 4001, 20000] {
+            let mut samples = vec![0; ms * 16];
+            assert_eq!(trim_initial_silence(&mut samples), ms.saturating_sub(4000) * 16);
+            assert_eq!(samples.len(), ms.min(4000) * 16);
+            assert_eq!(trim_initial_silence(&mut samples), 0);
+        }
+    }
 
     #[test]
     fn a_call_to_a_tool_that_was_not_given_gets_a_useful_answer() {

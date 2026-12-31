@@ -5387,9 +5387,15 @@ impl Engine {
     fn play_plugin_opening(&self, opening: &PluginOpening, p: &Profile, epoch: u64) -> Option<Instant> {
         let cancelled = || self.speech_generation() != epoch || self.mic.is_muted();
         if cancelled() || self.plugin_opening_available(opening).is_err() { return None; }
-        let Ok(sample) = self.render_phrase(p, &opening.text, Duration::from_secs(20), &cancelled, true) else {
-            if !cancelled() { log::warn!("плагин: не удалось озвучить первую реплику"); }
-            return None;
+        let sample = if p.is_classic() && p.effective_tts_engine() == "alice" {
+            // Quasar plays in place. There is no PCM sample to export.
+            None
+        } else {
+            let Ok(sample) = self.render_phrase(p, &opening.text, Duration::from_secs(20), &cancelled, true) else {
+                if !cancelled() { log::warn!("плагин: не удалось озвучить первую реплику"); }
+                return None;
+            };
+            Some(sample)
         };
         if cancelled() || self.plugin_opening_available(opening).is_err() { return None; }
         {
@@ -5397,7 +5403,17 @@ impl Engine {
             struct Speaking<'a>(&'a AtomicBool);
             impl Drop for Speaking<'_> { fn drop(&mut self) { self.0.store(false, Ordering::SeqCst); } }
             let _speaking = Speaking(&self.saying);
-            self.play_sample(&sample, epoch, None, true).ok()?;
+            if let Some(sample) = sample {
+                self.play_sample(&sample, epoch, None, true).ok()?;
+            } else {
+                if !alice::present() || self.store.with(|s| s.standalone_no_alice) { return None; }
+                let interrupted = || cancelled() || self.st.lock().unwrap().aborted;
+                if alice::vocalize(&opening.text, Duration::from_secs(20), interrupted).is_err() {
+                    log::warn!("плагин: не удалось озвучить первую реплику Алисой");
+                    return None;
+                }
+                if interrupted() { return None; }
+            }
             // Облачные движки не поддерживают expect_reply_echo. Отсечь общий
             // акустический хвост до включения прослушивания и смены индикации.
             std::thread::sleep(ECHO_TAIL);

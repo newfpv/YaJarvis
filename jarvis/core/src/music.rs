@@ -643,6 +643,13 @@ impl Music {
         self.state.lock().unwrap().playing
     }
 
+    pub(crate) fn voice_source(&self) -> Option<String> {
+        if self.plugin_playing() { return self.active_provider_id(); }
+        self.voice_pause.lock().unwrap().as_ref()
+            .filter(|p| p.seq == self.transport_seq.load(Ordering::Acquire))
+            .map(|p| p.provider.clone())
+    }
+
     pub(crate) fn alice_playing(&self) -> bool {
         self.alice.lock().unwrap().playing()
     }
@@ -976,9 +983,12 @@ impl Music {
         Ok(default_provider(providers, &preferred))
     }
 
-    /// Куда идёт новый запуск, если сервис не назвали: в основной источник из настроек.
+    /// Указанный сервис важнее играющего. Пауза не меняет основной источник.
     /// Чужой трек на паузе его не перебивает, очередь остаётся за тем, кто играет.
     fn resolve_start(&self, host: &Host, requested: Option<&str>, queue: bool) -> Result<MusicProvider, String> {
+        if requested.is_none_or(|s| s.trim().is_empty()) && let Some(id) = self.voice_source() {
+            return self.resolve_provider(host, Some(&id));
+        }
         if !queue
             && requested.is_none_or(|s| s.trim().is_empty())
             && let Some(id) = self.preferred.get().map(|f| f()).filter(|s| !s.is_empty())
@@ -2191,6 +2201,14 @@ impl Music {
     }
 
     pub async fn control(&self, host: &Host, text: &str) -> Option<String> {
+        self.control_impl(host, text, false).await
+    }
+
+    pub(crate) async fn voice_control(&self, host: &Host, text: &str) -> Option<String> {
+        self.control_impl(host, text, true).await
+    }
+
+    async fn control_impl(&self, host: &Host, text: &str, voice: bool) -> Option<String> {
         if deferred_stop(text) {
             return Some(DEFERRED_STOP_REPLY.into());
         }
@@ -2200,7 +2218,7 @@ impl Music {
             .into_iter().find_map(|s| normalized.strip_suffix(s));
         if let Some((op, _, _)) = phone_only.and_then(self::command) {
             return Some(match self.phone_command(op).await {
-                Some(Ok(s)) => s.into(),
+                Some(Ok(s)) => control_success(voice, op, s),
                 Some(Err(e)) => e,
                 None => "Нет активного плеера телефона по Bluetooth.".into(),
             });
@@ -2210,7 +2228,7 @@ impl Music {
             && !(matches!(*op, "dont_recommend" | "allow_recommend")
                 && args.get("name").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()))
             && let Some(result) = self.phone_command(op).await {
-            return Some(result.map(str::to_owned).unwrap_or_else(|e| e));
+            return Some(result.map(|s| control_success(voice, op, s)).unwrap_or_else(|e| e));
         }
         if let Some((op @ ("dont_recommend" | "allow_recommend"), args, _)) = command {
             let source_hint = match_source_hint(&host.music_providers(), text);
@@ -2223,7 +2241,7 @@ impl Music {
             if *op == "shuffle" { return Some("Я не управляю порядком треков Алисы.".into()); }
             return Some(match self.alice_control(op, args).await {
                 Ok(()) if *op == "related" => "Переключаю трек.".into(),
-                Ok(()) => (*answer).into(),
+                Ok(()) => control_success(voice, op, answer),
                 Err(e) => format!("Не получилось: {e}"),
             });
         }
@@ -2257,8 +2275,32 @@ impl Music {
                 "Этот источник не умеет перемешивать текущую очередь.".into(),
             Err(e) => format!("Не получилось: {e}"),
             Ok(v) if op == "related" => format_related_reply(v, false, answer),
-            Ok(_) => answer.into(),
+            Ok(_) => control_success(voice, op, answer),
         })
+    }
+}
+
+// Смену трека, паузу и возобновление слышно сразу. Голосовое подтверждение
+// перекрывает начало музыки и мешает следующей команде. Только после успеха
+// возвращаем Some("") вызывающему коду, чтобы команда не ушла повторно в LLM.
+// Текстовый чат, результаты инструментов и сообщения об ошибках сохраняем.
+fn control_success(voice: bool, op: &str, answer: &str) -> String {
+    if voice && matches!(op, "next" | "prev" | "pause" | "resume" | "stop" | "toggle") {
+        String::new()
+    } else {
+        answer.to_owned()
+    }
+}
+
+#[test]
+fn voice_transport_is_silent_only_on_success() {
+    for text in ["Дальше", "предыдущий трек", "пауза", "продолжить", "выключи музыку"] {
+        let (op, _, answer) = command(text).unwrap();
+        assert_eq!(control_success(true,op,answer), "", "{text}");
+        assert_eq!(control_success(false,op,answer), answer);
+    }
+    for op in ["status","upcoming","like","related"] {
+        assert_eq!(control_success(true,op,"ответ"), "ответ");
     }
 }
 
@@ -3655,6 +3697,8 @@ pub struct MusicTurnTracker {
     played_title: Option<String>,
     other_tools: bool,
     keep_talking: bool,
+    action: bool,
+    information: bool,
 }
 
 impl MusicTurnTracker {
@@ -3663,6 +3707,17 @@ impl MusicTurnTracker {
     }
 
     pub fn observe_tool(&mut self, name: &str, args: &str, result: &str) {
+        let fields = serde_json::from_str::<Value>(args).unwrap_or_default();
+        let op = fields["action"].as_str().unwrap_or_default();
+        match name {
+            "get_context" => {}
+            "schedule" | "delayed_action" | "bluetooth" if matches!(op,"remaining"|"list"|"status") => self.information = true,
+            "music_control" if fields["command"].as_str().is_some_and(player_question) => self.information = true,
+            "play_music" | "music_control" | "alice_command" | "set_speaker_volume" |
+            "schedule" | "delayed_action" | "bluetooth" | "set_lamp" | "speaker_scenario" |
+            "smart_home" => self.action = true,
+            _ => self.information = true,
+        }
         if name == "play_music" || name == "music_control" {
             if let Ok(v) = serde_json::from_str::<Value>(args)
                 && v.get("keep_talking").and_then(Value::as_bool) == Some(true)
@@ -3681,6 +3736,10 @@ impl MusicTurnTracker {
         }
     }
 
+    pub fn close_after_command(&self, answer: &str) -> bool {
+        self.should_close(answer) || (self.action && !self.information && !self.keep_talking && !answer.contains('?'))
+    }
+
     pub fn should_close(&self, answer: &str) -> bool {
         should_auto_close_after_music(
             self.played_title.as_deref(),
@@ -3688,6 +3747,29 @@ impl MusicTurnTracker {
             self.keep_talking,
             answer,
         )
+    }
+}
+
+pub(crate) fn player_question(text: &str) -> bool {
+    let s = fastcmd::norm_text(text);
+    s.split_whitespace().next().is_some_and(|w| matches!(w,"что"|"кто"|"какой"|"какая"|"какие"|"сколько"|"чья"|"чей"))
+}
+
+#[test]
+fn close_after_command_preserves_information_and_questions() {
+    for name in ["play_music","music_control","alice_command","set_speaker_volume","smart_home","schedule"] {
+        let mut t = MusicTurnTracker::default();
+        t.observe_tool("get_context", "{}", "{}");
+        t.observe_tool(name, "{}", "Запрос передан");
+        assert!(t.close_after_command("Готово"), "{name}");
+        assert!(!t.close_after_command("Какую станцию?"));
+        t.observe_tool("get_weather","{}","ясно");
+        assert!(!t.close_after_command("Сегодня ясно"));
+    }
+    for (name,args) in [("schedule",r#"{"action":"list"}"#),("music_control",r#"{"command":"Что играет"}"#),("get_speaker_volume","{}"),("play_music",r#"{"keep_talking":true}"#)] {
+        let mut t = MusicTurnTracker::default();
+        t.observe_tool(name,args,"ответ");
+        assert!(!t.close_after_command("ответ"));
     }
 }
 
@@ -4264,6 +4346,10 @@ mod tests {
             assert!(m.state().playing, "{text}");
             m.call(&host, "pause", Value::Null).await.unwrap();
         }
+        assert_eq!(m.voice_control(&host,"продолжить").await.as_deref(),Some(""));
+        assert!(m.state().playing);
+        assert_eq!(m.voice_control(&host,"пауза").await.as_deref(),Some(""));
+        assert!(m.state().paused);
         m.transport(&host, "resume", Value::Null).await.unwrap();
         assert!(m.state().playing);
         host.stop_all().await;
@@ -4852,6 +4938,8 @@ mod tests {
         for query in ["музыка", "Кино", "мои лайки", "плейлист В дорогу"] {
             music.play(&host, "моя волна", false).await;
             assert_eq!(played(&music), ("yandex-music".into(), "моя волна".into()));
+            assert_eq!(music.resolve_start(&host, None, false).unwrap().id, "yandex-music");
+            assert_eq!(music.resolve_start(&host, Some("youtube"), false).unwrap().id, "youtube");
             music.transport(&host, "pause", Value::Null).await.unwrap();
             // Очередь остаётся за тем, чей трек стоит на паузе.
             assert!(music.play(&host, "Кино", true).await.contains("yandex-music"));

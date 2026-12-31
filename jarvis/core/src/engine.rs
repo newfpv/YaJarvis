@@ -7690,10 +7690,11 @@ impl Engine {
         }
         let rt = &self.rt;
         if !(self.alarm_blocks_voice() && self.is_alarm_streaming())
-            && let Some(answer) = rt.block_on(self.music.control(&self.host, &cmd))
+            && let Some(answer) = rt.block_on(self.music.voice_control(&self.host, &cmd))
         {
             quiet();
             note("музыка", &answer);
+            if answer.is_empty() { return HandleResult::Done; }
             return HandleResult::DoneSay(answer);
         }
         let speaker = rt.block_on(speaker_slot.wait(Duration::from_millis(600)));
@@ -7862,7 +7863,7 @@ impl Engine {
                 &cmd,
                 crate::music::allow_alice_music(
                     &self.host.music_providers(),
-                    s_snap.alice_music_enabled(),
+                    s_snap.alice_music_enabled() && !self.tools.other_player_busy(),
                     &cmd,
                 ),
                 !s_snap.native_timers,

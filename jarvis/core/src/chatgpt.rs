@@ -861,7 +861,7 @@ fn recover_after_tools(
         return None;
     }
     let text = parts.join(" ");
-    let close_dialog = music_turn.should_close(&text);
+    let close_dialog = music_turn.close_after_command(&text);
     Some(BrainReply { text, close_dialog })
 }
 
@@ -945,7 +945,7 @@ pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &
                 }
                 return Err("модель ничего не ответила".into());
             }
-            let close_dialog = music_turn.should_close(&answer);
+            let close_dialog = music_turn.close_after_command(&answer);
             return Ok(BrainReply { text: answer, close_dialog });
         }
         let Some(tools) = tools else { return Err("модель попросила инструмент, которого нет".into()) };
@@ -1005,7 +1005,7 @@ pub async fn ask_codex_with_history_detail_stream(host: &Host, auth: Value, p: &
         if direct_ok && !direct.is_empty() {
             crate::lat::mark("LLM: итог инструмента без второго шага");
             let text = direct.join(" ");
-            let close_dialog = music_turn.should_close(&text);
+            let close_dialog = music_turn.close_after_command(&text);
             return Ok(BrainReply { text, close_dialog });
         }
     }

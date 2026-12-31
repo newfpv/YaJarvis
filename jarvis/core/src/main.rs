@@ -992,6 +992,7 @@ async fn run(f: Flags, store: settings::Store) {
         Some(Arc::new(move || l.configure(&st.with(|s| s.led_for()))))
     };
     tools.memory = Some(memory.clone());
+    tools.player = Arc::downgrade(&music);
     tools.timers = Some(timers.clone());
     let mcp = mcp::Mcp::new(store.clone(), proxy.clone(), &f.data);
     mcp.spawn();
@@ -1038,11 +1039,12 @@ async fn run(f: Flags, store: settings::Store) {
                     && let Some(speakervol::VolumeAction::Step(d)) = speakervol::parse_volume_command(&text)
                 {
                     if !speakervol::claim_step(d) { return Some(String::new()); }
-                    if let Some(step) = music.phone.volume_step(d).await {
-                        return Some(step.reply());
+                    // Изменение громкости уже слышно. Не перебиваем музыку голосом.
+                    if music.phone.volume_step(d).await.is_some() {
+                        return Some(String::new());
                     }
                 }
-                music.control(&host, &text).await
+                music.voice_control(&host, &text).await
             })
         })
     });

@@ -498,7 +498,7 @@ async fn ask_inner(host:&Host,s:&Settings,p:&Profile,instructions:&str,history:&
             return if answer.trim().is_empty(){
                 Err("Модель ничего не ответила".into())
             } else {
-                let close_dialog = music_turn.should_close(&answer);
+                let close_dialog = music_turn.close_after_command(&answer);
                 Ok(AskReply { text: answer, close_dialog })
             };
         }
@@ -603,6 +603,13 @@ async fn ask_plugin_inner(
     let schemas: Vec<_> = defs.iter().filter(|def| def["type"] == "function").map(|def| {
         json!({"type":"function","function":{"name":def["name"],"description":def["description"],"parameters":def["parameters"]}})
     }).collect();
+    if !defs.is_empty() {
+        let described = schemas.iter().filter(|d| d["function"]["description"].as_str().is_some_and(|s| !s.trim().is_empty())).count();
+        let names = schemas.iter().filter_map(|d| d["function"]["name"].as_str())
+            .filter(|s| s.len() <= 80 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+            .collect::<Vec<_>>().join(",");
+        log::info!("LLM tools: available={} sent={} described={described} names={names}", defs.len(), schemas.len());
+    }
     let mut music_turn = crate::music::MusicTurnTracker::default();
     for _ in 0..5 {
         check_prompt_access(access)?;
@@ -619,7 +626,7 @@ async fn ask_plugin_inner(
             }
             return Ok(AskReply {
                 text: answer.to_owned(),
-                close_dialog: music_turn.should_close(answer),
+                close_dialog: music_turn.close_after_command(answer),
             });
         };
         let Some(tools) = tools else {

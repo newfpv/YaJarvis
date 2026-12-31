@@ -746,6 +746,13 @@ impl Classic {
         if text.is_empty(){log::debug!("классический STT ({stt}): пустой результат");}
         Ok(text)
     }
+    fn finish_action(&self, text: &str, answer: &str) {
+        if !answer.contains('?') && !crate::music::wants_keep_talking(text) && !crate::music::player_question(text) {
+            if answer.is_empty() { self.dialog.request_close(); } else { self.close_after_reply(); }
+            log::info!("Classic: command complete, follow=false");
+        }
+        self.dialog.finish_turn("");
+    }
     async fn answer(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
         self.check_prompt_access()?;
         crate::lat::mark(&format!("Тайминг: STT готов input_chars={}", text.chars().count()));
@@ -760,14 +767,8 @@ impl Classic {
             // Пустой ответ: просьба ушла Алисе, она ответит сама.
             self.dialog.annotate("колонки",if answer.is_empty(){crate::multiroom::house::ASKED_ALICE}else{&answer});
             if !answer.is_empty(){self.speak(context,&answer,generation).await?;}
-            self.dialog.finish_turn("");
-            // Отвечает Алиса: слушать её как человека нельзя — закрываем сразу;
-            // если отвечал Джарвис, даём озвучке доиграть.
-            if answer.is_empty() {
-                self.dialog.request_close();
-            } else if self.dialog.user_turns()==1 && !answer.ends_with('?') {
-                self.close_after_reply();
-            }
+            if answer.is_empty() { self.dialog.request_close(); self.dialog.finish_turn(""); }
+            else { self.finish_action(command, &answer); }
             return Ok(())
         }
         if let Some(answer) = crate::delayed::handle(command, &context.settings.now()) {
@@ -810,7 +811,7 @@ impl Classic {
             } else {
                 self.speak(context, &answer, generation).await?;
             }
-            self.dialog.finish_turn("");
+            self.finish_action(command, &answer);
             return Ok(());
         }
         if let Some((owner,answer))=context.host.voice_prefix_command(command, &context.profile.id).await {
@@ -825,7 +826,7 @@ impl Classic {
             let answer = set_alarm().await;
             self.dialog.on_bot(&answer);
             self.speak(context, &answer, generation).await?;
-            self.dialog.finish_turn("");
+            self.finish_action(command, &answer);
             return Ok(());
         }
         if let Some(answer) = context.tools.timers.as_ref().and_then(|tm| tm.missed_reply(command, &context.settings.now())) {
@@ -840,8 +841,7 @@ impl Classic {
             let answer = timers.stopwatch.apply(action);
             self.dialog.annotate("секундомер", &answer);
             self.speak(context, &answer, generation).await?;
-            self.dialog.finish_turn("");
-            if self.dialog.user_turns() == 1 { self.close_after_reply(); }
+            self.finish_action(command, &answer);
             return Ok(());
         }
         if (context.settings.native_timers || context.settings.standalone_no_alice)
@@ -862,8 +862,7 @@ impl Classic {
             } else {
                 self.speak(context,&answer,generation).await?;
             }
-            self.dialog.finish_turn("");
-            if self.dialog.user_turns()==1 && !answer.ends_with('?') { self.close_after_reply(); }
+            self.finish_action(command, &answer);
             return Ok(());
         }
         if let Some(question)=crate::fastcmd::clarification(command) {
@@ -876,9 +875,7 @@ impl Classic {
                     self.dialog.on_bot(&answer);
                     self.speak(context, &answer, generation).await?;
                 }
-                self.dialog.finish_turn("");
-                // «Останови музыку» первой же фразой — это вся просьба, слушать дальше незачем.
-                if self.dialog.user_turns()==1 && matches!(answer.as_str(), "Пауза." | "Выключил.") { self.close_after_reply(); }
+                self.finish_action(command, &answer);
                 return Ok(());
             }
         }
@@ -892,6 +889,7 @@ impl Classic {
         self.dialog.flow.hit(crate::flow::Event::Checked); crate::lat::mark("плагины ответили");
         let answer = match outcome {
             crate::plugins::CommandOutcome::Handled(answer) => {
+                close_after = crate::offline_voice::confirmed_action(&answer);
                 if !answer.trim().is_empty() && self.generation.load(Ordering::SeqCst)==generation {
                     let mut h=context.history.lock().unwrap();
                     h.push(crate::llm::Turn{role:"user",content:text.to_owned()});
@@ -936,6 +934,7 @@ impl Classic {
             }
             crate::plugins::CommandOutcome::None => {
                 if let Some(on) = crate::bluetooth::parse_bt_command(command) {
+                    close_after = true;
                     if on {
                         crate::bluetooth::enable_pairing(None).unwrap_or_else(|e| format!("Bluetooth: {e}"))
                     } else {
@@ -943,27 +942,28 @@ impl Classic {
                     }
                 } else if let Some(va) = crate::speakervol::parse_volume_command(command) {
                     let cue = crate::sounds::Sound::for_volume_action(va);
-                    let answer = match va {
-                        crate::speakervol::VolumeAction::Mute(m) => {
-                            if crate::speakervol::set_mute(m).is_err() {
-                                "Не удалось переключить звук.".to_string()
-                            } else if m { "Звук выключен.".to_string() } else { "Звук включён.".to_string() }
-                        }
-                        crate::speakervol::VolumeAction::Set(lvl) => {
-                            let _ = crate::speakervol::set_alice_volume(lvl);
-                            format!("Громкость {lvl}.")
-                        }
-                        crate::speakervol::VolumeAction::Step(d) | crate::speakervol::VolumeAction::StationStep(d) => {
-                            let next = (crate::speakervol::speaker_volume().unwrap_or(5) + d).clamp(0, 10);
-                            let _ = crate::speakervol::set_alice_volume(next);
-                            format!("Громкость {next}.")
+                    // Уровень слышен сразу. Оставляем короткий сигнал, голосом сообщаем только об ошибке.
+                    use crate::speakervol::{self as vol, VolumeAction};
+                    let result = match va {
+                        VolumeAction::Mute(m) => vol::set_mute(m),
+                        VolumeAction::Set(lvl) => vol::set_alice_volume(lvl),
+                        VolumeAction::Step(d) | VolumeAction::StationStep(d) => {
+                            let next = (vol::speaker_volume().unwrap_or(5) + d).clamp(0, 10);
+                            vol::set_alice_volume(next)
                         }
                     };
                     if self.generation.load(Ordering::SeqCst) == generation {
-                        self.dialog.on_bot(&answer);
-                        self.play_sound(cue, generation).await?;
-                        self.dialog.finish_turn("");
-                        if self.dialog.user_turns()==1 { self.close_after_reply(); }
+                        if result.is_ok() {
+                            self.play_sound(cue, generation).await?;
+                            self.finish_action(command, "");
+                        } else {
+                            let error = if matches!(va, VolumeAction::Mute(_)) {
+                                "Не удалось переключить звук."
+                            } else { "Не удалось изменить громкость." };
+                            self.dialog.on_bot(error);
+                            self.speak(context, error, generation).await?;
+                            self.finish_action(command, error);
+                        }
                     }
                     return Ok(());
                 } else if let Some(cmd) = (!context.settings.standalone_no_alice)
@@ -971,7 +971,7 @@ impl Classic {
                         command,
                         crate::music::allow_alice_music(
                             &context.host.music_providers(),
-                            context.settings.alice_music_enabled(),
+                            context.settings.alice_music_enabled() && !context.tools.other_player_busy(),
                             command,
                         ),
                         !context.settings.native_timers,
@@ -979,16 +979,17 @@ impl Classic {
                     .flatten()
                 {
                     tokio::task::spawn_blocking(move||crate::alice::text(&cmd,false)).await.map_err(|e|e.to_string())??;
-                    self.dialog.on_bot("Передал Алисе");self.dialog.finish_turn("");return Ok(());
+                    self.dialog.on_bot("Передал Алисе");self.finish_action(command, "");return Ok(());
                 } else if let Some(answer) = context.tools.ha_vacuum(command).await {
+                    close_after = true;
                     answer
                 } else if let Some(r) = context.tools.fast_smart_home(command).await {
+                    close_after = r.ok;
                     if r.ok && r.silent {
                         if self.generation.load(Ordering::SeqCst) == generation {
                             self.dialog.on_bot(&r.answer);
                             self.play_confirmation(context,command,generation).await?;
-                            self.dialog.finish_turn("");
-                            if self.dialog.user_turns()==1 { self.close_after_reply(); }
+                            self.finish_action(command, &r.answer);
                         }
                         return Ok(());
                     }
@@ -1153,9 +1154,10 @@ impl Classic {
                     if !streamed_any.load(Ordering::SeqCst) {
                         self.speak(context,&reply.text,generation).await?;
                     }
-                    self.dialog.finish_turn("");
                     if close_after {
-                        self.close_after_reply();
+                        self.finish_action(command, &reply.text);
+                    } else {
+                        self.dialog.finish_turn("");
                     }
                     return Ok(());
                 }
@@ -1164,9 +1166,10 @@ impl Classic {
         if self.generation.load(Ordering::SeqCst)!=generation{return Ok(());}
         self.dialog.on_bot(&answer);
         self.speak(context,&answer,generation).await?;
-        self.dialog.finish_turn("");
         if close_after {
-            self.close_after_reply();
+            self.finish_action(command, &answer);
+        } else {
+            self.dialog.finish_turn("");
         }
         Ok(())
     }
@@ -2294,7 +2297,7 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         let dir=std::env::temp_dir().join(format!("jarvis-classic-lua-{}",crate::settings::rand_hex(6)));
         for (id,provides,src) in [
             ("my-stt","stt",r#"local n=0;return {transcribe=function(req) n=n+1;assert(req.rate==16000 and req.model=='whisper-x');return {text='вопрос '..n} end}"#),
-            ("my-llm","llm",r#"return {chat=function(req) assert(req.model=='custom-m');if #req.messages==2 then return 'ответ 1' end;assert(#req.messages==4 and req.messages[2].content=='вопрос 1' and req.messages[3].content=='ответ 1');return 'ответ 2' end}"#),
+            ("my-llm","llm",r#"return {chat=function(req) assert(req.model=='custom-m');assert(req.messages[1].role=='system');assert(req.messages[1].content:find('Действуй только',1,true));assert(#req.tools>0);local seen={};for _,t in ipairs(req.tools) do local f=t['function'];assert(f.name and f.description and #f.description>0 and f.parameters);seen[f.name]=true end;assert(seen.get_speaker_volume);if #req.messages==2 then return 'ответ 1' end;assert(#req.messages==4 and req.messages[2].content=='вопрос 1' and req.messages[3].content=='ответ 1');return 'ответ 2' end}"#),
             ("my-tts","tts",r#"return {speak=function(req) return {audio='AQABAA==',rate=16000} end}"#),
         ]{
             let pdir=dir.join("plugins").join(id);std::fs::create_dir_all(&pdir).unwrap();

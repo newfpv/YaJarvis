@@ -4,6 +4,7 @@ use std::{future::Future,sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU64,Ordering
 use tokio::sync::mpsc;
 use serde_json::{Value,json};
 mod streaming;
+mod native_vad;
 use streaming::{Candidate, Recognition};
 
 use base64::{Engine as _,engine::general_purpose::STANDARD as B64};
@@ -288,6 +289,7 @@ impl Classic {
         }).collect();
         let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let barge=settings.voice_barge_in;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,history:Mutex::new(history),gemini_pool,proxy,prompt_access:context_access});
         rt.spawn(async move {
+            let mut gate = native_vad::Gate::new(&context.host.data_dir, context.settings.classic_native_vad);
             let mut vad=Capture::boosted(silence_s,initial_background,boost_db);
             // Ответ (`tasks`) живёт, пока не распознана новая фраза: шум сам по себе его не отменяет (#238).
             let mut tasks=tokio::task::JoinSet::new();
@@ -309,6 +311,7 @@ impl Classic {
                     stream.take();
                     actor.discard_capture(&mut input);
                     frames.clear();
+                    gate.reset();
                     vad.reset_stream();
                     recovering = true;
                     actor.dialog.finish_turn("stream_capture_overflow");
@@ -329,7 +332,7 @@ impl Classic {
                         actor.interrupted.store(true,Ordering::SeqCst);
                         // Потоковое распознавание открывается на первом слышимом куске: его начало вместе
                         // с запасом перед фразой даст обычный детектор речи, иначе поток не откроется.
-                        if !actor.streaming_stt { vad.begin_barge_capture(); }
+                        if !actor.streaming_stt { gate.reset(); vad.begin_barge_capture(); }
                     }
                 },
                 Some(message)=messages.recv()=>match message {
@@ -364,6 +367,7 @@ impl Classic {
                             stream.take();
                             pending_phrase = None;
                             frames.clear();
+                            gate.reset();
                             vad.reset_stream();
                             if actor.sounding.load(Ordering::SeqCst) {
                                 actor.interrupted.store(true, Ordering::SeqCst);
@@ -438,6 +442,7 @@ impl Classic {
                     if !barge && actor.dialog.native.snapshot().protected(std::time::Instant::now()) {
                         stream.take();
                         frames.clear();
+                        gate.reset();
                         vad.reset_stream();
                         continue;
                     }
@@ -446,6 +451,7 @@ impl Classic {
                     } else {
                         vad.expect_echo(actor.reply_echo.swap(0, Ordering::SeqCst));
                         if actor.sounding.load(Ordering::SeqCst) {
+                            gate.reset();
                             // Пока ответ льётся в плеер, тихое остаточное эхо после AEC3 не должно
                             // обрывать потоковый TTS и слать пустые куски в STT. Перебивание срабатывает
                             // либо по speech_onset() от double-talk детектора ядра, либо по устойчивой громкой речи.
@@ -461,7 +467,7 @@ impl Classic {
                     }
                     let mut remaining = pcm.as_slice();
                     'input: while !remaining.is_empty() {
-                        let chunk = if actor.streaming_stt {
+                        let chunk = if actor.streaming_stt || gate.enabled() {
                             let Some(frame) = frames.next(&mut remaining) else { break };
                             frame
                         } else {
@@ -477,13 +483,25 @@ impl Classic {
                         let was_confirmed = was_speaking && vad.voiced_frames >= 2;
                         let (started, finished) = vad.feed_chunks(chunk);
                         let confirmed = (vad.speaking && vad.voiced_frames >= 2) || !finished.is_empty();
+                        let verified = if gate.enabled() {
+                            if started { gate.start(vad.speech.len().saturating_sub(chunk.len())); }
+                            let accepted = confirmed && gate.check(finished.first().unwrap_or(&vad.speech), finished.first().map(|_| vad.silence_limit)).await;
+                            if !vad.speaking {
+                                gate.reset();
+                                if !accepted {
+                                    stream.take();
+                                    continue;
+                                }
+                            }
+                            accepted
+                        } else { true };
                         if actor.streaming_stt {
                             // Trim in batches instead of shifting the buffer every 20 ms.
                             if vad.preroll.len() > streaming::MAX_PREROLL {
                                 let keep = streaming::MAX_PREROLL - PREROLL;
                                 vad.preroll.drain(..vad.preroll.len() - keep);
                             }
-                            if stream.should_open(started, confirmed, pending_phrase.is_some()) {
+                            if stream.should_open(started, confirmed && verified, gate.enabled() || pending_phrase.is_some()) {
                                 if pending_phrase.take().is_some() {
                                     hearing.abort_all();
                                 }
@@ -507,11 +525,11 @@ impl Classic {
                                 stream.take();
                             }
                         }
-                        if vad.speaking && (!actor.streaming_stt || confirmed) {
+                        if verified && vad.speaking && (!actor.streaming_stt || confirmed) {
                             actor.dialog.confirmed_speech(std::time::Instant::now());
                         }
                         let barge_start = if actor.streaming_stt { confirmed && !was_confirmed } else { started };
-                        if barge_start && barge && actor.sounding.load(Ordering::SeqCst) {
+                        if verified && barge_start && barge && actor.sounding.load(Ordering::SeqCst) {
                             tasks.abort_all();
                             actor.generation.fetch_add(1,Ordering::SeqCst);
                             actor.interrupted.store(true,Ordering::SeqCst);

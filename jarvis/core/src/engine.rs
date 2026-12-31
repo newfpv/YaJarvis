@@ -6,7 +6,7 @@ mod plugin_wake;
 #[path = "plugin_speech.rs"]
 mod plugin_speech;
 #[path = "voice_input.rs"]
-mod voice_input;
+pub(crate) mod voice_input;
 
 use jarvis_dsp::echo::{CaptureStats, VoiceProcessor};
 use crate::cmdspot::Ear;
@@ -298,7 +298,7 @@ impl St {
 /// (~80–160 мс): WebRTC AEC3 чистит эхо непрерывно, а короткое окно лишь синхронизирует смену фаз.
 const ECHO_TAIL: Duration = Duration::from_millis(250);
 /// Детектор человеческой речи из прошивки Станции (тот же, что у Алисы).
-const HUMAN_VAD_MODEL: &str = "/system/vendor/quasar/spotter_models/vad";
+pub(crate) const HUMAN_VAD_MODEL: &str = "/system/vendor/quasar/spotter_models/vad";
 /// Детектор интонации перебивания из прошивки (`<intonation>`): человек начал перебивать говорящую колонку.
 const INTONATION_MODEL: &str = "/system/vendor/quasar/spotter_models/intonationInterruption";
 const INTERRUPT_ECHO_TAIL: Duration = Duration::from_millis(120);

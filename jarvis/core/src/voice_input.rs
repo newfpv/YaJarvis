@@ -30,13 +30,13 @@ impl std::fmt::Display for EchoSummary {
     }
 }
 
-pub(super) fn rms(pcm: &[i16]) -> f64 {
+pub(crate) fn rms(pcm: &[i16]) -> f64 {
     (pcm.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / pcm.len().max(1) as f64).sqrt()
 }
 
 // Второй признак тихой речи: повторяющиеся голосовые импульсы (основной тон) в окне 20 мс.
 // Отсекает гул, постоянную составляющую, глухой шум и одиночные щелчки.
-pub(super) fn voiced(pcm: &[i16]) -> bool {
+pub(crate) fn voiced(pcm: &[i16]) -> bool {
     if pcm.len() < RATE / 100 {
         return false;
     }

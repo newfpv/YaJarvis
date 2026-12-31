@@ -232,6 +232,7 @@ pub(crate) struct Playback {
     wait_end: Option<Instant>,
 }
 impl Playback {
+    pub(crate) fn wait_playing(self) -> bool { self.wait }
     pub fn active(self) -> bool { self.start.is_some() && self.end.is_none() }
     pub fn protected(self, now: Instant) -> bool {
         self.active() || self.wait || [self.end, self.wait_end].into_iter().flatten()
@@ -265,8 +266,12 @@ pub fn vocalize(text: &str, timeout: Duration, cancelled: impl Fn() -> bool) -> 
 
 pub(crate) fn vocalize_tracked(text: &str, timeout: Duration, cancelled: impl Fn() -> bool, native: Option<&Native>) -> Result<(), String> {
     // A late CANCEL from a filler must never clear the actual reply.
+    let queued = native.is_some_and(|n| n.snapshot().wait_playing()).then(Instant::now);
     VOICE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let _owner = VOICE_OWNER.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = queued {
+        log::info!("Тайминг Алиса: queued_behind_wait_ms={}", at.elapsed().as_millis());
+    }
     let addr: SocketAddr = "127.0.0.1:9875".parse().unwrap();
     vocalize_on(addr, text, timeout, cancelled, native.map(|n| (n, false)))
 }
@@ -283,6 +288,10 @@ impl Drop for ShortCue {
 }
 
 impl ShortCue {
+    // The owner mutex queues the reply. Only preempt a cue before TTS_STARTED.
+    fn preempt(stop: bool, superseded: bool, audible_wait: bool) -> bool {
+        stop || (superseded && !audible_wait)
+    }
     pub fn start(lines: &str, kind: &'static str, native: std::sync::Arc<Native>) -> Option<Self> {
         use std::sync::atomic::Ordering;
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -298,10 +307,17 @@ impl ShortCue {
                 return;
             };
             let start = Instant::now();
-            let cancelled = || token.load(Ordering::Acquire) || VOICE_EPOCH.load(Ordering::SeqCst) != epoch;
+            let interrupted = std::cell::Cell::new(false);
+            let cancelled = || {
+                let cancel = Self::preempt(token.load(Ordering::Acquire),
+                    VOICE_EPOCH.load(Ordering::SeqCst) != epoch,
+                    kind == "wait" && native.snapshot().wait_playing());
+                if cancel { interrupted.set(true); }
+                cancel
+            };
             let result = vocalize_on("127.0.0.1:9875".parse().unwrap(), &text, Duration::from_secs(5),
                 || cancelled() || start.elapsed() >= Duration::from_secs(4), (kind == "wait").then_some((&*native, true)));
-            let status = if cancelled() { "cancelled" } else if result.is_err() { "error" }
+            let status = if interrupted.get() { "cancelled" } else if result.is_err() { "error" }
                 else if start.elapsed() >= Duration::from_secs(4) { "timeout" } else { "finished" };
             log::info!("Тайминг: отклик Алисы kind={kind} status={status} elapsed_ms={}", start.elapsed().as_millis());
         }).ok()?;
@@ -1113,6 +1129,39 @@ mod tests {
         assert!(super::clock_request_due(Some((t0, false)), t0 + Duration::from_secs(16)));
         assert!(!super::clock_request_due(Some((t0, true)), t0 + Duration::from_secs(16)));
         assert!(super::clock_request_due(Some((t0, true)), t0 + Duration::from_secs(301)));
+    }
+
+    #[test]
+    fn wait_cue_yields_before_start_but_finishes_after_start() {
+        use super::ShortCue;
+        assert!(ShortCue::preempt(false,true,false));
+        assert!(!ShortCue::preempt(false,true,true));
+        assert!(ShortCue::preempt(true,true,true));
+        assert!(ShortCue::preempt(true,false,true));
+        let n = super::Native::default();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut request = subscribe_frame();
+            request.extend_from_slice(&vocalize_frame("Секунду"));
+            let mut buf = vec![0; request.len()];
+            sock.read_exact(&mut buf).unwrap();
+            assert_eq!(buf,request);
+            sock.write_all(&make_event_frame(3,6)).unwrap();
+            sock.set_read_timeout(Some(Duration::from_millis(220))).unwrap();
+            let err = sock.read(&mut [0;1]).unwrap_err();
+            assert!(matches!(err.kind(),std::io::ErrorKind::WouldBlock|std::io::ErrorKind::TimedOut));
+            sock.write_all(&make_event_frame(3,1)).unwrap();
+        });
+        let ready = std::cell::Cell::new(false);
+        vocalize_on(addr,"Секунду",Duration::from_secs(3),|| {
+            let audible = n.snapshot().wait_playing();
+            if audible { ready.set(true); }
+            ShortCue::preempt(false,ready.get(),audible)
+        },Some((&n,true))).unwrap();
+        server.join().unwrap();
+        assert!(ready.get() && !n.snapshot().wait_playing());
     }
 
     #[test]

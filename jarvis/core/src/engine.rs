@@ -6597,7 +6597,11 @@ impl Engine {
                     && !prompt_session && !self.human_speaking() {
                     dialog.wait_candidate(&wake_phrase, p.is_classic())
                 } else { None };
-                if busy || wait_turn != 0 && candidate.is_none_or(|(id, _)| id != wait_turn) {
+                // Disappearing wait_candidate also means the answer is ready.
+                // Once audible, finish the cue under VOICE_OWNER unless interrupted.
+                let finish_wait = p.is_classic() && p.effective_tts_engine() == "alice"
+                    && native.wait_playing() && candidate.is_none();
+                if busy || !finish_wait && wait_turn != 0 && candidate.is_none_or(|(id, _)| id != wait_turn) {
                     native_cue = None;
                 }
                 if !cut && !closed && !speaking && !dialog.stop_requested() && !dialog.close_requested()

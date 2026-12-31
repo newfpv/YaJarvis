@@ -4,8 +4,8 @@ use super::{App, bad, ok, reply};
 use axum::{
     Json,
     body::{Body, Bytes},
-    extract::{Query, State},
-    http::{StatusCode, header},
+    extract::{Query, Request, State},
+    http::{HeaderMap, StatusCode, header},
     response::Response,
 };
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
@@ -412,7 +412,7 @@ fn write_fd_all(fd: i32, mut data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn spawn_pty_session(
     data_dir: &std::path::Path,
     cols: u16,
@@ -583,7 +583,7 @@ pub async fn create(State(app): State<App>, body: Option<Json<CreateReq>>) -> Re
     let req = body.map(|Json(v)| v).unwrap_or_default();
     let (cols, rows) = clamp_size(req.cols, req.rows);
 
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         let evicted = evict_stale_or_oldest();
         if !evicted.is_empty() {
@@ -620,7 +620,7 @@ pub async fn create(State(app): State<App>, body: Option<Json<CreateReq>>) -> Re
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(target_os = "linux"))]
     {
         let _ = (app, cols, rows, req.ssh);
         reply(
@@ -631,6 +631,9 @@ pub async fn create(State(app): State<App>, body: Option<Json<CreateReq>>) -> Re
 }
 
 struct StreamState {
+    app: App,
+    headers: HeaderMap,
+    https: bool,
     session: Arc<ConsoleSession>,
     conn_id: u64,
     sent_open: bool,
@@ -648,7 +651,11 @@ impl Drop for StreamState {
     }
 }
 
-pub async fn stream(Query(query): Query<HashMap<String, String>>) -> Response {
+pub async fn stream(
+    State(app): State<App>,
+    Query(query): Query<HashMap<String, String>>,
+    req: Request,
+) -> Response {
     let Some(id) = query.get("id").map(String::as_str).filter(|s| !s.is_empty()) else {
         return bad("Не передан id сессии");
     };
@@ -658,6 +665,9 @@ pub async fn stream(Query(query): Query<HashMap<String, String>>) -> Response {
 
     let (conn_id, backlog, exited, rx) = session.snapshot_and_attach();
     let state = StreamState {
+        app,
+        headers: req.headers().clone(),
+        https: super::tls::is_https(&req),
         session,
         conn_id,
         sent_open: false,
@@ -668,6 +678,9 @@ pub async fn stream(Query(query): Query<HashMap<String, String>>) -> Response {
     };
 
     let body = Body::from_stream(try_unfold(state, |mut st| async move {
+        if !super::auth::logged_in(&st.app, &st.headers, st.https) {
+            return Ok(None);
+        }
         if !st.sent_open {
             st.sent_open = true;
             return Ok::<_, Infallible>(Some((Bytes::from_static(b": open\n\n"), st)));
@@ -681,21 +694,18 @@ pub async fn stream(Query(query): Query<HashMap<String, String>>) -> Response {
             st.sent_exit = true;
             return Ok(Some((Bytes::from(format_sse_exit(code)), st)));
         }
-        loop {
-            match tokio::time::timeout(PING_EVERY, st.rx.recv()).await {
-                Ok(Some(ConsoleEvent::Data(chunk))) => {
-                    return Ok(Some((Bytes::from(format_sse_data(&chunk)), st)));
-                }
-                Ok(Some(ConsoleEvent::Exit(code))) => {
-                    if !st.sent_exit {
-                        st.sent_exit = true;
-                        return Ok(Some((Bytes::from(format_sse_exit(code)), st)));
-                    }
-                    return Ok(None);
-                }
-                Ok(None) => return Ok(None),
-                Err(_) => return Ok(Some((Bytes::from_static(b": ping\n\n"), st))),
+        let event = tokio::time::timeout(PING_EVERY, st.rx.recv()).await;
+        if !super::auth::logged_in(&st.app, &st.headers, st.https) {
+            return Ok(None);
+        }
+        match event {
+            Ok(Some(ConsoleEvent::Data(chunk))) => Ok(Some((Bytes::from(format_sse_data(&chunk)), st))),
+            Ok(Some(ConsoleEvent::Exit(code))) if !st.sent_exit => {
+                st.sent_exit = true;
+                Ok(Some((Bytes::from(format_sse_exit(code)), st)))
             }
+            Ok(Some(ConsoleEvent::Exit(_)) | None) => Ok(None),
+            Err(_) => Ok(Some((Bytes::from_static(b": ping\n\n"), st))),
         }
     }));
 

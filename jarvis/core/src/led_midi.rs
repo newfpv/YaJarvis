@@ -36,6 +36,34 @@ pub struct MusicLook {
     pub display: PluginDisplayMode,
     /// Режим «Как у Алисы»: пресет её анимации спектра вместо капель.
     pub alice_preset: AliceSpectrum,
+    /// Чувствительность подсветки музыки 10..100.
+    pub sensitivity: i64,
+    /// Плавность подсветки музыки 0..100.
+    pub smoothness: i64,
+}
+
+/// Ощущение музыки для кольца: чувствительность и плавность.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MusicFeel {
+    /// 0.1..1.0: насколько сильно звук раскачивает подсветку.
+    pub sensitivity: f64,
+    /// 0.0..1.0: насколько мягко нарастает и затухает свет.
+    pub smoothness: f64,
+}
+
+impl Default for MusicFeel {
+    fn default() -> Self {
+        Self { sensitivity: 1.0, smoothness: 0.0 }
+    }
+}
+
+impl MusicFeel {
+    pub fn from_settings(sensitivity: i64, smoothness: i64) -> Self {
+        Self {
+            sensitivity: sensitivity.clamp(10, 100) as f64 / 100.0,
+            smoothness: smoothness.clamp(0, 100) as f64 / 100.0,
+        }
+    }
 }
 
 pub fn blend(a: Rgb, b: Rgb, amount: f64) -> Rgb {
@@ -147,13 +175,15 @@ pub struct Lights {
     since_beat: f64,
     period: f64,
     cursor: usize,
+    /// Сглаженная яркость пикселей для настройки «Плавность».
+    glow: [f64; RING],
 }
 
 impl Default for Lights {
     fn default() -> Self {
         Self {
             drops: [(0.0, 0.0); RING], previous: [0.0; BANDS], refractory: [0.0; 3],
-            since_beat: 2.0, period: 0.5, cursor: 0,
+            since_beat: 2.0, period: 0.5, cursor: 0, glow: [0.0; RING],
         }
     }
 }
@@ -170,7 +200,21 @@ impl Lights {
     /// Линейная яркость каналов 0..1 (гамма и общая яркость — при записи).
     /// `color(pos, around)`: pos — место на шкале частот (0 бас, 1 верха), around — доля круга 0..1.
     pub fn ring(&mut self, sound: &Sound, gradient: bool, color: &dyn Fn(f64, f64) -> Rgb) -> [Rgb; RING] {
-        self.since_beat += sound.dt;
+        self.ring_with(sound, gradient, color, MusicFeel::default())
+    }
+
+    /// Кольцо с настройками чувствительности и плавности.
+    pub fn ring_with(&mut self, sound: &Sound, gradient: bool, color: &dyn Fn(f64, f64) -> Rgb, feel: MusicFeel) -> [Rgb; RING] {
+        let dt = sound.dt;
+        let sens = feel.sensitivity.clamp(0.05, 1.0);
+        let soft = feel.smoothness.clamp(0.0, 1.0);
+        // Чувствительность: ниже — слабее отклик на слабые и средние звуки, сильные удары остаются заметными.
+        let gain = 0.5 + 0.5 * sens;
+        let floor = 0.04 + 0.16 * (1.0 - sens);
+        let bands: [f64; BANDS] = std::array::from_fn(|b| (sound.bands[b] * gain).clamp(0.0, 1.0));
+        let kick = (sound.kick * gain).clamp(0.0, 1.0);
+        let loud = (sound.loud * gain).clamp(0.0, 1.0);
+        self.since_beat += dt;
         if sound.beat {
             if (0.18..=1.2).contains(&self.since_beat) {
                 self.period += 0.35 * (self.since_beat - self.period);
@@ -179,65 +223,86 @@ impl Lights {
         } else if self.since_beat > 1.5 {
             self.period = 0.5;
         }
-        let tail = (0.47 * self.period).clamp(0.12, 0.34);
-        let fade = [1.0, 0.78, 0.52].map(|k| (-sound.dt / (tail * k)).exp());
+        // Плавность растягивает затухание капель и делает вспышки мягче.
+        let tail = (0.47 * self.period).clamp(0.12, 0.34) * (1.0 + 1.1 * soft);
+        let fade = [1.0, 0.78, 0.52].map(|k| (-dt / (tail * k)).exp());
         for (light, pos) in &mut self.drops {
             if sound.beat && *pos == 0.0 { *pos = band_position(0); }
             *light *= fade[((*pos * 3.0) as usize).min(2)];
         }
+        let quiet = 1.0 - 0.25 * soft;
         // Ловим рост конкретной полосы. Ограничиваем повтор одной атаки,
         // чтобы растянутая нота не создавала серию случайных вспышек.
         for group in 0..3 {
-            self.refractory[group] -= sound.dt;
+            self.refractory[group] -= dt;
             let mut rise = 0.0;
             let mut band = 0;
             for b in group * 4..group * 4 + 4 {
-                let delta = sound.bands[b] - self.previous[b];
+                let delta = bands[b] - self.previous[b];
                 if delta > rise {
                     rise = delta;
                     band = b;
                 }
             }
-            if rise > 0.085 && self.refractory[group] <= 0.0 && !(group == 0 && sound.beat) {
-                let level = (0.34 + 0.45 * sound.bands[band] + 0.85 * rise).min(1.0);
+            let threshold = 0.085 * (1.0 + 1.5 * (1.0 - sens)) * (1.0 + 0.4 * soft);
+            if rise > threshold && self.refractory[group] <= 0.0 && !(group == 0 && sound.beat) {
+                let level = ((0.34 + 0.45 * bands[band] + 0.85 * rise) * quiet).min(1.0);
                 let at = self.cursor + 2 * band;
                 self.accent(at, level, band_position(band));
                 self.accent(at + 1, level * 0.58, band_position(band));
-                self.refractory[group] = [0.12, 0.085, 0.055][group];
+                self.refractory[group] = [0.12, 0.085, 0.055][group] * (1.0 + 1.2 * soft);
                 self.cursor = (self.cursor + 5) % RING;
             }
         }
-        self.previous = sound.bands;
+        self.previous = bands;
         if sound.beat {
             self.cursor = (self.cursor + 5) % RING;
+            let hit = (kick.max(0.76 * gain) * quiet).min(1.0);
+            let side = (kick * 0.66 * quiet).min(1.0);
             for i in [self.cursor, (self.cursor + RING / 2) % RING] {
                 // Только у центров басового удара pos == 0.
-                self.drops[i] = (sound.kick.max(0.76), 0.0);
-                self.accent(i + 1, sound.kick * 0.66, band_position(0));
-                self.accent(i + RING - 1, sound.kick * 0.66, band_position(0));
+                self.drops[i] = (hit, 0.0);
+                self.accent(i + 1, side, band_position(0));
+                self.accent(i + RING - 1, side, band_position(0));
             }
-            self.refractory[0] = 0.12;
+            self.refractory[0] = 0.12 * (1.0 + 1.2 * soft);
         }
         std::array::from_fn(|i| {
             let (mut light, mut pos) = self.drops[i];
             if i % 2 == 0 {
                 let b = i / 2;
-                let sustained = sound.bands[b] * (0.34 + 0.44 * sound.loud);
+                let sustained = bands[b] * (0.34 + 0.44 * loud);
                 if sustained > light {
                     (light, pos) = (sustained, band_position(b));
                 }
             }
+            // Плавность: пиксель разгорается и гаснет не мгновенно, а с постоянной времени.
+            if soft > 0.0 {
+                let sdt = dt.clamp(0.0, 0.1);
+                let tau = if light > self.glow[i] { 0.25 * soft } else { 0.14 * soft };
+                self.glow[i] += (light - self.glow[i]) * (1.0 - (-sdt / tau).exp());
+                light = self.glow[i];
+            } else {
+                self.glow[i] = light;
+            }
             let rgb = color(pos, i as f64 / RING as f64);
             let rgb = if gradient && pos == 0.0 && light > 0.45 {
-                blend(rgb, [1.0; 3], gate(sound.kick.min(light), 0.48))
+                blend(rgb, [1.0; 3], gate(kick.min(light), 0.48))
             } else { rgb };
-            scale(rgb, gate(light, 0.04))
+            scale(rgb, gate(light, floor))
         })
     }
 
     /// Кнопка Алисы сверху — только бас: вспыхивает на удар бочки и гаснет.
     pub fn logo(&self, sound: &Sound, color: &dyn Fn(f64, f64) -> Rgb) -> [Rgb; LOGO] {
-        std::array::from_fn(|i| scale(color(0.0, i as f64 / LOGO as f64), sound.kick.powf(0.9)))
+        self.logo_with(sound, color, MusicFeel::default())
+    }
+
+    pub fn logo_with(&self, sound: &Sound, color: &dyn Fn(f64, f64) -> Rgb, feel: MusicFeel) -> [Rgb; LOGO] {
+        let sens = feel.sensitivity.clamp(0.05, 1.0);
+        let quiet = 1.0 - 0.25 * feel.smoothness.clamp(0.0, 1.0);
+        let kick = (sound.kick * (0.5 + 0.5 * sens) * quiet).clamp(0.0, 1.0);
+        std::array::from_fn(|i| scale(color(0.0, i as f64 / LOGO as f64), kick.powf(0.9)))
     }
 }
 
@@ -546,28 +611,61 @@ fn title_glyph(c: char) -> &'static [&'static str] {
         'u' | 'и' | 'й' | 'ц' => &["bcdef"], 'v' => &["cde"], 'w' | 'ш' | 'щ' => &["cdef", "bcd"],
         'y' | 'у' | 'ч' => &["bcdfg"], 'z' => &["abdeg"], 'з' => &["abcdg"],
         'ж' => &["bcefg"], 'ю' => &["ef", "abcdef"], 'ы' => &["cdefg", "bc"], 'ь' | 'ъ' => &["cdefg"],
-        '-' | '—' | '–' => &["g"], '\'' | '’' => &["b"],
+        '-' | '—' | '–' => &["g"], '\'' | '’' => &["b"], '°' => &["abfg"],
         _ => &[""],
     }
 }
 
 /// Четыре разряда. Для букв без точного начертания используем похожие
 /// символы или транслитерацию. Пустое название оставляет на дисплее часы.
+#[derive(Clone)]
 pub struct TrackTitle {
     glyphs: Vec<&'static str>,
     start: Instant,
+    /// Время вида «25:00»: горит двоеточие между вторым и третьим знакоместом.
+    colon: bool,
 }
 
 impl TrackTitle {
     pub fn new(title: &str, start: Instant) -> Option<Self> {
+        Self::text(&readable_title(title), start)
+    }
+
+    /// Свой текст как есть, без чистки скобок: короткий показ на часах.
+    pub fn text(text: &str, start: Instant) -> Option<Self> {
+        if let Some((h, m)) = text.trim().split_once(':')
+            && (1..=2).contains(&h.len()) && m.len() == 2
+            && h.chars().chain(m.chars()).all(|c| c.is_ascii_digit())
+        {
+            let mut time = Self::text(&format!("{h}{m}"), start)?;
+            if h.len() == 1 { time.glyphs.insert(0, ""); }
+            time.colon = true;
+            return Some(time);
+        }
         let mut glyphs = Vec::new();
-        for c in readable_title(title).chars().take(96).flat_map(char::to_lowercase) {
+        for c in text.trim().chars().take(96).flat_map(char::to_lowercase) {
             for &glyph in title_glyph(c) {
                 if !glyph.is_empty() || glyphs.last().is_some_and(|s| *s != "") { glyphs.push(glyph); }
             }
         }
         if glyphs.last() == Some(&"") { glyphs.pop(); }
-        (!glyphs.is_empty()).then_some(Self { glyphs, start })
+        (!glyphs.is_empty()).then_some(Self { glyphs, start, colon: false })
+    }
+
+    /// Не помещается в четыре знакоместа и бежит строкой.
+    pub fn scrolls(&self) -> bool {
+        self.glyphs.len() > 4
+    }
+
+    /// Строка бежит с начала с этого момента.
+    pub fn restart(&mut self, start: Instant) {
+        self.start = start;
+    }
+
+    /// Те же четыре знакоместа маской: для часов, которые рисуют цифры сами.
+    pub fn mask(&self, now: Instant) -> [[bool; 7]; 4] {
+        let frame = self.frame(now, 1);
+        std::array::from_fn(|digit| std::array::from_fn(|i| frame[digit * 7 + i] > 0))
     }
 
     pub fn frame(&self, now: Instant, level: u8) -> Frame {
@@ -585,6 +683,10 @@ impl TrackTitle {
         for i in 0..4 {
             let Some(glyph) = self.glyphs.get((offset + i) % tape) else { continue };
             for b in glyph.bytes() { frame[7 * i + (b - b'a') as usize] = level; }
+        }
+        if self.colon && n <= 4 {
+            frame[36] = level; // p3
+            frame[41] = level; // q3
         }
         frame
     }
@@ -617,6 +719,33 @@ fn track_title_scrolls_without_lighting_clock_or_alarm_indicators() {
     let gap = long.frame(now + Duration::from_millis(450 * (3 + n) + 10), 30);
     assert!(gap[..21].iter().all(|v| *v == 0));
     assert!(gap[21..28].iter().any(|v| *v > 0));
+}
+
+#[test]
+fn clock_text_keeps_brackets_and_degree_and_scrolls_only_when_long() {
+    let now = Instant::now();
+    let short = TrackTitle::text("25:00", now).unwrap();
+    assert!(!short.scrolls());
+    assert_eq!(short.mask(now), short.mask(now + Duration::from_secs(5)));
+    // «5:00» стоит как часы: пусто, 5, двоеточие, 0, 0
+    let time = TrackTitle::text("5:00", now).unwrap().frame(now, 100);
+    assert!(time[..7].iter().all(|v| *v == 0) && time[7..14].iter().any(|v| *v > 0));
+    assert_eq!((time[36], time[41]), (100, 100));
+    assert_eq!(TrackTitle::text("12:345", now).unwrap().frame(now, 100)[36], 0);
+    let temp = TrackTitle::text("-5°", now).unwrap();
+    let frame = temp.frame(now, 100);
+    // минус — средняя черта, градус — верхний квадратик, индикаторы не горят
+    assert_eq!(&frame[..7], &[0, 0, 0, 0, 0, 0, 100]);
+    assert_eq!(&frame[14..21], &[100, 100, 0, 0, 0, 100, 100]);
+    assert!(frame[28..].iter().all(|v| *v == 0));
+    // скобки у названий трека убираются, а в своём тексте остаются пробелами
+    assert_eq!((TrackTitle::new("t(5)", now).unwrap().glyphs.len(), TrackTitle::text("t(5)", now).unwrap().glyphs.len()), (1, 3));
+    let mut long = TrackTitle::text("привет мир", now).unwrap();
+    assert!(long.scrolls());
+    let later = now + Duration::from_secs(3);
+    assert_ne!(long.mask(now), long.mask(later));
+    long.restart(later);
+    assert_eq!(long.mask(later), TrackTitle::text("привет мир", later).unwrap().mask(later));
 }
 
 /// Число на дисплее (громкость в процентах): справа или слева, яркость 0..100.
@@ -1843,6 +1972,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn sensitivity_and_smoothness_calm_the_ring() {
+        let top = |frames: &[Sound], feel: MusicFeel| {
+            let mut lights = Lights::default();
+            let mut peak = 0.0f64;
+            for s in frames {
+                for p in lights.ring_with(s, false, &red, feel) {
+                    peak = peak.max(p[0]);
+                }
+            }
+            peak
+        };
+        // 120 BPM: удар раз в полсекунды, между ударами звук стихает.
+        let frames: Vec<Sound> = (0..90).map(|i| {
+            let beat = i % 30 == 0;
+            Sound {
+                bands: [if beat { 0.95 } else { 0.35 }; BANDS],
+                loud: if beat { 0.9 } else { 0.4 },
+                kick: if beat { 1.0 } else { 0.0 },
+                beat,
+                dt: 1.0 / 60.0,
+                ..Default::default()
+            }
+        }).collect();
+        let full = top(&frames, MusicFeel::default());
+        let calm = top(&frames, MusicFeel::from_settings(40, 60));
+        assert!(calm < full * 0.75, "чувствительность и плавность гасят вспышки: {full} → {calm}");
+        // На первом кадре удара плавная вспышка разгорается, а не зажигается сразу.
+        let hit = Sound { bands: [0.95; BANDS], loud: 0.9, kick: 1.0, beat: true, dt: 1.0 / 60.0, ..Default::default() };
+        let mut instant = Lights::default();
+        let mut soft = Lights::default();
+        let feel = MusicFeel::from_settings(100, 80);
+        let a = instant.ring_with(&hit, false, &red, MusicFeel::default()).iter().map(|p| p[0]).fold(0.0, f64::max);
+        let b = soft.ring_with(&hit, false, &red, feel).iter().map(|p| p[0]).fold(0.0, f64::max);
+        assert!(b < a * 0.5, "плавная вспышка мягче: {a} → {b}");
+        for _ in 0..30 { soft.ring_with(&hit, false, &red, feel); }
+        let glow = soft.ring_with(&hit, false, &red, feel).iter().map(|p| p[0]).fold(0.0, f64::max);
+        assert!(glow > b, "плавная вспышка разгорается: {b} → {glow}");
+    }
+
+    #[test]
     fn fading_cover_never_turns_white_or_green_in_the_framebuffer() {
         let orange = [1.0, 96.0 / 255.0, 24.0 / 255.0];
         assert_eq!(rgb_pwm(scale(orange, 0.05)), [1, 0, 0]);
@@ -1865,6 +2034,7 @@ pub(crate) mod tests {
             colors: [[1.0, 0.3, 0.1], [1.0, 0.4, 0.1], [0.2, 0.1, 1.0]],
             count: 3, brightness: 100, ring_enabled: true, mode: MusicLedMode::CoverThree,
             display: PluginDisplayMode::Off, alice_preset: AliceSpectrum::Ball,
+            sensitivity: 100, smoothness: 0,
         };
         for count in 1..=3 {
             look.count = count;

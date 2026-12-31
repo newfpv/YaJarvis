@@ -39,6 +39,7 @@ export const ICON_NAMES = {
   moon: "dark-mode moon-stars bedtime", puzzle: "puzzle-piece extension toy-brick",
   upload: "file-upload upload-simple arrow-up-tray upload-2", download: "file-download download-simple arrow-down-tray download-2",
   bolt: "zap lightning flash lightning-charge", heart: "favorite like",
+  ban: "block circle-slash slash-circle prohibit do-not-disturb",
   refresh: "refresh-cw rotate-cw arrows-clockwise arrow-path arrow-clockwise rotate sync",
   list: "list-ul format-list-bulleted queue-list list-bullets list-music menu",
   telegram: "brand-telegram telegram-logo", terminal: "terminal-2 command-line terminal-window console code",

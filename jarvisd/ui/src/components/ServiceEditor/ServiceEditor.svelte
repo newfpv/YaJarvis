@@ -70,7 +70,7 @@
 <p class="cn-about">{service.about}{service.more ? ". " + service.more : ""}</p>
 <div class="cn-body" bind:this={body}>
   {#if service.keyField}
-    <KeySettings {service} state={snapshot} {action} {keydown} />
+    <KeySettings {service} state={snapshot} {action} {keydown} {refresh} />
   {:else if id === "homeassistant"}
     <HomeAssistant state={snapshot} {refresh} bind:this={homeAssistant} />
   {:else if id === "vpn"}
@@ -95,7 +95,7 @@
       </p>
     {/if}
     <div class="vpn-choices" role="group" aria-label="Способ подключения">
-      {#each [["link", "Ссылка"], ["wg", "WireGuard"], ["subscriptions", "Подписки"]] as [kind, label] (kind)}
+      {#each [["link", "Ссылка"], ["wg", "WireGuard / AmneziaWG"], ["subscriptions", "Подписки"]] as [kind, label] (kind)}
         <button type="button" class="btn" aria-pressed={selected === kind} disabled={saving}
           onclick={() => { if (selected !== kind) { mode = kind; wgFile = null; wgError = ""; vpnLink = ""; } }}>{label}</button>
       {/each}
@@ -104,10 +104,10 @@
       <VpnSubscriptions state={snapshot} {refresh} />
     {:else if selected === "wg"}
       <div class="f">
-        <label for="wg-file">Файл WireGuard</label>
+        <label for="wg-file">Файл WireGuard / AmneziaWG</label>
         <input id="wg-file" type="file" accept=".conf" disabled={saving}
           onchange={(e) => { wgFile = e.currentTarget.files?.[0]; wgError = ""; }}>
-        <small class="note">Нужен плагин VPN 0.4.0 или новее. Один Peer, адрес DNS внутри туннеля, до 32 КиБ. В файле есть закрытый ключ.</small>
+        <small class="note">Файлы .conf для WireGuard и AmneziaWG распознаются автоматически. Нужен плагин VPN 0.4.0 или новее. Один Peer, адрес DNS внутри туннеля, до 32 КиБ. В файле есть закрытый ключ.</small>
         {#if wgError}<p class="err" role="alert">{wgError}</p>{/if}
       </div>
       <button type="button" class="btn primary" disabled={!wgFile || saving} onclick={importProfile}>{vpn.set ? "Заменить профиль" : "Подключить"}</button>

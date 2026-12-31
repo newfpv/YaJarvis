@@ -184,6 +184,7 @@
       notesRef?.refresh();
     });
     return () => {
+      cancelMobHold();
       mq.removeEventListener("change", syncMq);
       stopPoll();
     };
@@ -216,6 +217,7 @@
 
   async function cancelEdit() {
     if (layoutChanged() && !await askLeave()) return;
+    cancelMobHold();
     editing = false;
     pointerOp = null;
     ghost = null;
@@ -254,6 +256,7 @@
 
   // Вид обложки хранится в настройках самого виджета, поэтому у ПК и телефона он свой.
   const coverOf = (w) => (w.config?.cover === "full" ? "full" : "card");
+  const storageOf = (w) => Boolean(w.config?.storage);
 
   async function saveEdit() {
     savingLayout = true;
@@ -419,7 +422,8 @@
   function onEditKeydown(e) {
     if (e.key !== "Escape" || !editing || savingLayout) return;
     e.preventDefault();
-    if (pointerOp || mobDrag || mobResize) {
+    if (mobHold || pointerOp || mobDrag || mobResize) {
+      cancelMobHold();
       pointerOp = null;
       ghost = null;
       mobDrag = null;
@@ -427,16 +431,50 @@
     } else cancelEdit();
   }
 
+  // Пальцем карточку берут после короткого удержания заголовка: обычный свайп по нему листает страницу.
+  // Раньше любой свайп, начатый на заголовке, превращался в перетаскивание, и страница «цеплялась».
+  const HOLD_MS = 220;
+  const HOLD_SLOP = 8;
+  let mobHold = null; // { x, y, timer }
+
+  function cancelMobHold() {
+    clearTimeout(mobHold?.timer);
+    mobHold = null;
+  }
+
+  function armMobDrag(target, pointerId, w, idx) {
+    cancelMobHold();
+    mobDrag = { id: w.id, fromIdx: idx, overIdx: idx };
+    try { target.setPointerCapture(pointerId); } catch { /* ignore */ }
+  }
+
   function startMobDrag(e, w, idx) {
     if (!editing || !activeMobileMode) return;
     if (e.pointerType === "mouse" && e.button !== 0) return;
-    e.preventDefault();
     e.stopPropagation();
-    mobDrag = { id: w.id, fromIdx: idx, overIdx: idx };
-    try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+    const target = e.currentTarget;
+    const pointerId = e.pointerId;
+    if (e.pointerType !== "touch") {
+      e.preventDefault();
+      armMobDrag(target, pointerId, w, idx);
+      return;
+    }
+    cancelMobHold();
+    mobHold = {
+      x: e.clientX, y: e.clientY,
+      timer: setTimeout(() => { armMobDrag(target, pointerId, w, idx); navigator.vibrate?.(12); }, HOLD_MS),
+    };
+  }
+
+  /** Пока карточку несут, страница под пальцем стоит. Svelte вешает touchmove пассивным, поэтому слушатель свой. */
+  function holdsPage(node) {
+    const block = (event) => { if (mobDrag) event.preventDefault(); };
+    node.addEventListener("touchmove", block, { passive: false });
+    return { destroy: () => node.removeEventListener("touchmove", block) };
   }
 
   function moveMobDrag(e) {
+    if (mobHold && Math.hypot(e.clientX - mobHold.x, e.clientY - mobHold.y) > HOLD_SLOP) cancelMobHold();
     const md = mobDrag;
     if (!md || !gridEl) return;
     pointer = { clientX: e.clientX, clientY: e.clientY };
@@ -458,6 +496,7 @@
   }
 
   function endMobDrag(e) {
+    cancelMobHold();
     const md = mobDrag;
     try { e?.currentTarget?.releasePointerCapture?.(e.pointerId); } catch { /* ignore */ }
     mobDrag = null;
@@ -570,7 +609,7 @@
     <p class="he-hint">
       {!activeMobileMode
         ? "Перетаскивайте карточки и тяните за края для размера. Тонкая настройка — в «Темы»."
-        : "За точки слева меняйте порядок, за полосу внизу — высоту."}
+        : "Чтобы переставить карточку, задержите палец на её заголовке и тяните. Высоту меняет полоса внизу."}
     </p>
   </section>
 {/if}
@@ -642,6 +681,8 @@
             <span
               role="presentation"
               class={["hw-title", activeMobileMode && "hw-mob-handle"]}
+              use:holdsPage
+              oncontextmenu={(e) => { if (activeMobileMode) e.preventDefault(); }}
               onpointerdown={(e) => startMobDrag(e, w, idx)}
               onpointermove={moveMobDrag}
               onpointerup={endMobDrag}
@@ -665,9 +706,9 @@
         <div class="hw-body" inert={editing || undefined}>
           {#if w.kind === "plugin"}
             {@const pm = pluginMeta(w)}
-            <PluginWidget pluginId={pm.plugin_id} widgetId={pm.widget_id} title={pm.title} refreshS={pm.refresh_s} />
+            <PluginWidget pluginId={pm.plugin_id} widgetId={pm.widget_id} title={pm.title} refreshS={pm.refresh_s} iconName={pm.icon} />
           {:else if w.id === "metrics"}
-            <HomeMetrics bind:this={metrics} />
+            <HomeMetrics bind:this={metrics} showStorage={storageOf(w)} />
           {:else if w.id === "chat"}
             <section class="tg" id="home-chat" aria-label="Переписка с ассистентом">
               <HomeChat {poll} {overview} bind:this={chat} />
@@ -810,9 +851,10 @@
     flex: 1;
     min-height: 36px;
     padding-right: 6px;
-    touch-action: none;
+    touch-action: pan-y;
     cursor: grab;
     user-select: none;
+    -webkit-touch-callout: none;
   }
   .hw-slot.is-mob-dragging { opacity: .48; }
   .hw-slot.is-mob-dragging .hw-mob-handle { cursor: grabbing; }
@@ -903,6 +945,7 @@
 
   /* Метрики: число не ложится на график. В низких плитках график справа, в высоких снизу. */
   .hw-body > :global(.kpis) { height: 100%; align-content: stretch; grid-auto-rows: minmax(0, 1fr) !important; grid-template-columns: repeat(5, minmax(0, 1fr)) !important; gap: clamp(6px, 1.6cqi, 14px) !important; }
+  .hw-body > :global(.kpis.has-storage) { grid-template-columns: repeat(6, minmax(0, 1fr)) !important; }
   .hw-body > :global(.kpis .kpi) { display: flex !important; min-height: 0 !important; height: 100%; justify-content: flex-start; gap: clamp(1px, 1.5cqh, 6px) !important; padding: clamp(10px, 9cqh, 16px) clamp(10px, 1.8cqi, 18px) !important; overflow: hidden; }
   .hw-body > :global(.kpis .kpi:last-child:nth-child(odd)) { grid-column: auto !important; }
   .hw-body > :global(.kpis .kpi .value b) { font-size: clamp(19px, min(3cqi, 18cqh), 36px) !important; line-height: 1.15 !important; }
@@ -913,20 +956,41 @@
     .hw-body > :global(.kpis .kpi:last-child:nth-child(odd)) { grid-column: 1 / -1 !important; }
     .hw-body > :global(.kpis .kpi .value b) { font-size: clamp(19px, min(7cqi, 8.5cqh), 36px) !important; }
     .hw-body > :global(.kpis .kpi .spark) { height: 28% !important; }
+    .hw-body > :global(.kpis .kpi .label) { font-size: clamp(10.5px, 5.6cqi, 13px) !important; }
+  }
+  /* Шести плиткам в ряд здесь тесно */
+  @container hw (min-width: 561px) and (max-width: 720px) {
+    .hw-body > :global(.kpis.has-storage) { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; }
+    .hw-body > :global(.kpis.has-storage .kpi .value b) { font-size: clamp(19px, min(4.4cqi, 9cqh), 36px) !important; }
   }
   @container hw (max-width: 560px) and (max-height: 290px) {
-    .hw-body > :global(.kpis) { gap: 6px !important; }
-    .hw-body > :global(.kpis .kpi) { justify-content: center; gap: 1px !important; padding: 4px 8px !important; border-radius: 12px !important; }
-    .hw-body > :global(.kpis .kpi .label) { font-size: 11px !important; line-height: 14px !important; }
-    .hw-body > :global(.kpis .kpi .value b) { font-size: clamp(15px, 8cqh, 20px) !important; }
-    .hw-body > :global(.kpis .kpi .value span) { font-size: 10.5px !important; }
-    .hw-body > :global(.kpis .kpi .detail) { display: none; }
-    .hw-body > :global(.kpis .kpi .spark) { left: auto; right: 0; width: 38% !important; height: 60% !important; opacity: .5 !important; }
+    .hw-body > :global(.kpis:not(.has-storage)) { gap: 6px !important; }
+    .hw-body > :global(.kpis:not(.has-storage) .kpi) { justify-content: center; gap: 1px !important; padding: 4px 8px !important; border-radius: 12px !important; }
+    .hw-body > :global(.kpis:not(.has-storage) .kpi .label) { font-size: 11px !important; line-height: 14px !important; }
+    .hw-body > :global(.kpis:not(.has-storage) .kpi .value b) { font-size: clamp(15px, 8cqh, 20px) !important; }
+    .hw-body > :global(.kpis:not(.has-storage) .kpi .value span) { font-size: 10.5px !important; }
+    .hw-body > :global(.kpis:not(.has-storage) .kpi .detail) { display: none; }
+    .hw-body > :global(.kpis:not(.has-storage) .kpi .spark) { left: auto; right: 0; width: 38% !important; height: 60% !important; opacity: .5 !important; }
   }
-  /* Два ряда: три плитки и две пошире, без дыры в углу */
+  @container hw ((max-width: 560px) and (max-height: 290px)) or ((max-width: 720px) and (max-height: 250px)) {
+    .hw-body > :global(.kpis.has-storage) { gap: 6px !important; }
+    .hw-body > :global(.kpis.has-storage .kpi) { justify-content: center; gap: 1px !important; padding: 4px 8px !important; border-radius: 12px !important; }
+    .hw-body > :global(.kpis.has-storage .kpi .label) { font-size: 11px !important; line-height: 14px !important; }
+    .hw-body > :global(.kpis.has-storage .kpi .value b) { font-size: clamp(15px, 8cqh, 20px) !important; }
+    .hw-body > :global(.kpis.has-storage .kpi .value span) { font-size: 10.5px !important; }
+    .hw-body > :global(.kpis.has-storage .kpi .detail) { display: none; }
+    .hw-body > :global(.kpis.has-storage .kpi .spark) { left: auto; right: 0; width: 38% !important; height: 60% !important; opacity: .5 !important; }
+  }
+  @container hw (max-width: 240px) {
+    .hw-body > :global(.kpis.has-storage .kpi) { padding-inline: 6px !important; }
+  }
+  @container hw (max-width: 180px) {
+    .hw-body > :global(.kpis.has-storage .kpi .label) { font-size: 9.5px !important; }
+  }
+  /* Два ряда: три+две для 5 плиток и три+три для 6 */
   @container hw (max-width: 560px) and (min-width: 321px) and (max-height: 195px) {
     .hw-body > :global(.kpis .kpi) { grid-column: span 2 !important; }
-    .hw-body > :global(.kpis .kpi:nth-child(n+4):nth-child(-n+5)) { grid-column: span 3 !important; }
+    .hw-body > :global(.kpis:not(.has-storage) .kpi:nth-child(n+4):nth-child(-n+5)) { grid-column: span 3 !important; }
   }
 
   /* Плеер: от компактного S до обложки по центру в высоких слотах */
@@ -1156,7 +1220,7 @@
 
   .hw-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; flex: none; }
   /* На ПК даём место под плашку в зазоре между карточками, чтобы она не задевала заголовки внутри. */
-  :global(.dashboard.custom-grid:not(.is-mobile-grid):has(.hw-bar)) { row-gap: max(28px, var(--space, 14px)); padding-top: 16px; }
+  :global(.dashboard.custom-grid.is-editing-grid:not(.is-mobile-grid)) { row-gap: max(28px, var(--space, 14px)); padding-top: 16px; }
   .custom-grid:not(.is-mobile-grid) .hw-bar {
     position: absolute; top: -24px; left: 16px; z-index: 7;
     max-width: calc(100% - 32px); height: 20px; padding: 0 2px 0 8px; gap: 4px; font-size: 11.5px;

@@ -189,6 +189,8 @@ fn default_music_color() -> String { "#8d5cff".into() }
 
 fn default_music_brightness() -> i64 { 100 }
 
+fn default_music_sensitivity() -> i64 { 100 }
+
 /// Что показывает дисплей часов во время воспроизведения музыки.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -245,6 +247,12 @@ pub struct LedSettings {
     /// Яркость подсветки музыки 5..100, отдельно от яркости ассистента.
     #[serde(default = "default_music_brightness")]
     pub music_brightness: i64,
+    /// Чувствительность подсветки музыки 10..100: ниже — спокойнее, вспышки только на сильных ударах.
+    #[serde(default = "default_music_sensitivity")]
+    pub music_sensitivity: i64,
+    /// Плавность подсветки музыки 0..100: выше — мягче нарастание и дольше затухание.
+    #[serde(default)]
+    pub music_smoothness: i64,
     pub music_display: MusicDisplayStyle,
     #[serde(default)]
     pub alice_preset: AliceSpectrum,
@@ -289,6 +297,8 @@ pub fn default_led() -> LedSettings {
         music_mode: MusicLedMode::default(),
         music_color: default_music_color(),
         music_brightness: default_music_brightness(),
+        music_sensitivity: default_music_sensitivity(),
+        music_smoothness: 0,
         music_display: MusicDisplayStyle::default(),
         alice_preset: AliceSpectrum::default(),
         eyes: true,
@@ -369,6 +379,34 @@ impl NightSettings {
     }
 }
 
+/// Ночник по расписанию (0.11.10+): загорается в `from`, гаснет в `to`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LampSchedule {
+    pub enabled: bool,
+    /// `night`, `lava` или `candle`.
+    pub lamp: String,
+    pub from: String,
+    pub to: String,
+}
+
+impl Default for LampSchedule {
+    fn default() -> Self {
+        LampSchedule { enabled: false, lamp: "night".into(), from: "22:00".into(), to: "07:00".into() }
+    }
+}
+
+impl LampSchedule {
+    /// Внутри ли окна сейчас. None — расписание выключено или время не задано.
+    pub fn inside(&self, now: &jiff::Zoned) -> Option<bool> {
+        if !self.enabled { return None; }
+        let (Some(a), Some(b)) = (hhmm(&self.from), hhmm(&self.to)) else { return None };
+        if a == b { return None; }
+        let mins = i64::from(now.hour()) * 60 + i64::from(now.minute());
+        Some(if a < b { (a..b).contains(&mins) } else { mins >= a || mins < b })
+    }
+}
+
 pub fn hhmm(v: &str) -> Option<i64> {
     let (h, m) = v.trim().split_once(':')?;
     let (h, m): (i64, i64) = (h.trim().parse().ok()?, m.trim().parse().ok()?);
@@ -420,13 +458,21 @@ pub struct Profile {
     pub llm_engine: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub llm_plugin: String,
+    /// Уровень размышлений текстовой модели Gemini (`""` / `"minimal"` — минимум по умолчанию, `"auto"` — по умолчанию модели, `"low"`, `"medium"`, `"high"`, `"xhigh"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gemini_thinking_level: String,
     pub tts_voice: String,
     pub tts_model: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub tts_engine: String,
+    /// В «Своём пайплайне» с Gemini TTS дробить потоковый ответ LLM по предложениям (если разрешено в настройках ключа Gemini).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gemini_tts_stream: bool,
     pub stt_engine: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub stt_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stt_vocabulary: String,
     pub volume: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eleven_volume_boost: Option<bool>,
@@ -635,6 +681,22 @@ pub struct Prompt {
     pub text: String,
 }
 
+/// Внешний сервер инструментов (`mcp.rs`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServer {
+    pub id: String,
+    pub name: String,
+    /// В адресе у многих сервисов сидит ключ, поэтому на диске и в копии он хранится как секрет.
+    #[serde(rename = "secret_url")]
+    pub url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub token: String,
+    pub enabled: bool,
+    /// Инструменты, которые хозяин разрешил модели.
+    pub tools: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomVoice {
@@ -840,6 +902,76 @@ pub fn batch_stt_model<'a>(engine: &str, configured: &'a str) -> &'a str {
     m
 }
 
+pub const STT_VOCAB_MAX_TERMS: usize = 100;
+pub const STT_VOCAB_MAX_TERM_CHARS: usize = 50;
+pub const STT_VOCAB_MAX_TOTAL_CHARS: usize = 1000;
+
+/// Разбирает пользовательский словарь редких слов для STT (через запятую, `;` или с новой строки;
+/// строки с `#` игнорируются). Очищает символы, которые отклоняет ElevenLabs (`<>{}[]\`),
+/// ограничивает до 5 слов и 50 символов на термин, до 100 терминов и 1000 символов всего.
+pub fn parse_stt_vocabulary(raw: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total_chars = 0usize;
+
+    'outer: for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        for seg in trimmed.split([',', ';']) {
+            if terms.len() >= STT_VOCAB_MAX_TERMS {
+                break 'outer;
+            }
+            let cleaned: String = seg
+                .chars()
+                .map(|c| {
+                    if matches!(c, '<' | '>' | '{' | '}' | '[' | ']' | '\\') {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let normalized = cleaned
+                .split_whitespace()
+                .take(5)
+                .collect::<Vec<_>>()
+                .join(" ");
+            if normalized.is_empty() {
+                continue;
+            }
+            let clipped = normalized
+                .chars()
+                .take(STT_VOCAB_MAX_TERM_CHARS)
+                .collect::<String>()
+                .trim_end()
+                .to_owned();
+            if clipped.is_empty() || !seen.insert(clipped.clone()) {
+                continue;
+            }
+            let term_chars = clipped.chars().count();
+            if total_chars + term_chars > STT_VOCAB_MAX_TOTAL_CHARS {
+                continue;
+            }
+            total_chars += term_chars;
+            terms.push(clipped);
+        }
+    }
+    terms
+}
+
+/// Потоковая облачная модель распознавания (WebSocket STT в «Своём пайплайне»).
+/// Возвращает имя модели, если выбран потоковый режим, иначе `None` (идёт пакетный STT).
+pub fn streaming_cloud_stt_model<'a>(engine: &str, configured: &'a str) -> Option<&'a str> {
+    let m = configured.trim();
+    match engine {
+        "elevenlabs" if m.contains("realtime") || m.ends_with("_live") => Some(m),
+        "gemini" if m.contains("live") => Some(m),
+        _ => None,
+    }
+}
+
 pub const DEFAULT_MUSIC_VOLUME: i64 = 50;
 fn default_music_volume() -> i64 { DEFAULT_MUSIC_VOLUME }
 pub const DEFAULT_ALICE_DUCK_DB: i64 = 14;
@@ -953,6 +1085,7 @@ pub struct Settings {
     /// Слово `wake_profile` уже назначено ассистенту (раньше оно срабатывало и без этого).
     pub wake_profile_bound: bool,
     /// Какому ассистенту его назначила колонка. Пусто — человек добавил слово сам, и смена «активной фразы» его не уберёт.
+    #[serde(deserialize_with = "nd")]
     pub wake_profile_owner: String,
     pub wake_check: bool,
     pub wake_sensitivity: i64,
@@ -977,6 +1110,10 @@ pub struct Settings {
     #[serde(default)]
     pub room_eq: [i64; 5],
     pub follow_up_s: f64,
+    /// Режим общения: сколько минут тишины его заканчивают, 1–30.
+    pub chat_quiet_min: i64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<McpServer>,
     pub memory: MemorySettings,
     #[serde(default)]
     pub context: ContextSettings,
@@ -999,6 +1136,9 @@ pub struct Settings {
     /// Насколько приглушать, дБ (ALICE_DUCK_DB).
     #[serde(default = "default_alice_duck_db")]
     pub alice_duck_db: i64,
+    /// «Хватит», «замолчи», «тихо» в разговоре ставят музыку на паузу, как «стоп». Без этого они только закрывают разговор.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stop_pauses_music: bool,
     pub vol_scale: i64,
     pub lan_only: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -1090,6 +1230,9 @@ pub struct Settings {
     /// Голоса из каталога Gemini 4, отмеченные сердечком: показываются в выборе голоса профиля.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gemini_voice_likes: Vec<LikedVoice>,
+    /// Разрешить потоковый LLM→TTS по предложениям для Gemini TTS (увеличивает число обращений к API).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gemini_tts_stream_allowed: bool,
 
     pub led: LedSettings,
     pub dev_mode: bool,
@@ -1097,6 +1240,7 @@ pub struct Settings {
     pub language: String,
     pub radio_off: bool,
     pub night: NightSettings,
+    pub lamp_schedule: LampSchedule,
     pub modes: StationModes,
 
     pub train_mode: bool,
@@ -1202,6 +1346,8 @@ impl Default for Settings {
             music_eq: [0; 3],
             room_eq: [0; 5],
             follow_up_s: 6.0,
+            chat_quiet_min: 5,
+            mcp_servers: vec![],
             memory: MemorySettings::default(),
             context: ContextSettings::default(),
             city: String::new(),
@@ -1214,6 +1360,7 @@ impl Default for Settings {
             volume: 40,
             music_volume: DEFAULT_MUSIC_VOLUME,
             alice_duck: true,
+            stop_pauses_music: false,
             alice_duck_db: DEFAULT_ALICE_DUCK_DB,
             vol_scale: 0,
             lan_only: true,
@@ -1254,12 +1401,14 @@ impl Default for Settings {
             bio_thresholds: Default::default(),
             counteractivation_enabled: false,
             gemini_voice_likes: Vec::new(),
+            gemini_tts_stream_allowed: false,
             led: default_led(),
             dev_mode: false,
             onboarded: false,
             language: "ru".into(),
             radio_off: false,
             night: NightSettings::default(),
+            lamp_schedule: LampSchedule::default(),
             modes: StationModes::default(),
             train_mode: false,
             train_voice_review: false,
@@ -1320,6 +1469,11 @@ impl Settings {
             .unwrap_or_else(|| Settings::default().profiles.remove(0))
     }
 
+    /// В RPC плагина устаревший ID не должен совпасть с именем другого ассистента.
+    pub fn require_profile(&self, id: &str) -> Result<&Profile, &'static str> {
+        self.profiles.iter().find(|p| p.id == id).ok_or("Профиль ассистента не найден")
+    }
+
     /// Найти профиль по ID или названию (без учёта регистра); пустой запрос = активный профиль.
     pub fn find_profile(&self, query: &str) -> Option<Profile> {
         let q = query.trim();
@@ -1359,19 +1513,33 @@ impl Settings {
         jiff::Timestamp::now().to_zoned(tz)
     }
 
-    pub fn dnd(&self) -> bool { self.modes.dnd && self.modes.quiet(&self.now()) }
+    pub fn dnd_at(&self, ts: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> bool {
+        crate::clock_sync::is_timestamp_set(ts) && self.modes.dnd && self.modes.quiet(&ts.to_zoned(tz.clone()))
+    }
 
-    pub fn is_night_in(&self, tz: &jiff::tz::TimeZone) -> bool {
-        if !self.night.enabled {
+    /// Режим общения: тишина до конца разговора, секунды.
+    pub fn chat_quiet_s(&self) -> f64 { self.chat_quiet_min.clamp(1, 30) as f64 * 60.0 }
+
+    pub fn dnd(&self) -> bool {
+        let tz = jiff::tz::TimeZone::get(&self.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
+        self.dnd_at(jiff::Timestamp::now(), &tz)
+    }
+
+    pub fn is_night_at(&self, ts: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> bool {
+        if !self.night.enabled || !crate::clock_sync::is_timestamp_set(ts) {
             return false;
         }
         let (Some(from), Some(to)) = (hhmm(&self.night.from), hhmm(&self.night.to)) else { return false };
         if from == to {
             return false;
         }
-        let t = jiff::Timestamp::now().to_zoned(tz.clone());
+        let t = ts.to_zoned(tz.clone());
         let now = t.hour() as i64 * 60 + t.minute() as i64;
         if from < to { now >= from && now < to } else { now >= from || now < to }
+    }
+
+    pub fn is_night_in(&self, tz: &jiff::tz::TimeZone) -> bool {
+        self.is_night_at(jiff::Timestamp::now(), tz)
     }
 
     /// Сейчас ночь по расписанию (интервал может переходить через полночь).
@@ -1611,6 +1779,8 @@ struct Hot {
     dialog_profile: RwLock<Option<String>>,
     /// Кто сейчас говорит в этом разговоре (по голосу), для личной памяти и подсказок модели.
     dialog_speaker: RwLock<Option<crate::bio::SpeakerMatch>>,
+    /// Характер человека, который действует в открытом разговоре (id), или пусто.
+    dialog_character: RwLock<String>,
     /// Идёт голосовой разговор по слову активации: в режиме «по людям» неузнанный голос = гость без памяти.
     dialog_voice_active: AtomicBool,
 }
@@ -1639,6 +1809,7 @@ impl Hot {
             tz: RwLock::new(Self::parse_tz(&s.timezone)),
             dialog_profile: RwLock::new(None),
             dialog_speaker: RwLock::new(None),
+            dialog_character: RwLock::new(String::new()),
             dialog_voice_active: AtomicBool::new(false),
         }
     }
@@ -1722,6 +1893,19 @@ impl Store {
     pub fn alice_wake_channels(&self) -> bool { self.hot.alice_wake_channels.load(Ordering::Relaxed) }
     pub fn mic_boost_db(&self) -> i64 { self.hot.mic_boost_db.load(Ordering::Relaxed) }
     pub fn mic_gain_db(&self) -> i64 { self.hot.mic_gain_db.load(Ordering::Relaxed) }
+    /// Стандартная тема панели — ответ голосом. Свои темы остаются в списке.
+    pub fn reset_panel_theme(&self) -> &'static str {
+        if self.with(|s| matches!(s.panel.theme.active.as_str(), "" | "default") && s.panel.theme.overrides.is_empty()) {
+            return "У панели и так стандартная тема.";
+        }
+        let saved = self.update(|s| {
+            s.panel.theme.active = "default".into();
+            s.panel.theme.overrides.clear();
+            s.panel.theme.revision = s.panel.theme.revision.saturating_add(1);
+            Ok::<(), std::io::Error>(())
+        });
+        if saved.is_ok() { "Вернул панели стандартную тему." } else { "Не получилось сохранить тему." }
+    }
     pub fn wake_sensitivity(&self) -> i64 { self.hot.wake_sensitivity.load(Ordering::Relaxed) }
     pub fn wake_sensitivity_music(&self) -> i64 { self.hot.wake_sensitivity_music.load(Ordering::Relaxed) }
     pub fn wake_sensitivity_reply(&self) -> i64 { self.hot.wake_sensitivity_reply.load(Ordering::Relaxed) }
@@ -1737,6 +1921,7 @@ impl Store {
     pub fn set_dialog_profile(&self, id: Option<String>) {
         if id.is_none() {
             *self.hot.dialog_speaker.write().unwrap() = None;
+            self.hot.dialog_character.write().unwrap().clear();
             self.hot.dialog_voice_active.store(false, Ordering::Release);
         }
         *self.hot.dialog_profile.write().unwrap() = id;
@@ -1760,6 +1945,14 @@ impl Store {
 
     pub fn dialog_speaker(&self) -> Option<crate::bio::SpeakerMatch> {
         self.hot.dialog_speaker.read().unwrap().clone()
+    }
+
+    pub fn set_dialog_character(&self, character: String) {
+        *self.hot.dialog_character.write().unwrap() = character;
+    }
+
+    pub fn dialog_character(&self) -> String {
+        self.hot.dialog_character.read().unwrap().clone()
     }
 
     pub fn voice_volume(&self) -> i64 {
@@ -2183,6 +2376,18 @@ mod tests {
     }
 
     #[test]
+    fn lamp_schedule_window_crosses_midnight() {
+        let at = |h, m| jiff::civil::date(2026, 12, 29).at(h, m, 0, 0).to_zoned(jiff::tz::TimeZone::UTC).unwrap();
+        let mut l = LampSchedule::default();
+        assert_eq!(l.inside(&at(23, 0)), None);
+        l.enabled = true;
+        assert_eq!([at(21, 59), at(22, 0), at(3, 0), at(6, 59), at(7, 0)].map(|t| l.inside(&t)),
+            [Some(false), Some(true), Some(true), Some(true), Some(false)]);
+        l.to = "22:00".into();
+        assert_eq!(l.inside(&at(23, 0)), None);
+    }
+
+    #[test]
     fn gemini_and_grok_live_profiles_drop_openai_text_model() {
         let mut s: Settings = serde_json::from_str(
             r#"{"profiles":[
@@ -2329,12 +2534,15 @@ mod tests {
         assert_eq!(store.led_for().listening, "#111111");
 
         store.set_dialog_profile(Some("p2".into()));
+        store.set_dialog_character("c0000kid1".into());
         assert_eq!(store.dialog_profile_id().as_deref(), Some("p2"));
+        assert_eq!(store.dialog_character(), "c0000kid1");
         assert_eq!(store.voice_volume(), 65);
         assert_eq!(store.led_for().listening, "#aaaaaa");
         assert_eq!(store.led_for().brightness, store.get().led.brightness, "яркость кольца общая, не из ассистента");
 
         store.set_dialog_profile(None);
+        assert_eq!(store.dialog_character(), "");
         assert_eq!(store.voice_volume(), 35);
         assert_eq!(store.led_for().listening, "#111111");
 
@@ -2420,6 +2628,13 @@ mod tests {
         assert!(s.alice_music_enabled());
     }
 
+    /// Так поле записывала неофициальная сборка 0.11.8.6: с ошибкой здесь ядро не запустится.
+    #[test]
+    fn null_wake_profile_owner_is_read_as_empty() {
+        let s: Settings = serde_json::from_str(r#"{"wake_profile_owner": null}"#).unwrap();
+        assert_eq!(s.wake_profile_owner, "");
+    }
+
     #[test]
     fn classic_gemini_defaults_fill_stt_and_tts_models() {
         let mut s: Settings = serde_json::from_str(
@@ -2432,6 +2647,32 @@ mod tests {
         assert_eq!(p.effective_tts_engine(), "gemini");
         assert_eq!(p.stt_model, GEMINI_STT_DEFAULT_MODEL);
         assert_eq!(p.tts_model, GEMINI_TTS_DEFAULT_MODEL);
+    }
+
+    #[test]
+    fn night_and_dnd_stay_off_when_clock_is_unsynced() {
+        let mut s = Settings::default();
+        s.timezone = "Europe/Moscow".into();
+        s.night.enabled = true;
+        s.night.from = "23:00".into();
+        s.night.to = "08:00".into();
+        s.modes.dnd = true;
+        s.modes.from = "23:00".into();
+        s.modes.to = "08:00".into();
+        let tz = jiff::tz::TimeZone::get("Europe/Moscow").unwrap();
+        let parse = |raw: &str| raw.parse::<jiff::Timestamp>().unwrap();
+
+        let boot_1970 = parse("1970-01-01T00:00:11Z"); // 03:00 MSK
+        assert!(!s.is_night_at(boot_1970, &tz));
+        assert!(!s.dnd_at(boot_1970, &tz));
+
+        let real_night = parse("2026-12-29T21:00:00Z"); // 00:00 MSK
+        assert!(s.is_night_at(real_night, &tz));
+        assert!(s.dnd_at(real_night, &tz));
+
+        let real_evening = parse("2026-12-29T19:09:07Z"); // 22:09 MSK
+        assert!(!s.is_night_at(real_evening, &tz));
+        assert!(!s.dnd_at(real_evening, &tz));
     }
 }
 
@@ -2449,5 +2690,62 @@ mod stt_model_tests {
         assert_eq!(m("gemini", ""), "gemini-3.5-transcribe");
         assert_eq!(m("gemini", "gemini-3.5-transcribe-live"), "gemini-3.5-transcribe");
         assert_eq!(m("gemini", " gemini-transcribe-1 "), "gemini-transcribe-1");
+    }
+
+    #[test]
+    fn streaming_cloud_stt_model_matches_supported_models() {
+        use super::streaming_cloud_stt_model as s;
+        assert_eq!(s("elevenlabs", "scribe_v2_realtime"), Some("scribe_v2_realtime"));
+        assert_eq!(s("elevenlabs", " scribe_v3_live "), Some("scribe_v3_live"));
+        assert_eq!(s("elevenlabs", "scribe_v2"), None);
+        assert_eq!(s("elevenlabs", "scribe_v3"), None);
+        assert_eq!(s("elevenlabs", ""), None);
+        assert_eq!(s("gemini", "gemini-transcribe-live-1"), Some("gemini-transcribe-live-1"));
+        assert_eq!(s("gemini", "gemini-3.5-transcribe-live"), Some("gemini-3.5-transcribe-live"));
+        assert_eq!(s("gemini", "gemini-3.5-transcribe"), None);
+        assert_eq!(s("gemini", "gemini-transcribe-1"), None);
+        assert_eq!(s("gemini", ""), None);
+        assert_eq!(s("openai", "gpt-4o-mini-transcribe"), None);
+    }
+
+    #[test]
+    fn parse_stt_vocabulary_cleans_dedups_and_caps() {
+        use super::{
+            Profile, STT_VOCAB_MAX_TERM_CHARS, STT_VOCAB_MAX_TERMS,
+            STT_VOCAB_MAX_TOTAL_CHARS, parse_stt_vocabulary,
+        };
+        assert!(parse_stt_vocabulary("  \n# comment\n , ; ").is_empty());
+        let parsed = parse_stt_vocabulary(
+            "# артисты\nWLED, Теппо;  WLED\n<My> {Mix} [v2] \\ one two three\nа, б, в",
+        );
+        assert_eq!(
+            parsed,
+            vec!["WLED", "Теппо", "My Mix v2 one two", "а", "б", "в"]
+        );
+
+        let long_term = "a".repeat(80);
+        let clipped = parse_stt_vocabulary(&long_term);
+        assert_eq!(clipped.len(), 1);
+        assert_eq!(clipped[0].chars().count(), STT_VOCAB_MAX_TERM_CHARS);
+
+        let many = (0..120)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert_eq!(parse_stt_vocabulary(&many).len(), STT_VOCAB_MAX_TERMS);
+
+        let total_cap_input = (0..30)
+            .map(|i| format!("{:02}{}", i, "x".repeat(43)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let capped = parse_stt_vocabulary(&total_cap_input);
+        assert_eq!(capped.len(), 22);
+        assert_eq!(capped.iter().map(|s| s.chars().count()).sum::<usize>(), 990);
+        assert!(
+            capped.iter().map(|s| s.chars().count()).sum::<usize>() <= STT_VOCAB_MAX_TOTAL_CHARS
+        );
+
+        let empty_profile = Profile::default();
+        assert!(!serde_json::to_string(&empty_profile).unwrap().contains("stt_vocabulary"));
     }
 }

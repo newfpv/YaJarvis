@@ -86,6 +86,96 @@ pub(crate) fn text_body(contents: &[Value], instructions: &str, defs: &[Value], 
     body
 }
 
+/// Настройка глубины размышлений для `generateContent` с учётом ограничений конкретной модели Gemini.
+/// Для моделей без поддержки `minimal` (например `gemini-3.8-flash` и Gemini 4) опускаем до `LOW`.
+pub(crate) fn thinking_config_for_model(model: &str, configured: &str) -> Option<Value> {
+    let raw = configured.trim().to_ascii_lowercase();
+    if raw == "auto" {
+        return None;
+    }
+    let level = if raw.is_empty() { "minimal" } else { raw.as_str() };
+    if !matches!(level, "minimal" | "low" | "medium" | "high" | "xhigh") {
+        return None;
+    }
+    let m = model.trim().to_ascii_lowercase();
+    if m.starts_with("gemini-3.6-flash")
+        || m.starts_with("gemini-3.5-flash")
+        || m.starts_with("gemini-3.1-flash-lite")
+        || m.starts_with("gemini-3-flash")
+        || m.starts_with("gemini-robotics-er-2")
+    {
+        let mapped = match level {
+            "minimal" => "MINIMAL",
+            "low" => "LOW",
+            "medium" => "MEDIUM",
+            _ => "HIGH",
+        };
+        return Some(json!({ "thinkingLevel": mapped }));
+    }
+    if m.starts_with("gemini-4-neon") || m.starts_with("gemini-4-hydrogen") {
+        let mapped = match level {
+            "minimal" | "low" => "LOW",
+            "medium" => "MEDIUM",
+            "high" => "HIGH",
+            _ => "XHIGH",
+        };
+        return Some(json!({ "thinkingLevel": mapped }));
+    }
+    if m.starts_with("gemini-3-pro") {
+        let mapped = match level {
+            "minimal" | "low" => "LOW",
+            _ => "HIGH",
+        };
+        return Some(json!({ "thinkingLevel": mapped }));
+    }
+    if m.starts_with("gemini-3") || m.starts_with("gemini-4") {
+        let mapped = match level {
+            "minimal" | "low" => "LOW",
+            "medium" => "MEDIUM",
+            _ => "HIGH",
+        };
+        return Some(json!({ "thinkingLevel": mapped }));
+    }
+    if m.starts_with("gemini-2.5-flash") {
+        let budget = match level {
+            "minimal" => 0,
+            "low" => 1024,
+            "medium" => 8192,
+            _ => 24576,
+        };
+        return Some(json!({ "thinkingBudget": budget }));
+    }
+    if m.starts_with("gemini-2.5-pro") {
+        let budget = match level {
+            "minimal" | "low" => 1024,
+            "medium" => 8192,
+            _ => 24576,
+        };
+        return Some(json!({ "thinkingBudget": budget }));
+    }
+    None
+}
+
+/// Устанавливает или снимает `generationConfig.thinkingConfig` под конкретную модель,
+/// чтобы при переходе на резервную модель в `llm.rs` не оставался чужой параметр.
+pub(crate) fn apply_thinking(body: &mut Value, model: &str, configured: &str) {
+    let Some(obj) = body.as_object_mut() else { return };
+    if let Some(gen_cfg) = obj.get_mut("generationConfig").and_then(Value::as_object_mut) {
+        gen_cfg.remove("thinkingConfig");
+        if gen_cfg.is_empty() {
+            obj.remove("generationConfig");
+        }
+    }
+    if let Some(cfg) = thinking_config_for_model(model, configured) {
+        let gen_cfg = obj
+            .entry("generationConfig")
+            .or_insert_with(|| json!({}));
+        if let Some(gen_obj) = gen_cfg.as_object_mut() {
+            gen_obj.insert("thinkingConfig".into(), cfg);
+        }
+    }
+}
+
 /// Убрать googleSearch из списка инструментов запроса, оставив функции (YouTube, дом и т. д.).
 pub(crate) fn strip_search(body: &mut Value) -> bool {
     let Some(body) = body.as_object_mut() else { return false };
@@ -323,5 +413,57 @@ mod tests {
         assert_eq!(voice_for_model("gemini-3.8-live", "ru-ru-podcaster-1", "Puck"), "Puck");
         assert_eq!(voice_for_model("gemini-3.8-live", "Kore", "Puck"), "Puck");
         assert_eq!(voice_for_model("gemini-4-live", "Kore", "Puck"), "Kore");
+    }
+
+    #[test]
+    fn thinking_config_clamps_per_model_and_clears_on_fallback() {
+        assert_eq!(thinking_config_for_model("gemini-3.5-flash", "auto"), None);
+        assert_eq!(
+            thinking_config_for_model("gemini-3.5-flash", ""),
+            Some(json!({ "thinkingLevel": "MINIMAL" }))
+        );
+        assert_eq!(
+            thinking_config_for_model("gemini-3.8-flash", ""),
+            Some(json!({ "thinkingLevel": "LOW" }))
+        );
+        assert_eq!(
+            thinking_config_for_model("gemini-3.5-flash", "minimal"),
+            Some(json!({ "thinkingLevel": "MINIMAL" }))
+        );
+        assert_eq!(
+            thinking_config_for_model("gemini-3.6-flash", "minimal"),
+            Some(json!({ "thinkingLevel": "MINIMAL" }))
+        );
+        assert_eq!(
+            thinking_config_for_model("gemini-3.8-flash", "minimal"),
+            Some(json!({ "thinkingLevel": "LOW" }))
+        );
+        assert_eq!(
+            thinking_config_for_model("gemini-4-neon", "xhigh"),
+            Some(json!({ "thinkingLevel": "XHIGH" }))
+        );
+        assert_eq!(
+            thinking_config_for_model("gemini-4-neon", "minimal"),
+            Some(json!({ "thinkingLevel": "LOW" }))
+        );
+        assert_eq!(
+            thinking_config_for_model("gemini-2.5-flash", "minimal"),
+            Some(json!({ "thinkingBudget": 0 }))
+        );
+        assert_eq!(thinking_config_for_model("gemini-2.0-flash", "minimal"), None);
+
+        let mut body = text_body(&[], "test", &[], false);
+        apply_thinking(&mut body, "gemini-3.5-flash", "minimal");
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingLevel": "MINIMAL" })
+        );
+        apply_thinking(&mut body, "gemini-3.8-flash", "minimal");
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"],
+            json!({ "thinkingLevel": "LOW" })
+        );
+        apply_thinking(&mut body, "gemini-2.0-flash", "minimal");
+        assert!(body.get("generationConfig").is_none());
     }
 }

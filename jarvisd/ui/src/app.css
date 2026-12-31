@@ -138,6 +138,10 @@ h2 { font-size: 15px; line-height: 20px; font-weight: 500; margin: 0; display: f
 .b.me + .b.him, .b.him + .b.me, .svc + .b, .b + .svc { margin-top: 8px; }
 .svc { align-self: center; margin: 4px 0; padding: 2px 12px; border-radius: 12px; background: var(--raise); color: var(--fg2); font-size: 12px; line-height: 20px; text-align: center; max-width: 86%; }
 .svc.day { margin: 12px 0 8px; }
+.svc.plugin { display: flex; flex-direction: column; gap: 2px; padding: 6px 12px; text-align: left; font-weight: 400; white-space: pre-wrap; overflow-wrap: anywhere; }
+.svc.plugin .plugin-head { font-size: 11px; font-weight: 600; color: var(--fg2); opacity: .9; }
+.svc.plugin .plugin-text { color: var(--fg); line-height: 1.35; }
+.svc.plugin .plugin-time { align-self: flex-end; font-size: 11px; color: var(--fg2); opacity: .75; }
 .b.new, .svc.new { animation: msg .28s var(--ease); }
 @keyframes msg { from { opacity: 0; transform: translateY(8px); } }
 .b.typing { gap: 4px; padding: 14px 16px; align-items: center; }
@@ -447,7 +451,9 @@ details .inner { display: grid; gap: 16px; }
 .b.growing { overflow: hidden; position: relative; }
 .tg-body { overflow-anchor: none; }   /* за растущим ответом следим сами — браузерная «якорная» прокрутка только дёргала бы окно */
 .tg-body > * { flex-shrink: 0; }   /* пузырь с overflow: hidden колонка иначе сжимает до 16 px — растущий ответ уходил за край */
-.b .wd { display: inline-block; will-change: transform, opacity, filter; }
+.b .wd { display: inline-block; }
+/* Отдельный слой у слова — только пока ответ печатается: иначе за разговор их набираются сотни. */
+.b.growing .wd { will-change: transform, opacity, filter; }
 .b.ans .m { flex-basis: 100%; justify-content: flex-end; }   /* подпись ответа всегда своей строкой: пока ответ печатается, она не прыгает между строками */
 .b.ans.growing { padding-bottom: 24px; }   /* 8 + строка подписи 16 — та же высота, что и в покое */
 .b.ans.growing .m { position: absolute; right: 12px; bottom: 8px; }
@@ -1219,6 +1225,10 @@ h1 { font-size: 34px; line-height: 40px; }
 .plg-form { display: grid; gap: 14px; }
 .cn-av.warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
 .note.bad { color: var(--bad); }
+/* Подсказки и сообщения плагинов: переносы строк из текста и цвет по tone. */
+.rich { white-space: pre-line; overflow-wrap: anywhere; }
+.tone-ok { --tone: var(--ok); } .tone-warn { --tone: var(--warn); } .tone-bad { --tone: var(--bad); } .tone-acc { --tone: var(--acc-ink); }
+:is(.tone-ok, .tone-warn, .tone-bad, .tone-acc) { color: var(--tone); }
 .lnk { color: var(--acc-ink); text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1px; }
 
 /* ---------- знакомство ---------- */

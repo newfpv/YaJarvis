@@ -171,10 +171,21 @@ pub fn memory_state(s: &Settings, host: &crate::plugins::Host) -> Value {
     let candidates = crate::llm::memory_candidates(host, s);
     let active = candidates.first().copied();
     let backend = catalog().get("backend_models").cloned().unwrap_or(json!([]));
+    let mut available = json!({"chatgpt": has("chatgpt"), "gemini": has("gemini"), "openai": has("openai")});
+    let mut models = json!({"chatgpt": backend, "gemini": [crate::llm::GEMINI_TEXT_MODEL], "openai": backend});
+    let plugins = host.text_plugins();
+    for plugin in &plugins {
+        if let Some(id) = plugin["id"].as_str() {
+            let key = format!("plugin:{id}");
+            available[&key] = json!(true);
+            if plugin["models"].is_array() {
+                models[&key] = plugin["models"].clone();
+            }
+        }
+    }
     json!({
         "separate": s.memory.separate, "people": s.memory.people, "off": s.memory.off, "provider": s.memory.provider, "model": s.memory.model,
-        "has": {"chatgpt": has("chatgpt"), "gemini": has("gemini"), "openai": has("openai")},
-        "models": {"chatgpt": backend, "gemini": [crate::llm::GEMINI_TEXT_MODEL], "openai": backend},
+        "has": available, "models": models, "plugins": plugins,
         "candidates": candidates,
         "active": active, "active_model": active.map(|provider| crate::llm::memory_model(s, provider)),
     })
@@ -336,6 +347,7 @@ pub async fn state(
         "speaker": {"model": model.name, "model_id": model.id, "battery_percent": hardware::battery_percent(model.id), "charger_connected": hardware::charger_connected(), "mic": app.engine.mic.online(), "mic_why": app.engine.mic.why(), "leds": app.engine.leds.available(),
                     "music_lighting": app.engine.leds.music_available(), "display_animation": app.engine.leds.display_available(),
                     "clock_display": app.engine.leds.clock_display_available(),
+                    "lamps": !app.engine.leds.lamps().is_empty(),
                     "led_patterns": app.engine.leds.system_patterns(),
                     "muted": app.engine.mic.is_muted(),
                     "barge_in_paused_until": app.engine.own_voice.paused(crate::own_voice::unix_now()),
@@ -343,16 +355,16 @@ pub async fn state(
                     "local_domain": app.mdns.active_domain(),
                     "panel_port": app.mdns.panel_port(),
                     "wake_model": app.engine.listener.ready.load(std::sync::atomic::Ordering::Relaxed), "talking": app.engine.talking(), "uptime_s": app.started.elapsed().as_secs(), "volume": vol_pair.0, "volume_pct": vol_pair.1},
-        "settings": {"wake_enabled": s.wake_enabled, "wake_interrupt": s.wake_interrupt, "voice_barge_in": s.voice_barge_in, "ignore_mentions": s.ignore_mentions, "keep_assistant": s.keep_assistant, "whisper_reply": s.whisper_reply, "end_chime": s.end_chime, "wake_reply_enabled": s.wake_reply_enabled, "wake_reply_instant": s.wake_reply_instant, "wake_reply_sound": &s.wake_reply_sound, "voice_error_alice": s.voice_error_alice, "wake_word": wake_word, "wake_training": wake_training, "training_records": training_records, "wake_profile": if wake_training { &s.wake_profile } else { "" }, "wake_sensitivity": s.wake_sensitivity, "mic_boost_db": s.mic_boost_db,
+        "settings": {"wake_enabled": s.wake_enabled, "wake_interrupt": s.wake_interrupt, "voice_barge_in": s.voice_barge_in, "ignore_mentions": s.ignore_mentions, "keep_assistant": s.keep_assistant, "whisper_reply": s.whisper_reply, "chat_quiet_min": s.chat_quiet_min, "end_chime": s.end_chime, "wake_reply_enabled": s.wake_reply_enabled, "wake_reply_instant": s.wake_reply_instant, "wake_reply_sound": &s.wake_reply_sound, "voice_error_alice": s.voice_error_alice, "wake_word": wake_word, "wake_training": wake_training, "training_records": training_records, "wake_profile": if wake_training { &s.wake_profile } else { "" }, "wake_sensitivity": s.wake_sensitivity, "mic_boost_db": s.mic_boost_db,
                      "mic_gain_db": s.mic_gain_db, "echo_raw_mic": s.echo_raw_mic, "alice_wake_channels": s.alice_wake_channels, "smart_volume": s.smart_volume, "smart_speaker_volume": s.smart_speaker_volume, "music_eq": s.music_eq, "room_eq":s.room_eq, "wake_check": s.wake_check, "follow_up_s": s.follow_up_s, "city": s.city,
                      "context": &s.context,
-                     "timezone": s.timezone, "volume": s.volume, "music_volume": s.music_volume, "alice_duck": s.alice_duck, "alice_duck_db": s.alice_duck_db, "lan_only": s.lan_only, "backup_include_sensitive": s.backup_include_sensitive, "home_via": s.home_via,
+                     "timezone": s.timezone, "volume": s.volume, "music_volume": s.music_volume, "alice_duck": s.alice_duck, "alice_duck_db": s.alice_duck_db, "stop_pauses_music": s.stop_pauses_music, "lan_only": s.lan_only, "backup_include_sensitive": s.backup_include_sensitive, "home_via": s.home_via,
                      "home_use": s.home_use_state(), "speaker_room": s.speaker_room, "double_tap_scene": &s.double_tap_scene, "alarm_prep": &s.alarm_prep, "local_domain": &s.local_domain, "dns_servers": &s.dns_servers, "dns_mode": crate::dns::Mode::effective(&s.dns_mode, &s.dns_servers).as_str(), "led": s.led, "train_mode": s.train_mode,
-                     "language": s.language, "night": night, "modes": s.modes, "dnd_now": s.dnd(), "night_now": s.is_night(), "radio": !s.radio_off,
+                     "language": s.language, "night": night, "lamp_schedule": &s.lamp_schedule, "modes": s.modes, "dnd_now": s.dnd(), "night_now": s.is_night(), "radio": !s.radio_off,
                      "standalone_no_alice": s.standalone_no_alice, "zigbee_enabled": s.zigbee_enabled, "native_timers": s.native_timers,
                      "alarm_button_only": s.alarm_button_only, "alarm_repeat": s.alarm_repeat, "reminder_repeat": s.reminder_repeat, "maintenance": s.maintenance, "watchdog": s.watchdog, "music_source": s.music_source,
                      "offline_home_commands": s.offline_home_commands,
-                     "bio_thresholds": &s.bio_thresholds, "gemini_voice_likes": &s.gemini_voice_likes, "counteractivation_enabled": s.counteractivation_enabled,
+                     "bio_thresholds": &s.bio_thresholds, "gemini_voice_likes": &s.gemini_voice_likes, "gemini_tts_stream_allowed": s.gemini_tts_stream_allowed, "counteractivation_enabled": s.counteractivation_enabled,
                      "onboarded": s.onboarded},
         "panel": &s.panel,
         "standalone": {"vqe_socket": vqe_active, "alice_running": alice_running,

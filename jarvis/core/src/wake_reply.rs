@@ -170,9 +170,67 @@ impl ReplySet {
 }
 
 
+/// Имена файлов откликов, которые ещё могут понадобиться: фразы профилей, чей голос на месте.
+/// Остальное в `wake-replies/` недостижимо: имя файла — хэш движка, голоса и фразы, и по нему
+/// нельзя понять, чей он был, поэтому мусор ищется от обратного — что не нужно ни одному профилю.
+fn reply_cache_keep(
+    profiles: &[Profile],
+    voice_present: impl Fn(&str) -> bool,
+) -> std::collections::HashSet<std::ffi::OsString> {
+    let mut keep = std::collections::HashSet::new();
+    for profile in profiles {
+        if !voice_present(identity(profile).0) {
+            continue;
+        }
+        for phrase in ReplySet::Wake.phrases() {
+            keep.insert(ReplySet::Wake.name(profile, phrase).into());
+            keep.insert(ReplySet::Wake.legacy_name(profile, phrase).into());
+        }
+    }
+    keep
+}
+
+/// Стереть синтезированные отклики, не нужные ни одному профилю: голос удалён вместе с плагином,
+/// профиль переключили на другой голос или удалили. Чужие файлы не трогаем — только наши
+/// `<sha256>.pcm` и оборванные записи `<sha256>.pcm.tmp` таких же фраз.
+fn sweep_reply_cache(
+    directory: &Path,
+    keep: &std::collections::HashSet<std::ffi::OsString>,
+) -> usize {
+    if !fs::symlink_metadata(directory).is_ok_and(|m| m.is_dir()) {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(directory) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let base = name.strip_suffix(".tmp").unwrap_or(name);
+        let Some(stem) = base.strip_suffix(".pcm") else {
+            continue;
+        };
+        if stem.len() != 64 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        if keep.contains(std::ffi::OsStr::new(base)) {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|t| t.is_file()) && fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 fn tts_missing_for_replies(host: &crate::plugins::Host, settings: &Settings, profile: &Profile) -> String {
-    if profile.is_classic() && profile.effective_tts_engine() == "none" {
-        return "Озвучка отключена (выбран режим «Без озвучки»)".into();
+    if profile.is_classic() {
+        match profile.effective_tts_engine() {
+            "none" => return "Озвучка отключена (выбран режим «Без озвучки»)".into(),
+            "alice" => return "Алиса говорит прямо на колонке и не сохраняет фразы быстрого отклика".into(),
+            _ => {}
+        }
     }
     crate::engine::tts_missing(host, settings, profile)
 }
@@ -379,6 +437,37 @@ impl Engine {
             *st = ManagerState::default();
         }
         Ok(removed)
+    }
+
+    /// Плагин удалён: синтезированные фразы быстрого отклика чистим только если это был голосовой/TTS-плагин
+    /// или он использовался профилем/текущей генерацией — иначе удаление плагина вроде «Погоды» могло бы
+    /// снести оплаченные фразы других голосов.
+    pub(crate) fn forget_plugin_wake_replies(&self, plugin_id: &str, plugin_was_voice: bool) -> usize {
+        let prefix = format!("{plugin_id}|");
+        let active_match = self.wake_replies.state.lock().unwrap().identity.starts_with(&prefix);
+        if active_match {
+            self.cancel_wake_reply_generation();
+        }
+        let settings = self.store.get();
+        let used_by_profile = settings.profiles.iter().any(|p| identity(p).0 == plugin_id);
+        if !plugin_was_voice && !used_by_profile && !active_match {
+            return 0;
+        }
+        let installed: std::collections::HashSet<String> =
+            self.host.inner.lock().unwrap().plugins.keys().cloned().collect();
+        let keep = reply_cache_keep(&settings.profiles, |engine| {
+            engine != plugin_id
+                && (engine == "none"
+                    || crate::plugin_voice::RESERVED.contains(&engine)
+                    || installed.contains(engine))
+        });
+        let removed = sweep_reply_cache(&ReplySet::Wake.directory(&self.data), &keep);
+        if removed > 0 {
+            log::info!(
+                "плагин {plugin_id}: удалил {removed} синтезированных фраз быстрого отклика без голоса"
+            );
+        }
+        removed
     }
 
     fn open_wake_reply_session(
@@ -820,5 +909,81 @@ mod tests {
             pcm: vec![0; 16_000 * 2], // 2000 ms
         };
         assert!(!short_enough(&too_long));
+    }
+
+    #[test]
+    fn reply_cache_sweep_removes_phrases_whose_voice_is_gone_and_keeps_the_rest() {
+        let dir = std::env::temp_dir()
+            .join(format!("wake-reply-sweep-{}", crate::settings::rand_hex(8)));
+        fs::create_dir_all(&dir).unwrap();
+        let kept = Profile {
+            mode: "classic".into(),
+            engine: "classic".into(),
+            tts_engine: "keep-tts".into(),
+            tts_voice: "v1".into(),
+            ..Default::default()
+        };
+        // Профиль всё ещё ссылается на удалённый плагин озвучки.
+        let deleted = Profile {
+            mode: "classic".into(),
+            engine: "classic".into(),
+            tts_engine: "gone-tts".into(),
+            tts_voice: "v2".into(),
+            ..Default::default()
+        };
+        let mut files = vec![];
+        for profile in [&kept, &deleted] {
+            for phrase in ReplySet::Wake.phrases() {
+                files.push(ReplySet::Wake.name(profile, phrase));
+                files.push(ReplySet::Wake.legacy_name(profile, phrase));
+            }
+        }
+        // Фраза голоса, который переключали ещё раньше: владельца по хэшу уже не узнать.
+        files.push(format!("{}.pcm", "a".repeat(64)));
+        files.push(format!("{}.pcm.tmp", "b".repeat(64)));
+        // Оборванная запись живого голоса и чужой файл — не мусор.
+        let kept_tmp = format!(
+            "{}.pcm.tmp",
+            ReplySet::Wake.name(&kept, PHRASES[0]).trim_end_matches(".pcm")
+        );
+        files.push(kept_tmp.clone());
+        files.push("notes.txt".into());
+        for name in &files {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+
+        let keep = reply_cache_keep(&[kept.clone(), deleted], |engine| engine == "keep-tts");
+        let removed = sweep_reply_cache(&dir, &keep);
+
+        assert_eq!(removed, PHRASES.len() * 2 + 2);
+        for phrase in ReplySet::Wake.phrases() {
+            assert!(dir.join(ReplySet::Wake.name(&kept, phrase)).exists());
+            assert!(dir.join(ReplySet::Wake.legacy_name(&kept, phrase)).exists());
+        }
+        assert!(dir.join(&kept_tmp).exists());
+        assert!(dir.join("notes.txt").exists());
+        assert_eq!(sweep_reply_cache(&dir, &keep), 0, "повторная уборка ничего не находит");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reply_cache_sweep_skips_symlinked_dir_and_files() {
+        let dir = std::env::temp_dir().join(format!("wake-reply-link-{}", crate::settings::rand_hex(8)));
+        let outside = std::env::temp_dir().join(format!("wake-reply-out-{}", crate::settings::rand_hex(8)));
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let fname = format!("{}.pcm", "c".repeat(64));
+        fs::write(outside.join(&fname), b"keep").unwrap();
+        let link_dir = dir.join("sym-dir");
+        std::os::unix::fs::symlink(&outside, &link_dir).unwrap();
+        let keep = std::collections::HashSet::new();
+        assert_eq!(sweep_reply_cache(&link_dir, &keep), 0);
+        assert!(outside.join(&fname).exists());
+        std::os::unix::fs::symlink(outside.join(&fname), dir.join(&fname)).unwrap();
+        assert_eq!(sweep_reply_cache(&dir, &keep), 0);
+        assert!(outside.join(&fname).exists());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

@@ -1,5 +1,5 @@
 mod dot;
-use super::{Callback,ChatGpt,opus,rtc_runtime::RoutedRuntime,live_stats::Meter};
+use super::{Callback,ChatGpt,opus,rtc_runtime::RoutedRuntime,live_stats::Meter,playout::Playout};
 use std::{sync::{Arc,Mutex,atomic::{AtomicBool,AtomicUsize,Ordering}},collections::BTreeMap,time::{Duration,Instant}};
 use serde_json::{Value,json};
 use base64::{Engine,engine::general_purpose::STANDARD as B64};
@@ -7,10 +7,7 @@ use webrtc::{peer_connection::{PeerConnection,PeerConnectionBuilder,PeerConnecti
 use rtc::{peer_connection::{configuration::{RTCConfigurationBuilder,media_engine::MediaEngine,interceptor_registry::register_default_interceptors,setting_engine::SettingEngineBuilder},sdp::RTCSessionDescription},rtp_transceiver::rtp_sender::{RTCRtpCodec,RTCRtpCodecParameters,RTCRtpEncodingParameters,RTCRtpCodingParameters,RtpCodecKind},media_stream::MediaStreamTrack};
 pub const LIVE_11: &str = "gpt-live-1.1-codex";
 const LIVE_1: &str = "gpt-live-1-codex";
-const MIN_PLAYOUT_BUFFER: Duration = Duration::from_millis(60);
-const MAX_PLAYOUT_BUFFER: Duration = Duration::from_millis(180);
 const LATE_PACKET_GRACE: Duration = Duration::from_millis(40);
-const REBUFFER_STEP: Duration = Duration::from_millis(30);
 const STREAM_RESET_GAP: Duration = Duration::from_millis(500);
 const MAX_SEQ_JUMP: u16 = 8;
 const AUDIO_PAYLOAD: u8 = 111;
@@ -171,6 +168,16 @@ impl UserTranscripts {
             }
             _ => None,
         }
+    }
+}
+
+// Ядро может опрашивать плагин до трёх минут. Оставляем запас для возврата
+// результата через voice.brain. Флаг voice.open действует только локально.
+fn brain_timeout(params: &Value, is_dot: bool) -> Duration {
+    if !is_dot && params["plugin_wait"].as_bool() == Some(true) {
+        Duration::from_secs(190)
+    } else {
+        Duration::from_secs(55)
     }
 }
 
@@ -389,10 +396,8 @@ impl PeerConnectionEventHandler for Handler {
         tokio::spawn(async move {
             let mut decoder=match opus::Decoder::new(){Ok(d)=>d,Err(e)=>{emit(&services,&id,"error",e.into()).await;return;}};
             let mut packets=BTreeMap::<u16,Vec<u8>>::new();let mut expected=None;let mut due=None;let mut last=Instant::now();let mut frame=960;
-            let mut target_buf = MIN_PLAYOUT_BUFFER;
+            let mut playout = Playout::learned();
             let mut rebuffering = true;
-            let mut clean_streak = 0u32;
-            let mut underruns = 0u32;
             let mut concealed = 0u32;
             let mut late = 0u32;
             let mut dropped = 0u32;
@@ -408,12 +413,14 @@ impl PeerConnectionEventHandler for Handler {
                         let now=Instant::now();
                         if due.is_none() && now.duration_since(last) > STREAM_RESET_GAP {
                             expected = None;
+                            playout.reset();
                         }
                         let next=*expected.get_or_insert(sequence);
                         if sequence.wrapping_sub(next)>=32768{late+=1;continue;}
                         if due.is_some() && now.duration_since(last)<STREAM_RESET_GAP {
                             peak_gap=peak_gap.max(now.duration_since(last));
                         }
+                        playout.arrived(packet.header.timestamp, now);
                         packets.insert(sequence,packet.payload.to_vec());
                         last=now;
                         if !packets.contains_key(&next) {
@@ -422,9 +429,9 @@ impl PeerConnectionEventHandler for Handler {
                                 expected = earliest;
                             }
                         }
-                        let target_frames = ((target_buf.as_millis() as usize) / 20).max(2);
+                        let target_frames = playout.frames();
                         if due.is_none(){
-                            due=Some(now+target_buf);
+                            due=Some(now+playout.target());
                             rebuffering = true;
                         }
                         if rebuffering && packets.len() >= target_frames && due.is_some_and(|d| d > now) {
@@ -458,10 +465,9 @@ impl PeerConnectionEventHandler for Handler {
                         if now.duration_since(last) > STREAM_RESET_GAP {
                             due=None;
                             expected=None;
+                            playout.reset();
                         } else {
-                            underruns += 1;
-                            clean_streak = 0;
-                            target_buf = (target_buf + REBUFFER_STEP).min(MAX_PLAYOUT_BUFFER);
+                            playout.ran_dry();
                             due = None;
                         }
                         continue;
@@ -470,14 +476,10 @@ impl PeerConnectionEventHandler for Handler {
                     let next=expected.unwrap();let packet=packets.remove(&next);let fec=packet.is_none() && packets.contains_key(&next.wrapping_add(1));
                     if packet.is_some() {
                         decoded += 1;
-                        clean_streak += 1;
-                        if clean_streak >= 500 && target_buf > MIN_PLAYOUT_BUFFER {
-                            target_buf = target_buf.saturating_sub(Duration::from_millis(20)).max(MIN_PLAYOUT_BUFFER);
-                            clean_streak = 0;
-                        }
+                        playout.played();
                     } else {
                         concealed += 1;
-                        clean_streak = 0;
+                        playout.lost();
                     }
                     let input=packet.as_deref().or_else(||if fec{packets.get(&next.wrapping_add(1)).map(Vec::as_slice)}else{None});
                     let pcm=match decoder.decode(input,fec,if packet.is_some(){5760}else{frame}){Ok(p)=>p,Err(_)=>{emit(&services,&id,"error",json!("Повреждённый пакет Opus")).await;break;}};
@@ -492,7 +494,7 @@ impl PeerConnectionEventHandler for Handler {
                     } else {
                         next_due
                     });
-                    let target_frames = ((target_buf.as_millis() as usize) / 20).max(2);
+                    let target_frames = playout.frames();
                     if decoded > 5 && packets.len() > target_frames + 8 && pcm.iter().all(|v| v.unsigned_abs() < 150) {
                         due = Some(now);
                         continue;
@@ -504,7 +506,9 @@ impl PeerConnectionEventHandler for Handler {
                 },
             }}
             if decoded > 0 {
-                eprintln!("ChatGPT: звук RTP: {decoded} пакетов, опоздали {late}, замаскировано пропусков {concealed}, добуферизаций {underruns} (буфер {} мс), очередь PCM пропустила {dropped}, интервал пакетов до {} мс", target_buf.as_millis(), peak_gap.as_millis());
+                playout.remember();
+                eprintln!("ChatGPT: звук RTP: {decoded} пакетов, опоздали {late}, замаскировано пропусков {concealed}, добуферизаций {}, пауз в речи {} (буфер в начале {} мс, в конце {} мс), очередь PCM пропустила {dropped}, интервал пакетов до {} мс",
+                    playout.underruns, playout.pauses, playout.start().as_millis(), playout.target().as_millis(), peak_gap.as_millis());
             }
         });
     }
@@ -1172,6 +1176,7 @@ impl RtcVoice {
         let receiver = conn.receiver;
         let ssrc = AUDIO_SSRC;
         let is_dot = conn.dot.is_some();
+        let brain_limit = brain_timeout(params, is_dot);
         let (dc_tx,dc_state)=tokio::sync::watch::channel(u8::from(is_dot));
         let (ready_tx,session_ready)=tokio::sync::watch::channel(false);
         let pending=Arc::new(Mutex::new(Vec::<i16>::new()));let mut receiver_feed=receiver.clone();let feed=pending.clone();let services=provider.services.clone();let feed_id=id.clone();
@@ -1242,7 +1247,7 @@ impl RtcVoice {
                                 let Some((delegation, task)) = take_delegation(&event, &mut seen) else { continue; };
                                 if seen.len()>1024 || work.len()>=8{break;}
                                 let services=services.clone();let id=event_id.clone();let dc=channel.clone();emit(&services,&id,"working",json!(1)).await;
-                                work.spawn(async move{let answer=tokio::time::timeout(Duration::from_secs(55),(services)("voice.brain".into(),json!({"id":id,"task":task}))).await.unwrap_or_else(|_|Err("Бэкенд не ответил вовремя".into())).unwrap_or_else(|e|json!(format!("Не получилось: {e}")));
+                                work.spawn(async move{let answer=tokio::time::timeout(brain_limit,(services)("voice.brain".into(),json!({"id":id,"task":task}))).await.unwrap_or_else(|_|Err("Бэкенд не ответил вовремя".into())).unwrap_or_else(|e|json!(format!("Не получилось: {e}")));
                                     let text=answer.as_str().unwrap_or("");for chunk in chunks(text,500){if dc.send_text(&json!({"type":"delegation.context.append","delegation_item_id":delegation,"channel":"speakable","content":[{"type":"input_text","text":chunk}]}).to_string()).await.is_err(){break;}}emit(&services,&id,"working",json!(-1)).await;});
                             },
                             "session.closed"=>break,

@@ -1,6 +1,6 @@
 //! Bidirectional RPC for official packages. Both peers can initiate a call.
 
-use super::{read_frame, write_frame};
+use super::{TOO_LARGE, read_frame, write_frame};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -103,7 +103,20 @@ impl Peer {
             };
             let write = async {
                 while let Some(frame) = rx.recv().await {
-                    if write_frame(&mut writer, &frame).await.is_err() {
+                    let Err(error) = write_frame(&mut writer, &frame).await else {
+                        continue;
+                    };
+                    if error.kind() != std::io::ErrorKind::InvalidData {
+                        break;
+                    }
+                    // Раньше такой ответ закрывал соединение, и плагин завершался без объяснения.
+                    eprintln!("{TOO_LARGE}");
+                    if frame["method"].is_string() {
+                        let asked = frame["id"].as_u64().and_then(|id| link.0.pending.lock().unwrap().remove(&id));
+                        if let Some(reply) = asked {
+                            let _ = reply.send(Err(TOO_LARGE.into()));
+                        }
+                    } else if write_frame(&mut writer, &json!({"id":frame["id"],"error":TOO_LARGE})).await.is_err() {
                         break;
                     }
                 }
@@ -163,6 +176,27 @@ impl Peer {
 mod tests {
     use super::*;
     use tokio::io::{duplex, split};
+
+    #[tokio::test]
+    async fn a_huge_answer_fails_one_call_and_not_the_plugin() {
+        let (a, b) = duplex(1 << 16);
+        let (ar, aw) = split(a);
+        let (br, bw) = split(b);
+        let host = Peer::open(ar, aw, Box::new(|_, _, value| Box::pin(async { Ok(value) })));
+        let _worker = Peer::open(
+            br,
+            bw,
+            Box::new(|_, method, _| {
+                Box::pin(async move { Ok(json!("я".repeat(if method == "big" { 3 << 20 } else { 3 }))) })
+            }),
+        );
+        let wait = Duration::from_secs(20);
+        assert_eq!(host.call("big", Value::Null, wait).await, Err(TOO_LARGE.to_string()));
+        assert_eq!(host.call("small", Value::Null, wait).await, Ok(json!("яяя")));
+        // Слишком большой запрос тоже не рвёт связь и не ждёт до конца срока.
+        assert_eq!(host.call("small", json!("я".repeat(3 << 20)), wait).await, Err(TOO_LARGE.to_string()));
+        assert!(host.running());
+    }
 
     #[tokio::test]
     async fn callbacks_can_run_while_original_request_waits() {

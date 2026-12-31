@@ -260,60 +260,19 @@ pub(crate) fn client(config: &Config) -> Result<tls::ClientConnection, String> {
     .map_err(|_| "Не создать REALITY-клиент".into())
 }
 
-#[derive(Debug)]
-struct Insecure;
-impl ServerCertVerifier for Insecure {
-    fn verify_server_cert(
-        &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
-    ) -> Result<ServerCertVerified, Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-    fn verify_tls12_signature(
-        &self,
-        _: &[u8],
-        _: &CertificateDer<'_>,
-        _: &tls::DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        Err(failure())
-    }
-    fn verify_tls13_signature(
-        &self,
-        msg: &[u8],
-        cert: &CertificateDer<'_>,
-        sig: &tls::DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        tls::crypto::verify_tls13_signature(
-            msg,
-            cert,
-            sig,
-            &tls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        tls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
 fn standard_client(config: &Config) -> Result<tls::ClientConnection, String> {
-    let builder =
-        tls::ClientConfig::builder_with_provider(Arc::new(tls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&tls::version::TLS13])
-            .map_err(|_| "Не настроить TLS Vision")?;
-    let settings = if config.insecure {
-        builder
+    let provider = Arc::new(tls::crypto::ring::default_provider());
+    let builder = tls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&tls::version::TLS13])
+        .map_err(|_| "Не настроить TLS Vision")?;
+    // allowInsecure, pcs и vcn проверяются так же, как у обычного TLS.
+    let roots = crate::transport::root_store();
+    let settings = match crate::transport::server_verifier(config, roots.clone(), provider) {
+        Some(verifier) => builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Insecure))
-            .with_no_client_auth()
-    } else {
-        builder
-            .with_root_certificates(crate::transport::root_store())
-            .with_no_client_auth()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth(),
+        None => builder.with_root_certificates(roots).with_no_client_auth(),
     };
     tls::ClientConnection::new(
         Arc::new(settings),

@@ -1,6 +1,10 @@
 // Отдельные настройки для поиска по панели: [подпись на странице, где она, другие слова].
 // «@» — страница ассистента по умолчанию, четвёртое поле — её вкладка. Подписи должны совпадать с подписями на экране:
 // по ним страница находит строку, прокручивает к ней и подсвечивает.
+// Пятое поле — версия, в которой настройка появилась: после обновления панель отметит её как новую (#253).
+// Третье поле null — настройку не ищем (она на странице внутри раздела), только отмечаем.
+// Шестое поле — что должно быть у колонки, чтобы настройка вообще была на странице (ключ из sidebar.has):
+// без него поиск вёл бы в пустоту, а точка «новое» горела бы зря.
 import { matches } from "./preferences.js";
 
 export const settingsIndex = [
@@ -11,6 +15,7 @@ export const settingsIndex = [
   ["Приглушать музыку Алисы при разговоре", "/speaker#audio", "тише дакинг"],
   ["Автогромкость", "/speaker#audio", "шум в комнате"],
   ["Эквалайзер", "/speaker#audio", "бас верха середина пресет"],
+  ["Любое стоп-слово останавливает музыку", "/speaker#audio", "стоп хватит замолчи заткнись пауза музыка"],
   ["Акустика комнаты", "/speaker#audio", "коррекция калибровка"],
   ["Ночник", "/speaker#light", "свет лампа"],
   ["Показывать время", "/speaker#light", "часы экран"],
@@ -24,12 +29,17 @@ export const settingsIndex = [
   ["Цвет без обложки", "/speaker#light", "музыка"],
   ["Дисплей во время музыки", "/speaker#light", "экран"],
   ["Анимация во время разговора", "/speaker#light", "экран глаза"],
-  ["Вид глазок", "/speaker#light", "глаза экран"],
-  ["Редактор анимаций", "/speaker#light", "нарисовать экран человечек"],
+  ["Вид глазок", "/speaker#light", "глаза экран", "", undefined, "display"],
+  ["Редактор анимаций", "/speaker#light", "нарисовать экран человечек", "", undefined, "display"],
   ["Имя колонки", "/speaker#house", "переименовать назвать"],
   ["Объединить колонки", "/speaker#house", "дом звонки стереопара"],
+  ["Отвечать одной колонкой", "/speaker#house", "дом одна колонка слово активации wake арбитраж"],
   ["Локальный домен", "/speaker#bluetooth", ".local адрес панели"],
   ["Другая сеть Wi-Fi", "/speaker#bluetooth", "вайфай подключить"],
+  ["DNS", "/speaker#bluetooth", "днс сервер имён dhcp роутер", "", undefined, "dns"],
+  ["Готовые DNS-серверы", "/speaker#bluetooth", "днс cloudflare google quad9 adguard 1.1.1.1 8.8.8.8 без рекламы семейный детский", "", "0.11.10", "dns"],
+  ["Шифрование DNS", "/speaker#bluetooth", "днс dot doh tls https", "", "0.11.10", "dns"],
+  ["Свои DNS-серверы", "/speaker#bluetooth", "днс адрес tls https", "", undefined, "dns"],
   ["Приём по Bluetooth", "/speaker#bluetooth", "блютуз"],
   ["Блокировка кнопок", "/speaker#modes", "дети"],
   ["Не беспокоить", "/speaker#modes", "тишина уведомления"],
@@ -43,6 +53,7 @@ export const settingsIndex = [
   ["Перебивать голосом", "/speaker#wake", "прервать"],
   ["Не отвечать, когда говорят о нём", "/speaker#wake", "упоминание встревает чужой разговор имя"],
   ["Не отвлекаться на имена других ассистентов", "/speaker#wake", "два ассистента переключается перебивает яндекс джарвис имя"],
+  ["Режим общения", "/speaker#wake", "долгий разговор поболтать пообщаться без имени тишина"],
   ["Отвечать шёпотом на шёпот", "/speaker#wake", "тихо ночь шепот"],
   ["Звук окончания", "/speaker#wake", "сигнал"],
   ["Быстрый отклик", "/speaker#wake", "да сэр слушаю"],
@@ -50,6 +61,7 @@ export const settingsIndex = [
   ["Озвучивать ошибки Алисой", "/speaker#wake", ""],
   ["Проверять имя перед ответом", "/speaker#wake", "ложные срабатывания"],
   ["Общее усиление микрофона", "/speaker#wake", "плохо слышит"],
+  ["Подобрать слух", "/speaker#wake", "мастер не слышит издалека подобрать чувствительность усиление микрофона", "", "0.11.10"],
   ["Усиление микрофона для ИИ", "/speaker#wake", ""],
   ["Лучше слышать имя рядом с Алисой", "/speaker#wake", "издалека телевизор шум не слышит каналы"],
   ["Сильнее убирать своё эхо", "/speaker#wake", "слышит сам себя отвечает сам себе эхо микрофон"],
@@ -73,6 +85,8 @@ export const settingsIndex = [
   ["Скачать резервную копию", "/security#backup", "бэкап сохранить настройки"],
   ["Восстановить из файла", "/security#backup", "бэкап"],
   ["Положить в копию ключи и пароли", "/security#backup", "бэкап токены секреты"],
+  ["Кеш озвучки", "/storage", "очистить освободить место хранилище"],
+  ["Журналы", "/storage", "очистить освободить место логи хранилище"],
   ["Адрес сервера", "/home-assistant?view=settings&section=Подключение", "home assistant url подключение"],
   ["Долгосрочный токен", "/home-assistant?view=settings&section=Подключение", "home assistant ключ"],
   ["Уборка по комнатам", "/home-assistant?view=settings&section=Уборка", "пылесос комнаты"],
@@ -87,22 +101,31 @@ export const settingsIndex = [
   ["Характер", "@", "инструкция стиль", "Профиль"],
   ["Слова активации", "@", "имя ассистента джарвис", "Профиль"],
   ["Поиск в интернете", "@", "ассистент", "Модель"],
+  ["Характер", "/people", null],
+  ["Новый сервер", "/mcp", "mcp внешние инструменты подключить сервис"],
 ];
 
 const sectionNames = {
+  "/storage": "Хранилище",
   "/speaker#alice": "Алиса и Джарвис", "/speaker#audio": "Звук", "/speaker#light": "Свет и часы", "/speaker#house": "Колонки дома",
   "/speaker#bluetooth": "Сеть", "/speaker#modes": "Режимы", "/speaker#wake": "Микрофоны", "/speaker#system": "Система",
   "/memory": "Память", "/connections": "Голос и ИИ", "/security": "Безопасность", "/security#updates": "Обновления",
-  "/security#backup": "Резервная копия", "/home-assistant": "Умный дом", "@": "Ассистент",
+  "/security#backup": "Резервная копия", "/home-assistant": "Умный дом", "/people": "Люди", "/mcp": "Инструменты MCP", "@": "Ассистент",
 };
 
 const sectionName = (url) => sectionNames[url.split("?")[0]];
 
 /** Настройки, подходящие под запрос. assistantUrl — страница ассистента по умолчанию. */
-export function findSettings(query, assistantUrl) {
+/** Есть ли настройка на этой колонке. `has` — что колонка умеет; пока это неизвестно, считаем, что есть. */
+export function availableOn(entry, has) {
+  return !entry[5] || !has || Boolean(has[entry[5]]);
+}
+
+export function findSettings(query, assistantUrl, has) {
   if (query.trim().length < 2) return [];
   return settingsIndex
-    .filter(([label, url, keys]) => (url !== "@" || assistantUrl) && matches(query, label, sectionName(url), keys))
+    .filter((entry) => availableOn(entry, has))
+    .filter(([label, url, keys]) => keys !== null && (url !== "@" || assistantUrl) && matches(query, label, sectionName(url), keys))
     .map(([label, url, , tab]) => ({ label, tab, section: sectionName(url), url: url === "@" ? assistantUrl : url }))
     .slice(0, 12);
 }

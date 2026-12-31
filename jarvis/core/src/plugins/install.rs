@@ -155,7 +155,7 @@ fn inspect_archive<R: Read + std::io::Seek>(zr: &mut zip::ZipArchive<R>) -> Resu
         return Err("plugin.json слишком большой".into());
     }
     drop(mf);
-    let m: Manifest = serde_json::from_slice(&mf_bytes).map_err(|e| format!("plugin.json: {e}"))?;
+    let m = super::parse_manifest(&mf_bytes)?;
     if super::modules::is_embedded(&m.id) {
         return Err(format!("«{}» уже встроен в ядро Джарвиса", m.id));
     }
@@ -277,7 +277,7 @@ const SPARE_MB: u64 = 3;
 fn no_room(free: u64, size: u64) -> Option<String> {
     let need = (size >> 20) + SPARE_MB;
     (free > 0 && free < need).then(|| format!(
-        "Мало места: на колонке свободно {free} МБ, а нужно {need} МБ, чтобы после установки остался запас. Удалите ненужный плагин, тему или свои звуки"
+        "Мало места: на колонке свободно {free} МБ, а нужно {need} МБ, чтобы после установки остался запас. Удалите ненужный плагин, тему или свои звуки. Что сколько занимает, видно в разделе «Хранилище»"
     ))
 }
 
@@ -604,11 +604,25 @@ impl Host {
             {
                 st.dialog_start_allowed = false;
                 st.dialog_prompt_allowed = false;
+                st.dialog_memory_allowed = false;
+                st.dialog_tools_allowed = false;
             }
             if !previous.as_ref().is_some_and(|(prior, _)| prior.permissions.iter().any(|p| p == "dialog.prompt"))
                 || !m.permissions.iter().any(|p| p == "dialog.prompt")
             {
                 st.dialog_prompt_allowed = false;
+            }
+            if !st.dialog_prompt_allowed
+                || !previous.as_ref().is_some_and(|(prior, _)| prior.permissions.iter().any(|p| p == "dialog.memory"))
+                || !m.permissions.iter().any(|p| p == "dialog.memory")
+            {
+                st.dialog_memory_allowed = false;
+            }
+            if !st.dialog_prompt_allowed
+                || !previous.as_ref().is_some_and(|(prior, _)| prior.permissions.iter().any(|p| p == "dialog.tools"))
+                || !m.permissions.iter().any(|p| p == "dialog.tools")
+            {
+                st.dialog_tools_allowed = false;
             }
             let prior_source = std::mem::replace(&mut st.source, source.into());
             st.official = official;
@@ -1145,6 +1159,52 @@ pub(super) mod tests {
         assert!(consent.official);
         assert!(install(dice("1.0", &["plugins"], &[]), false, "").await.changed, "мастер настройки ставит без окна");
         assert!(install(dice("1.1", &["plugins", "say"], &[]), true, "").await.changed, "обновление официального не спрашивает");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn dialog_extras_follow_the_installed_source_and_declared_rights() {
+        use super::super::dialog_access::PromptOptions;
+        let (host, dir) = owner_host();
+        let rights = ["dialog.start", "dialog.prompt", "dialog.memory", "dialog.tools"];
+        let both = PromptOptions { memory: true, tools: true };
+        let first = dice("1.0", &rights, &[]);
+        assert!(from_repo(&host, &first, "author/dice", false, owner(&digest(&first))).await.changed);
+        host.set_dialog_start_allowed("dice", true).unwrap();
+        host.set_dialog_prompt_allowed("dice", true).unwrap();
+        host.set_dialog_memory_allowed("dice", true).unwrap();
+        host.set_dialog_tools_allowed("dice", true).unwrap();
+        assert!(host.dialog_prompt_options_allowed("dice", both));
+
+        let update = dice("1.1", &rights, &[]);
+        assert!(from_repo(&host, &update, "author/dice", true, owner("")).await.changed);
+        assert!(host.dialog_prompt_options_allowed("dice", both), "тот же автор сохраняет согласие");
+
+        let reduced = dice("1.2", &["dialog.start", "dialog.prompt", "dialog.tools"], &[]);
+        assert!(from_repo(&host, &reduced, "author/dice", true, owner("")).await.changed);
+        assert!(!host.dialog_prompt_options_allowed("dice", both));
+        assert!(host.dialog_prompt_options_allowed("dice", PromptOptions { memory: false, tools: true }));
+        assert!(host.set_dialog_memory_allowed("dice", true).is_err());
+
+        let restored = dice("1.3", &rights, &[]);
+        assert!(from_repo(&host, &restored, "author/dice", true, owner(&digest(&restored))).await.changed);
+        assert!(!host.dialog_prompt_options_allowed("dice", both), "новое право требует согласия");
+        host.set_dialog_memory_allowed("dice", true).unwrap();
+        assert!(host.dialog_prompt_options_allowed("dice", both));
+
+        let other = dice("1.4", &rights, &[]);
+        assert!(from_repo(&host, &other, "stranger/dice", false, owner(&digest(&other))).await.changed);
+        assert!(!host.dialog_start_allowed("dice") && !host.dialog_prompt_options_allowed("dice", both));
+        host.set_dialog_start_allowed("dice", true).unwrap();
+        host.set_dialog_prompt_allowed("dice", true).unwrap();
+        assert!(!host.dialog_prompt_options_allowed("dice", both));
+
+        host.set_dialog_memory_allowed("dice", true).unwrap();
+        host.set_dialog_tools_allowed("dice", true).unwrap();
+        let file = dice("1.5", &rights, &[]);
+        assert!(host.upload(&file, &digest(&file)).await.unwrap().changed);
+        assert!(!host.dialog_start_allowed("dice") && !host.dialog_prompt_options_allowed("dice", both));
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }

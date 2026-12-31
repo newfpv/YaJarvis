@@ -288,28 +288,109 @@ pub fn bind_selected(data: &Path, store: &Store) -> std::io::Result<()> {
 }
 
 pub fn remove(data: &Path, id: &str, store: &Store) -> Result<(), String> {
-    if store.with(|s| s.wake_profile == id) {
-        return Err("Сначала выберите другое слово активации".into());
-    }
+    let file = path(data, id)?;
     let key = format!("profile:{id}");
-    if let Some(owner) = store.with(|s| {
-        s.profiles
+    // Держим блокировку чтения Store на время проверки и удаления файла, чтобы
+    // параллельный Store::update() (bind_wake_word / save_profile) не успел привязать удаляемую модель.
+    store.with(|s| {
+        if s.wake_profile == id {
+            return Err("Сначала выберите другое слово активации".into());
+        }
+        if let Some(owner) = s
+            .profiles
             .iter()
             .find(|p| p.wake_words.iter().any(|w| w == &key))
             .map(|p| p.name.clone())
-    }) {
-        return Err(format!("Это слово назначено ассистенту «{owner}». Сначала уберите его в настройках ассистента."));
-    }
-    match fs::remove_file(path(data, id)?) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Err("Модель этой фразы не найдена".into()),
-        Err(e) => Err(e.to_string()),
-    }
+        {
+            return Err(format!(
+                "Это слово назначено ассистенту «{owner}». Сначала уберите его в настройках ассистента."
+            ));
+        }
+        match fs::remove_file(&file) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Err("Модель этой фразы не найдена".into()),
+            Err(e) => Err(e.to_string()),
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phrase_validation_accepts_allowed_and_rejects_punctuation() {
+        assert_eq!(phrase("  Эй   Оскар  ").as_deref(), Ok("Эй Оскар"));
+        assert_eq!(phrase("Эй-Оскар").as_deref(), Ok("Эй-Оскар"));
+        assert_eq!(phrase("O'Connor").as_deref(), Ok("O'Connor"));
+        assert_eq!(phrase("О’Коннор 2").as_deref(), Ok("О’Коннор 2"));
+        assert!(phrase("Эй, Оскар").is_err());
+        assert!(phrase("Оскар!").is_err());
+        assert!(phrase("12345").is_err());
+        assert!(phrase("---").is_err());
+        assert!(phrase(&"а".repeat(49)).is_err());
+    }
+
+    #[test]
+    fn concurrent_bind_and_remove_never_leaves_dangling_profile_binding() {
+        let root = std::env::temp_dir().join(format!(
+            "jarvis-wake-race-{}",
+            crate::settings::rand_hex(8)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let store = std::sync::Arc::new(Store::open(root.join("settings.json")).unwrap());
+        let builtin = include_bytes!("../../../models/wake.bin");
+
+        for iter in 0..25 {
+            let phrase_name = format!("Тест Орион {iter}");
+            let saved = save(&root, &phrase_name, builtin, &store).unwrap();
+            let key = format!("profile:{}", saved.id);
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+
+            let (bind_res, remove_res) = std::thread::scope(|scope| {
+                let s1 = store.clone();
+                let b1 = barrier.clone();
+                let root1 = root.clone();
+                let key1 = key.clone();
+                let t1 = scope.spawn(move || {
+                    b1.wait();
+                    s1.update(|st| -> Result<(), std::io::Error> {
+                        validate_wake_word(&root1, &key1)
+                            .map_err(|e| std::io::Error::new(ErrorKind::InvalidInput, e))?;
+                        st.profiles[0].wake_words.push(key1.clone());
+                        Ok(())
+                    })
+                });
+
+                let s2 = store.clone();
+                let b2 = barrier.clone();
+                let root2 = root.clone();
+                let id2 = saved.id.clone();
+                let t2 = scope.spawn(move || {
+                    b2.wait();
+                    remove(&root2, &id2, &s2)
+                });
+
+                (t1.join().unwrap(), t2.join().unwrap())
+            });
+
+            let is_bound = store.with(|st| st.profiles[0].wake_words.contains(&key));
+            let file_exists = get(&root, &saved.id).is_ok();
+            // Инвариант: нельзя получить привязку в настройках на уже удалённый файл.
+            assert!(!(is_bound && !file_exists), "dangling binding on iter {iter}: bind={bind_res:?}, remove={remove_res:?}");
+            assert!(!(bind_res.is_ok() && remove_res.is_ok()), "both succeeded on iter {iter}");
+
+            // Очистка для следующей итерации
+            if is_bound {
+                store.update(|st| -> std::io::Result<()> {
+                    st.profiles[0].wake_words.retain(|w| w != &key);
+                    Ok(())
+                }).unwrap();
+            }
+            let _ = remove(&root, &saved.id, &store);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn named_model_can_be_loaded_and_rolled_back_without_touching_builtin() {

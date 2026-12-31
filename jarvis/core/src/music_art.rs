@@ -47,6 +47,8 @@ fn look(
         mode: settings.music_mode,
         display,
         alice_preset: settings.alice_preset,
+        sensitivity: settings.music_sensitivity.clamp(10, 100),
+        smoothness: settings.music_smoothness.clamp(0, 100),
     }
 }
 

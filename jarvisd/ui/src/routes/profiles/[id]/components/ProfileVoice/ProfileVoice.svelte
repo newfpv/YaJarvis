@@ -115,7 +115,7 @@
 
   let classic = $derived(engine === "classic");
   let eleven = $derived(ttsProvider === "elevenlabs");
-  let noneTts = $derived(classic && ttsProvider === "none");
+  let noneTts = $derived(classic && ["none", "alice"].includes(ttsProvider));
   let geminiTts = $derived(classic && ttsProvider === "gemini");
   let pluginTts = $derived(classic && !eleven && !noneTts && ttsProvider !== "openai" && !geminiTts);
   let pluginVoicesState = $derived(pluginVoices.get(ttsProvider));
@@ -197,7 +197,7 @@
       if (elevenVoices === null && !elevenError) void refreshEleven();
       return;
     }
-    if (nextEngine === "classic" && provider === "none") {
+    if (nextEngine === "classic" && ["none", "alice"].includes(provider)) {
       return;
     }
     if (nextEngine === "classic" && provider === "gemini") {
@@ -600,6 +600,8 @@
         {/if}
       {:else if engine === "chatgpt"}
         {@render options(subscriptionVoices)}
+      {:else if classic && ttsProvider === "alice"}
+        <p class="note">Ответы озвучивает Алиса на этой колонке. Голос выбирается в настройках Алисы.</p>
       {:else if noneTts}
         <p class="note">Озвучка отключена: команды подтверждаются короткими звуковыми сигналами.</p>
       {:else if geminiTts}

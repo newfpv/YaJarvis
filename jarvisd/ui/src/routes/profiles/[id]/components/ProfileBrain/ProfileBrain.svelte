@@ -465,7 +465,9 @@
           {@render options(providers.tts)}
         </select>
       </div>
-      {#if profile.tts_engine !== "none"}
+      {#if profile.tts_engine === "alice"}
+        <small>Ответы передаются штатной Алисе для озвучки. На колонке должна быть включена Алиса.</small>
+      {:else if profile.tts_engine !== "none"}
         {@render stageModel("tts", "Модель озвучки", ttsKind, models.tts[ttsKind])}
       {/if}
       {#if profile.tts_engine === "gemini" && S.settings?.gemini_tts_stream_allowed}

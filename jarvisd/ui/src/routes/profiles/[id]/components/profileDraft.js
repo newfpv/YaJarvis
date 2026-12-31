@@ -90,7 +90,7 @@ export function profilePayload(profile, models) {
   if (profile.engine === "classic") {
     payload.mode = "classic";
     payload.stt_model = models.stt;
-    payload.tts_model = profile.tts_engine === "none" ? "" : models.tts;
+    payload.tts_model = ["none", "alice"].includes(profile.tts_engine) ? "" : models.tts;
     payload.gemini_tts_stream = profile.tts_engine === "gemini" && Boolean(profile.gemini_tts_stream);
     payload.live_model = "";
     payload.gemini_models = [];
@@ -100,7 +100,7 @@ export function profilePayload(profile, models) {
     } else {
       payload.llm_model = profile.llm_engine === "local" ? "" : models.customLlm;
     }
-    if (profile.tts_engine === "none") payload.voice = payload.tts_voice = "";
+    if (["none", "alice"].includes(profile.tts_engine)) payload.voice = payload.tts_voice = "";
     else if (profile.tts_engine === "openai") payload.voice = payload.tts_voice = profile.tts_voice || "alloy";
     else if (profile.tts_engine !== "elevenlabs") payload.voice = profile.tts_voice;
   } else {

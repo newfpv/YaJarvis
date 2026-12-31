@@ -149,7 +149,7 @@ export function brainOptions(state, profile) {
     providers: {
       stt: providerOptions([["elevenlabs", "ElevenLabs Scribe"], ["openai", "OpenAI"], ["gemini", "Google Gemini"]], state.stt_plugins, profile.stt_engine),
       llm: providerOptions(textProviders, state.text_plugins, profile.llm_engine, { prefix: defaultTextProviders }),
-      tts: providerOptions([["elevenlabs", "ElevenLabs"], ["openai", "OpenAI"], ["gemini", "Google Gemini"]], state.tts_plugins, profile.tts_engine, { suffix: [noneTtsProvider] }),
+      tts: providerOptions([["elevenlabs", "ElevenLabs"], ["openai", "OpenAI"], ["gemini", "Google Gemini"]], state.tts_plugins, profile.tts_engine, { suffix: [["alice", "Алиса (голос колонки)"], noneTtsProvider] }),
       text: optionsWithCurrent((state.text_plugins || []).map(({ id, name }) => [id, name]),
         profile.llm_plugin, `${profile.llm_plugin} (отключён)`),
     },

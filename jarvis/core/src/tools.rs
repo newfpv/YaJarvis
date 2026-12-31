@@ -2378,25 +2378,25 @@ mod tests {
     async fn plugin_skill_is_inline_scoped_and_revocable() {
         let dir = std::env::temp_dir().join(format!("jarvis-skills-{}", crate::settings::rand_hex(6)));
         let path = dir.join("plugins/demo");
-        let skill = path.join("skills/queue");
+        let skill = path.join("skills/music");
         std::fs::create_dir_all(&skill).unwrap();
         std::fs::write(path.join("plugin.json"), json!({
             "id":"demo","name":"Demo","kind":"lua","category":"fun","main":"main.lua","permissions":["tools"]
         }).to_string()).unwrap();
         std::fs::write(path.join("main.lua"), r#"return {tools={{name="mix_queue", description="shuffle",
             parameters={type="object",properties={}},handler=function() return "ok" end}}}"#).unwrap();
-        std::fs::write(skill.join("SKILL.md"), "---\nname: queue\ndescription: Use mix_queue\n---\nDetailed example").unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: music\ndescription: Управление музыкой и очередью\n---\nПеремешивание — mix_queue\n\n## Примеры\nDetailed example").unwrap();
         let store = Store::open(dir.join("settings.json")).unwrap();
         let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
         host.load().await;
         let tools = Tools::new(host.clone(), store);
         let (_, defs) = tools.prepare().await;
         let d = defs.iter().find(|d| d["name"] == "get_skill").unwrap();
-        assert!(d["description"].as_str().unwrap().contains("demo/queue — Use mix_queue"));
+        assert!(d["description"].as_str().unwrap().contains("demo/music — Управление музыкой и очередью\nПеремешивание — mix_queue"));
         assert!(!d.to_string().contains("Detailed example"));
-        let args = r#"{"id":"demo/queue"}"#;
+        let args = r#"{"id":"demo/music"}"#;
         assert!(tools.call("get_skill", args).await.contains("Detailed example"));
-        assert!(!tools.call("get_skill", r#"{"id":"../demo/queue"}"#).await.contains("Detailed example"));
+        assert!(!tools.call("get_skill", r#"{"id":"../demo/music"}"#).await.contains("Detailed example"));
         assert!(host.skill_definition(None, Some("demo")).is_none());
         assert!(!tools.prepare_except(Some("demo")).await.1.iter().any(|d| d["name"]=="get_skill"));
         assert!(!tools.call_except("get_skill", args, Some("demo")).await.contains("Detailed example"));

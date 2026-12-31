@@ -16,12 +16,28 @@ RAW_SOCK=$RUN/raw_mic.sock
 CTL_SOCK=$RUN/vqe.ctl
 EMPTY_LAUNCH=$RUN/empty-launch.json
 LOG=$RUN/jarvisd.log
+PREV_LOG=$D/jarvisd.prev.log
+SUPERVISOR_LOG=$RUN/supervisor.log
 INIT=/etc/init.d/S98jarvisd
 CLOCK_DAT=/data/quasar/data/clock_display_settings.dat
 CLOCK_BAK=$D/clock_display_settings.dat.bak
 
 mounted() { grep -q " $1 " /proc/mounts; }
 running() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+
+private_log() (
+    umask 077
+    : >>"$1" && chmod 600 "$1"
+)
+
+prepare_runtime_logs() {
+    mkdir -p "$RUN" && private_log "$LOG" || return 1
+    for existing_log in "$LOG.1" "$SUPERVISOR_LOG" "$PREV_LOG"; do
+        if [ -e "$existing_log" ]; then
+            chmod 600 "$existing_log" || return 1
+        fi
+    done
+}
 
 no_alice_on() {
     echo 1 > /proc/sys/vm/overcommit_memory 2>/dev/null || true
@@ -33,15 +49,17 @@ no_alice_on() {
     start_vqe
 }
 
-start_vqe() {
+start_vqe() (
     [ -x "$D/jarvis-vqe" ] || return 1
     running "$VQE_PID" && return 0
     rm -f "$VQE_PID" "$CTL_SOCK" "$RUN/mic.sock.seen"
+    # VQE может открыть файл заново одновременно с ротацией в супервизоре.
+    umask 077
     LD_LIBRARY_PATH="/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib:/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     start-stop-daemon -S -b -m -p "$VQE_PID" -x "$D/jarvis-vqe" -- \
         --mic-sock "$RUN/mic.sock" --raw-sock "$RAW_SOCK" --ctl-sock "$CTL_SOCK" --log "$LOG" "$@" \
         >>"$LOG" 2>&1
-}
+)
 
 # Не посылаем сигнал по одному только pid-файлу: PID мог достаться другой программе.
 vqe_owned() {
@@ -191,6 +209,7 @@ apply_update() {
 legacy_loop() {
     while [ ! -f "$D/disabled" ]; do
         [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 1048576 ] && mv -f "$LOG" "$LOG.1"
+        private_log "$LOG" || return 1
         apply_update
         "$D/jarvisd" -data "$D" -mic "$RUN/mic.sock" >>"$LOG" 2>&1 &
         echo $! > "$PID"
@@ -201,14 +220,15 @@ legacy_loop() {
 
 loop() {
     if [ -x "$D/jarvis-supervisor" ]; then
-        exec "$D/jarvis-supervisor" "$D" "$RUN" >>"$RUN/supervisor.log" 2>&1
+        private_log "$SUPERVISOR_LOG" || return 1
+        exec "$D/jarvis-supervisor" "$D" "$RUN" >>"$SUPERVISOR_LOG" 2>&1
     fi
     echo "$(date) запуск без jarvis-supervisor (старая установка)" >>"$LOG"
     legacy_loop
 }
 
 start() {
-    mkdir -p "$RUN"
+    prepare_runtime_logs || return 1
     [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && ! pidof maind >/dev/null 2>&1 && no_alice_on
     running "$LOOP" && return 0
     [ -x "$D/jarvis-supervisor" ] || [ -x "$D/jarvisd" ] || return 1
@@ -294,7 +314,7 @@ mic_state() {
 case "$1" in
 boot)
     [ -f "$D/disabled" ] && exit 0
-    mkdir -p "$RUN"
+    prepare_runtime_logs || exit 1
     # Автозапуск Джарвиса оказался позже Алисы: выключаем её сейчас, иначе флаг не действует.
     if [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && pidof maind >/dev/null 2>&1; then
         echo "$(date) no-alice: Алиса запустилась раньше Джарвиса — перезапускаю её без профиля" >>"$LOG"
@@ -306,11 +326,11 @@ boot)
     start
     ;;
 start) start ;;
-loop) loop ;;
+loop) prepare_runtime_logs && loop ;;
 stop)
     stop
     # /tmp живёт в памяти: при перезагрузке (rcK зовёт S98jarvisd stop) журнал иначе пропадает.
-    [ -s "$LOG" ] && tail -c 524288 "$LOG" > "$D/jarvisd.prev.log" 2>/dev/null && sync
+    [ -s "$LOG" ] && private_log "$PREV_LOG" && tail -c 524288 "$LOG" > "$PREV_LOG" 2>/dev/null && sync
     ;;
 restart) stop; start ;;
 reboot)
@@ -336,7 +356,7 @@ no-alice)
         [ -f "$NO_ALICE" ] && echo "on" || echo "off"
         ;;
     apply)
-        mkdir -p "$RUN"
+        prepare_runtime_logs || exit 1
         apply_mode
         ;;
     *)
@@ -353,7 +373,7 @@ status)
     echo "автозапуск: $([ -f "$D/disabled" ] && echo выключен || echo включён)"
     ;;
 ensure-vqe)
-    mkdir -p "$RUN"
+    prepare_runtime_logs || exit 1
     ensure_vqe "$2"
     ;;
 uninstall)

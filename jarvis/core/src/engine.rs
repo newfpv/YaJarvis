@@ -2897,6 +2897,8 @@ impl Engine {
                     };
                     // Шёпотом то же имя звучит для модели слова непривычно: у шёпота порог ниже.
                     let mut hit = hit;
+                    // Эти пороги подобраны под штатную модель, обученная хозяином зовёт только со своего порога.
+                    let soft = !det.own_model();
                     let mut lifted_prob = 0.0;
                     if !whispers {
                         far = None;
@@ -2961,7 +2963,7 @@ impl Engine {
                         };
                         // Отмечаем, что разбудило именно имя шёпотом: только такие разговоры идут в счёт доверия.
                         let woke = || e.whisper_trust.lock().unwrap().woke(now);
-                        if hit.is_none() && whispered_name.heard(now, prob, enough) && whispered() {
+                        if soft && hit.is_none() && whispered_name.heard(now, prob, enough) && whispered() {
                             if trusted {
                                 hit = det.default_hit(prob);
                                 woke();
@@ -2969,7 +2971,7 @@ impl Engine {
                                 skip(prob)
                             }
                         }
-                        if let Some(best) = whispered_name.missed(now, prob, hit.is_some()) && whispered() {
+                        if soft && let Some(best) = whispered_name.missed(now, prob, hit.is_some()) && whispered() {
                             // Пока имя звучало, было не ясно, что это шёпот: засчитываем, когда договорили.
                             let faint = trusted && best >= crate::whisper::Name::FAINT && quiet && e.name_checks().doubtful
                                 && e.ear.lock().unwrap().after_silence() && e.doubt.lock().unwrap().ask_whispered(now);
@@ -2984,7 +2986,7 @@ impl Engine {
                             }
                         }
                     }
-                    if ready && enabled && !mic_muted && !busy && live.is_none() {
+                    if soft && ready && enabled && !mic_muted && !busy && live.is_none() {
                         let second = bnr.and_then(|_| det_bnr.as_ref()).map_or(0.0, |d| d.default_prob());
                         if let Some([main, second, lifted]) = misses.observe(Instant::now(), [det.default_prob(), second, lifted_prob], hit.is_some()) {
                             let room = if far_paused { "шумно" } else { "тихо" };

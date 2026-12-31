@@ -83,6 +83,13 @@ impl Detector {
         })
     }
 
+    /// Основное слово слушает модель, обученная хозяином. Её уверенность в другой шкале: обычная речь даёт
+    /// 0,3–0,7 (Мини 2, 31.12), а у штатной посторонние слова не выше 0,22. Поэтому пороги ниже обычного,
+    /// подобранные под штатную (шёпот, «почти услышал», проверка у ИИ), к ней не подходят: хватит её собственного.
+    pub fn own_model(&self) -> bool {
+        self.multi_oww.iter().flat_map(|(_, slots)| slots).any(|slot| slot.is_default)
+    }
+
     /// Насколько уверенно в последнем куске слышно основное слово.
     pub fn default_prob(&self) -> f32 {
         self.default_prob
@@ -948,6 +955,8 @@ mod tests {
         let (listener, mixed) = Listener::new(&dir, &store, true);
         assert_eq!(mixed.extra_kws.len(), 1);
         assert_eq!(mixed.extra_kws[0].1.profile_id.as_deref(), Some("p1"));
+        // Своя модель здесь только у второго ассистента, «Джарвиса» слушает штатная.
+        assert!(!mixed.own_model());
         let (_, slots) = mixed.multi_oww.unwrap();
         assert_eq!(slots.len(), 1);
         assert_eq!(slots[0].profile_id.as_deref(), Some("p2"));
@@ -973,6 +982,7 @@ mod tests {
         assert_eq!(slots.len(), 2);
         assert_eq!(slots[0].profile_id.as_deref(), Some("p1"));
         assert!(slots[0].is_default);
+        assert!(det.own_model());
         assert_eq!(det.training_score().unwrap().0, chosen.id);
         assert_eq!(det.training_score().unwrap().1, "jarvis");
         assert_eq!(slots[1].profile_id.as_deref(), Some("p2"));
@@ -983,6 +993,7 @@ mod tests {
         let stock = listener.take_reload(&dir, &store, false).unwrap();
         assert_eq!(stock.extra_kws.len(), 1);
         assert!(stock.multi_oww.is_none());
+        assert!(!stock.own_model());
         assert_eq!(listener.phrases(), vec![DEFAULT_PHRASE.to_string()]);
 
         std::fs::remove_dir_all(dir).unwrap();

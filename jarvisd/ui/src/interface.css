@@ -58,7 +58,8 @@ body::before {background:radial-gradient(ellipse at 75% -10%,var(--bg-glow),tran
 .dashboard :is(.card,.tg,.kpi),.view[data-route=speaker] .vol-card {
   background:var(--card);border:1px solid var(--soft-line);box-shadow:0 1px 3px #0001;border-radius:var(--radius)
 }
-.dashboard .kpis {grid-area:metrics;display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:var(--space);margin:0}
+.dashboard .kpis {grid-area:metrics;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:var(--space);margin:0}
+.dashboard .kpis.has-storage {grid-template-columns:repeat(6,minmax(0,1fr))}
 .dashboard .kpi {position:relative;min-width:0;padding:14px 18px 15px;min-height:112px;gap:6px}
 .dashboard .kpi .label {font-size:13px;font-weight:600;line-height:17px}
 .dashboard .kpi .value {gap:5px;line-height:1.2;flex-wrap:nowrap}

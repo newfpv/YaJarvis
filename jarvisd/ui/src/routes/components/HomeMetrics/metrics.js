@@ -15,7 +15,7 @@ function storage({ disk_total_mb: total, disk_free_mb: free } = {}, points) {
   };
 }
 
-export function readMetrics(system = {}, points = []) {
+export function readMetrics(system = {}, points = [], { showStorage = false } = {}) {
   const { temp_c, mem_total_mb, mem_avail_mb, wifi_dbm } = system;
   const used = mem_total_mb && mem_avail_mb != null ? mem_total_mb - mem_avail_mb : null;
   // The very first sample after boot has no CPU delta.
@@ -32,7 +32,7 @@ export function readMetrics(system = {}, points = []) {
       id: "mem", label: "Память", value: used, unit: "МБ", total: mem_total_mb,
       series: points.map((p) => p.mem),
     },
-    storage(system, points),
+    ...(showStorage ? [storage(system, points)] : []),
     {
       id: "cpu", label: "Процессор", value: cpu == null ? null : Math.round(cpu), unit: "%",
       series: deltas.map((p) => p.cpu),

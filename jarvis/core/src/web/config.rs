@@ -50,6 +50,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "wake_enabled",
         "wake_interrupt",
         "voice_barge_in",
+        "classic_native_vad",
         "ignore_mentions",
         "keep_assistant",
         "whisper_reply",
@@ -952,6 +953,17 @@ mod tests {
         patch_settings(&mut s, &json!({"echo_raw_mic": true, "alice_wake_channels": true})).unwrap();
         let s: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
         assert_eq!(on(&s), [true; 2]);
+    }
+
+    #[test]
+    fn classic_vad_defaults_to_auto_and_can_be_disabled() {
+        let mut s = Settings::default();
+        assert!(s.classic_native_vad);
+        patch_settings(&mut s, &json!({"classic_native_vad":false})).unwrap();
+        assert!(!s.classic_native_vad);
+        let mut old = serde_json::to_value(&s).unwrap();
+        old.as_object_mut().unwrap().remove("classic_native_vad");
+        assert!(serde_json::from_value::<Settings>(old).unwrap().classic_native_vad);
     }
 
     #[test]

@@ -596,6 +596,9 @@
 {/snippet}
 
 {#snippet diagnosticsFields()}
+  {@render toggle("Проверять речь перед распознаванием", "classic_native_vad", settings.classic_native_vad !== false,
+    (value) => saveToggle("classic_native_vad", value, "Проверка речи со следующего диалога включена", "Проверка речи со следующего диалога выключена"),
+    "В классическом режиме штатный детектор Станции отсеивает шум до отправки звука в STT. Может пропустить тихие слова. Действует со следующего диалога при наличии модели.")}
   {@render toggle("Защита от ложных срабатываний", "counteractivation_enabled", !!settings.counteractivation_enabled,
     (value) => saveToggle("counteractivation_enabled", value, "Защита от ложных срабатываний включена", "Защита от ложных срабатываний выключена"),
     "Отличает живой голос от телевизора. Нужен модуль jarvis-bio.")}

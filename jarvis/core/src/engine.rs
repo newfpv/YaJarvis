@@ -257,6 +257,8 @@ struct St {
     aborted: bool,   // «Стоп» или «Алиса», пока разговор ещё не открыт
     ring: VecDeque<i16>,  // последние ~3 с микрофона: само слово и начало фразы
     last_wake: Option<Instant>,
+    /// Настенное (UTC) время последнего слова активации — для сверки со временем события в журнале maind.
+    last_wake_wall: Option<std::time::SystemTime>,
     own_word_at: Option<Instant>,
     last_loud: Option<Instant>,
     pending_wake: Option<PendingWake>,
@@ -4064,6 +4066,19 @@ impl Engine {
             && self.alice_interaction.lock().unwrap().active(Instant::now()))
     }
 
+    /// Штатное слово сработало практически в то же время, что и наше
+    /// (±0.9 с по времени события в строке maind): звук был словом Яндекс/Алиса.
+    fn native_word_simultaneous(&self, line: &str) -> bool {
+        let Some(event) = maind_line_time(line) else { return false };
+        let Some(wake) = self.st.lock().unwrap().last_wake_wall else { return false };
+        let diff = if event >= wake {
+            event.duration_since(wake).unwrap_or_default()
+        } else {
+            wake.duration_since(event).unwrap_or_default()
+        };
+        diff <= Duration::from_millis(900)
+    }
+
     fn observe_alice_interaction(&self, line: &str, now: Instant) {
         let (wake, until) = {
             let mut guard = self.alice_interaction.lock().unwrap();
@@ -4074,8 +4089,16 @@ impl Engine {
         // Old maind log lines can arrive after the local detector has won.
         let local_just_started = self.st.lock().unwrap().last_wake
             .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(650));
-        if wake && !local_just_started && self.talking() && !self.timers.is_ringing() && !self.is_alarm_streaming() {
-            self.end_chat("позвали Алису");
+        // Одновременная активация: штатный споттер сработал в ту же секунду, что и наше
+        // слово, — значит, звук был его словом. Уступаем сразу, не дожидаясь своей озвучки.
+        let simultaneous = wake && self.native_word_simultaneous(line);
+        if wake && !self.timers.is_ringing() && !self.is_alarm_streaming() {
+            if simultaneous {
+                log::info!("Джарвис: штатное слово сработало одновременно с нашим — уступаю");
+                self.end_chat("позвали Алису одновременно");
+            } else if !local_just_started && self.talking() {
+                self.end_chat("позвали Алису");
+            }
         }
     }
 
@@ -4236,6 +4259,7 @@ impl Engine {
             st.playback_ends_at = None;
             st.end_reason = None;
             st.last_wake = Some(now);
+            st.last_wake_wall = Some(std::time::SystemTime::now());
             st.aborted = false;
             st.phrase_claimed = false;
             st.local_turn = LocalTurn::Idle;
@@ -4428,6 +4452,7 @@ impl Engine {
                     st.replay = None;
                     if q.is_some() {
                         st.last_wake = None;
+                        st.last_wake_wall = None;
                     }
                     st.busy = false;
                     st.live = None;
@@ -8977,6 +9002,39 @@ impl AliceInteraction {
         }
         false
     }
+}
+
+/// Время события из строки журнала maind: «[..] [2026-12-31 09:23:40.406] ...» (UTC).
+/// Не разобралось — None: проверку одновременности пропускаем.
+fn maind_line_time(line: &str) -> Option<std::time::SystemTime> {
+    let rest = line.split_once("] [")?.1;
+    let stamp = rest.split(']').next()?;
+    let (date, time) = stamp.split_once(' ')?;
+    let mut d = date.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: i64 = d.next()?.parse().ok()?;
+    let day: i64 = d.next()?.parse().ok()?;
+    let mut t = time.split(':');
+    let hour: i64 = t.next()?.parse().ok()?;
+    let minute: i64 = t.next()?.parse().ok()?;
+    let second: f64 = t.next()?.parse().ok()?;
+    let secs = days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second.trunc() as i64;
+    if secs < 0 {
+        return None;
+    }
+    let nanos = ((second.fract() * 1e9).round() as u64 % 1_000_000_000) as u32;
+    Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::new(secs as u64, nanos))
+}
+
+/// Дни от unix-эпохи для григорианской даты (алгоритм Ховарда Хиннанта).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
 }
 
 const VOICE_MUSIC_DEDUPE: Duration = Duration::from_millis(1500);

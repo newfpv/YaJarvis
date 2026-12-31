@@ -665,7 +665,7 @@
         <div class="hw-body" inert={editing || undefined}>
           {#if w.kind === "plugin"}
             {@const pm = pluginMeta(w)}
-            <PluginWidget pluginId={pm.plugin_id} widgetId={pm.widget_id} title={pm.title} refreshS={pm.refresh_s} />
+            <PluginWidget pluginId={pm.plugin_id} widgetId={pm.widget_id} title={pm.title} refreshS={pm.refresh_s} iconName={pm.icon} />
           {:else if w.id === "metrics"}
             <HomeMetrics bind:this={metrics} />
           {:else if w.id === "chat"}

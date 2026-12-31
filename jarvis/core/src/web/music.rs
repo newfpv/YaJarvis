@@ -90,6 +90,22 @@ pub async fn post(State(app): State<App>, Json(v): Json<Value>) -> Response {
                 Err(error) => bad(error),
             };
         }
+        "dont_recommend" | "allow_recommend" => {
+            let args = json!({
+                "kind": v["kind"], "id": v["id"], "name": v["name"],
+                "title": v["title"], "account": account,
+            });
+            return match app.engine.music.recommendation(&app.plugins, source, action, args).await {
+                Ok(message) => {
+                    let mut snap = app.engine.music.snapshot(&app.plugins).await;
+                    if let Some(obj) = snap.as_object_mut() {
+                        obj.insert("message".into(), json!(message));
+                    }
+                    reply(StatusCode::OK, snap)
+                }
+                Err(error) => bad(error),
+            };
+        }
         "liked" => (
             "play_liked",
             json!({

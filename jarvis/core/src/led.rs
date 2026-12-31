@@ -3685,6 +3685,14 @@ impl Leds {
         self.inner.st.lock().unwrap().ambient.available()
     }
 
+    /// Кешированная яркость дисплея в процентах по датчику освещённости — та же цифра,
+    /// что показывает панель (`ambient_reading`), без синхронного sysfs I/O под локом.
+    /// `None`, если датчика нет, автояркость выключена или ещё не было замера:
+    /// тихие часы по яркости тогда не блокируют объявления.
+    pub fn brightness_percent(&self) -> Option<u8> {
+        self.ambient_reading().map(|(_, percent)| percent)
+    }
+
     pub fn ambient_reading(&self) -> Option<(f64, u8)> {
         let st = self.inner.st.lock().unwrap();
         if !st.auto_dim { return None; }

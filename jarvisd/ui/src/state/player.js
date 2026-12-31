@@ -339,14 +339,18 @@ async function sendVolume() {
 }
 
 export async function music(body, btn) {
+  return Boolean(await musicWithReply(body, btn));
+}
+
+export async function musicWithReply(body, btn) {
   const revision = ++musicRevision;
   musicWrites++;
   try {
     let state;
     await act(btn, async () => { state = await api("POST", "/api/music", body); });
-    if (!state) return false;
+    if (!state) return null;
     if (revision === musicRevision) acceptMusic(state);
-    return true;
+    return state;
   } finally {
     musicWrites--;
   }
@@ -418,8 +422,9 @@ export async function musicLibrary(source, refresh = false) {
 }
 
 /** Треки плейлиста музыкального плагина. */
-export async function musicPlaylistItems(source, id, refresh = false) {
+export async function musicPlaylistItems(source, id, refresh = false, page = null) {
   const params = new URLSearchParams({ source });
+  if (page) { params.set("offset", String(page.offset)); params.set("limit", String(page.limit)); }
   if (refresh) params.set("refresh", "1");
   const data = await api("GET", `/api/music/playlist/${encodeURIComponent(id)}?${params}`);
   const value = data?.value ?? data;

@@ -4,8 +4,8 @@
   import { ask } from "#helpers/ask.js";
   import { settingFor } from "#helpers/preferences.js";
   let current = $derived(settingFor(page.url));
-  import { act, api, icon } from "#helpers/core.js";
-  import { S, reload } from "#state/panelState.js";
+  import { act, api, icon, toast } from "#helpers/core.js";
+  import { S, reload, showGate } from "#state/panelState.js";
   import { wizOpen } from "#state/wizard.js";
   import Backup from "./Backup/Backup.svelte";
   import SalePrep from "./SalePrep/SalePrep.svelte";
@@ -53,10 +53,12 @@
     if (changingPassword) return;
     changingPassword = true;
     await act(null, async () => {
-      await api("PUT", "/api/password", { old: currentPassword, new: newPassword });
+      const result = await api("PUT", "/api/password", { old: currentPassword, new: newPassword });
       currentPassword = "";
       newPassword = "";
-    }, "Пароль сменён");
+      if (result.login_required) showGate(result.setup);
+      toast(result.message || "Пароль сменён");
+    });
     changingPassword = false;
   }
 
@@ -83,8 +85,14 @@
       await act(null, async () => {
         const res = await api("PUT", "/api/security/https", { only: next });
         httpsInfo = res.https;
+        if (res.login_required) {
+          showGate(res.setup);
+          toast(res.message);
+          return;
+        }
         await reload();
-      }, next ? "Включён режим только HTTPS" : "HTTP снова разрешён");
+        toast(next ? "Включён режим только HTTPS" : "HTTP снова разрешён");
+      });
     } finally {
       httpsBusy = false;
     }

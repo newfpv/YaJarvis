@@ -8,7 +8,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -130,7 +130,14 @@ fn characters(s: &Settings) -> BTreeMap<String, Character> {
         .collect()
 }
 
-fn apply_characters(s: &mut Settings, mut new: BTreeMap<String, Character>) {
+/// `people` — характеры, выбранные у людей этой колонки. Возвращает пары «прежний id → новый»
+/// для характеров, которые остались у нас личной копией: по ним нужно поправить выбор у людей.
+fn apply_characters(
+    s: &mut Settings,
+    mut new: BTreeMap<String, Character>,
+    people: &BTreeSet<String>,
+) -> Vec<(String, String)> {
+    let mut renamed = Vec::new();
     s.prompts.retain_mut(|p| {
         if !custom(&p.id) {
             return true;
@@ -140,19 +147,20 @@ fn apply_characters(s: &mut Settings, mut new: BTreeMap<String, Character>) {
             p.text = c.text;
             return true;
         }
-        if !s.profiles.iter().any(|a| a.prompt == p.id) {
+        if !s.profiles.iter().any(|a| a.prompt == p.id) && !people.contains(&p.id) {
             return false;
         }
         // A peer may remove a library item, but cannot change our assistant's
-        // choice. Preserve its exact text as a private, non-exportable copy.
+        // or person's choice. Preserve its exact text as a private, non-exportable copy.
         let local = format!("local-{}", rand_hex(8));
         for profile in s.profiles.iter_mut().filter(|a| a.prompt == p.id) {
             profile.prompt.clone_from(&local);
         }
-        p.id = local;
+        renamed.push((std::mem::replace(&mut p.id, local.clone()), local));
         true
     });
     s.prompts.extend(new.into_iter().map(|(id, c)| Prompt { id, name: c.name, text: c.text }));
+    renamed
 }
 
 fn live<T: Clone>(rows: &Rows<T>) -> BTreeMap<String, T> {
@@ -214,6 +222,7 @@ impl Data {
 #[derive(Clone)]
 pub(super) struct Replica {
     pub store: Store,
+    pub people: Arc<crate::bio::BioStore>,
     pub memory: Option<Arc<Memory>>,
     pub dir: PathBuf,
     pub side: usize,
@@ -285,16 +294,55 @@ impl Replica {
             let before = live(&local.characters);
             let next = live(&merged.characters);
             if before != next {
+                // Снимок берём до замка настроек: голоса и настройки нигде не запираются вместе.
+                let people = self.people.characters();
+                let mut renamed = Vec::new();
                 self.store.update(|s| -> io::Result<()> {
                     if characters(s) != before {
                         return Err(invalid());
                     }
-                    apply_characters(s, next);
+                    renamed = apply_characters(s, next, &people);
                     Ok(())
                 })?;
+                for (old, new) in renamed {
+                    if let Err(e) = self.people.rename_character(&old, &new) {
+                        log::warn!("дом: характер у человека не перенесён на личную копию: {e}");
+                    }
+                }
             }
             persist(&self.path("characters"), &index(&merged.characters)?)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_character_chosen_for_a_person_survives_removal_from_the_house_library() {
+        let mut s = Settings::default();
+        s.prompts = vec![
+            Prompt { id: "c1a2b3c4d".into(), name: "Сказочник".into(), text: "Говори сказками".into() },
+            Prompt { id: "c00000001".into(), name: "Лишний".into(), text: "x".into() },
+            Prompt { id: "jarvis".into(), name: "Джарвис".into(), text: "y".into() },
+        ];
+        let people: BTreeSet<String> = ["c1a2b3c4d".to_string()].into();
+        // На другой колонке дома оба общих характера удалили.
+        let renamed = apply_characters(&mut s, BTreeMap::new(), &people);
+        assert_eq!(renamed.len(), 1);
+        let (old, new) = &renamed[0];
+        assert!(old == "c1a2b3c4d" && new.starts_with("local-"), "{old} → {new}");
+        assert!(s.prompts.iter().any(|p| &p.id == new && p.text == "Говори сказками"), "текст остался личной копией");
+        assert!(!s.prompts.iter().any(|p| p.id == "c00000001" || p.id == "c1a2b3c4d"));
+        assert!(s.prompts.iter().any(|p| p.id == "jarvis"), "встроенный характер не трогаем");
+        assert!(characters(&s).is_empty(), "личная копия в дом не уходит");
+        // Без выбора у людей характер удаляется, как и раньше.
+        let mut s = Settings::default();
+        s.prompts = vec![Prompt { id: "c1a2b3c4d".into(), name: "Сказочник".into(), text: "t".into() }];
+        s.profiles.iter_mut().for_each(|a| a.prompt = "jarvis".into());
+        assert!(apply_characters(&mut s, BTreeMap::new(), &BTreeSet::new()).is_empty());
+        assert!(s.prompts.is_empty());
     }
 }

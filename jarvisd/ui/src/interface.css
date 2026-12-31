@@ -59,6 +59,7 @@ body::before {background:radial-gradient(ellipse at 75% -10%,var(--bg-glow),tran
   background:var(--card);border:1px solid var(--soft-line);box-shadow:0 1px 3px #0001;border-radius:var(--radius)
 }
 .dashboard .kpis {grid-area:metrics;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:var(--space);margin:0}
+.dashboard .kpis.has-storage {grid-template-columns:repeat(6,minmax(0,1fr))}
 .dashboard .kpi {position:relative;min-width:0;padding:14px 18px 15px;min-height:112px;gap:6px}
 .dashboard .kpi .label {font-size:13px;font-weight:600;line-height:17px}
 .dashboard .kpi .value {gap:5px;line-height:1.2;flex-wrap:nowrap}
@@ -350,9 +351,13 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
 .chat-profile .tg-who b::after,.who.selectable h1::after{content:"";display:inline-block;width:6px;height:6px;margin:0 0 4px 10px;transform:rotate(45deg);border:solid var(--fg2);border-width:0 1.5px 1.5px 0}
 .who.selectable{position:relative;width:fit-content;max-width:100%}
 .who .profile-picker{position:absolute;inset:0;z-index:2;border:0;background:none;cursor:pointer;border-radius:12px;width:100%}
+/* Список людей невидим, но нажимается. В разметке стиль не писать: правила безопасности панели его не применят, и имя будет видно дважды. */
+.who select.profile-picker{opacity:0}
 .app .side .nav .open-preferences{display:none}
 /* Настройка, найденная поиском. */
 #view .found {outline:2px solid var(--acc);outline-offset:4px;border-radius:8px}
+/* Настройка, которая появилась в этой версии. */
+#view [data-new]::after {content:"новое";margin-left:8px;padding:1px 7px;border-radius:999px;background:var(--acc-soft);color:var(--acc-ink);font-size:11px;font-weight:600;white-space:nowrap}
 @media(min-width:861px){
   .app .side .nav .open-preferences{display:flex}
   .app .side .nav .nav-sep{margin:14px 12px}

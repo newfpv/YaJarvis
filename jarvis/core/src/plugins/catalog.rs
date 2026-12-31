@@ -435,11 +435,13 @@ async fn fetch_community_from(
     web_base: &str,
     arch: &str,
 ) -> Result<Vec<Value>, String> {
-    // GitHub Search отдаёт не больше 1000 результатов одного запроса.
+    // GitHub Search отдаёт не больше 1000 результатов; ограничиваем 5 страницами (500 репозиториев),
+    // чтобы не перегружать канал колонки лишними запросами.
     const PER_PAGE: u64 = 100;
+    const MAX_PAGES: u64 = 5;
     let mut candidates = Vec::new();
     let mut seen = HashSet::new();
-    for page in 1..=1000 / PER_PAGE {
+    for page in 1..=MAX_PAGES {
         let query = format!(
             "{}/search/repositories?per_page={PER_PAGE}&sort=stars&q=topic%3A{TOPIC}+fork%3Atrue&page={page}",
             api_base.trim_end_matches('/')

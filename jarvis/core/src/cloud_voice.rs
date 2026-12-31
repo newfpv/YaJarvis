@@ -1433,10 +1433,16 @@ impl Voice {
                         }
                         handles.insert(call_id, RunningTool { response: response_id, abort: handle, _cancel: cancel });
                     }
-                    gemini_calls.register(group);
+                    gemini_calls.register(group, tokio::time::Instant::now());
                     if speaking && ["session.output_audio.done", "response.done"].contains(&kind) {
                         speaking = false;
                     }
+                }
+                // Все результаты готовы, а соседних вызовов больше не пришло: отправляем.
+                // Выражение вычисляется и при выключенной ветке, отсюда unwrap_or_else.
+                _ = tokio::time::sleep_until(gemini_calls.settle_at().unwrap_or_else(tokio::time::Instant::now)),
+                    if gemini_calls.settle_at().is_some() && !self.dialog.stop_requested() => {
+                    gemini_calls.flush(&socket).await?;
                 }
             }
         }
@@ -1464,7 +1470,11 @@ impl Voice {
             let audible = bytes.chunks_exact(2).any(|v| !(-600..=600).contains(&i16::from_le_bytes([v[0], v[1]])));
             trace.received(bytes.len()/2, audible);
         }
-        self.dialog.heard_voice();
+        // A GPT-Live connection keeps sending PCM during silence. Only speech
+        // should extend the idle timeout. Still forward every sample to the player.
+        if self.id != "openai" || live_audio_active(&bytes) {
+            self.dialog.heard_voice();
+        }
         let output = self.output.lock().unwrap().clone();
         if let Some(output) = output {
             for bytes in bytes.chunks(2400) {
@@ -1510,12 +1520,21 @@ struct RunningTool {
     _cancel: tokio::sync::oneshot::Sender<()>,
 }
 
-// Gemini speaks after a tool response. Reply once per server toolCall, keeping
-// siblings together but never blocking a later turn behind a slow earlier call.
-// Each nonempty pending group has at least one outstanding task (limit 16).
+// Gemini speaks after a tool response, so one model turn gets one response.
+// Gemini 4 Live sends the calls of a turn as separate toolCall messages, so a
+// group stays open for a moment and takes the calls that follow (#500). A later
+// turn gets its own group and is never blocked behind a slow earlier call.
+// A closed pending group has at least one outstanding task (limit 16).
+const GEMINI_CALL_SETTLE: Duration = Duration::from_millis(200);
+
 #[derive(Default)]
 struct GeminiCalls {
-    groups: Vec<Vec<GeminiCall>>,
+    groups: Vec<GeminiGroup>,
+}
+
+struct GeminiGroup {
+    calls: Vec<GeminiCall>,
+    open_until: tokio::time::Instant,
 }
 
 struct GeminiCall {
@@ -1524,33 +1543,52 @@ struct GeminiCall {
 }
 
 impl GeminiCalls {
-    fn register(&mut self, ids: Vec<String>) {
-        if !ids.is_empty() {
-            self.groups.push(ids.into_iter().map(|id| GeminiCall { id, reply: None }).collect());
+    fn register(&mut self, ids: Vec<String>, now: tokio::time::Instant) {
+        if ids.is_empty() {
+            return;
+        }
+        let calls = ids.into_iter().map(|id| GeminiCall { id, reply: None });
+        let open_until = now + GEMINI_CALL_SETTLE;
+        match self.groups.last_mut().filter(|group| now < group.open_until) {
+            Some(group) => {
+                group.calls.extend(calls);
+                group.open_until = open_until;
+            }
+            None => self.groups.push(GeminiGroup { calls: calls.collect(), open_until }),
         }
     }
 
     fn complete(&mut self, reply: Value) {
-        if let Some(call) = self.groups.iter_mut().flatten().find(|call| reply["id"] == call.id) {
+        let mut calls = self.groups.iter_mut().flat_map(|group| &mut group.calls);
+        if let Some(call) = calls.find(|call| reply["id"] == call.id) {
             call.reply = Some(reply);
         }
     }
 
     fn cancel(&mut self, ids: &[Value]) {
         self.groups.retain_mut(|group| {
-            group.retain(|call| !ids.iter().any(|id| id.as_str() == Some(call.id.as_str())));
-            !group.is_empty()
+            group.calls.retain(|call| !ids.iter().any(|id| id.as_str() == Some(call.id.as_str())));
+            !group.calls.is_empty()
         });
     }
 
-    fn take_ready(&mut self) -> Option<Value> {
-        let i = self.groups.iter().position(|g| g.iter().all(|c| c.reply.is_some()))?;
-        let replies: Vec<_> = self.groups.remove(i).into_iter().filter_map(|c| c.reply).collect();
+    /// Когда отправлять ответ, который уже собран и только ждёт соседних вызовов.
+    fn settle_at(&self) -> Option<tokio::time::Instant> {
+        self.groups.iter()
+            .filter(|group| group.calls.iter().all(|call| call.reply.is_some()))
+            .map(|group| group.open_until)
+            .min()
+    }
+
+    fn take_ready(&mut self, now: tokio::time::Instant) -> Option<Value> {
+        let i = self.groups.iter()
+            .position(|g| now >= g.open_until && g.calls.iter().all(|c| c.reply.is_some()))?;
+        let replies: Vec<_> = self.groups.remove(i).calls.into_iter().filter_map(|c| c.reply).collect();
         Some(json!({"toolResponse":{"functionResponses":replies}}))
     }
 
     async fn flush(&mut self, socket: &Link) -> Result<(), String> {
-        while let Some(message) = self.take_ready() {
+        while let Some(message) = self.take_ready(tokio::time::Instant::now()) {
             let count = message["toolResponse"]["functionResponses"].as_array().map_or(0, Vec::len);
             send(socket, message).await?;
             log::info!("gemini: tool_response sent={count} pending_groups={}", self.groups.len());
@@ -1601,6 +1639,10 @@ fn take_eleven_calls(pending: &mut Vec<Value>, event: &Value) -> Vec<Value> {
 }
 
 /// Живая модель OpenAI по ключу API, если в профиле не выбрана другая.
+fn live_audio_active(bytes:&[u8]) -> bool {
+    bytes.chunks_exact(2).any(|v| i16::from_le_bytes([v[0],v[1]]).unsigned_abs()>80)
+}
+
 pub const LIVE_MODEL: &str = "gpt-live-1.2";
 
 /// Ответ инструмента. У GPT-Live своё имя события: `conversation.item.create` она отвергает и закрывает разговор (#209).
@@ -1941,6 +1983,14 @@ mod tests {
     }
 
     #[test]
+    fn live_silence_is_not_voice_activity() {
+        assert!(!super::live_audio_active(&[0; 3200]));
+        assert!(!super::live_audio_active(&(-80i16).to_le_bytes()));
+        assert!(super::live_audio_active(&(-81i16).to_le_bytes()));
+        assert!(super::live_audio_active(&i16::MIN.to_le_bytes()));
+    }
+
+    #[test]
     fn live_voice_preserves_builtin_names_and_wraps_custom_ids() {
         let profile = Profile::default();
         for (voice, expected) in [("marin", json!("marin")), ("voice_example", json!({"id": "voice_example"}))] {
@@ -2008,43 +2058,75 @@ mod tests {
 
     #[test]
     fn gemini_independent_turn_can_finish_while_probe_is_pending() {
+        let t = tokio::time::Instant::now();
+        let later = t + Duration::from_secs(2);
         let mut calls = GeminiCalls::default();
-        calls.register(vec!["slow".into()]);
-        calls.register(vec!["mood".into()]);
+        calls.register(vec!["slow".into()], t);
+        calls.register(vec!["mood".into()], later);
         let mood = json!({"id":"mood","name":"show_mood","response":{"result":"ok"}});
         calls.complete(mood.clone());
-        assert_eq!(calls.take_ready(), Some(json!({"toolResponse":{"functionResponses":[mood]}})));
-        assert!(calls.take_ready().is_none());
+        let done = later + GEMINI_CALL_SETTLE;
+        assert_eq!(calls.take_ready(done), Some(json!({"toolResponse":{"functionResponses":[mood]}})));
+        assert!(calls.take_ready(done).is_none());
         let probe = json!({"id":"slow","name":"dialog_probe","response":{"result":"data"}});
         calls.complete(probe.clone());
-        assert_eq!(calls.take_ready(), Some(json!({"toolResponse":{"functionResponses":[probe]}})));
-        assert!(calls.take_ready().is_none());
+        assert_eq!(calls.take_ready(done), Some(json!({"toolResponse":{"functionResponses":[probe]}})));
+        assert!(calls.take_ready(done).is_none());
     }
 
     #[test]
     fn gemini_parallel_siblings_reply_once_in_request_order() {
+        let t = tokio::time::Instant::now();
+        let done = t + GEMINI_CALL_SETTLE;
         let mut calls = GeminiCalls::default();
-        calls.register(vec![]);
-        calls.register(vec!["a".into(), "b".into()]);
+        calls.register(vec![], t);
+        calls.register(vec!["a".into(), "b".into()], t);
         calls.complete(json!({"id":"b"}));
-        assert!(calls.take_ready().is_none());
+        assert!(calls.take_ready(done).is_none());
         calls.complete(json!({"id":"a"}));
-        assert_eq!(calls.take_ready().unwrap()["toolResponse"]["functionResponses"], json!([{"id":"a"},{"id":"b"}]));
-        assert!(calls.take_ready().is_none());
+        assert_eq!(calls.take_ready(done).unwrap()["toolResponse"]["functionResponses"], json!([{"id":"a"},{"id":"b"}]));
+        assert!(calls.take_ready(done).is_none());
+    }
+
+    /// #500: Gemini 4 Live присылает по toolCall на каждый вызов одного хода.
+    #[test]
+    fn gemini_calls_sent_one_by_one_in_a_turn_reply_once() {
+        let t = tokio::time::Instant::now();
+        let ms = Duration::from_millis;
+        let mut calls = GeminiCalls::default();
+        calls.register(vec!["a".into()], t);
+        calls.complete(json!({"id":"a"}));
+        // Первый результат готов раньше, чем пришли соседние вызовы: ждём.
+        assert!(calls.take_ready(t + ms(10)).is_none());
+        assert_eq!(calls.settle_at(), Some(t + GEMINI_CALL_SETTLE));
+        calls.register(vec!["b".into()], t + ms(50));
+        calls.register(vec!["c".into()], t + ms(100));
+        calls.complete(json!({"id":"b"}));
+        assert_eq!(calls.settle_at(), None);
+        // Окно прошло, но один инструмент ещё работает.
+        assert!(calls.take_ready(t + ms(500)).is_none());
+        calls.complete(json!({"id":"c"}));
+        assert_eq!(calls.take_ready(t + ms(2000)).unwrap()["toolResponse"]["functionResponses"],
+            json!([{"id":"a"},{"id":"b"},{"id":"c"}]));
+        assert!(calls.groups.is_empty());
+        assert_eq!(calls.settle_at(), None);
     }
 
     #[test]
     fn cancelled_gemini_call_does_not_strand_or_replay_the_rest_of_the_batch() {
+        let t = tokio::time::Instant::now();
+        let later = t + Duration::from_secs(2);
+        let done = later + GEMINI_CALL_SETTLE;
         let mut calls = GeminiCalls::default();
-        calls.register(vec!["first".into(), "second".into(), "third".into()]);
-        calls.register(vec!["other".into()]);
+        calls.register(vec!["first".into(), "second".into(), "third".into()], t);
+        calls.register(vec!["other".into()], later);
         calls.complete(json!({"id":"first"}));
         calls.complete(json!({"id":"second"}));
         calls.cancel(&[json!("third"),json!("second"),json!("unknown")]);
-        assert_eq!(calls.take_ready().unwrap()["toolResponse"]["functionResponses"], json!([{"id":"first"}]));
+        assert_eq!(calls.take_ready(done).unwrap()["toolResponse"]["functionResponses"], json!([{"id":"first"}]));
         calls.cancel(&[json!("other")]);
         calls.complete(json!({"id":"other"}));
-        assert!(calls.take_ready().is_none());
+        assert!(calls.take_ready(done).is_none());
         assert!(calls.groups.is_empty());
     }
 

@@ -140,6 +140,12 @@ impl HostLink {
         self.call("led.rgb.release", Value::Null, std::time::Duration::from_secs(2)).await
             .and_then(|v| v.as_bool().ok_or_else(|| "invalid response for led.rgb.release".into()))
     }
+    /// Следующий кусок озвучиваемого текста из llm.chat. Дождитесь подтверждения
+    /// перед отправкой следующего фрагмента. При отмене запроса вернётся stream_closed.
+    pub async fn llm_delta(&self, stream_id: &str, text: &str) -> Result<(), String> {
+        self.call("llm.delta", json!({"stream_id":stream_id,"text":text}), std::time::Duration::from_secs(3))
+            .await.map(|_| ())
+    }
     /// Маршрутизация сети для «Плагины» (право `network`): `{}` напрямую, `{socks,user,pass}` через VPN, `{error}`.
     pub async fn network(&self) -> Result<Value, String> {
         self.call("network", Value::Null, std::time::Duration::from_secs(3)).await

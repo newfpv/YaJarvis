@@ -187,6 +187,42 @@ impl Vm {
                 })?,
             )?;
         }
+        // Отложенное уведомление (с 0.11.10): колонка молчит и ждёт «что нового». Имя плагина — из манифеста.
+        if m.permissions.iter().any(|p| p == "notify") {
+            let cancel = (host.clone(), stopped.clone(), m.id.clone(), m.name.clone());
+            let (host, stopped, id, name) = (host.clone(), stopped.clone(), m.id.clone(), m.name.clone());
+            api.set(
+                "notify",
+                lua.create_function(move |_, (text, opts): (String, Option<Table>)| {
+                    if stopped.load(Ordering::Relaxed) {
+                        return Ok((false, Some("stopped".to_string())));
+                    }
+                    let key = opts.as_ref().map(|o| o.get::<Option<String>>("id")).transpose()?.flatten();
+                    let days = opts.as_ref().map(|o| o.get::<Option<f64>>("ttl_days")).transpose()?.flatten();
+                    let ttl_s = match days {
+                        Some(d) if !d.is_finite() => return Ok((false, Some("invalid_ttl".to_string()))),
+                        Some(d) => Some((d * 86400.0) as i64),
+                        None => None,
+                    };
+                    let note = super::Note::Add { text: &text, key: key.as_deref(), ttl_s };
+                    let result = host.upgrade().map_or(Err("unavailable"), |h| (h.hooks.notify)(&id, &name, note));
+                    Ok(match result {
+                        Ok(_) => (true, None),
+                        Err(reason) => (false, Some(reason.to_string())),
+                    })
+                })?,
+            )?;
+            let (host, stopped, id, name) = cancel;
+            api.set(
+                "notify_cancel",
+                lua.create_function(move |_, key: String| {
+                    if stopped.load(Ordering::Relaxed) {
+                        return Ok(false);
+                    }
+                    Ok(host.upgrade().is_some_and(|h| (h.hooks.notify)(&id, &name, super::Note::Cancel(&key)).unwrap_or(false)))
+                })?,
+            )?;
+        }
         let json_api = lua.create_table()?;
         json_api.set(
             "encode",
@@ -2462,6 +2498,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notify_leaves_a_note_only_with_the_notify_permission() {
+        let src = r#"
+            return {
+                tools = {{
+                    name = 'new_chapter', description = 'x', parameters = {type='object', properties={}},
+                    handler = function()
+                        if not jarvis.notify then return 'нет права' end
+                        local ok = jarvis.notify('Вышла глава 7', {id = 'ch', ttl_days = 2})
+                        local bad, why = jarvis.notify('')
+                        return tostring(ok) .. tostring(bad) .. why .. tostring(jarvis.notify_cancel('ch'))
+                    end,
+                }}
+            }
+        "#;
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = calls.clone();
+        let hooks = Hooks {
+            notify: Box::new(move |id, name, note| match note {
+                super::super::Note::Add { text: "", .. } => Err("empty"),
+                super::super::Note::Add { text, key, ttl_s } => {
+                    log.lock().unwrap().push(format!("{id}/{name}: {text} {key:?} {ttl_s:?}"));
+                    Ok(true)
+                }
+                super::super::Note::Cancel(key) => Ok(key == "ch"),
+                super::super::Note::Forget => {
+                    log.lock().unwrap().push(format!("{id}: удалён"));
+                    Ok(true)
+                }
+            }),
+            ..Default::default()
+        };
+        let (host, dir) = fixture_hooks(src, vec!["tools", "notify"], hooks).await;
+        assert_eq!(host.call_tool("new_chapter", "{}").await.unwrap(), "truefalseemptytrue");
+        // Удалённый плагин забирает свои записи с собой.
+        host.uninstall("demo").await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), ["demo/Lua demo: Вышла глава 7 Some(\"ch\") Some(172800)", "demo: удалён"]);
+        let _ = std::fs::remove_dir_all(dir);
+        let (host, dir) = fixture(src, vec!["tools", "say"]).await;
+        assert_eq!(host.call_tool("new_chapter", "{}").await.unwrap(), "нет права");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn plugin_ends_the_dialog_only_with_permission() {
         let src = r#"
             return {
@@ -2590,7 +2670,7 @@ mod tests {
             handler = function(_, ctx) return ctx and ctx.speaker and ctx.speaker.name or 'не узнал' end }} }"#;
         let (host, dir) = fixture(src, vec!["tools"]).await;
         assert_eq!(host.call_tool("who", "{}").await.unwrap(), "не узнал");
-        let dima = crate::bio::SpeakerMatch { id: "vp-1".into(), name: "Дима".into(), profile_id: String::new(), score: 0.8, confident: true, auto_assistant: false, memory: false };
+        let dima = crate::bio::SpeakerMatch { id: "vp-1".into(), name: "Дима".into(), profile_id: String::new(), score: 0.8, confident: true, auto_assistant: false, memory: false, character: String::new() };
         assert_eq!(host.call_tool_by("who", "{}", Some(&dima), None).await.unwrap(), "Дима");
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
@@ -2710,7 +2790,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let log = calls.clone();
         let hooks = super::super::Hooks {
-            dialog_start: Box::new(move |id, text, prompt, _| {
+            dialog_start: Box::new(move |id, text, prompt, _, _| {
                 assert!(prompt.is_none());
                 log.lock().unwrap().push((id.into(), text.into()));
                 Ok(())
@@ -2746,7 +2826,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let log = calls.clone();
         let hooks = super::super::Hooks {
-            dialog_start: Box::new(move |_, text, prompt, _| {
+            dialog_start: Box::new(move |_, text, prompt, _, _| {
                 log.lock().unwrap().push((text.into(), prompt.unwrap().into()));
                 Ok(())
             }),
@@ -2786,7 +2866,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::<super::super::dialog_access::PromptOptions>::new()));
         let log = calls.clone();
         let hooks = super::super::Hooks {
-            dialog_start: Box::new(move |_, _, _, options| {
+            dialog_start: Box::new(move |_, _, _, options, _| {
                 log.lock().unwrap().push(options);
                 Ok(())
             }),
@@ -2802,6 +2882,57 @@ mod tests {
         host.set_dialog_tools_allowed("demo", true).unwrap();
         assert_eq!(host.call_tool("options_test", "{}").await.unwrap(), format!("{invalid}ok"));
         assert_eq!(*calls.lock().unwrap(), vec![super::super::dialog_access::PromptOptions {memory:true, tools:true}]);
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn plugin_dialog_start_accepts_quiet_hours_in_options_or_fourth_arg() {
+        let src = r#"
+            return {tools = {{
+                name = 'quiet_test', description = 'x', parameters = {type='object', properties={}},
+                handler = function()
+                    local function reason(text, prompt, options, quiet)
+                        local r = jarvis.dialog.start(text, prompt, options, quiet)
+                        return r.ok and 'ok' or r.reason
+                    end
+                    return table.concat({
+                        reason('a', nil, {quiet_hours = {mode = 'brightness', threshold = 10}}),
+                        reason('b', 'style', {memory = true, quiet_hours = {from = '23:00', to = '08:00'}}),
+                        reason('c', nil, nil, {mode = 'brightness', threshold = 15}),
+                        reason('d', nil, {quiet_hours = 42}),
+                        reason('e', nil, {quiet_hours = {mode = 'brightness'}}, {from = '23:00', to = '08:00'}),
+                        reason('f', nil, nil, 'bad'),
+                        reason('g', nil, {quiet_hours = {'arr'}}),
+                    }, ',')
+                end,
+            }}}
+        "#;
+        let calls = Arc::new(Mutex::new(Vec::<(String, bool, Option<serde_json::Value>)>::new()));
+        let log = calls.clone();
+        let hooks = super::super::Hooks {
+            dialog_start: Box::new(move |_, text, _, options, quiet| {
+                log.lock().unwrap().push((text.into(), options.memory, quiet.cloned()));
+                Ok(())
+            }),
+            ..Default::default()
+        };
+        let (host, dir) = fixture_hooks(src, vec!["tools", "dialog.start", "dialog.prompt", "dialog.memory"], hooks).await;
+        host.set_dialog_start_allowed("demo", true).unwrap();
+        host.set_dialog_prompt_allowed("demo", true).unwrap();
+        host.set_dialog_memory_allowed("demo", true).unwrap();
+        assert_eq!(
+            host.call_tool("quiet_test", "{}").await.unwrap(),
+            "ok,ok,ok,invalid_quiet_hours,invalid_quiet_hours,invalid_quiet_hours,invalid_quiet_hours"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                ("a".into(), false, Some(serde_json::json!({"mode": "brightness", "threshold": 10}))),
+                ("b".into(), true, Some(serde_json::json!({"from": "23:00", "to": "08:00"}))),
+                ("c".into(), false, Some(serde_json::json!({"mode": "brightness", "threshold": 15}))),
+            ]
+        );
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2999,8 +3130,14 @@ mod tests {
                         local args = req.args or {{}}
                         if op == 'play' then
                             active = true; playing = true; paused = false
-                            cur = {{ ID = '{id}-1', Title = args.query or 'Трек', Author = '{id}' }}
+                            cur = {{ ID = '{id}-1', Title = args.query or 'Трек', Author = '{id}', Shuffle = args.shuffle }}
                             return {{ value = cur, state = st() }}
+                        elseif op == 'shuffle' then
+                            if args.on == false and not paused then
+                                return {{ error = 'Плеер должен оставаться на паузе', state = st() }}
+                            end
+                            cur.Shuffle = args.on
+                            return {{ value = true, state = st() }}
                         elseif op == 'play_liked' then
                             active = true; playing = true; paused = false
                             cur = {{ ID = '{id}-like', Title = 'Любимый трек', Author = '{id}' }}
@@ -3130,12 +3267,33 @@ mod tests {
         assert_eq!(music.active_provider_id().as_deref(), Some("alpha"));
         assert!(music.state().playing);
 
+        let shuffled = crate::tools::ASKED.scope(
+            "поставь Jazz с перемешиванием".into(),
+            tools.call("play_music", r#"{"query":"Jazz","source":"alpha"}"#),
+        ).await;
+        assert_eq!(shuffled, "Включил (Alpha Music): Jazz.");
+        assert_eq!(music.state().cur["Shuffle"], true);
+
         let snap = music.snapshot(&host).await;
         assert_eq!(snap["source"], "alpha");
         assert_eq!(snap["source_name"], "Alpha Music");
         assert_eq!(snap["sources"].as_array().map(Vec::len), Some(2));
 
         assert_eq!(music.control(&host, "пауза").await.as_deref(), Some("Пауза."));
+        assert!(music.state().paused);
+        let before = music.state().cur["ID"].clone();
+        let shuffled = tools.call("music_control", r#"{"command":"включи перемешивание"}"#).await;
+        assert_eq!(shuffled, "Перемешал очередь со следующего трека.");
+        assert!(music.state().paused);
+        assert_eq!(music.state().cur["ID"], before);
+        assert_eq!(music.state().cur["Shuffle"], true);
+        let restored = crate::tools::ASKED.scope(
+            "выключи перемешивание".into(),
+            tools.call("music_control", r#"{"command":"включи перемешивание"}"#),
+        ).await;
+        assert_eq!(restored, "Вернул исходный порядок оставшихся треков.");
+        assert_eq!(music.state().cur["ID"], before);
+        assert_eq!(music.state().cur["Shuffle"], false);
         assert!(music.state().paused);
 
         let intent_res = music.play_intent(&host, "включи мои лайки в вк").await.unwrap();

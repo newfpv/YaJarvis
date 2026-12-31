@@ -471,6 +471,8 @@ pub struct Profile {
     pub stt_engine: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub stt_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stt_vocabulary: String,
     pub volume: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eleven_volume_boost: Option<bool>,
@@ -679,6 +681,22 @@ pub struct Prompt {
     pub text: String,
 }
 
+/// Внешний сервер инструментов (`mcp.rs`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpServer {
+    pub id: String,
+    pub name: String,
+    /// В адресе у многих сервисов сидит ключ, поэтому на диске и в копии он хранится как секрет.
+    #[serde(rename = "secret_url")]
+    pub url: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub token: String,
+    pub enabled: bool,
+    /// Инструменты, которые хозяин разрешил модели.
+    pub tools: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomVoice {
@@ -884,6 +902,76 @@ pub fn batch_stt_model<'a>(engine: &str, configured: &'a str) -> &'a str {
     m
 }
 
+pub const STT_VOCAB_MAX_TERMS: usize = 100;
+pub const STT_VOCAB_MAX_TERM_CHARS: usize = 50;
+pub const STT_VOCAB_MAX_TOTAL_CHARS: usize = 1000;
+
+/// Разбирает пользовательский словарь редких слов для STT (через запятую, `;` или с новой строки;
+/// строки с `#` игнорируются). Очищает символы, которые отклоняет ElevenLabs (`<>{}[]\`),
+/// ограничивает до 5 слов и 50 символов на термин, до 100 терминов и 1000 символов всего.
+pub fn parse_stt_vocabulary(raw: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut total_chars = 0usize;
+
+    'outer: for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        for seg in trimmed.split([',', ';']) {
+            if terms.len() >= STT_VOCAB_MAX_TERMS {
+                break 'outer;
+            }
+            let cleaned: String = seg
+                .chars()
+                .map(|c| {
+                    if matches!(c, '<' | '>' | '{' | '}' | '[' | ']' | '\\') {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let normalized = cleaned
+                .split_whitespace()
+                .take(5)
+                .collect::<Vec<_>>()
+                .join(" ");
+            if normalized.is_empty() {
+                continue;
+            }
+            let clipped = normalized
+                .chars()
+                .take(STT_VOCAB_MAX_TERM_CHARS)
+                .collect::<String>()
+                .trim_end()
+                .to_owned();
+            if clipped.is_empty() || !seen.insert(clipped.clone()) {
+                continue;
+            }
+            let term_chars = clipped.chars().count();
+            if total_chars + term_chars > STT_VOCAB_MAX_TOTAL_CHARS {
+                continue;
+            }
+            total_chars += term_chars;
+            terms.push(clipped);
+        }
+    }
+    terms
+}
+
+/// Потоковая облачная модель распознавания (WebSocket STT в «Своём пайплайне»).
+/// Возвращает имя модели, если выбран потоковый режим, иначе `None` (идёт пакетный STT).
+pub fn streaming_cloud_stt_model<'a>(engine: &str, configured: &'a str) -> Option<&'a str> {
+    let m = configured.trim();
+    match engine {
+        "elevenlabs" if m.contains("realtime") || m.ends_with("_live") => Some(m),
+        "gemini" if m.contains("live") => Some(m),
+        _ => None,
+    }
+}
+
 pub const DEFAULT_MUSIC_VOLUME: i64 = 50;
 fn default_music_volume() -> i64 { DEFAULT_MUSIC_VOLUME }
 pub const DEFAULT_ALICE_DUCK_DB: i64 = 14;
@@ -1022,6 +1110,10 @@ pub struct Settings {
     #[serde(default)]
     pub room_eq: [i64; 5],
     pub follow_up_s: f64,
+    /// Режим общения: сколько минут тишины его заканчивают, 1–30.
+    pub chat_quiet_min: i64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<McpServer>,
     pub memory: MemorySettings,
     #[serde(default)]
     pub context: ContextSettings,
@@ -1254,6 +1346,8 @@ impl Default for Settings {
             music_eq: [0; 3],
             room_eq: [0; 5],
             follow_up_s: 6.0,
+            chat_quiet_min: 5,
+            mcp_servers: vec![],
             memory: MemorySettings::default(),
             context: ContextSettings::default(),
             city: String::new(),
@@ -1375,6 +1469,11 @@ impl Settings {
             .unwrap_or_else(|| Settings::default().profiles.remove(0))
     }
 
+    /// В RPC плагина устаревший ID не должен совпасть с именем другого ассистента.
+    pub fn require_profile(&self, id: &str) -> Result<&Profile, &'static str> {
+        self.profiles.iter().find(|p| p.id == id).ok_or("Профиль ассистента не найден")
+    }
+
     /// Найти профиль по ID или названию (без учёта регистра); пустой запрос = активный профиль.
     pub fn find_profile(&self, query: &str) -> Option<Profile> {
         let q = query.trim();
@@ -1417,6 +1516,9 @@ impl Settings {
     pub fn dnd_at(&self, ts: jiff::Timestamp, tz: &jiff::tz::TimeZone) -> bool {
         crate::clock_sync::is_timestamp_set(ts) && self.modes.dnd && self.modes.quiet(&ts.to_zoned(tz.clone()))
     }
+
+    /// Режим общения: тишина до конца разговора, секунды.
+    pub fn chat_quiet_s(&self) -> f64 { self.chat_quiet_min.clamp(1, 30) as f64 * 60.0 }
 
     pub fn dnd(&self) -> bool {
         let tz = jiff::tz::TimeZone::get(&self.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
@@ -1677,6 +1779,8 @@ struct Hot {
     dialog_profile: RwLock<Option<String>>,
     /// Кто сейчас говорит в этом разговоре (по голосу), для личной памяти и подсказок модели.
     dialog_speaker: RwLock<Option<crate::bio::SpeakerMatch>>,
+    /// Характер человека, который действует в открытом разговоре (id), или пусто.
+    dialog_character: RwLock<String>,
     /// Идёт голосовой разговор по слову активации: в режиме «по людям» неузнанный голос = гость без памяти.
     dialog_voice_active: AtomicBool,
 }
@@ -1705,6 +1809,7 @@ impl Hot {
             tz: RwLock::new(Self::parse_tz(&s.timezone)),
             dialog_profile: RwLock::new(None),
             dialog_speaker: RwLock::new(None),
+            dialog_character: RwLock::new(String::new()),
             dialog_voice_active: AtomicBool::new(false),
         }
     }
@@ -1816,6 +1921,7 @@ impl Store {
     pub fn set_dialog_profile(&self, id: Option<String>) {
         if id.is_none() {
             *self.hot.dialog_speaker.write().unwrap() = None;
+            self.hot.dialog_character.write().unwrap().clear();
             self.hot.dialog_voice_active.store(false, Ordering::Release);
         }
         *self.hot.dialog_profile.write().unwrap() = id;
@@ -1839,6 +1945,14 @@ impl Store {
 
     pub fn dialog_speaker(&self) -> Option<crate::bio::SpeakerMatch> {
         self.hot.dialog_speaker.read().unwrap().clone()
+    }
+
+    pub fn set_dialog_character(&self, character: String) {
+        *self.hot.dialog_character.write().unwrap() = character;
+    }
+
+    pub fn dialog_character(&self) -> String {
+        self.hot.dialog_character.read().unwrap().clone()
     }
 
     pub fn voice_volume(&self) -> i64 {
@@ -2420,12 +2534,15 @@ mod tests {
         assert_eq!(store.led_for().listening, "#111111");
 
         store.set_dialog_profile(Some("p2".into()));
+        store.set_dialog_character("c0000kid1".into());
         assert_eq!(store.dialog_profile_id().as_deref(), Some("p2"));
+        assert_eq!(store.dialog_character(), "c0000kid1");
         assert_eq!(store.voice_volume(), 65);
         assert_eq!(store.led_for().listening, "#aaaaaa");
         assert_eq!(store.led_for().brightness, store.get().led.brightness, "яркость кольца общая, не из ассистента");
 
         store.set_dialog_profile(None);
+        assert_eq!(store.dialog_character(), "");
         assert_eq!(store.voice_volume(), 35);
         assert_eq!(store.led_for().listening, "#111111");
 
@@ -2573,5 +2690,62 @@ mod stt_model_tests {
         assert_eq!(m("gemini", ""), "gemini-3.5-transcribe");
         assert_eq!(m("gemini", "gemini-3.5-transcribe-live"), "gemini-3.5-transcribe");
         assert_eq!(m("gemini", " gemini-transcribe-1 "), "gemini-transcribe-1");
+    }
+
+    #[test]
+    fn streaming_cloud_stt_model_matches_supported_models() {
+        use super::streaming_cloud_stt_model as s;
+        assert_eq!(s("elevenlabs", "scribe_v2_realtime"), Some("scribe_v2_realtime"));
+        assert_eq!(s("elevenlabs", " scribe_v3_live "), Some("scribe_v3_live"));
+        assert_eq!(s("elevenlabs", "scribe_v2"), None);
+        assert_eq!(s("elevenlabs", "scribe_v3"), None);
+        assert_eq!(s("elevenlabs", ""), None);
+        assert_eq!(s("gemini", "gemini-transcribe-live-1"), Some("gemini-transcribe-live-1"));
+        assert_eq!(s("gemini", "gemini-3.5-transcribe-live"), Some("gemini-3.5-transcribe-live"));
+        assert_eq!(s("gemini", "gemini-3.5-transcribe"), None);
+        assert_eq!(s("gemini", "gemini-transcribe-1"), None);
+        assert_eq!(s("gemini", ""), None);
+        assert_eq!(s("openai", "gpt-4o-mini-transcribe"), None);
+    }
+
+    #[test]
+    fn parse_stt_vocabulary_cleans_dedups_and_caps() {
+        use super::{
+            Profile, STT_VOCAB_MAX_TERM_CHARS, STT_VOCAB_MAX_TERMS,
+            STT_VOCAB_MAX_TOTAL_CHARS, parse_stt_vocabulary,
+        };
+        assert!(parse_stt_vocabulary("  \n# comment\n , ; ").is_empty());
+        let parsed = parse_stt_vocabulary(
+            "# артисты\nWLED, Теппо;  WLED\n<My> {Mix} [v2] \\ one two three\nа, б, в",
+        );
+        assert_eq!(
+            parsed,
+            vec!["WLED", "Теппо", "My Mix v2 one two", "а", "б", "в"]
+        );
+
+        let long_term = "a".repeat(80);
+        let clipped = parse_stt_vocabulary(&long_term);
+        assert_eq!(clipped.len(), 1);
+        assert_eq!(clipped[0].chars().count(), STT_VOCAB_MAX_TERM_CHARS);
+
+        let many = (0..120)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        assert_eq!(parse_stt_vocabulary(&many).len(), STT_VOCAB_MAX_TERMS);
+
+        let total_cap_input = (0..30)
+            .map(|i| format!("{:02}{}", i, "x".repeat(43)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let capped = parse_stt_vocabulary(&total_cap_input);
+        assert_eq!(capped.len(), 22);
+        assert_eq!(capped.iter().map(|s| s.chars().count()).sum::<usize>(), 990);
+        assert!(
+            capped.iter().map(|s| s.chars().count()).sum::<usize>() <= STT_VOCAB_MAX_TOTAL_CHARS
+        );
+
+        let empty_profile = Profile::default();
+        assert!(!serde_json::to_string(&empty_profile).unwrap().contains("stt_vocabulary"));
     }
 }

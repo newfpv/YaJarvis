@@ -422,6 +422,13 @@ impl Engine {
             PreviewSpeaker(self)
         };
 
+        if profile.is_classic() && profile.effective_tts_engine() == "alice" {
+            let missing = crate::engine::tts_missing(&self.host, &self.store.get(), &profile);
+            if !missing.is_empty() { return Err(missing); }
+            self.previews.phase(seq, "playing", false);
+            crate::alice::vocalize("Привет! Так звучит штатный голос Алисы.", Duration::from_secs(15), &cancelled)?;
+            return Ok(false);
+        }
         self.previews.phase(seq, "checking_cache", false);
         let directory = self.data.join("voice-samples");
         if let Some(action) = action {

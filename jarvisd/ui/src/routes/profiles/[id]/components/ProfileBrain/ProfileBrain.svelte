@@ -39,7 +39,17 @@
   const { providers, models, initial: defaults } = brainOptions(S, original);
   let draft = $state(defaults);
   let idle = $state(original.idle_s);
+  function cloudSttOptions(kind, mode) {
+    return models.stt[kind].filter(([id]) => {
+      const live = kind === "gemini" ? id.includes("live") : id.includes("realtime") || id.endsWith("_live");
+      return mode === "stream" ? live : mode !== "batch" || !live;
+    });
+  }
   function changeSttMode(mode) {
+    if (["gemini", "elevenlabs"].includes(sttKind)) {
+      const choices = cloudSttOptions(sttKind, mode);
+      if (!choices.some(([id]) => id === draft.stt[sttKind])) draft.stt[sttKind] = choices[0]?.[0] || "";
+    }
     if (profile.stt_engine === "openai") {
       if (mode === "stream") draft.stt.openai = "gpt-live-transcribe";
       if (mode === "batch" && draft.stt.openai === "gpt-live-transcribe") draft.stt.openai = "whisper-1";
@@ -213,9 +223,7 @@
         <select id="p-stt-mode" value={profile.stt_mode || "auto"} onchange={(e) => changeSttMode(e.currentTarget.value)}>
           <option value="auto">Автоматический</option>
           <option value="batch">Обычный — запись целиком</option>
-          {#if !["gemini", "elevenlabs"].includes(profile.stt_engine)}
-            <option value="stream">Потоковый — во время речи</option>
-          {/if}
+          <option value="stream">Потоковый — во время речи</option>
         </select>
         <small class="meta">Автоматический режим учитывает выбранную модель и поддержку потока в плагине. При сбое GPT-Live запись повторно не отправляется.</small>
       </div>
@@ -236,11 +244,12 @@
             <small class="meta">Отдельная тарификация OpenAI. Соединение открывается на фразу и закрывается после итоговой расшифровки.</small>
           {/if}
         {:else}
-          {@render stageModel("stt", "Модель STT", sttKind, models.stt[sttKind])}
+          {@render stageModel("stt", "Модель STT", sttKind, ["gemini","elevenlabs"].includes(sttKind)
+            ? cloudSttOptions(sttKind, profile.stt_mode) : models.stt[sttKind])}
         {/if}
       {/if}
       {:else}
-        <small style="flex: 1 0 100%">{available ? "После имени сделайте короткую паузу. Яндекс может успеть выполнить команду до отмены." : "Включите штатную Алису или выберите другой источник распознавания."}</small>
+        <small style="flex: 1 0 100%">{available ? (S.standalone?.factory_input && S.settings?.hybrid_alice ? "После «Алиса» можно говорить сразу. " : "После имени сделайте короткую паузу. ") + "Яндекс может успеть выполнить команду до отмены." : "Включите штатную Алису или выберите другой источник распознавания."}</small>
       {/if}
 {/snippet}
 

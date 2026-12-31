@@ -379,6 +379,7 @@ pub async fn state(
                        "alice_confirmations_available": crate::sounds::has_alice_confirmation(),
                        "alice_wake_available": app.engine.alice_wake_available(),
                        "local_wake": crate::alice::local_wake::enabled(), "factory_wake": app.engine.factory_wake(), "hybrid_alice":s.hybrid_alice,
+                       "factory_input": app.engine.factory_input_capable() && s.active_profile_ref().is_some_and(|p|p.native_stt()),
                        "recognizer_ready": app.engine.recognizer_ready(),
                        "yandex_wake_available": app.engine.yandex_wake_available()},
         "wake_profiles": crate::wake_profiles::list(&app.data_dir),

@@ -92,7 +92,7 @@ impl Engine {
             self.trigger(&source, 1.0);
             return Ok(self.talking());
         };
-        match self.start_voice_turn(&source, self.listener.phrase(), 1.0, None, Some(id.into()), None, None) {
+        match self.start_voice_turn(&source, self.listener.phrase(), 1.0, None, Some(id.into()), None, None, None) {
             Ok(()) => Ok(true),
             Err("busy" | "muted") => Ok(false),
             Err(reason) => Err(reason.into()),

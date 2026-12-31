@@ -1048,6 +1048,8 @@ pub struct Engine {
     training_until: Mutex<Option<Instant>>,
     alice_interaction: Mutex<AliceInteraction>,
     native_gate: native_asr::Channel,
+    factory_input: bool,
+    native_idle: native_asr::Idle,
     speech_epoch: AtomicU64,
     speech_notify: tokio::sync::Notify,
     saying: AtomicBool,
@@ -2093,6 +2095,7 @@ impl Engine {
         let _ = tools.gemini_pool.set(gemini_pool.clone());
         let own_voice = crate::own_voice::Guard::load(data.join("own-voice.json"));
         Arc::new(Engine {
+            factory_input: data.join("native-asr-activation").is_file(),
             own_voice,
             store, host, proxy, gemini_pool, mic, player, leds, journal, tools, music, listener, data, timers, bio, raw_mic, rt,
             cues: Arc::default(),
@@ -2100,6 +2103,7 @@ impl Engine {
             recording_word: AtomicBool::new(false), training_active: AtomicBool::new(false), training_until: Mutex::new(None),
             alice_interaction: Default::default(),
             native_gate: Default::default(),
+            native_idle: Default::default(),
             speech_epoch: AtomicU64::new(0), speech_notify: tokio::sync::Notify::new(), saying: AtomicBool::new(false), previews: Default::default(),
             plugin_speech: Mutex::new(None),
             wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alternative_cmds: Default::default(), factory_name: Mutex::new("unknown"), alice_wake: Default::default(), yandex_wake: Default::default(), chat: Default::default(), aside_memory: Default::default(), #[cfg(test)] scripted: Default::default(), talk_speaker: Default::default(), human_vad: Default::default(), intonation: Default::default(), ear: Default::default(), human_until: Mutex::new(None), answered_at: Mutex::new(None), last_profile: Mutex::new(None), pauses: Default::default(),
@@ -2374,6 +2378,10 @@ impl Engine {
             || self.answered_at.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
     }
 
+    pub fn factory_input_capable(&self) -> bool {
+        self.factory_input && alice::local_wake::enabled()
+    }
+
     pub fn factory_wake(&self) -> &'static str {
         *self.factory_name.lock().unwrap()
     }
@@ -2398,6 +2406,8 @@ impl Engine {
             }
         }
         if executes_command(mode, alternative) {
+            if alternative && mode == CommandModel::Recognizer && ear == Ear::Keen
+                && !self.alarm_blocks_voice() && self.native_short(phrase, conf) { return; }
             self.on_command(phrase, conf, ear);
         }
     }
@@ -2408,6 +2418,7 @@ impl Engine {
 
     /// Слушать микрофон в своём потоке: слово, звук в разговор, перебивание.
     pub fn run(self: &Arc<Self>, mut det: Detector) {
+        self.maintain_native_client();
         let w = Arc::downgrade(self);
         if let Some(c) = crate::cmdspot::CmdSpotter::new(
             &self.data,
@@ -2428,8 +2439,9 @@ impl Engine {
             let mut failed = None;
             while let Some(e) = w.upgrade() {
                 let mut name = alice::factory_wake();
-                let wanted = e.store.with(|s| if s.standalone_no_alice { "unknown" }
-                    else if s.hybrid_alice { "yandex" } else { "alice" });
+                let wanted = e.store.with(|s| native_asr::wanted_name(
+                    s.standalone_no_alice,s.hybrid_alice,e.factory_input,
+                    s.active_profile_ref().is_some_and(|p|p.native_stt())));
                 if failed != Some(wanted) { failed = None; }
                 if alice::local_wake::enabled() && wanted != "unknown" && name != "unknown"
                     && name != wanted && failed.is_none() && e.alice_wake.get().is_some() {
@@ -3315,7 +3327,7 @@ impl Engine {
                                 now,
                             ) {
                                 det.reset();
-                                e.interrupt(&live, wake_prob);
+                                e.interrupt_or_restart(&live, "слово", &h.phrase, wake_prob, &target_id);
                             } else if playing_reply {
                                 let reason = if !e.store.wake_interrupt() { "disabled" }
                                     else if recent { "recent_wake" }
@@ -3398,7 +3410,7 @@ impl Engine {
 
     fn switch_live_dialog(&self, live: &Arc<dyn Session>, next: PendingWake) {
         log::info!(
-            "Джарвис: переключение на другого ассистента («{}», уверенность {:.2})",
+            "Джарвис: новый вызов («{}», уверенность {:.2})",
             next.phrase,
             next.prob
         );
@@ -3412,6 +3424,9 @@ impl Engine {
             } else {
                 return;
             }
+        }
+        if live.dialog().native.snapshot().active() {
+            live.wake_interrupt();
         }
         self.player.stop(true);
         live.dialog().mute();
@@ -3481,7 +3496,7 @@ impl Engine {
                 wake_prob,
                 Instant::now(),
             ) {
-                self.interrupt(&live, wake_prob);
+                self.interrupt_or_restart(&live, source, phrase, wake_prob, &resolved_target);
             } else if !self.player.playing() && !live.dialog().native.snapshot().active() && !recent {
                 let ring = self.st.lock().unwrap().ring.make_contiguous().to_vec();
                 self.repeat_wake_identify(&live, source.into(), phrase.into(), wake_prob, resolved_target.clone(), ring);
@@ -4183,7 +4198,7 @@ impl Engine {
         if !PluginOpening::supported(&p) { return Err("unsupported_profile"); }
         if !opening.supports_options(&p) { return Err("unsupported_profile"); }
         if !profile_missing(&self.host, &s, &p).is_empty() { return Err("unavailable"); }
-        self.start_voice_turn("plugin", self.listener.phrase(), 1.0, None, Some(p.id), None, Some(opening))
+        self.start_voice_turn("plugin", self.listener.phrase(), 1.0, None, Some(p.id), None, Some(opening), None)
     }
 
     /// Отзыв согласия прекращает только разговор, который начал этот плагин.
@@ -4378,7 +4393,7 @@ impl Engine {
             };
             if rms <= 0.0 { -80.0 } else { (20.0 * (rms / 32768.0).log10()) as f32 }
         });
-        if self.start_voice_turn(source, wake_phrase, prob, wake_id, target_profile_id, target, None).is_ok() {
+        if self.start_voice_turn(source, wake_phrase, prob, wake_id, target_profile_id, target, None, None).is_ok() {
             if let Some(level) = arb_level {
                 let wake_epoch = self.speech_epoch.load(Ordering::SeqCst);
                 crate::multiroom::house::on_wake(prob, level, wake_epoch);
@@ -4396,6 +4411,7 @@ impl Engine {
         target_profile_id: Option<String>,
         target: Option<crate::plugins::wake_access::Target>,
         opening: Option<PluginOpening>,
+        factory_pid: Option<String>,
     ) -> Result<(), &'static str> {
         // Разговор плагина идёт с тем ассистентом, которого он открыл: голос его не меняет.
         let pinned_id = target_profile_id.as_deref().filter(|_| source.starts_with("plugin:"));
@@ -4432,6 +4448,12 @@ impl Engine {
         } else { None };
         let resolved_profile_id = spare.clone().unwrap_or_else(|| asked_profile_id.clone());
         let music_before = self.music_playing();
+        let adopted = factory_pid.is_some();
+        if adopted && (spare.is_some() || allow_voice_switch && self.bio.picks_assistant()
+            || self.timers.is_ringing() || !self.store.with(|s| s.active == resolved_profile_id
+                && s.active_profile().native_stt() && !s.standalone_no_alice && s.hybrid_alice)) {
+            return Err("factory_unavailable");
+        }
         let (clip, wake_at, epoch) = {
             let mut st = self.st.lock().unwrap();
             if self.mic.is_muted() { return Err("muted"); }
@@ -4487,14 +4509,20 @@ impl Engine {
         {
             self.leds.set_doa(deg);
         }
-        let by_word = matches!(source, "слово" | "алиса" | "яндекс");
+        let by_word = adopted || matches!(source, "слово" | "алиса" | "яндекс");
         let native_stt = by_word && self.store.with(|s| s.profiles.iter().any(|p|p.id==resolved_profile_id && p.native_stt()));
         // Дать штатному клиенту открыть микрофон параллельно с инициализацией Classic.
         // Не отправлять звук до выбора профиля, если пользователь распознаётся по голосу.
-        let early=(native_stt && target.is_none() && !self.timers.is_ringing()
+        // Разрешение на передачу речи до окончания фильтра хранится на конкретной
+        // колонке. При переносе профиля на другую станцию оно не переносится.
+        let parallel = native_stt && opening.is_none() && self.data.join("native-asr-parallel").is_file();
+        let early=if let Some(pid) = factory_pid {
+            Some(self.prepare_factory_input(resolved_profile_id.clone(),wake_at,pid))
+        } else { (native_stt && opening.is_none() && target.is_none() && !self.timers.is_ringing()
             && !(allow_voice_switch && self.bio.picks_assistant())
-            && !self.store.with(|s|s.standalone_no_alice || s.counteractivation_enabled && self.bio.available()))
-            .then(||self.prepare_native(resolved_profile_id.clone(),wake_at,Duration::from_secs(18)));
+            && !self.store.with(|s|s.standalone_no_alice || !parallel && s.counteractivation_enabled && self.bio.available()))
+            .then(||self.prepare_native(resolved_profile_id.clone(),wake_at,Duration::from_secs(18),true)) };
+        if parallel && early.is_some() && !adopted { log::info!("Alice STT: parallel_start=true"); }
         let unsure = !native_stt && source == "слово" && prob < 0.9 && self.store.with(|s| s.wake_check);
         // Музыка из колонки звучит без пауз и сошла бы за речь.
         if by_word && !self.music_playing() && self.store.with(|s| s.ignore_mentions) {
@@ -4521,6 +4549,20 @@ impl Engine {
             self.start_phrase_spot(phrase_audio(&clip), epoch, &wake_phrase, unsure);
         }
         let raw_clip = if by_word { self.raw_mic.recent(clip.len()) } else { vec![] };
+        // Сравнение обработанного и сырого сигнала идёт параллельно с паузой плеера.
+        // Передача текста модели и исполнение инструментов ждут решения фильтра.
+        let filter = (native_stt && (early.is_none() || parallel) && target.is_none() && opening.is_none()
+            && !self.timers.is_ringing() && self.store.with(|s| s.counteractivation_enabled)
+            && self.bio.available() && clip.len() >= 3200 && raw_clip.len() == clip.len())
+            .then(|| {
+                let (bio, signal, raw) = (self.bio.clone(), clip.clone(), raw_clip.clone());
+                self.rt.spawn_blocking(move || {
+                    let started = Instant::now();
+                    let score = bio.counteractivation_score(&signal, &raw);
+                    log::info!("Alice STT: filter_ms={}", started.elapsed().as_millis());
+                    score
+                })
+            });
         // как у Алисы: услышал слово — сразу кольцо и разговор; проверка имени расшифровкой — по галочке
         let sure = !unsure || !self.store.with(|s| s.profiles.iter().any(|p| p.id == resolved_profile_id && hears_name(p)));
         if sure && opening.is_none() {
@@ -4589,6 +4631,7 @@ impl Engine {
                 let pause = if opening.is_none() && !e.timers.is_ringing() {
                     e.rt.block_on(e.music.pause_for_voice(&e.host))
                 } else { None };
+                let checked = filter.and_then(|job| e.rt.block_on(job).ok());
                 let failure = if e.mic.is_muted() || e.st.lock().unwrap().aborted {
                     None
                 } else if let Some(target) = target {
@@ -4616,9 +4659,11 @@ impl Engine {
                         allow_voice_switch,
                         opening.as_ref().map(|o| (o, epoch)),
                         early.as_ref(),
+                        checked,
                     );
                     match ask(&resolved_profile_id, false, preroll.clone(), wake_id) {
                         None => None,
+                        Some(failure) if adopted => Some(failure),
                         Some(_) if pinned || opening.is_some() => {
                             log::warn!("плагин: не удалось открыть голосовой диалог");
                             None
@@ -4685,6 +4730,12 @@ impl Engine {
                     e.announce_voice_failure(failure);
                 }
                 if let Some(pw) = queued {
+                    // Предыдущий сеанс отдаёт канал после отмены. Не терять вызов
+                    // из-за пересечения с последним опросом старого сеанса.
+                    let until = Instant::now() + Duration::from_millis(350);
+                    while e.native_gate.lock().unwrap().is_some() && Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                     e.begin_wake_profile(&pw.source, &pw.phrase, pw.prob, None, pw.profile_id, None);
                 }
             });
@@ -4765,7 +4816,7 @@ impl Engine {
                 self.st.lock().unwrap().dialog_profile_id.clone().unwrap_or_else(|| profile.to_owned())
             };
             failure = self.converse(CHAT_AGAIN.into(), false, false, true, vec![], vec![], vec![], Instant::now(), 1.0, None,
-                phrase.to_owned(), Some(profile), false, None);
+                phrase.to_owned(), Some(profile), false, None, None, None);
         }
         if self.chat.finish() {
             log::info!("режим общения: закончен");
@@ -5975,6 +6026,7 @@ impl Engine {
         allow_voice_switch: bool,
         opening: Option<(&PluginOpening, u64)>,
         early: Option<&native_asr::Pending>,
+        checked: Option<Option<f32>>,
     ) -> Option<crate::voice_error::VoiceFailure> {
         let before_wake_ms = if by_word {crate::flow::onset_ms(&clip)} else {None};
         let prompt_session = opening.is_some_and(|(o, _)| o.prompt.is_some());
@@ -5993,7 +6045,7 @@ impl Engine {
             && self.bio.available()
             && clip.len() >= 3200
             && raw_clip.len() == clip.len()
-            && let Some(score) = self.bio.counteractivation_score(&clip, &raw_clip)
+            && let Some(score) = checked.unwrap_or_else(|| self.bio.counteractivation_score(&clip, &raw_clip))
             && score >= 0.5
         {
             log::info!("Джарвис: активация отменена контрактивацией (score {score:.2})");
@@ -6005,7 +6057,7 @@ impl Engine {
         // Если нужен был фильтр ложных активаций, открываем SpeechKit сразу после него.
         let verified_input = (early.is_none() && by_word && opening.is_none() && profile.current.native_stt()
             && !s.standalone_no_alice && !(allow_voice_switch && recognize && self.bio.picks_assistant()))
-            .then(|| self.prepare_native(profile.current.id.clone(),wake_at,Duration::from_secs(18)));
+            .then(|| self.prepare_native(profile.current.id.clone(),wake_at,Duration::from_secs(18),true));
         let early = early.or(verified_input.as_ref());
         let speaker_slot = if recognize && clip.len() >= 16000 {
             let slot = crate::bio::SpeakerSlot::pending();
@@ -6087,6 +6139,9 @@ impl Engine {
             log::info!("биометрия: отвечает характер, выбранный у человека");
         }
         let mut p = profile.start();
+        if source == "factory-alice" {
+            if !p.native_stt() || early.is_none() { return None; }
+        }
         let native_stt = by_word && p.native_stt() && opening.is_none();
         if native_stt {
             p.stt_engine = "alice".into();
@@ -8746,6 +8801,17 @@ impl Engine {
     }
 
     /// «Джарвис» посреди ответа: замолчать сразу, слушать новую фразу.
+    fn interrupt_or_restart(&self, sess: &Arc<dyn Session>, source: &str, phrase: &str, prob: f32, id: &str) {
+        if self.store.with(|s| !s.standalone_no_alice && s.profiles.iter().any(|p| p.id == id && p.native_stt())) {
+            // Classic при mute закрывает STT. Перед остановкой сохраняем новый вызов.
+            self.switch_live_dialog(sess, PendingWake {
+                source: source.into(), phrase: phrase.into(), prob, profile_id: Some(id.into()),
+            });
+            return;
+        }
+        self.interrupt(sess, prob);
+    }
+
     fn interrupt(&self, sess: &Arc<dyn Session>, prob: f32) {
         log::info!("Джарвис: перебили словом (уверенность {prob:.2}) — замолкаю");
         self.own_voice.excuse(Instant::now());
@@ -9238,6 +9304,7 @@ impl Engine {
                 }
                 e.observe_alice_interaction(line, Instant::now());
                 e.native_event(line);
+                if line.contains("onPhraseSpotted:") { e.adopt_alice(line); }
                 if let Some((volume, button)) = parse_alice_volume(line) {
                     e.leds.lend_lamp(Some(ALICE_RING_VOLUME));
                     let before = last_volume.lock().unwrap().replace(volume);
@@ -11975,7 +12042,7 @@ return {
             s.active = "main".into();
             Ok(())
         }).unwrap();
-        let start = |id: &str| e.start_voice_turn("plugin:talker", "test".into(), 1.0, None, Some(id.into()), None, None);
+        let start = |id: &str| e.start_voice_turn("plugin:talker", "test".into(), 1.0, None, Some(id.into()), None, None, None);
         assert_eq!(start("deleted"), Err("Профиль ассистента не найден"));
         assert_eq!(start("second"), Err("Профиль ассистента недоступен"));
         assert!(!e.talking());

@@ -237,7 +237,7 @@
   let wakeCheck = 0;
   async function followWake(value) {
     const id = ++wakeCheck;
-    const desired = value ? "yandex" : "alice";
+    const desired = value && !state.standalone?.factory_input ? "yandex" : "alice";
     for (let attempt = 0; attempt < 26; attempt++) {
       await new Promise(resolve => setTimeout(resolve, 2000));
       if (signal.aborted || id !== wakeCheck) return;
@@ -473,9 +473,10 @@
     settings.hybrid_alice ? "Сначала отключите вызов Джарвиса по имени «Алиса»." : "Таймеры, громкость и Bluetooth — у Джарвиса. Хаб умного дома Яндекса на этой колонке тоже выключается: устройства Zigbee и Matter, подключённые через неё, будут не в сети. Переключается сразу; если микрофоны или часы не подхватятся, перезагрузите колонку.",
     !settings.standalone_no_alice && (!!settings.hybrid_alice || pending.has("hybrid_alice") || state.standalone?.factory_wake === "switching"))}
   {@render toggle("Использовать «Алиса» в контуре Джарвиса", "hybrid_alice", !!settings.hybrid_alice,
-    (value) => saveToggle("hybrid_alice", value, state.standalone?.local_wake ? "Переключаю модель на «Яндекс»" : "Проверяю имя", state.standalone?.local_wake ? "Возвращаю штатную «Алису»" : "Дополнительный вызов отключён"),
+    (value) => saveToggle("hybrid_alice", value, state.standalone?.factory_input ? "Подключаю Джарвиса к штатной «Алисе»" : state.standalone?.local_wake ? "Переключаю модель на «Яндекс»" : "Проверяю имя", state.standalone?.local_wake ? "Возвращаю штатную «Алису»" : "Дополнительный вызов отключён"),
     settings.standalone_no_alice ? "Сначала выключите режим без Алисы."
       : state.standalone?.factory_wake === "switching" ? "Переключаю модель. Микрофон скоро подключится."
+      : state.standalone?.factory_input ? "Штатная «Алиса» распознаёт вопрос, отвечает Джарвис. Вызов по имени «Яндекс» отключён."
       : state.standalone?.alice_wake_available === false ? "На колонке нет модели «Алиса»."
       : !state.standalone?.local_wake && state.standalone?.factory_wake !== "yandex" ? "Выберите имя «Яндекс» в приложении «Дом с Алисой», затем обновите страницу."
       : "«Алиса» вызывает активный профиль Джарвиса, «Яндекс» — штатного ассистента. Имя профиля тоже работает.",

@@ -27,14 +27,16 @@ running() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
 
 private_log() (
     umask 077
-    : >>"$1" && chmod 600 "$1"
+    : >>"$1" 2>/dev/null || true
+    chmod 600 "$1" 2>/dev/null || true
 )
 
 prepare_runtime_logs() {
-    mkdir -p "$RUN" && private_log "$LOG" || return 1
+    mkdir -p "$RUN" || return 1
+    private_log "$LOG"
     for existing_log in "$LOG.1" "$SUPERVISOR_LOG" "$PREV_LOG"; do
         if [ -e "$existing_log" ]; then
-            chmod 600 "$existing_log" || return 1
+            chmod 600 "$existing_log" 2>/dev/null || true
         fi
     done
 }
@@ -209,7 +211,7 @@ apply_update() {
 legacy_loop() {
     while [ ! -f "$D/disabled" ]; do
         [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 1048576 ] && mv -f "$LOG" "$LOG.1"
-        private_log "$LOG" || return 1
+        private_log "$LOG"
         apply_update
         "$D/jarvisd" -data "$D" -mic "$RUN/mic.sock" >>"$LOG" 2>&1 &
         echo $! > "$PID"
@@ -220,7 +222,7 @@ legacy_loop() {
 
 loop() {
     if [ -x "$D/jarvis-supervisor" ]; then
-        private_log "$SUPERVISOR_LOG" || return 1
+        private_log "$SUPERVISOR_LOG"
         exec "$D/jarvis-supervisor" "$D" "$RUN" >>"$SUPERVISOR_LOG" 2>&1
     fi
     echo "$(date) запуск без jarvis-supervisor (старая установка)" >>"$LOG"

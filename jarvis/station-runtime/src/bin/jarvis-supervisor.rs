@@ -126,18 +126,14 @@ fn open_log(runtime: &Path) -> io::Result<fs::File> {
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         options.mode(0o600);
-        if let Err(error) = fs::set_permissions(&rotated, fs::Permissions::from_mode(0o600))
-            && error.kind() != io::ErrorKind::NotFound
-        {
-            return Err(error);
-        }
+        let _ = fs::set_permissions(&rotated, fs::Permissions::from_mode(0o600));
     }
     let open_private = || {
         let output = options.open(&active)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            output.set_permissions(fs::Permissions::from_mode(0o600))?;
+            let _ = output.set_permissions(fs::Permissions::from_mode(0o600));
         }
         Ok::<_, io::Error>(output)
     };

@@ -102,8 +102,16 @@
     field = null;
   }
 
+  // Прокручиваем только сам список. scrollIntoView двигал и подложку: на телефоне шторка
+  // появлялась у верха экрана и прыгала на место, когда кончалась анимация.
   function reveal(center = false) {
-    panel?.querySelector("[data-active]")?.scrollIntoView({ block: center ? "center" : "nearest" });
+    const item = panel?.querySelector("[data-active]");
+    if (!item) return;
+    const top = item.offsetTop, height = item.offsetHeight, view = panel.clientHeight;
+    const head = panel.querySelector(".sm-top")?.offsetHeight || 0;
+    if (center) panel.scrollTop = top - (view - height) / 2;
+    else if (top - head < panel.scrollTop) panel.scrollTop = top - head;
+    else if (top + height > panel.scrollTop + view) panel.scrollTop = top + height - view;
   }
 
   function pick(index) {
@@ -240,7 +248,7 @@
 </div>
 
 <style>
-  .sm-host { position: fixed; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; background: transparent; color: var(--fg); overflow: hidden; overscroll-behavior: contain; touch-action: none; }
+  .sm-host { position: fixed; inset: 0; width: auto; height: auto; margin: 0; padding: 0; border: 0; background: transparent; color: var(--fg); overflow: hidden; overflow: clip; overscroll-behavior: contain; touch-action: none; }
   .sm-host:not(:popover-open) { display: none; }
   .sm-host.sm-sheet { background: rgb(0 0 0 / .5); -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px); animation: sm-fade .2s ease-out; }
   .sm-panel { position: fixed; display: flex; flex-direction: column; padding: 6px; max-width: calc(100vw - 16px); overflow-y: auto; overscroll-behavior: contain; outline: none; scrollbar-width: thin; touch-action: pan-y;
@@ -248,7 +256,7 @@
     box-shadow: 0 18px 48px -12px rgb(0 0 0 / .7), 0 2px 8px rgb(0 0 0 / .35); -webkit-backdrop-filter: blur(18px) saturate(1.4); backdrop-filter: blur(18px) saturate(1.4);
     transform-origin: top left; animation: sm-pop .16s var(--ease, ease-out); }
   .sm-sheet .sm-panel { left: 0; right: 0; max-width: none; bottom: 0; top: auto; max-height: min(72dvh, 560px); border-width: 1px 0 0; border-radius: 22px 22px 0 0; padding: 0 12px calc(12px + env(safe-area-inset-bottom));
-    background: var(--raise); transform-origin: bottom; animation: sm-sheet .28s var(--ease, ease-out); }
+    background: var(--raise); -webkit-backdrop-filter: none; backdrop-filter: none; transform-origin: bottom; animation: sm-sheet .28s var(--ease, ease-out); }
   /* Язычок с названием остаётся сверху, когда список прокручен: за него шторку тянут вниз. */
   .sm-top { flex: none; position: sticky; top: 0; z-index: 1; margin: 0 -12px; padding-top: 12px; background: var(--raise); }
   .sm-grab { display: none; }

@@ -10,6 +10,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Отсутствие поля сохраняет старое поведение. Ошибочный ID не означает основной профиль.
+fn profile_id(params: &Value) -> Result<Option<&str>, String> {
+    match params.get("profile") {
+        None => Ok(None),
+        Some(Value::String(id)) if !id.trim().is_empty() => Ok(Some(id)),
+        _ => Err("Нужен непустой ID профиля".into()),
+    }
+}
+
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MIN_TIMEOUT: Duration = Duration::from_secs(1);
 pub const MAX_TIMEOUT: Duration = Duration::from_secs(60);
@@ -244,7 +253,7 @@ impl Host {
 
 impl Host {
     /// Общая для Lua и Rust проверка разрешения и первой реплики.
-    pub(crate) fn dialog_start(&self, id: &str, text: Option<&str>, prompt: Option<&str>, options: Option<&Value>) -> Value {
+    pub(crate) fn dialog_start(&self, id: &str, text: Option<&str>, prompt: Option<&str>, options: Option<&Value>, quiet: Option<&Value>) -> Value {
         if !self.dialog_start_allowed(id) {
             return json!({"ok": false, "reason": "permission_denied"});
         }
@@ -268,7 +277,12 @@ impl Host {
             }
             None => None,
         };
-        match (self.hooks.dialog_start)(id, text, prompt, parsed) {
+        let quiet = match quiet {
+            None | Some(Value::Null) => None,
+            Some(v) if v.is_object() => Some(v),
+            Some(_) => return json!({"ok": false, "reason": "invalid_quiet_hours"}),
+        };
+        match (self.hooks.dialog_start)(id, text, prompt, parsed, quiet) {
             Ok(()) => json!({"ok": true}),
             Err(reason) => json!({"ok": false, "reason": reason}),
         }
@@ -333,6 +347,31 @@ impl Host {
                 (self.hooks.say)(clip(params["text"].as_str().unwrap_or(""), 600));
                 Ok(Value::Null)
             }
+            // Имя плагина для «что нового» берём из манифеста, не из запроса.
+            "notify.add" if has("notify") => {
+                let key = match params.get("id") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) => Some(s.as_str()),
+                    _ => return Err("id уведомления должен быть строкой".into()),
+                };
+                let ttl_s = match params.get("ttl_s") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_i64().ok_or("ttl_s должен быть целым числом")?),
+                };
+                let note = super::Note::Add {
+                    text: params["text"].as_str().unwrap_or_default(),
+                    key,
+                    ttl_s,
+                };
+                Ok(match (self.hooks.notify)(&m.id, &m.name, note) {
+                    Ok(_) => json!({"ok": true}),
+                    Err(reason) => json!({"ok": false, "reason": reason}),
+                })
+            }
+            "notify.cancel" if has("notify") => {
+                let id = params["id"].as_str().ok_or("Нужен id уведомления")?;
+                Ok(json!((self.hooks.notify)(&m.id, &m.name, super::Note::Cancel(id)).unwrap_or(false)))
+            }
             "dialog.close" if has("dialog") => {
                 Ok(json!((self.hooks.dialog_close)(&m.id, params["now"].as_bool().unwrap_or(false))))
             }
@@ -341,7 +380,7 @@ impl Host {
                 if !params["prompt"].is_null() && !params["prompt"].is_string() {
                     return Ok(json!({"ok": false, "reason": "invalid_prompt"}));
                 }
-                Ok(self.dialog_start(&m.id, params["text"].as_str(), params["prompt"].as_str(), params.get("options")))
+                Ok(self.dialog_start(&m.id, params["text"].as_str(), params["prompt"].as_str(), params.get("options"), params.get("quiet_hours")))
             },
             "dialog.rephrase" if has("dialog.rephrase") => {
                 let prompt = params["prompt"].as_str().unwrap_or_default().trim();
@@ -349,7 +388,17 @@ impl Host {
                 if prompt.is_empty() || text.is_empty() || prompt.len() > 8192 || text.len() > 8192 {
                     return Err("Нужны инструкция и текст до 8 КБ каждый".into());
                 }
-                (self.hooks.rephrase)(prompt.into(), text.into()).await.map(Value::String)
+                let use_persona = match params.get("use_persona") {
+                    None => false,
+                    Some(v) => v.as_bool().ok_or("use_persona должен быть true или false")?,
+                };
+                if use_persona && !has("dialog.persona") {
+                    return Err("Для характера ассистента нужно разрешение dialog.persona".into());
+                }
+                (self.hooks.rephrase)(super::Rephrase {
+                    prompt: prompt.into(), text: text.into(),
+                    profile: profile_id(&params)?.map(str::to_owned), use_persona,
+                }).await.map(Value::String)
             }
             "dialog.announce" | "dialog.cancel_announcement" if has("say") && has("dialog") => {
                 let cancel = method == "dialog.cancel_announcement";
@@ -366,7 +415,7 @@ impl Host {
                 (self.hooks.announce)(params).await
             }
             "dialog.listen" if has("dialog") && has("dialog.listen") => {
-                (self.hooks.listen)(&m.id).map(Value::Bool)
+                (self.hooks.listen)(&m.id, profile_id(&params)?).map(Value::Bool)
             }
             "journal.append" if has("journal.write") => {
                 let text = params["text"].as_str().ok_or("Нужен текст записи")?;
@@ -445,7 +494,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::<(String, String, Option<String>, super::super::dialog_access::PromptOptions)>::new()));
         let log = calls.clone();
         let hooks = super::super::Hooks {
-            dialog_start: Box::new(move |id, text, prompt, options| {
+            dialog_start: Box::new(move |id, text, prompt, options, _quiet| {
                 log.lock().unwrap().push((id.into(), text.into(), prompt.map(str::to_owned), options));
                 if text == "busy" { Err("busy") } else { Ok(()) }
             }),
@@ -495,6 +544,12 @@ mod tests {
             assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":text})).await.unwrap(),
                 json!({"ok":false, "reason":"invalid_text"}));
         }
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello","quiet_hours":42})).await.unwrap(),
+            json!({"ok":false, "reason":"invalid_quiet_hours"}));
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello","quiet_hours":null})).await.unwrap(),
+            json!({"ok":true}));
+        assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":"hello","quiet_hours":{"mode":"brightness","threshold":10}})).await.unwrap(),
+            json!({"ok":true}));
         let max = "я".repeat(600);
         assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":max})).await.unwrap(), json!({"ok":true}));
         assert_eq!(host.plugin_rpc(&manifest, "dialog.start", json!({"text":" busy "})).await.unwrap(),
@@ -504,6 +559,8 @@ mod tests {
             json!({"ok":false, "reason":"permission_denied"}));
         assert_eq!(*calls.lock().unwrap(), vec![("test".into(), "hello".into(), Some("style".into()), super::super::dialog_access::PromptOptions {memory: true, tools: true}),
             ("test".into(), "hello".into(), Some("style".into()), Default::default()),
+            ("test".into(), "hello".into(), None, Default::default()),
+            ("test".into(), "hello".into(), None, Default::default()),
             ("test".into(), max, None, Default::default()), ("test".into(), "busy".into(), None, Default::default())]);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -531,15 +588,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notes_need_the_notify_permission_and_carry_the_manifest_name() {
+        let dir = std::env::temp_dir().join(format!("jarvis-notify-{}", crate::settings::rand_hex(6)));
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = calls.clone();
+        let host = Host::new(dir.clone(), super::super::Hooks {
+            notify: Box::new(move |id, name, note| {
+                let (line, result) = match note {
+                    super::super::Note::Add { text, key, ttl_s } => (format!("{id}/{name}: {text} {key:?} {ttl_s:?}"), Ok(true)),
+                    super::super::Note::Cancel(key) => (format!("{id}: -{key}"), Ok(false)),
+                    super::super::Note::Forget => (format!("{id}: всё"), Ok(false)),
+                };
+                log.lock().unwrap().push(line);
+                if name == "Пусто" { Err("empty") } else { result }
+            }),
+            ..Default::default()
+        });
+        let mut book = Manifest { id: "books".into(), name: "Аудиокниги".into(), api: 2, ..Default::default() };
+        let args = json!({"text": "Вышла глава", "id": "ch", "ttl_s": 86400, "name": "Напоминание"});
+        assert!(host.plugin_rpc(&book, "notify.add", args.clone()).await.is_err());
+        book.permissions.push("say".into());
+        assert!(host.plugin_rpc(&book, "notify.add", args.clone()).await.is_err());
+        assert!(host.plugin_rpc(&book, "notify.cancel", json!({"id": "ch"})).await.is_err());
+        book.permissions.push("notify".into());
+        assert!(host.plugin_rpc(&book, "notify.add", json!({"text": "Вышла глава", "id": 123})).await.is_err());
+        assert!(host.plugin_rpc(&book, "notify.add", json!({"text": "Вышла глава", "ttl_s": "abc"})).await.is_err());
+        assert_eq!(host.plugin_rpc(&book, "notify.add", args).await, Ok(json!({"ok": true})));
+        assert_eq!(host.plugin_rpc(&book, "notify.cancel", json!({"id": "ch"})).await, Ok(json!(false)));
+        assert!(host.plugin_rpc(&book, "notify.cancel", json!({})).await.is_err());
+        book.name = "Пусто".into();
+        assert_eq!(host.plugin_rpc(&book, "notify.add", json!({"text": ""})).await, Ok(json!({"ok": false, "reason": "empty"})));
+        assert_eq!(calls.lock().unwrap()[..2], ["books/Аудиокниги: Вышла глава Some(\"ch\") Some(86400)", "books: -ch"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn speaking_does_not_grant_permission_to_start_a_conversation() {
         let dir = std::env::temp_dir().join(crate::settings::rand_hex(8));
         let host = Host::new(dir.clone(), super::super::Hooks {
-            listen: Box::new(|id| Ok(id == "bb")),
+            listen: Box::new(|id, profile| Ok(id == "bb" && profile.is_none_or(|selected| selected == "second"))),
             ..Default::default()
         });
         let mut plugin = Manifest { id: "bb".into(), permissions: vec!["say".into(), "dialog".into()], ..Default::default() };
         assert!(host.plugin_rpc(&plugin, "dialog.listen", Value::Null).await.is_err());
+        assert!(host.plugin_rpc(&plugin, "dialog.listen", json!({"profile":"second"})).await.is_err());
         plugin.permissions.push("dialog.listen".into());
+        for bad in [Value::Null, json!("  "), json!(3)] {
+            assert!(host.plugin_rpc(&plugin, "dialog.listen", json!({"profile":bad})).await.is_err());
+        }
+        assert_eq!(host.plugin_rpc(&plugin, "dialog.listen", json!({"profile":"second"})).await, Ok(json!(true)));
+        assert_eq!(host.plugin_rpc(&plugin, "dialog.listen", json!({"profile":"other"})).await, Ok(json!(false)));
         let args = json!({"prompt":"Коротко", "text":"Второй вариант"});
         assert!(host.plugin_rpc(&plugin, "dialog.rephrase", args).await.unwrap_err().contains("недоступен плагину"));
         assert_eq!(host.plugin_rpc(&plugin, "dialog.listen", Value::Null).await, Ok(json!(true)));
@@ -566,6 +664,33 @@ mod tests {
                 {"id": "p2", "name": "Орион", "active": false}
             ]))
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn rephrase_needs_separate_permission_for_persona() {
+        let dir = std::env::temp_dir().join(crate::settings::rand_hex(8));
+        let host = Host::new(dir.clone(), super::super::Hooks {
+            rephrase: Box::new(|req| Box::pin(async move {
+                Ok(format!("{}:{}", req.profile.as_deref().unwrap_or("active"), req.use_persona))
+            })),
+            ..Default::default()
+        });
+        let mut m = Manifest { permissions: vec!["dialog.rephrase".into()], ..Default::default() };
+        let mut args = json!({"prompt":"Сократи", "text":"Доброе утро"});
+        let method = "dialog.rephrase";
+        assert_eq!(host.plugin_rpc(&m, method, args.clone()).await, Ok(json!("active:false")));
+        args["profile"] = json!("p2");
+        assert_eq!(host.plugin_rpc(&m, method, args.clone()).await, Ok(json!("p2:false")));
+        args["use_persona"] = json!(true);
+        assert!(host.plugin_rpc(&m, method, args.clone()).await.unwrap_err().contains("dialog.persona"));
+        m.permissions.push("dialog.persona".into());
+        assert_eq!(host.plugin_rpc(&m, method, args.clone()).await, Ok(json!("p2:true")));
+        args["use_persona"] = json!("false");
+        assert!(host.plugin_rpc(&m, method, args.clone()).await.is_err());
+        args["use_persona"] = json!(false);
+        args["profile"] = json!("");
+        assert!(host.plugin_rpc(&m, method, args).await.is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

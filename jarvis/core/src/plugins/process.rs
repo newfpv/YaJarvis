@@ -234,10 +234,17 @@ async fn launch_rpc(
     let port = manifest.permissions.iter().any(|p| p == "dialog.complete")
         .then(|| Arc::new(crate::deferred::Port::default()));
     let callback = port.as_ref().map(Arc::downgrade);
+    let streams = manifest.provides("llm_stream").then(|| Arc::new(super::llm_stream::Streams::default()));
+    let deltas = streams.clone();
     let peer = Peer::open(
         output,
         input,
         Box::new(move |_, method, params| {
+            if method == "llm.delta" {
+                let result = deltas.as_ref().ok_or_else(|| "permission_denied".to_owned())
+                    .and_then(|streams| streams.delta(&params));
+                return Box::pin(async move { result });
+            }
             let callback = callback.clone();
             let (host, m, output_stream, ring) = (host.clone(), m.clone(), output_stream.clone(), ring_client.clone());
             Box::pin(async move {
@@ -252,6 +259,12 @@ async fn launch_rpc(
             })
         }),
     );
+    let mut info = info;
+    if let Some(fields) = info.as_object_mut() {
+        let allowed = manifest.permissions.iter().any(|p| p == "dialog.persona")
+            && manifest.permissions.iter().any(|p| p == "dialog.rephrase");
+        fields.insert("dialog_use_persona".into(), json!(allowed));
+    }
     let init = peer
         .call(
             "init",
@@ -261,7 +274,7 @@ async fn launch_rpc(
         .await;
     match init {
         Ok(init) if init["api"] == RPC_API => {
-            let connection = Connection { peer, stream_lock: Arc::default(), ring: ring.0.clone(), port };
+            let connection = Connection { peer, streams, stream_lock: Arc::default(), ring: ring.0.clone(), port };
             Ok((child, group, connection, init, ring))
         }
         other => {
@@ -299,6 +312,7 @@ pub(crate) struct Connection {
     /// All Classic dialogs on one connection share the Open-through-Cancel lock.
     /// A restarted process gets its own lock along with its new peer.
     pub(crate) stream_lock: Arc<tokio::sync::Mutex<()>>,
+    streams: Option<Arc<super::llm_stream::Streams>>,
     ring: Arc<super::ring::Session>,
     port: Option<Arc<crate::deferred::Port>>,
 }
@@ -622,6 +636,20 @@ impl Process {
             vec![]
         }
     }
+    pub(super) async fn chat(
+        &self, params: Value, on_delta: Option<&mpsc::UnboundedSender<String>>,
+    ) -> Result<Value, String> {
+        if let Some(tx) = on_delta
+            && let Some(link) = self.stream_connection()
+            && let Some(streams) = link.streams
+        {
+            let result = streams.chat(&link.peer, params, tx).await;
+            if result.is_err() { link.ring.release(); }
+            return result;
+        }
+        self.request("llm.chat", params, Duration::from_secs(30)).await
+    }
+
     pub async fn request(
         &self,
         method: &str,
@@ -890,12 +918,23 @@ fn main() -> io::Result<()> {
         let id = id_of(&req);
         if req.contains("\"method\":\"init\"") {
             write(&mut out, &format!(r#"{{"id":{id},"result":{{"api":2,"tools":[{{"type":"function","name":"ask_core","description":"x","parameters":{{"type":"object"}}}}]}}}}"#))?;
+        } else if req.contains("\"method\":\"llm.chat\"") && req.contains("\"model\":\"plugin-model\"") {
+            write(&mut out, &format!(r#"{{"id":{id},"result":"plugin reply"}}"#))?;
         } else if req.contains("\"method\":\"shutdown\"") {
             write(&mut out, &format!(r#"{{"id":{id},"result":null}}"#))?;
             return Ok(());
         } else if req.contains("\"method\":\"configure\"") {
             current = req.contains("\"region\":\"new\"");
             write(&mut out, &format!(r#"{{"id":{id},"result":null}}"#))?;
+        } else if req.contains("\"method\":\"llm.chat\"") {
+            if let Some((_, rest)) = req.split_once("\"stream_id\":\"") {
+                let stream = rest.split('"').next().unwrap();
+                write(&mut out, &format!(r#"{{"id":905,"method":"llm.delta","params":{{"stream_id":"{stream}","text":"Первое. "}}}}"#))?;
+                assert!(read(&mut input)?.contains("\"result\":null"));
+                write(&mut out, &format!(r#"{{"id":{id},"result":{{"text":"Первое. Второе."}}}}"#))?;
+            } else {
+                write(&mut out, &format!(r#"{{"id":{id},"result":"Целиком"}}"#))?;
+            }
         } else if req.contains("\"method\":\"realtime.open\"") {
             write(&mut out, &format!(r#"{{"id":{id},"result":{current}}}"#))?;
         } else if req.contains("\"method\":\"tool\"") {
@@ -982,18 +1021,61 @@ fn main() -> io::Result<()> {
         // discovery, rejects malformed input and cannot release another owner.
         let mut allowed = manifest.clone();
         allowed.permissions.push(super::super::ring::PERMISSION.into());
+        allowed.provides = vec!["llm".into(), "llm_stream".into()];
         let next = Process::start(&allowed, &dir, Arc::downgrade(&host), Value::Null, Map::new())
             .await.unwrap();
         let reply = next.request("tool", json!({"name":"ask_core","caller":"x","allowed":true}), Duration::from_secs(5))
             .await.unwrap();
         assert_eq!(reply, true);
+        assert_eq!(next.chat(json!({}), None).await.unwrap(), "Целиком");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let reply = next.chat(json!({}), Some(&tx)).await.unwrap();
+        assert_eq!(reply["text"], "Первое. Второе.");
+        assert_eq!(rx.try_recv().unwrap(), "Первое. ");
+        assert_eq!(rx.try_recv().unwrap(), "Второе.");
+        assert!(rx.try_recv().is_err());
         let (_, stale) = next.peer().unwrap();
         next.stop().await;
         assert_eq!(stale.call("led.rgb.capabilities", Value::Null), Err("plugin_stopped".into()));
 
+        subscription_routing(&dir, manifest.clone()).await;
         // Reuse the fixture for the first start of a deferred network provider.
         settings_during_start(&dir, manifest).await;
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    async fn subscription_routing(dir: &Path, mut manifest: Manifest) {
+        let host = super::super::Host::new(dir.into(), super::super::Hooks::default());
+        manifest.provides = vec!["llm".into(), "llm_chatgpt".into()];
+        manifest.settings = serde_json::from_value(json!([
+            {"key":"use_chatgpt","type":"bool","default":false},
+            {"key":"chatgpt_model","type":"text"}
+        ])).unwrap();
+        let process = Process::start(&manifest, dir, Arc::downgrade(&host), Value::Null, Map::new()).await.unwrap();
+        host.inner.lock().unwrap().plugins.insert(manifest.id.clone(), super::super::Plugin {
+            manifest: manifest.clone(), dir: dir.into(), rt: Some(super::super::Runtime::Process(process.clone())), err: String::new(),
+        });
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let tools = crate::tools::Tools::new(host.clone(), store);
+        let profile = crate::settings::Profile {
+            mode: "classic".into(), llm_engine: manifest.id.clone(), llm_model: "plugin-model".into(),
+            ..Default::default()
+        };
+        let settings = crate::settings::Settings::default();
+        let query = || crate::llm::ask(&host, &settings, &profile, "sys", "test", &tools, vec![]);
+        assert_eq!(query().await.unwrap(), "plugin reply");
+        host.set_settings(&manifest.id, json!({"use_chatgpt":true,"chatgpt_model":" gpt-test "}).as_object().unwrap()).unwrap();
+        let selected = crate::llm::subscription_profile(&host, &profile).unwrap();
+        assert_eq!(selected.effective_llm_model(), "gpt-test");
+        assert_eq!(selected.effective_llm_engine(), "chatgpt");
+        assert_eq!(selected.effort, "low");
+        assert_eq!(profile.effective_llm_model(), "plugin-model");
+        assert!(query().await.unwrap_err().contains("Войдите в ChatGPT"));
+        host.set_settings(&manifest.id, json!({"chatgpt_model":""}).as_object().unwrap()).unwrap();
+        assert_eq!(crate::llm::subscription_profile(&host, &profile).unwrap().effective_llm_model(), crate::settings::BACKEND_MODELS[0]);
+        host.set_settings(&manifest.id, json!({"use_chatgpt":false}).as_object().unwrap()).unwrap();
+        assert_eq!(query().await.unwrap(), "plugin reply");
+        process.stop().await;
     }
 
     async fn settings_during_start(dir: &Path, mut manifest: Manifest) {

@@ -171,6 +171,16 @@ impl UserTranscripts {
     }
 }
 
+// Ядро может опрашивать плагин до трёх минут. Оставляем запас для возврата
+// результата через voice.brain. Флаг voice.open действует только локально.
+fn brain_timeout(params: &Value, is_dot: bool) -> Duration {
+    if !is_dot && params["plugin_wait"].as_bool() == Some(true) {
+        Duration::from_secs(190)
+    } else {
+        Duration::from_secs(55)
+    }
+}
+
 // Вызов voice.brain разрешает только событие делегирования. В старых
 // сообщениях нет type/target у item, а id и content бывают на верхнем уровне.
 fn take_delegation(event: &Value, seen: &mut std::collections::HashSet<String>) -> Option<(String, String)> {
@@ -1166,6 +1176,7 @@ impl RtcVoice {
         let receiver = conn.receiver;
         let ssrc = AUDIO_SSRC;
         let is_dot = conn.dot.is_some();
+        let brain_limit = brain_timeout(params, is_dot);
         let (dc_tx,dc_state)=tokio::sync::watch::channel(u8::from(is_dot));
         let (ready_tx,session_ready)=tokio::sync::watch::channel(false);
         let pending=Arc::new(Mutex::new(Vec::<i16>::new()));let mut receiver_feed=receiver.clone();let feed=pending.clone();let services=provider.services.clone();let feed_id=id.clone();
@@ -1236,7 +1247,7 @@ impl RtcVoice {
                                 let Some((delegation, task)) = take_delegation(&event, &mut seen) else { continue; };
                                 if seen.len()>1024 || work.len()>=8{break;}
                                 let services=services.clone();let id=event_id.clone();let dc=channel.clone();emit(&services,&id,"working",json!(1)).await;
-                                work.spawn(async move{let answer=tokio::time::timeout(Duration::from_secs(55),(services)("voice.brain".into(),json!({"id":id,"task":task}))).await.unwrap_or_else(|_|Err("Бэкенд не ответил вовремя".into())).unwrap_or_else(|e|json!(format!("Не получилось: {e}")));
+                                work.spawn(async move{let answer=tokio::time::timeout(brain_limit,(services)("voice.brain".into(),json!({"id":id,"task":task}))).await.unwrap_or_else(|_|Err("Бэкенд не ответил вовремя".into())).unwrap_or_else(|e|json!(format!("Не получилось: {e}")));
                                     let text=answer.as_str().unwrap_or("");for chunk in chunks(text,500){if dc.send_text(&json!({"type":"delegation.context.append","delegation_item_id":delegation,"channel":"speakable","content":[{"type":"input_text","text":chunk}]}).to_string()).await.is_err(){break;}}emit(&services,&id,"working",json!(-1)).await;});
                             },
                             "session.closed"=>break,

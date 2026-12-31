@@ -35,6 +35,8 @@
   );
   let playerWidget = $derived(activeList.find((w) => w.id === "player") || null);
   let playerCover = $derived(playerWidget?.config?.cover === "full" ? "full" : "card");
+  let metricsWidget = $derived(activeList.find((w) => w.id === "metrics") || null);
+  let metricsStorage = $derived(Boolean(metricsWidget?.config?.storage));
 
   function widgetInfo(w) {
     if (w.kind === "plugin") {
@@ -113,6 +115,14 @@
     const value = event.currentTarget.value === "full" ? "full" : "card";
     const next = activeList.map((w) =>
       w.id === "player" ? { ...w, config: { ...w.config, cover: value } } : w,
+    );
+    void save(next);
+  }
+
+  function toggleMetricsStorage(event) {
+    const checked = Boolean(event.currentTarget.checked);
+    const next = activeList.map((w) =>
+      w.id === "metrics" ? { ...w, config: { ...w.config, storage: checked } } : w,
     );
     void save(next);
   }
@@ -208,6 +218,18 @@
         </div>
       </div>
     {/each}
+
+    {#if metricsWidget}
+      <div class="f">
+        <label for="hw-metrics-storage">Хранилище в метриках колонки</label>
+        <label class="sw">
+          <input id="hw-metrics-storage" type="checkbox" checked={metricsStorage} disabled={busy}
+            onchange={toggleMetricsStorage} aria-label="Хранилище в метриках колонки" />
+          <span class="tr"></span>
+        </label>
+        <small>По умолчанию выключено. Показывает занятое место на флеше колонки шестой карточкой.</small>
+      </div>
+    {/if}
 
     {#if playerWidget}
       <div class="f">

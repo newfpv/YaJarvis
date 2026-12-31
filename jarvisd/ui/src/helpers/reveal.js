@@ -16,6 +16,36 @@ function find(label) {
   return found.find((e) => clean(e.textContent) === wanted) ?? found[0];
 }
 
+/**
+ * Пометка «новое» у настроек с такими подписями, пока раздел открыт. Блоки страницы появляются
+ * не сразу и перерисовываются, поэтому следим за изменениями. Возвращает функцию, которая всё убирает.
+ */
+export function markNew(labels) {
+  const view = document.querySelector("#view");
+  if (!view || !labels.length) return () => {};
+  const marked = new Map();
+  let timer;
+  const apply = () => {
+    for (const label of labels) {
+      if (marked.get(label)?.isConnected) continue;
+      const element = find(label);
+      element?.setAttribute("data-new", "");
+      marked.set(label, element);
+    }
+  };
+  const watch = new MutationObserver(() => {
+    clearTimeout(timer);
+    timer = setTimeout(apply, 150);
+  });
+  watch.observe(view, { childList: true, subtree: true });
+  apply();
+  return () => {
+    clearTimeout(timer);
+    watch.disconnect();
+    for (const element of marked.values()) element?.removeAttribute("data-new");
+  };
+}
+
 let run = 0;
 
 export function reveal(url, label, tab) {

@@ -50,6 +50,9 @@ async fn removal_leaves_nothing_of_a_lua_plugin() {
     assert_eq!(host.call_tool("note", "{}").await.as_deref(), Some("ok"));
     assert!(dir.join("plugins-data/shop.json").is_file());
     put(&dir, "plugins-data/shop.json.tmp", "{}"); // оборванная запись
+    put(&dir, "plugins/shop.dl.zip", "недокачано");
+    put(&dir, "plugins/shop.old/main.lua", "return {}");
+    put(&dir, "plugins/shop.tmp/main.lua", "return {}");
 
     host.uninstall("shop").await.unwrap();
 

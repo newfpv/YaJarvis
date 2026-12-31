@@ -1,4 +1,8 @@
-//! Вход в панель: пароль (bcrypt, тот же хэш, что у Go-версии) и подписанная cookie.
+//! Вход в панель: пароль (bcrypt, тот же хэш, что у Go-версии) и серверные сессии.
+
+mod sessions;
+pub(crate) use sessions::{FILE_NAME as SESSIONS_FILE, Sessions};
+use sessions::{LIFETIME, renewal_due};
 
 use super::{App, bad, ok, reply};
 use crate::settings::rand_hex;
@@ -8,24 +12,19 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use hmac::{Hmac, Mac};
 use serde::Deserialize;
-use serde_json::json;
-use sha2::Sha256;
+use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use std::{
     collections::HashMap,
+    io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, LazyLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const COOKIE: &str = "jarvis_session";
-/// У входа по https своё имя. Cookie с пометкой Secure браузер не даёт заменить со страницы http: с общим
-/// именем один заход по https закрывал бы вход по http на все 30 дней.
 const COOKIE_TLS: &str = "jarvis_session_s";
-const MONTH: u64 = 30 * 24 * 3600;
-const DAY: u64 = 24 * 3600;
 
 pub struct Fail {
     n: u32,
@@ -77,40 +76,41 @@ fn now_unix() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
 }
 
-fn sign(key: &str, exp: i64) -> String {
-    let mut m = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("hmac");
-    m.update(exp.to_string().as_bytes());
-    format!("{exp}.{}", hex::encode(m.finalize().into_bytes()))
+#[derive(Clone, Copy)]
+struct PanelCookie<'a> {
+    token: &'a str,
+    secure: bool,
 }
 
-fn session_values(headers: &HeaderMap) -> impl Iterator<Item = &str> {
-    headers
-        .get_all(header::COOKIE)
-        .iter()
+fn session_values(headers: &HeaderMap, https: bool) -> impl Iterator<Item = PanelCookie<'_>> {
+    headers.get_all(header::COOKIE).iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|kv| kv.trim().split_once('='))
-        .filter(|(k, _)| [COOKIE, COOKIE_TLS].contains(k))
-        .map(|(_, v)| v)
+        .filter_map(move |(name, token)| match name {
+            COOKIE => Some(PanelCookie { token, secure: false }),
+            COOKIE_TLS if https => Some(PanelCookie { token, secure: true }),
+            _ => None,
+        })
 }
 
-/// Срок действующего входа. None — cookie нет, она подделана, просрочена или подписана старым ключом.
-fn session_expiry(key: &str, headers: &HeaderMap, now: i64) -> Option<i64> {
-    session_values(headers).filter_map(|c| valid_until(key, c, now)).max()
+fn authorize(app: &App, cookie: PanelCookie<'_>) -> Option<i64> {
+    app.store.with(|s| {
+        if s.password_hash.is_empty() || (s.https_only && !cookie.secure) {
+            return None;
+        }
+        app.sessions.authorize(&s.session_key, cookie.token, now_unix(), cookie.secure)
+    })
 }
 
-fn valid_until(key: &str, c: &str, now: i64) -> Option<i64> {
-    let exp = c.split_once('.')?.0.parse::<i64>().ok()?;
-    if now > exp {
-        return None;
-    }
-    let want = sign(key, exp);
-    // сравнение за постоянное время
-    (want.len() == c.len() && want.bytes().zip(c.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0).then_some(exp)
+fn active_cookie<'a>(app: &App, headers: &'a HeaderMap, https: bool) -> Option<(PanelCookie<'a>, i64)> {
+    session_values(headers, https)
+        .filter_map(|cookie| authorize(app, cookie).map(|expiry| (cookie, expiry)))
+        .max_by_key(|(cookie, expiry)| (cookie.secure, *expiry))
 }
 
-pub fn logged_in(app: &App, headers: &HeaderMap) -> bool {
-    app.store.with(|s| session_expiry(&s.session_key, headers, now_unix())).is_some()
+pub fn logged_in(app: &App, headers: &HeaderMap, https: bool) -> bool {
+    active_cookie(app, headers, https).is_some()
 }
 
 /// Панелью пользуются: открыли её или что-то поменяли. Фоновые опросы открытой вкладки (GET раз в пару
@@ -119,20 +119,48 @@ fn is_use(method: &Method, path: &str) -> bool {
     if method == Method::GET { path == "/api/state" } else { path != "/api/chatgpt/usage" }
 }
 
-/// Новая cookie, если панелью пользуются, а выданной больше суток: срок снова 30 дней.
-/// Подписывается тем же ключом, которым проверили вход: смена пароля гасит и такую.
-fn renewal(key: &str, method: &Method, path: &str, exp: i64, now: i64, secure: bool) -> Option<HeaderValue> {
-    (is_use(method, path) && exp - now < (MONTH - DAY) as i64).then(|| cookie_for(key, now, secure))
+fn session_cookie(token: &str, secure: bool) -> HeaderValue {
+    let expiry: i64 = token.split('.').next().unwrap().parse().expect("signed session expiry");
+    let age = expiry.saturating_sub(now_unix()).clamp(0, LIFETIME);
+    let (name, flags) = if secure { (COOKIE_TLS, "; Secure") } else { (COOKIE, "") };
+    HeaderValue::from_str(&format!("{name}={token}; Path=/; Max-Age={age}; HttpOnly; SameSite=Strict{flags}")).unwrap()
 }
 
-fn cookie_for(key: &str, now: i64, secure: bool) -> HeaderValue {
-    let v = sign(key, now + MONTH as i64);
-    let (name, sec) = if secure { (COOKIE_TLS, "; Secure") } else { (COOKIE, "") };
-    HeaderValue::from_str(&format!("{name}={v}; Path=/; Max-Age={MONTH}; HttpOnly; SameSite=Strict{sec}")).unwrap()
+async fn blocking_io<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(work).await.map_err(io::Error::other)?
 }
 
-pub(super) fn session_cookie(app: &App, secure: bool) -> HeaderValue {
-    app.store.with(|s| cookie_for(&s.session_key, now_unix(), secure))
+async fn issue_session(app: &App, password_hash: String, presented: Vec<String>, secure: bool) -> io::Result<Option<String>> {
+    let worker = app.clone();
+    let token = blocking_io(move || {
+        let presented: Vec<_> = presented.iter().map(String::as_str).collect();
+        worker.sessions.issue(now_unix(), &presented, secure, || worker.store.with(|s| {
+            (!s.password_hash.is_empty() && s.password_hash == password_hash && (secure || !s.https_only))
+                .then(|| s.session_key.clone())
+        }))
+    }).await?;
+    Ok(token.filter(|token| authorize(app, PanelCookie { token, secure }).is_some()))
+}
+
+pub(super) async fn after_settings_saved(
+    app: &App, password_hash: String, secure: bool, mut body: Value, message: &str,
+) -> Response {
+    match issue_session(app, password_hash, Vec::new(), secure).await {
+        Ok(Some(token)) => return with_cookie(reply(StatusCode::OK, body), session_cookie(&token, secure)),
+        Ok(None) => {}
+        Err(e) => log::warn!("панель: настройки сохранены, но вход создать не удалось: {e}"),
+    }
+    body["login_required"] = json!(true);
+    body["setup"] = json!(app.store.with(|s| s.password_hash.is_empty()));
+    body["message"] = json!(message);
+    clear_cookies(reply(StatusCode::OK, body), secure)
+}
+
+fn session_storage_error(e: io::Error) -> Response {
+    log::warn!("панель: не удалось сохранить файл входов: {e}");
+    reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Не удалось сохранить состояние входа в панель. Повторите попытку."}))
 }
 
 fn with_cookie(mut r: Response, c: HeaderValue) -> Response {
@@ -150,21 +178,30 @@ pub async fn require(State(app): State<App>, req: Request, next: Next) -> Respon
     if no_pw {
         return reply(StatusCode::PRECONDITION_REQUIRED, json!({"setup": true, "error": "Задайте пароль для настроек"}));
     }
-    let now = now_unix();
-    let secure = https || https_only;
-    let renew = app.store.with(|s| {
-        session_expiry(&s.session_key, req.headers(), now)
-            .map(|exp| renewal(&s.session_key, req.method(), req.uri().path(), exp, now, secure))
-    });
-    let Some(renew) = renew else {
+    let Some((cookie, expiry)) = active_cookie(&app, req.headers(), https) else {
         return reply(StatusCode::UNAUTHORIZED, json!({"error": "Нужно войти"}));
     };
+    let renewal = (renewal_due(expiry, now_unix()) && is_use(req.method(), req.uri().path()))
+        .then(|| (cookie.token.to_owned(), cookie.secure));
     let response = next.run(req).await;
-    // Обработчик, выдавший свою cookie (смена пароля), главнее.
-    match renew {
-        Some(cookie) if !response.headers().contains_key(header::SET_COOKIE) => with_cookie(response, cookie),
-        _ => response,
+    if let Some((token, secure)) = renewal
+        && response.status().is_success()
+        && !response.headers().contains_key(header::SET_COOKIE)
+    {
+        let worker = app.clone();
+        let renewed = blocking_io(move || {
+            let key = worker.store.with(|s| s.session_key.clone());
+            worker.sessions.renew(&key, &token, now_unix(), secure)
+        }).await;
+        match renewed {
+            Ok(Some(token)) if authorize(&app, PanelCookie { token: &token, secure }).is_some() => {
+                return with_cookie(response, session_cookie(&token, secure));
+            }
+            Err(e) => log::warn!("панель: не удалось продлить вход: {e}"),
+            _ => {}
+        }
     }
+    response
 }
 
 pub fn valid_bearer(app: &App, headers: &HeaderMap) -> bool {
@@ -188,7 +225,7 @@ pub async fn require_ha_bridge(State(app): State<App>, req: Request, next: Next)
     if valid_bearer(&app, req.headers()) {
         return next.run(req).await;
     }
-    if !app.store.with(|s| s.password_hash.is_empty()) && logged_in(&app, req.headers()) {
+    if logged_in(&app, req.headers(), super::tls::is_https(&req)) {
         return next.run(req).await;
     }
     reply(
@@ -207,26 +244,35 @@ pub(crate) async fn verify(password: String, hash: String) -> bool {
     hashing(move || !hash.is_empty() && bcrypt::verify(password, &hash).unwrap_or(false)).await.unwrap_or(false)
 }
 
-async fn hash(password: String) -> String {
-    hashing(move || bcrypt::hash(password, 10).unwrap_or_default()).await.unwrap_or_default()
+async fn hash(password: String) -> io::Result<String> {
+    hashing(move || bcrypt::hash(password, 10)).await
+        .ok_or_else(|| io::Error::other("Поток хеширования завершился с ошибкой"))?
+        .map_err(io::Error::other)
 }
 
 pub async fn login(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request) -> Response {
     let https = super::tls::is_https(&req);
+    let presented = session_values(req.headers(), https).filter(|cookie| cookie.secure == https)
+        .map(|cookie| cookie.token.to_owned()).collect();
     let Ok(body) = axum::body::to_bytes(req.into_body(), 16 * 1024).await else { return bad("слишком большой запрос") };
     let ip = peer.ip();
     let Ok(req) = serde_json::from_slice::<PasswordReq>(&body) else { return bad("пустой запрос") };
     if let Err(wait) = take_attempt(&mut app.fails.lock().unwrap(), ip, Instant::now()) {
         return reply(StatusCode::TOO_MANY_REQUESTS, json!({"error": format!("Слишком много попыток. Подождите {}s", wait.as_secs().max(1))}));
     }
-    let (hash, https_only) = app.store.with(|s| (s.password_hash.clone(), s.https_only));
-    if !verify(req.password.clone(), hash).await {
+    let hash = app.store.with(|s| s.password_hash.clone());
+    if !verify(req.password.clone(), hash.clone()).await {
         tokio::time::sleep(Duration::from_millis(700)).await;
         return reply(StatusCode::UNAUTHORIZED, json!({"error": "Неверный пароль"}));
     }
     app.fails.lock().unwrap().remove(&ip);
+    let token = match issue_session(&app, hash, presented, https).await {
+        Ok(Some(token)) => token,
+        Ok(None) => return reply(StatusCode::UNAUTHORIZED, json!({"error": "Настройки входа изменились. Войдите заново"})),
+        Err(e) => return session_storage_error(e),
+    };
     adopt_home(&app, req.password);
-    with_cookie(ok(), session_cookie(&app, https || https_only))
+    with_cookie(ok(), session_cookie(&token, https))
 }
 
 /// Колонки с одинаковым паролем панели — один дом (ключ из пароля, без кодов). В фоне: PBKDF2
@@ -236,12 +282,28 @@ fn adopt_home(app: &App, password: String) {
     tokio::spawn(async move { crate::multiroom::house::adopt_password(&app, password, false).await; });
 }
 
-pub async fn logout(req: Request) -> Response {
-    let mut r = ok();
-    for c in logout_cookies(super::tls::is_https(&req)) {
-        r = with_cookie(r, HeaderValue::from_static(c));
+pub async fn logout(State(app): State<App>, req: Request) -> Response {
+    let https = super::tls::is_https(&req);
+    let presented: Vec<_> = session_values(req.headers(), https)
+        .map(|cookie| (cookie.token.to_owned(), cookie.secure)).collect();
+    if !presented.is_empty() {
+        let result = blocking_io(move || {
+            let key = app.store.with(|s| s.session_key.clone());
+            let tokens: Vec<_> = presented.iter().map(|(token, secure)| (token.as_str(), *secure)).collect();
+            app.sessions.revoke(&key, &tokens, now_unix())
+        }).await;
+        if let Err(e) = result {
+            return session_storage_error(e);
+        }
     }
-    r
+    clear_cookies(ok(), https)
+}
+
+fn clear_cookies(mut response: Response, https: bool) -> Response {
+    for cookie in logout_cookies(https) {
+        response = with_cookie(response, HeaderValue::from_static(cookie));
+    }
+    response
 }
 
 fn logout_cookies(https: bool) -> &'static [&'static str] {
@@ -262,8 +324,7 @@ pub async fn setup(State(app): State<App>, headers: HeaderMap, req: Request) -> 
     if !home_host(&headers) {
         return reply(StatusCode::FORBIDDEN, json!({"error": "Первый пароль задают на странице с адресом колонки, например http://192.168.1.50:8080"}));
     }
-    let (has_pw, https_only) = app.store.with(|s| (!s.password_hash.is_empty(), s.https_only));
-    if has_pw {
+    if app.store.with(|s| !s.password_hash.is_empty()) {
         return reply(StatusCode::CONFLICT, json!({"error": "Пароль уже задан"}));
     }
     let half_hour = Duration::from_secs(30 * 60);
@@ -275,24 +336,36 @@ pub async fn setup(State(app): State<App>, headers: HeaderMap, req: Request) -> 
         Ok(r) if check_password(&r.password).is_ok() => r,
         _ => return bad("пароль — минимум 6 символов"),
     };
-    let h = hash(req.password.clone()).await;
-    if !claim(&app.store, h) {
-        return reply(StatusCode::CONFLICT, json!({"error": "Пароль уже задан"}));
+    let h = match hash(req.password.clone()).await {
+        Ok(hash) => hash,
+        Err(e) => return password_storage_error(e),
+    };
+    let store = app.store.clone();
+    let saved = h.clone();
+    match blocking_io(move || claim(&store, saved)).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return reply(StatusCode::CONFLICT, json!({"error": "Пароль уже задан"}));
+        }
+        Err(e) => return password_storage_error(e),
     }
     adopt_home(&app, req.password);
-    with_cookie(ok(), session_cookie(&app, https || https_only))
+    after_settings_saved(&app, h, https, json!({"ok": true}), "Пароль сохранён. Чтобы продолжить, войдите в панель.").await
 }
 
-/// Записать первый пароль. `false` — пока считали хеш, его успел задать другой запрос.
-fn claim(store: &crate::settings::Store, hash: String) -> bool {
-    let saved = store.update(|s| {
+fn claim(store: &crate::settings::Store, hash: String) -> io::Result<()> {
+    store.update(|s| {
         if !s.password_hash.is_empty() {
-            return Err(std::io::Error::other("уже задан"));
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Пароль уже задан"));
         }
         s.password_hash = hash;
         Ok(())
-    });
-    saved.is_ok()
+    })
+}
+
+fn password_storage_error(e: io::Error) -> Response {
+    log::warn!("панель: не удалось сохранить пароль: {e}");
+    reply(StatusCode::SERVICE_UNAVAILABLE, json!({"error": "Не удалось сохранить пароль. Повторите попытку."}))
 }
 
 #[derive(Deserialize)]
@@ -307,23 +380,34 @@ pub async fn change_password(State(app): State<App>, req: Request) -> Response {
     let https = super::tls::is_https(&req);
     let Ok(body) = axum::body::to_bytes(req.into_body(), 16 * 1024).await else { return bad("слишком большой запрос") };
     let Ok(req) = serde_json::from_slice::<ChangeReq>(&body) else { return bad("пустой запрос") };
-    let (cur, https_only) = app.store.with(|s| (s.password_hash.clone(), s.https_only));
-    if !verify(req.old, cur).await {
+    let cur = app.store.with(|s| s.password_hash.clone());
+    if !verify(req.old, cur.clone()).await {
         return reply(StatusCode::FORBIDDEN, json!({"error": "Текущий пароль не тот"}));
     }
     if let Err(e) = check_password(&req.new) {
         return bad(e);
     }
-    let h = hash(req.new.clone()).await;
-    if let Err(e) = app.store.update(|s| {
-        s.password_hash = h;
+    let h = match hash(req.new.clone()).await {
+        Ok(hash) => hash,
+        Err(e) => return password_storage_error(e),
+    };
+    let store = app.store.clone();
+    let saved = h.clone();
+    let result = blocking_io(move || store.update(|s| {
+        if s.password_hash != cur {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Пароль изменился. Войдите заново"));
+        }
+        s.password_hash = saved;
         s.session_key = rand_hex(32); // все старые входы — недействительны
-        Ok::<(), std::io::Error>(())
-    }) {
-        return bad(e.to_string());
+        Ok(())
+    })).await;
+    match result {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return bad(e.to_string()),
+        Err(e) => return password_storage_error(e),
     }
     adopt_home(&app, req.new);
-    with_cookie(ok(), session_cookie(&app, https || https_only))
+    after_settings_saved(&app, h, https, json!({"ok": true}), "Пароль сохранён. Чтобы продолжить, войдите в панель.").await
 }
 
 /// Сброс пароля кнопками колонки: новый можно задать в течение 30 минут.
@@ -348,70 +432,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn signature_matches_go() {
-        // Go: hmac.New(sha256.New, key); fmt.Fprintf(m, "%d", exp) → "exp.hex"
-        let s = sign("k", 1700000000);
-        assert!(s.starts_with("1700000000."));
-        assert_eq!(s.len(), "1700000000.".len() + 64);
-    }
-
-    const NOW: i64 = 1_700_000_000;
-
-    fn headers(cookie: &HeaderValue) -> HeaderMap {
-        let mut h = HeaderMap::new();
-        let pair = cookie.to_str().unwrap().split(';').next().unwrap();
-        h.insert(header::COOKIE, HeaderValue::from_str(pair).unwrap());
-        h
-    }
-
-    #[test]
-    fn used_session_is_extended_unused_one_expires() {
-        let day = DAY as i64;
-        let month = MONTH as i64;
-        let first = cookie_for("k", NOW, false);
-        let exp = session_expiry("k", &headers(&first), NOW).unwrap();
-        assert_eq!(exp, NOW + month);
-
-        // Свежий вход не переподписываем: не чаще раза в сутки.
-        assert!(renewal("k", &Method::GET, "/api/state", exp, NOW + day - 60, false).is_none());
-
-        // Открыли панель на 29-й день — ещё 30 дней с этого момента.
-        let later = NOW + 29 * day;
-        let renewed = renewal("k", &Method::GET, "/api/state", exp, later, true).unwrap();
-        assert!(renewed.to_str().unwrap().contains("HttpOnly; SameSite=Strict; Secure"));
-        assert!(renewed.to_str().unwrap().contains(&format!("Max-Age={MONTH}")));
-        assert_eq!(session_expiry("k", &headers(&renewed), later), Some(later + month));
-
-        // Не пользовались 30 дней — вход кончился, и продлевать нечего.
-        assert_eq!(session_expiry("k", &headers(&first), NOW + month + 1), None);
-    }
-
-    /// Вход по https не должен мешать входу по http: браузер не заменит Secure-cookie с тем же именем.
-    #[test]
-    fn https_and_http_sessions_do_not_share_a_name() {
-        let name = |c: &HeaderValue| c.to_str().unwrap().split('=').next().unwrap().to_owned();
-        let (plain, tls) = (cookie_for("k", NOW, false), cookie_for("k", NOW + 60, true));
-        assert_ne!(name(&plain), name(&tls));
-        assert!(!plain.to_str().unwrap().contains("Secure") && tls.to_str().unwrap().contains("; Secure"));
-        assert!(session_expiry("k", &headers(&tls), NOW).is_some());
-
-        // Браузер прислал обе: просроченная или поддельная не заслоняет действующую.
-        let pair = |c: &HeaderValue| c.to_str().unwrap().split(';').next().unwrap().to_owned();
-        let both = |a: &str, b: &str| {
-            let mut h = HeaderMap::new();
-            h.insert(header::COOKIE, HeaderValue::from_str(&format!("{a}; {b}")).unwrap());
-            h
-        };
-        let good = NOW + 60 + MONTH as i64;
-        assert_eq!(session_expiry("k", &both(&pair(&plain), &pair(&tls)), NOW), Some(good));
-        assert_eq!(session_expiry("k", &both(&format!("{COOKIE}=1.00"), &pair(&tls)), NOW), Some(good));
-        assert_eq!(session_expiry("k", &both(&pair(&tls), "x=1"), good + 1), None);
-
-        // Выход по https закрывает оба входа. По http cookie с Secure браузер всё равно не тронет.
-        let names = |https| logout_cookies(https).iter().map(|c| c.split('=').next().unwrap()).collect::<Vec<_>>();
-        assert_eq!(names(true), [COOKIE, COOKIE_TLS]);
-        assert_eq!(names(false), [COOKIE]);
-        assert!(logout_cookies(true).iter().all(|c| c.contains("Max-Age=0")));
+    fn session_cookie_keeps_browser_contract() {
+        let expiry = now_unix() + LIFETIME;
+        let cookie = session_cookie(&format!("{expiry}.test-id.tag"), false);
+        let text = cookie.to_str().unwrap();
+        assert!(text.starts_with(&format!("jarvis_session={expiry}.test-id.tag; Path=/")));
+        assert!(text.contains("HttpOnly; SameSite=Strict"));
+        assert!(text.contains("Max-Age="));
     }
 
     #[test]
@@ -443,15 +470,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("jarvis-auth-{}", rand_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
         let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
-        assert!(claim(&store, "первый".into()));
-        assert!(!claim(&store, "второй".into()), "опоздавший не получает вход");
+        claim(&store, "первый".into()).unwrap();
+        assert_eq!(claim(&store, "второй".into()).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(store.get().password_hash, "первый");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn only_opening_and_changing_count_as_use() {
-        let exp = NOW + 10 * DAY as i64;
         for (method, path, used) in [
             (Method::GET, "/api/state", true),
             (Method::POST, "/api/say", true),
@@ -462,19 +488,8 @@ mod tests {
             (Method::GET, "/api/home-assistant/panel", false),
             (Method::POST, "/api/chatgpt/usage", false),
         ] {
-            assert_eq!(renewal("k", &method, path, exp, NOW, false).is_some(), used, "{method} {path}");
+            assert_eq!(is_use(&method, path), used, "{method} {path}");
         }
-    }
-
-    #[test]
-    fn forged_or_old_key_session_is_rejected() {
-        let good = cookie_for("k", NOW, false);
-        assert!(session_expiry("new-key", &headers(&good), NOW).is_none(), "после смены пароля ключ другой");
-        let forged = HeaderValue::from_str(&format!("{COOKIE}={}.00", NOW + 100)).unwrap();
-        assert!(session_expiry("k", &headers(&forged), NOW).is_none());
-        // Продление, подписанное прежним ключом, после смены пароля не действует.
-        let renewed = renewal("k", &Method::PUT, "/api/settings", NOW + 100, NOW, false).unwrap();
-        assert!(session_expiry("new-key", &headers(&renewed), NOW).is_none());
     }
 
     #[test]

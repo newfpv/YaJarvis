@@ -155,7 +155,7 @@
   prompts={S.prompts} wakeProfiles={S.wake_profiles || []} allProfiles={S.profiles || []}
   profileId={isNew ? "" : initial.id} standalone={S.standalone || {}}
   wakeTraining={Boolean(S.settings.wake_training)} {isNew} {active} onedit={edit}
-  ring={initial.led?.listening || ""} previewAvailable={Boolean(S.speaker.leds)} onlight={editLighting} />
+  ring={initial.led?.listening || ""} previewAvailable={Boolean(S.speaker.leds)} ledEnabled={S.settings?.led?.enabled !== false} onlight={editLighting} />
 <div hidden={tab!=="brain"}>
 <ProfileBrain visible={tab==="brain"} bind:this={brain} {initial} {profile} {engines} {ttsProvider} {engineReady}
   onedit={edit} onchange={mark} onrefreshvoices={() => voice?.refreshEleven()} />

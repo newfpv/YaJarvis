@@ -1,8 +1,8 @@
 <script>
   import { onMount } from "svelte";
-  import { icon } from "#helpers/core.js";
+  import { icon, toast } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
-  import { providerLikes, moveQueue, music, setMusicLike, subscribeLikes, subscribeMusic } from "#state/player.js";
+  import { providerLikes, moveQueue, music, musicWithReply, setMusicLike, subscribeLikes, subscribeMusic } from "#state/player.js";
   import styles from "./PlayerQueue.module.css";
 
   let { embed = false } = $props();
@@ -17,6 +17,9 @@
   let editable = $derived(!!state?.can_reorder);
   let drag = $state.raw(null);
   let sources = $derived(state?.sources || []);
+  let blockedArtists = $derived(Array.isArray(state?.blocked?.artists) ? state.blocked.artists : []);
+  let blockedTracks = $derived(Array.isArray(state?.blocked?.tracks) ? state.blocked.tracks : []);
+  let hasBlocked = $derived(blockedArtists.length + blockedTracks.length > 0);
   let history = $derived(
     (state?.history || [])
       .filter((track) => {
@@ -198,6 +201,20 @@
     if (track?.Art || track?.art || track?.Thumb) return track.Art || track.art || track.Thumb;
     return isYoutubeTrack(track) ? `https://i.ytimg.com/vi/${encodeURIComponent(track.ID)}/mqdefault.jpg` : "";
   }
+
+  function allowRecommend(kind, item) {
+    void run(async () => {
+      const reply = await musicWithReply({
+        action: "allow_recommend",
+        kind,
+        id: item.id || "",
+        name: kind === "artist" ? item.name : item.title,
+        source: item.source || state?.source,
+        account: item.source ? undefined : state?.account_id,
+      });
+      if (reply) toast(reply.message || "Возвращено в рекомендации");
+    });
+  }
 </script>
 
 <svelte:window onblur={cancelDrag} onkeydown={e => { if (e.key === "Escape") cancelDrag(); }} />
@@ -289,4 +306,36 @@
     <p class="empty">Здесь появится то, что включали на колонке</p>
   {/if}
 </section>
+
+{#if hasBlocked}
+<section class={embed ? styles.embedSec : "card"} aria-labelledby="player-blocked-title">
+  <div class={embed ? styles.embedHead : "card-head"}><h2 id="player-blocked-title">Исключено из рекомендаций</h2></div>
+  <ul class={styles.list}>
+    {#each blockedArtists as item (`artist:${item.source}:${item.id}:${item.name}`)}
+      <li class={styles.row}>
+        <div class={styles.track}>
+          <span class={styles.description}>
+            <b>{item.name}</b>
+            <span>{["Исполнитель", sourceLabel(item.source || state?.source)].filter(Boolean).join(" · ")}</span>
+          </span>
+        </div>
+        <button class="btn sm" type="button" disabled={busy}
+          onclick={() => allowRecommend("artist", item)}>Вернуть</button>
+      </li>
+    {/each}
+    {#each blockedTracks as item (`track:${item.source}:${item.id}:${item.title}`)}
+      <li class={styles.row}>
+        <div class={styles.track}>
+          <span class={styles.description}>
+            <b>{item.title}</b>
+            <span>{["Трек", item.author, sourceLabel(item.source || state?.source)].filter(Boolean).join(" · ")}</span>
+          </span>
+        </div>
+        <button class="btn sm" type="button" disabled={busy}
+          onclick={() => allowRecommend("track", item)}>Вернуть</button>
+      </li>
+    {/each}
+  </ul>
+</section>
+{/if}
 </div>

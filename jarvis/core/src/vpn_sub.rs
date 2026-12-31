@@ -388,6 +388,63 @@ fn refusal(err: &str, sent_hwid: bool) -> String {
     }
 }
 
+fn is_dummy_user(raw: &str) -> bool {
+    let user = raw.replace('-', "").to_ascii_lowercase();
+    !user.is_empty()
+        && (user.bytes().all(|b| b == b'0')
+            || (user.len() >= 16 && user.bytes().all(|b| b == user.as_bytes()[0])))
+}
+
+/// Узел-заглушка «в никуда». Такими Remnawave отвечает неподдерживаемому приложению,
+/// а также истёкшей, отключённой или исчерпанной подписке: текст — в названии узла.
+fn is_stub_link(link: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(link) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or("").trim_start_matches('[').trim_end_matches(']');
+    let ip = host.parse::<std::net::IpAddr>().ok();
+    let is_unspec = ip.is_some_and(|ip| ip.is_unspecified());
+    let is_loopback = host.eq_ignore_ascii_case("localhost") || ip.is_some_and(|ip| ip.is_loopback());
+    let security = url
+        .query_pairs()
+        .find(|(k, _)| k.eq_ignore_ascii_case("security"))
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    let no_tls = security.is_empty() || security == "none";
+    let bad_port = matches!(url.port(), Some(0 | 1));
+    let dummy_user = is_dummy_user(url.username());
+    is_unspec || bad_port || dummy_user || (is_loopback && no_tls)
+}
+
+/// Все узлы — заглушки. Отдельные заглушки среди настоящих узлов (срок, трафик) не мешают.
+pub fn is_stub_list(parsed: &ParsedSubscription) -> bool {
+    !parsed.links.is_empty() && parsed.links.iter().all(|link| is_stub_link(link))
+}
+
+/// Текст провайдера из заглушки и совет. О HWID говорим, только если текст не про сам аккаунт.
+fn stub_refusal(text: &str, sent_hwid: bool) -> String {
+    let said = if text.is_empty() {
+        "Провайдер прислал заглушку вместо серверов".to_string()
+    } else {
+        format!("Провайдер прислал заглушку вместо серверов: «{text}»")
+    };
+    let lower = text.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    // «Превышен лимит устройств» — это как раз про HWID, а не про оплату.
+    let account = !has(&["устройств", "device", "hwid"])
+        && has(&[
+            "истек", "истёк", "законч", "отключ", "заблок", "лимит", "трафик", "оплат", "продл",
+            "expired", "disabled", "limit", "traffic",
+        ]);
+    if account {
+        format!("{said}. Проверьте подписку в личном кабинете провайдера.")
+    } else if sent_hwid {
+        format!("{said}. HWID отправлен: проверьте срок подписки и список устройств в личном кабинете провайдера.")
+    } else {
+        format!("{said}. Если в других программах подписка работает, включите «Отправлять HWID устройства» и обновите подписку.")
+    }
+}
+
 async fn fetch_as_clients(
     tunnel: Option<&crate::vpn::Tunnel>,
     url: &reqwest::Url,
@@ -395,10 +452,20 @@ async fn fetch_as_clients(
 ) -> Result<(Option<String>, ParsedSubscription), (bool, String)> {
     let own = format!("YaJarvis/{}", crate::version());
     let mut first: Option<String> = None;
+    let mut stub: Option<String> = None;
     for agent in std::iter::once(own.as_str()).chain(SUB_CLIENT_AGENTS) {
         let client = build_client(tunnel, agent).map_err(|e| (false, e))?;
         let err = match send_fetch(&client, url, headers).await {
             Ok((title, body)) => match parse_body(&body) {
+                // Заглушку считаем отказом этому приложению и пробуем следующее.
+                // Сохраняем ответ более нового кандидата (v2rayNG/Happ), т.к. YaJarvis часто получает общую заглушку.
+                Ok(parsed) if is_stub_list(&parsed) => {
+                    let name: String = parse_node_fallback(&parsed.links[0]).name.chars().take(120).collect();
+                    if stub.is_none() || !name.trim().is_empty() {
+                        stub = Some(name);
+                    }
+                    continue;
+                }
                 Ok(parsed) => {
                     if agent != own {
                         log::info!("VPN-подписка: сервер отдал список только как {agent}");
@@ -411,6 +478,10 @@ async fn fetch_as_clients(
             Err(e) => return Err(e),
         };
         first.get_or_insert(err);
+    }
+    // Другому приложению могли ответить точнее, например что серверов vless в подписке нет.
+    if let Some(text) = stub && first.as_ref().is_none_or(|e| rejected_client(e)) {
+        return Err((false, stub_refusal(text.trim(), headers.is_some())));
     }
     Err((false, refusal(&first.unwrap_or_default(), headers.is_some())))
 }
@@ -1498,6 +1569,83 @@ vless://22222222-2222-2222-2222-222222222222@fi.example.org:8443?type=ws&securit
             .unwrap_err();
         assert!(err.contains("ответил 404") && err.contains("v2rayNG"), "{err}");
 
+        srv.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const STUB: &str = "vless://00000000-0000-0000-0000-000000000000@0.0.0.0:1?encryption=none&type=tcp&security=none#%D0%9F%D1%80%D0%B8%D0%BB%D0%BE%D0%B6%D0%B5%D0%BD%D0%B8%D0%B5%20%D0%BD%D0%B5%20%D0%BF%D0%BE%D0%B4%D0%B4%D0%B5%D1%80%D0%B6%D0%B8%D0%B2%D0%B0%D0%B5%D1%82%D1%81%D1%8F";
+    const REAL: &str = "vless://00112233-4455-6677-8899-aabbccddeeff@vpn1.example.org:443?type=tcp&security=tls#Berlin";
+
+    #[test]
+    fn stub_list_needs_every_node_to_lead_nowhere() {
+        let list = |links: &[&str]| ParsedSubscription {
+            links: links.iter().map(|link| link.to_string()).collect(),
+            skipped_other: 0,
+        };
+        assert!(is_stub_list(&list(&[STUB])));
+        assert!(is_stub_list(&list(&[
+            "vless://00112233-4455-6677-8899-aabbccddeeff@127.0.0.1:443?security=none#Срок",
+            "vless://00112233-4455-6677-8899-aabbccddeeff@[::1]:443#Трафик",
+            "vless://00112233-4455-6677-8899-aabbccddeeff@localhost:443#A",
+            "vless://00112233-4455-6677-8899-aabbccddeeff@vpn1.example.org:0#B",
+            "vless://00000000000000000000000000000000@vpn1.example.org:443#C",
+        ])));
+        // Строки со сроком и трафиком среди настоящих узлов — обычная подписка.
+        assert!(!is_stub_list(&list(&[STUB, REAL])));
+        assert!(!is_stub_list(&list(&[REAL])));
+        assert!(!is_stub_list(&list(&[])));
+        // Реальный локальный туннель (TLS/Reality с живым UUID и портом) — не заглушка.
+        assert!(!is_stub_list(&list(&[
+            "vless://9b8c7d6e-5f4a-4b3c-8d2e-1f0a9b8c7d6e@127.0.0.1:443?security=reality&sni=example.org#LocalTunnel"
+        ])));
+    }
+
+    #[tokio::test]
+    async fn placeholder_list_counts_as_refusal_and_shows_the_providers_text() {
+        use axum::{Router, http::HeaderMap, routing::get};
+        let app = Router::new()
+            // Как Remnawave для незнакомого приложения: настоящие узлы только v2rayNG.
+            .route("/sub/app", get(|h: HeaderMap| async move {
+                let ua = h.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("");
+                if ua.starts_with("v2rayNG/") { REAL.to_string() } else { STUB.to_string() }
+            }))
+            .route("/sub/hwid", get(|h: HeaderMap| async move {
+                if h.contains_key("x-hwid") { REAL.to_string() } else { STUB.to_string() }
+            }))
+            .route("/sub/stub", get(|| async { STUB.to_string() }))
+            .route("/sub/other", get(|h: HeaderMap| async move {
+                let ua = h.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("");
+                if ua.starts_with("v2rayNG/") { "trojan://p@vpn1.example.org:443#A".to_string() } else { STUB.to_string() }
+            }))
+            .route("/sub/expired", get(|| async {
+                "vless://00000000-0000-0000-0000-000000000000@0.0.0.0:1#%D0%9F%D0%BE%D0%B4%D0%BF%D0%B8%D1%81%D0%BA%D0%B0%20%D0%B8%D1%81%D1%82%D0%B5%D0%BA%D0%BB%D0%B0".to_string()
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let dir = std::env::temp_dir().join(format!("jarvis-sub-stub-{}", rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proxy = crate::vpn::Proxy::new(crate::settings::Store::open(dir.join("settings.json")).unwrap());
+        let headers = device_headers("key");
+        let url = |path: &str| format!("http://{addr}/sub/{path}");
+
+        let (_, _, parsed) = fetch_subscription(&url("app"), &proxy, None).await.unwrap();
+        assert_eq!(parsed.links, vec![REAL.to_string()]);
+        let err = fetch_subscription(&url("hwid"), &proxy, None).await.unwrap_err();
+        assert!(err.contains("«Приложение не поддерживается»") && err.contains("включите «Отправлять HWID устройства»"), "{err}");
+        assert_eq!(fetch_subscription(&url("hwid"), &proxy, Some(&headers)).await.unwrap().2.links.len(), 1);
+        let err = fetch_subscription(&url("stub"), &proxy, Some(&headers)).await.unwrap_err();
+        assert!(err.contains("список устройств") && !err.contains("включите"), "{err}");
+        // Текст провайдера о сроке: HWID тут ни при чём.
+        let err = fetch_subscription(&url("expired"), &proxy, None).await.unwrap_err();
+        assert!(err.contains("«Подписка истекла»") && !err.contains("HWID"), "{err}");
+        // Одному приложению — заглушка, другому — точная причина: показываем её, а не совет про HWID.
+        let err = fetch_subscription(&url("other"), &proxy, None).await.unwrap_err();
+        assert!(err.contains("другие протоколы") && !err.contains("заглушк"), "{err}");
+        // Лимит устройств — это про HWID, а не про оплату.
+        assert!(stub_refusal("Превышен лимит устройств", true).contains("список устройств"));
+        assert!(stub_refusal("Device limit reached", false).contains("HWID"));
+        assert!(!stub_refusal("Лимит трафика исчерпан", false).contains("HWID"));
         srv.abort();
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -25,6 +25,7 @@
       if(op==="name")name=null;
       if(op==="note_voice")toast("Озвучка сообщений сохранена");
       if(op==="sync_volume")toast(body==="on"?"Синхронизация громкости включена":"Синхронизация громкости выключена");
+      if(op==="wake_arb")toast(body==="on"?"На слово активации будет отвечать одна колонка":"Отвечать одной колонкой выключено");
       if(op==="sync_facts"||op==="sync_characters")toast(body==="on"?"Обмен разрешён на этой колонке":"Обмен отключён. Полученные записи сохранены");
       if(op==="message"||op==="message_all"||op==="schedule")text="";
       if(data.answer||op==="name")toast(data.answer||"Имя сохранено");
@@ -177,6 +178,14 @@
               disabled={!!busy}
               onchange={on => run("sync_volume", on ? "on" : "off")} />
             <small>Менять громкость сразу на всех колонках стереопары — с кнопок, голосом и из панели.</small>
+          </div>
+          <div class="f">
+            <label for="house-wake-arb">Отвечать одной колонкой</label>
+            <SettingSelect id="house-wake-arb" label="Отвечать одной колонкой"
+              value={Boolean($household.wake_arb)}
+              disabled={!!busy}
+              onchange={on => run("wake_arb", on ? "on" : "off")} />
+            <small>Если слово активации услышали несколько колонок дома, отвечает ближайшая — та, что услышала громче. Остальные молчат.</small>
           </div>
         </div>
       </section>

@@ -582,6 +582,7 @@ mod tests {
             r#"{"weather":{"enabled":true,"settings":{"token":"plugin-backup-secret"}},"youtube":{"enabled":true},"chatgpt":{"enabled":true}}"#,
         )
         .unwrap();
+        fs::write(src.join(super::super::auth::SESSIONS_FILE), b"local session records").unwrap();
         fs::write(src.join("chatgpt-chat.json"), r#"{"profile":"Имя"}"#).unwrap();
         fs::write(src.join("chatgpt-chat-archive.jsonl"), "{\"user\":\"hi\",\"bot\":\"ok\"}\n").unwrap();
         fs::write(src.join("plugins-data/weather.json"), r#"{"last":"sunny","token":"lua-backup-secret"}"#).unwrap();
@@ -639,6 +640,7 @@ mod tests {
         // В архиве нет открытых секретов ни из настроек, ни из плагинов.
         let (manifest, verified) = parse_and_verify_backup(&archive).unwrap();
         assert!(!manifest.secrets_included);
+        assert!(verified.iter().all(|(path, _)| path != super::super::auth::SESSIONS_FILE));
         let unpacked: String = verified
             .iter()
             .map(|(name, bytes)| format!("{name}:{}", String::from_utf8_lossy(bytes)))

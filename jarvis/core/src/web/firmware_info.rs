@@ -693,6 +693,7 @@ mod tests {
             mic_why: String::new(),
             mic_seen: String::new(),
             mic_diag: String::new(),
+            mic_diag_age_s: None,
             leds_available: true,
             wake_model_ready: true,
             speaker_volume: 10,

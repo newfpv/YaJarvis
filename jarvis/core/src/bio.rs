@@ -115,6 +115,9 @@ pub struct Voiceprint {
     /// Выбирать его ассистента по уверенно узнанному голосу в начале разговора.
     #[serde(default)]
     pub auto_assistant: bool,
+    /// Характер из раздела «Характеры», которым отвечают этому человеку (id). Пусто — характер ассистента.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub character: String,
     /// Начинать первый ответ ИИ с имени, когда голос узнан уверенно.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub say_name: bool,
@@ -132,6 +135,7 @@ impl Default for Voiceprint {
             disabled: false,
             memory: true,
             auto_assistant: false,
+            character: String::new(),
             say_name: false,
         }
     }
@@ -212,6 +216,9 @@ pub struct SpeakerMatch {
     /// Человеку разрешено выбирать своего ассистента по голосу (тоже только внутреннее).
     #[serde(skip)]
     pub auto_assistant: bool,
+    /// Характер человека (id): плагинам не отдаём.
+    #[serde(skip)]
+    pub character: String,
 }
 
 #[derive(Debug)]
@@ -356,6 +363,34 @@ impl BioStore {
         self.prints.lock().unwrap().iter().any(|p| p.auto_assistant && !p.disabled && !p.embeddings.is_empty() && !p.profile_id.is_empty())
     }
 
+    /// Есть ли человек, которому отвечают своим характером.
+    pub fn picks_character(&self) -> bool {
+        self.prints.lock().unwrap().iter().any(|p| !p.disabled && !p.embeddings.is_empty() && !p.character.is_empty())
+    }
+
+    /// Выбран ли этот характер у кого-то из людей.
+    pub fn uses_character(&self, prompt_id: &str) -> bool {
+        self.prints.lock().unwrap().iter().any(|p| p.character == prompt_id)
+    }
+
+    /// Характеры, выбранные у людей.
+    pub fn characters(&self) -> std::collections::BTreeSet<String> {
+        self.prints.lock().unwrap().iter().filter(|p| !p.character.is_empty()).map(|p| p.character.clone()).collect()
+    }
+
+    /// Характер получил другой id: общий убрали из библиотеки дома, а у нас осталась личная копия.
+    pub fn rename_character(&self, old: &str, new: &str) -> Result<(), String> {
+        let mut current = self.prints.lock().unwrap();
+        if !current.iter().any(|p| p.character == old) {
+            return Ok(());
+        }
+        let mut next = current.clone();
+        for person in next.iter_mut().filter(|p| p.character == old) {
+            person.character = new.to_string();
+        }
+        self.commit(&mut current, next)
+    }
+
     /// Есть ли хоть один человек, которого сейчас реально узнаём по голосу.
     pub fn has_recognizable(&self) -> bool {
         self.prints.lock().unwrap().iter().any(|p| !p.disabled && !p.embeddings.is_empty())
@@ -374,6 +409,7 @@ impl BioStore {
                 "recognize": !p.disabled,
                 "memory": p.memory,
                 "auto_assistant": p.auto_assistant,
+                "character": p.character,
                 "say_name": p.say_name,
                 "other_model": self.outdated(p),
             }))
@@ -462,6 +498,12 @@ impl BioStore {
     /// Включать/выключать персональный выбор ассистента по голосу.
     pub fn set_auto_assistant(&self, id: &str, enabled: bool) -> Result<(), String> {
         self.update_person(id, |p| p.auto_assistant = enabled)
+    }
+
+    /// Каким характером отвечать человеку: id из раздела «Характеры», пусто — характер ассистента.
+    pub fn set_character(&self, id: &str, character: &str) -> Result<(), String> {
+        let character = character.trim().to_string();
+        self.update_person(id, |p| p.character = character)
     }
 
     /// Называть ли человека по имени в начале ответа.
@@ -775,6 +817,7 @@ pub fn match_embedding(prints: &[Voiceprint], emb: &[f32], threshold: f32) -> Op
         confident,
         memory: best_vp.memory,
         auto_assistant: best_vp.auto_assistant,
+        character: best_vp.character.clone(),
     })
 }
 
@@ -1032,6 +1075,40 @@ mod tests {
         }
     }
 
+    #[test]
+    fn person_character_is_an_id_that_plugins_and_old_files_never_see() {
+        let old: Voiceprint = serde_json::from_str(r#"{"id":"1","name":"Анна","profile_id":"","embeddings":[]}"#).unwrap();
+        assert!(old.character.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("character"));
+        let (dir, st) = store();
+        st.enroll("Иван", "", voice(&[1.0, 0.0, 0.0]), None).unwrap();
+        st.enroll("Анна", "", voice(&[0.0, 1.0, 0.0]), None).unwrap();
+        assert!(!st.picks_character());
+        let id = st.list_view()["voiceprints"][1]["id"].as_str().unwrap().to_owned();
+        st.set_character(&id, " c1a2b3c4d ").unwrap();
+        let again = BioStore::open(&dir);
+        assert_eq!(again.list_view()["voiceprints"][1]["character"], "c1a2b3c4d");
+        assert!(again.picks_character() && again.uses_character("c1a2b3c4d") && !again.uses_character("bro"));
+        // Общий характер убрали из библиотеки дома: у человека остаётся личная копия под новым id.
+        assert_eq!(again.characters().into_iter().collect::<Vec<_>>(), ["c1a2b3c4d"]);
+        again.rename_character("c1a2b3c4d", "local-1").unwrap();
+        again.rename_character("нет-такого", "local-2").unwrap();
+        assert!(again.uses_character("local-1") && !again.uses_character("c1a2b3c4d") && !again.uses_character("local-2"));
+        again.rename_character("local-1", "c1a2b3c4d").unwrap();
+        let (found, _) = st.hear(&voice(&[0.1, 0.8, 0.591_6]), 0.75);
+        let found = found.unwrap();
+        assert_eq!(found.character, "c1a2b3c4d");
+        // В события и инструменты плагинов уходит прежний набор полей.
+        assert!(!serde_json::to_string(&found).unwrap().contains("c1a2b3c4d"));
+        assert_eq!(st.hear(&voice(&[1.0, 0.0, 0.0]), 0.75).0.unwrap().character, "");
+        // Человека, которого не узнаём, ждать незачем.
+        st.set_recognize(&id, false).unwrap();
+        assert!(!st.picks_character());
+        st.set_character(&id, "").unwrap();
+        assert!(!st.uses_character("c1a2b3c4d"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn name_opens_only_the_first_reply_of_a_person_who_asked_for_it() {
         let note = |heard: Heard, first_turn: bool| async move {
@@ -1104,6 +1181,7 @@ mod tests {
             confident: true,
             memory: true,
             auto_assistant: true,
+            character: String::new(),
         };
         assert_eq!(voice_profile_target(&s, "main", Some(&matched)).map(|p| p.id.as_str()), Some("p1"));
         // Выключенный у человека выбор ассистента по голосу не переключает профиль.

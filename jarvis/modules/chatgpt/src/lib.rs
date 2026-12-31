@@ -10,6 +10,7 @@ mod opus;
 mod mic;
 mod rtc_runtime;
 mod rtc_udp;
+mod playout;
 mod rtc_voice;
 pub use rtc_voice::CHATGPT_VOICES;
 mod account_error;
@@ -21,16 +22,23 @@ pub struct ChatGpt {
     generation:Arc<std::sync::atomic::AtomicU64>,poller:Mutex<Option<tokio::task::JoinHandle<()>>>,
     issuer:String,codex:String,call_url:String,usage_url:String,usage_cache:usage::Cache,
     client_cache:Mutex<Option<(Value,reqwest::Client)>>,
+    stream_client_cache:Mutex<Option<(Value,reqwest::Client)>>,
     standby:Mutex<Option<rtc_voice::StandbyPeer>>,standby_lock:tokio::sync::Mutex<()>,
     voices:Mutex<std::collections::BTreeMap<String,Arc<rtc_voice::RtcVoice>>>,voice_lock:tokio::sync::Mutex<()>,
 }
 impl ChatGpt {
-    pub fn new(services:Callback)->Self{Self{services,account_admin:Arc::new(tokio::sync::Mutex::new(())),refresh:tokio::sync::Mutex::new(()),login:Arc::new(Mutex::new(Value::Null)),generation:Arc::new(std::sync::atomic::AtomicU64::new(0)),poller:Mutex::new(None),usage_url:"https://chatgpt.com/backend-api/wham/usage".into(),usage_cache:usage::Cache::default(),issuer:ISSUER.into(),codex:"https://chatgpt.com/backend-api/codex/responses".into(),call_url:"https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas".into(),client_cache:Mutex::default(),standby:Mutex::default(),standby_lock:tokio::sync::Mutex::new(()),voices:Mutex::default(),voice_lock:tokio::sync::Mutex::new(())}}
+    pub fn new(services:Callback)->Self{Self{services,account_admin:Arc::new(tokio::sync::Mutex::new(())),refresh:tokio::sync::Mutex::new(()),login:Arc::new(Mutex::new(Value::Null)),generation:Arc::new(std::sync::atomic::AtomicU64::new(0)),poller:Mutex::new(None),usage_url:"https://chatgpt.com/backend-api/wham/usage".into(),usage_cache:usage::Cache::default(),issuer:ISSUER.into(),codex:"https://chatgpt.com/backend-api/codex/responses".into(),call_url:"https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas".into(),client_cache:Mutex::default(),stream_client_cache:Mutex::default(),standby:Mutex::default(),standby_lock:tokio::sync::Mutex::new(()),voices:Mutex::default(),voice_lock:tokio::sync::Mutex::new(())}}
     async fn client(&self)->Result<reqwest::Client,String>{self.client_for(&(self.services)("network".into(),json!({})).await?)}
     fn client_for(&self,network:&Value)->Result<reqwest::Client,String>{
         if let Some(error)=network["error"].as_str(){return Err(error.into());}
         let mut cached=self.client_cache.lock().unwrap();if let Some((route,client))=cached.as_ref(){if route==network{return Ok(client.clone());}}
         let client=client(network)?;*cached=Some((network.clone(),client.clone()));Ok(client)
+    }
+    async fn stream_client(&self)->Result<reqwest::Client,String>{self.stream_client_for(&(self.services)("network".into(),json!({})).await?)}
+    fn stream_client_for(&self,network:&Value)->Result<reqwest::Client,String>{
+        if let Some(error)=network["error"].as_str(){return Err(error.into());}
+        let mut cached=self.stream_client_cache.lock().unwrap();if let Some((route,client))=cached.as_ref(){if route==network{return Ok(client.clone());}}
+        let client=client_with_timeout(network,None)?;*cached=Some((network.clone(),client.clone()));Ok(client)
     }
     fn take_standby(&self,network:&Value)->Option<rtc_voice::StandbyPeer>{
         let peer=self.standby.lock().unwrap().take()?;
@@ -67,7 +75,7 @@ impl ChatGpt {
         }
     }
     pub fn login_state(&self)->Value{self.login.lock().unwrap().clone()}
-    pub fn stop(&self){self.generation.fetch_add(1,std::sync::atomic::Ordering::SeqCst);if let Some(task)=self.poller.lock().unwrap().take(){task.abort();}*self.login.lock().unwrap()=Value::Null;self.standby.lock().unwrap().take();self.voices.lock().unwrap().clear();self.client_cache.lock().unwrap().take();}
+    pub fn stop(&self){self.generation.fetch_add(1,std::sync::atomic::Ordering::SeqCst);if let Some(task)=self.poller.lock().unwrap().take(){task.abort();}*self.login.lock().unwrap()=Value::Null;self.standby.lock().unwrap().take();self.voices.lock().unwrap().clear();self.client_cache.lock().unwrap().take();self.stream_client_cache.lock().unwrap().take();}
     pub async fn shutdown(&self){let voices=std::mem::take(&mut*self.voices.lock().unwrap());let standby=self.standby.lock().unwrap().take();self.stop();for (_,voice) in voices{voice.close().await;}if let Some(peer)=standby{peer.close().await;}}
     pub async fn request(&self,method:&str,params:Value)->Result<Value,String>{
         match method{
@@ -225,12 +233,27 @@ impl ChatGpt {
                 let access=auth["access"].as_str().ok_or("Нет токена ChatGPT")?;
                 let account=auth["account"].as_str().ok_or("Нет аккаунта ChatGPT")?;
                 let session=format!("{}-{}",auth["_local_id"].as_str().unwrap_or("legacy"),params["session"].as_str().unwrap_or("").chars().take(90).collect::<String>());
-                let client=self.client().await?;
-                let response=client.post(&self.codex).bearer_auth(access).header("chatgpt-account-id",account).header("Accept","text/event-stream").header("OpenAI-Beta","responses=experimental").header("originator","codex_cli_rs").header("session_id",session).timeout(Duration::from_secs(params["timeout"].as_u64().unwrap_or(60).clamp(1,120))).json(&params["body"]).send().await.map_err(|e|net_error("Нет соединения с ChatGPT",&e))?;
+                let req_timeout=Duration::from_secs(params["timeout"].as_u64().unwrap_or(60).clamp(1,120));
+                let streaming=on_delta.is_some();
+                let client=if streaming{self.stream_client().await?}else{self.client().await?};
+                let mut req=client.post(&self.codex).bearer_auth(access).header("chatgpt-account-id",account).header("Accept","text/event-stream").header("OpenAI-Beta","responses=experimental").header("originator","codex_cli_rs").header("session_id",session).json(&params["body"]);
+                let response=if streaming{
+                    tokio::time::timeout(req_timeout,req.send()).await
+                        .map_err(|_|"Нет соединения с ChatGPT: сервер не ответил вовремя. Проверьте сеть и настройки VPN".to_string())?
+                        .map_err(|e|net_error("Нет соединения с ChatGPT",&e))?
+                }else{
+                    req=req.timeout(req_timeout);
+                    req.send().await.map_err(|e|net_error("Нет соединения с ChatGPT",&e))?
+                };
                 if response.status().is_success(){
                     let _=(self.services)("accounts.ok".into(),json!({"id":auth["_local_id"],"scope":"codex"})).await;
+                    let sse_timeouts=streaming.then_some(SseTimeouts{
+                        first_event:req_timeout,
+                        idle:Duration::from_secs(45),
+                        total:Duration::from_secs(300),
+                    });
                     // Never replay a request after streamed output/tool calls have started.
-                    match sse(response, on_delta.as_ref()).await {
+                    match sse(response, on_delta.as_ref(), sse_timeouts).await {
                         Ok(val) => return Ok(val),
                         Err(err) if err.retryable && !overload_retried => {
                             overload_retried = true;
@@ -274,16 +297,19 @@ fn net_error(prefix:&str,err:&reqwest::Error)->String{
     format!("{prefix}: {reason}. Проверьте сеть и настройки VPN")
 }
 fn client(network:&Value)->Result<reqwest::Client,String>{
+    client_with_timeout(network,Some(Duration::from_secs(60)))
+}
+fn client_with_timeout(network:&Value,timeout:Option<Duration>)->Result<reqwest::Client,String>{
     if let Some(error)=network["error"].as_str(){return Err(error.into());}if !network.is_object(){return Err("Нет маршрута ChatGPT".into());}
     let mut builder=reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
         .tcp_keepalive(Some(Duration::from_secs(20)))
         .pool_idle_timeout(Some(Duration::from_secs(120)))
         .http2_keep_alive_interval(Some(Duration::from_secs(20)))
         .http2_keep_alive_while_idle(true);
+    if let Some(timeout)=timeout{builder=builder.timeout(timeout);}
     if let Some(socks)=network["socks"].as_str(){let addr:SocketAddr=socks.parse().map_err(|_|"Неверный SOCKS VPN")?;let user=network["user"].as_str().unwrap_or("");let pass=network["pass"].as_str().unwrap_or("");if !addr.ip().is_loopback()||addr.port()==0||user.is_empty()||pass.is_empty(){return Err("Неверный SOCKS VPN".into());}builder=builder.proxy(reqwest::Proxy::all(format!("socks5h://{socks}")).map_err(|_|"Неверный SOCKS VPN")?.basic_auth(user,pass));}
     builder.build().map_err(|_|"Не создать клиент ChatGPT".into())
 }
@@ -330,9 +356,32 @@ fn failure_reason(event:&Value)->String{
         (false,false)=>format!("ChatGPT не завершил запрос ({code}): {message}"),
     }
 }
-async fn sse(mut response:reqwest::Response,on_delta:Option<&tokio::sync::mpsc::UnboundedSender<String>>)->Result<Value,SseError>{
+#[derive(Clone,Copy)]
+struct SseTimeouts {
+    first_event: Duration,
+    idle: Duration,
+    total: Duration,
+}
+
+async fn sse(mut response:reqwest::Response,on_delta:Option<&tokio::sync::mpsc::UnboundedSender<String>>,timeouts:Option<SseTimeouts>)->Result<Value,SseError>{
     let mut pending=Vec::new();let mut output=Vec::new();let mut delta_answer=String::new();let mut emitted_delta=false;let mut complete=false;let mut total=0;
-    'stream: while let Some(chunk)=response.chunk().await.map_err(|_|SseError{message:"Обрыв ответа ChatGPT".into(),retryable:output.is_empty() && !emitted_delta})?{
+    let started=tokio::time::Instant::now();
+    'stream: loop {
+        let next_chunk=if let Some(t)=timeouts{
+            let remaining=t.total.saturating_sub(started.elapsed());
+            let wait=if emitted_delta{t.idle}else{t.first_event}.min(remaining);
+            if wait.is_zero(){
+                return Err(SseError{message:"Нет соединения с ChatGPT: сервер не ответил вовремя. Проверьте сеть и настройки VPN".into(),retryable:false});
+            }
+            match tokio::time::timeout(wait,response.chunk()).await{
+                Ok(Ok(chunk))=>chunk,
+                Ok(Err(_))=>return Err(SseError{message:"Обрыв ответа ChatGPT".into(),retryable:output.is_empty() && !emitted_delta}),
+                Err(_)=>return Err(SseError{message:"Нет соединения с ChatGPT: сервер не ответил вовремя. Проверьте сеть и настройки VPN".into(),retryable:false}),
+            }
+        }else{
+            response.chunk().await.map_err(|_|SseError{message:"Обрыв ответа ChatGPT".into(),retryable:output.is_empty() && !emitted_delta})?
+        };
+        let Some(chunk)=next_chunk else{break 'stream;};
         total+=chunk.len();if total>16*1024*1024{return Err(sse_err("Слишком большой ответ ChatGPT"));}pending.extend(chunk);
         while let Some(end)=pending.iter().position(|b|*b==b'\n'){
             let line:Vec<_>=pending.drain(..=end).collect();let text=std::str::from_utf8(&line).map_err(|_|sse_err("Неверная кодировка ChatGPT"))?.trim_end();
@@ -393,7 +442,7 @@ async fn sse(mut response:reqwest::Response,on_delta:Option<&tokio::sync::mpsc::
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let url=format!("http://{}/",listener.local_addr().unwrap());
         let events=[json!({"type":"response.output_item.done","item":{"type":"function_call","name":"weather","call_id":"call-1","arguments":"{}"}}),json!({"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"Ответ"}]}}),json!({"type":"response.completed","response":{"status":"completed","output":[]}})].iter().map(|v|format!("data: {v}\r\n\r\n")).collect::<String>();
         let server=tokio::spawn(async move{let (mut io,_)=listener.accept().await.unwrap();assert!(io.read(&mut [0;1024]).await.unwrap()>0);io.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{events}",events.len()).as_bytes()).await.unwrap();});
-        let result=sse(client(&json!({})).unwrap().get(url).send().await.unwrap(),None).await.unwrap();
+        let result=sse(client(&json!({})).unwrap().get(url).send().await.unwrap(),None,None).await.unwrap();
         assert_eq!(result["answer"],"Ответ");assert_eq!(result["calls"][0]["call_id"],"call-1");assert_eq!(result["output"].as_array().unwrap().len(),2);server.await.unwrap();
     }
     #[tokio::test]
@@ -403,7 +452,7 @@ async fn sse(mut response:reqwest::Response,on_delta:Option<&tokio::sync::mpsc::
             let mut events=String::from("data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Привет\"}]}}\n\n");
             if complete{events.push_str("data: {\"type\":\"response.completed\"}\n\n");}
             let server=tokio::spawn(async move{let (mut socket,_)=listener.accept().await.unwrap();let mut request=[0;1024];assert!(socket.read(&mut request).await.unwrap()>0);socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",events.len()).as_bytes()).await.unwrap();for part in events.as_bytes().chunks(3){if socket.write_all(part).await.is_err(){break;}tokio::task::yield_now().await;}});
-            let response=client(&json!({})).unwrap().get(url).send().await.unwrap();let result=sse(response,None).await.map_err(|e|e.message);if complete{assert_eq!(result.unwrap()["answer"],"Привет");}else{assert!(result.unwrap_err().contains("оборван"));}server.await.unwrap();
+            let response=client(&json!({})).unwrap().get(url).send().await.unwrap();let result=sse(response,None,None).await.map_err(|e|e.message);if complete{assert_eq!(result.unwrap()["answer"],"Привет");}else{assert!(result.unwrap_err().contains("оборван"));}server.await.unwrap();
         }
     }
     #[tokio::test]
@@ -500,6 +549,32 @@ async fn sse(mut response:reqwest::Response,on_delta:Option<&tokio::sync::mpsc::
         let mut deltas=Vec::new();
         while let Ok(d)=rx.try_recv(){deltas.push(d);}
         assert_eq!(deltas, vec!["Привет, ", "мир!"]);
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn codex_stream_extends_beyond_initial_timeout_while_deltas_arrive(){
+        let auth=Arc::new(Mutex::new(json!({"refresh":"r","account":"acc","access":"tok","expires":now()+3600,"_local_id":"a1"})));
+        let mut provider=ChatGpt::new(services(auth));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        provider.codex=format!("http://{}/codex",listener.local_addr().unwrap());
+        let server=tokio::spawn(async move{
+            let (mut socket,_)=listener.accept().await.unwrap();
+            let mut req=[0;4096];
+            let _=socket.read(&mut req).await.unwrap();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
+            for part in ["Раз. ", "Два. ", "Три. ", "Четыре. ", "Пять."] {
+                let line=format!("data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{part}\"}}\n\n");
+                socket.write_all(line.as_bytes()).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            socket.write_all(b"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n").await.unwrap();
+        });
+        let (tx, mut rx)=tokio::sync::mpsc::unbounded_channel();
+        let result=provider.codex_stream(json!({"session":"s4","timeout":1,"body":{"input":[]}}), Some(tx)).await.unwrap();
+        assert_eq!(result["answer"],"Раз. Два. Три. Четыре. Пять.");
+        let mut deltas=Vec::new();
+        while let Ok(d)=rx.try_recv(){deltas.push(d);}
+        assert_eq!(deltas.len(), 5);
         server.await.unwrap();
     }
     #[test]

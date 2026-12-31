@@ -182,18 +182,58 @@ struct State {
     retries: std::collections::HashMap<String, u8>,
 }
 
-/// Напоминание или объявление, которое колонка промолчала («не беспокоить», ночь).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Напоминание или объявление, которое колонка промолчала («не беспокоить», ночь),
+/// или уведомление плагина (`jarvis.notify`), которое ждёт вопроса «что нового».
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Missed {
     pub at: i64,
     pub reminder: bool,
     pub text: String,
+    /// id плагина; у записей самого ядра пусто.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_name: Option<String>,
+    /// Ключ плагина: запись с тем же ключом заменяет старую.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// Хранить до этого времени; без срока — двое суток.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
 }
 
 /// Сколько пропущенного хранить и как долго.
 const MISSED_LIMIT: usize = 20;
 const MISSED_FOR_S: i64 = 48 * 3600;
 const MISSED_TEXT_CHARS: usize = 300;
+/// Уведомления плагинов: по умолчанию неделя, от часа до 30 дней; у плагина до пяти записей, всего до сорока.
+const NOTE_TTL_S: i64 = 7 * 86400;
+const NOTE_TTL_RANGE: (i64, i64) = (3600, 30 * 86400);
+const NOTES_PER_PLUGIN: usize = 5;
+const NOTES_LIMIT: usize = 40;
+const NOTE_CALLS_PER_HOUR: usize = 20;
+const NOTE_KEY_BYTES: usize = 160;
+/// Сколько записей плагинов рассказать за один вопрос: около минуты речи, остальные ждут следующего.
+/// Свои напоминания колонка рассказывает все.
+const READ_AT_ONCE: usize = 5;
+const READ_CHARS: usize = 700;
+
+fn expires(m: &Missed) -> i64 {
+    m.until.unwrap_or(m.at + MISSED_FOR_S)
+}
+
+/// Своих записей ядра не больше MISSED_LIMIT, всего не больше NOTES_LIMIT.
+/// Лишнее уходит с самых старых, записи ядра — последними.
+fn trim_missed(list: &mut Vec<Missed>) {
+    while list.iter().filter(|m| m.source.is_none()).count() > MISSED_LIMIT {
+        let at = list.iter().position(|m| m.source.is_none()).unwrap_or(0);
+        list.remove(at);
+    }
+    while list.len() > NOTES_LIMIT {
+        let at = list.iter().position(|m| m.source.is_some()).unwrap_or(0);
+        list.remove(at);
+    }
+}
 
 pub type OnReminder = Box<dyn Fn(Item) + Send + Sync>;
 
@@ -202,6 +242,8 @@ pub struct Timers {
     path: PathBuf,
     st: Mutex<State>,
     missed: Mutex<Vec<Missed>>,
+    /// Когда плагины оставляли уведомления за последний час: не дать завалить список.
+    note_calls: Mutex<std::collections::HashMap<String, Vec<i64>>>,
     on_reminder: OnceLock<OnReminder>,
     /// Включены ли повторы невыключенного будильника (настройка `alarm_repeat`).
     repeat_alarms: OnceLock<Box<dyn Fn() -> bool + Send + Sync>>,
@@ -250,12 +292,16 @@ impl Timers {
         for item in &mut items {
             item.volume = item.effective_volume();
         }
-        let missed = std::fs::read(path.with_file_name(missed_file(&path))).ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let read = |name: String| -> Vec<Missed> {
+            std::fs::read(path.with_file_name(name)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        };
+        let mut missed = read(missed_file(&path));
+        missed.extend(read(notes_file(&path)));
+        missed.sort_by_key(|m| m.at);
         Arc::new(Self {
             stopwatch: Default::default(),
             missed: Mutex::new(missed),
+            note_calls: Default::default(),
             path,
             st: Mutex::new(State { items, ringing: None, preview: None, clock_requested: None, retries: Default::default() }),
             on_reminder: OnceLock::new(),
@@ -270,50 +316,158 @@ impl Timers {
             return;
         }
         let mut list = self.missed.lock().unwrap();
-        list.retain(|m| now - m.at < MISSED_FOR_S && !(m.reminder == reminder && m.text == text));
-        list.push(Missed { at: now, reminder, text });
-        let extra = list.len().saturating_sub(MISSED_LIMIT);
-        list.drain(..extra);
+        list.retain(|m| now < expires(m) && !(m.source.is_none() && m.reminder == reminder && m.text == text));
+        list.push(Missed { at: now, reminder, text, ..Default::default() });
+        trim_missed(&mut list);
         self.save_missed(&list);
     }
 
+    /// Уведомление плагина: колонка молчит и ждёт вопроса «что нового» до срока.
+    /// `Ok(true)` — запись новая, `Ok(false)` — такая уже была. Ошибка — короткая причина для плагина.
+    pub fn add_note(&self, plugin: &str, name: &str, text: &str, key: Option<&str>, ttl_s: Option<i64>, now: i64)
+        -> Result<bool, &'static str> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Err("empty");
+        }
+        if text.chars().count() > MISSED_TEXT_CHARS {
+            return Err("too_long");
+        }
+        if key.is_some_and(|k| k.trim().is_empty() || k.len() > NOTE_KEY_BYTES) {
+            return Err("invalid_id");
+        }
+        {
+            let mut calls = self.note_calls.lock().unwrap();
+            let calls = calls.entry(plugin.to_string()).or_default();
+            calls.retain(|t| now - t < 3600);
+            if calls.len() >= NOTE_CALLS_PER_HOUR {
+                return Err("rate_limited");
+            }
+            calls.push(now);
+        }
+        let ttl = ttl_s.unwrap_or(NOTE_TTL_S).clamp(NOTE_TTL_RANGE.0, NOTE_TTL_RANGE.1);
+        let name: String = name.trim().chars().take(60).collect();
+        let mine = |m: &Missed| m.source.as_deref() == Some(plugin);
+        let mut list = self.missed.lock().unwrap();
+        let fresh = !list.iter().any(|m| mine(m) && m.text == text && now < expires(m));
+        list.retain(|m| now < expires(m) && !(mine(m) && (m.text == text || (key.is_some() && m.key.as_deref() == key))));
+        if list.iter().filter(|&m| mine(m)).count() >= NOTES_PER_PLUGIN
+            && let Some(at) = list.iter().position(|m| mine(m))
+        {
+            list.remove(at);
+        }
+        list.push(Missed {
+            at: now,
+            reminder: false,
+            text: text.to_string(),
+            source: Some(plugin.to_string()),
+            source_name: Some(if name.is_empty() { plugin.to_string() } else { name }),
+            key: key.map(str::to_string),
+            until: Some(now + ttl),
+        });
+        trim_missed(&mut list);
+        self.save_missed(&list);
+        Ok(fresh)
+    }
+
+    /// Убрать уведомление плагина по ключу. `false` — такого нет.
+    pub fn cancel_note(&self, plugin: &str, key: &str) -> bool {
+        self.drop_notes(|m| m.source.as_deref() == Some(plugin) && m.key.as_deref() == Some(key))
+    }
+
+    /// Плагин удалён: его уведомления больше не нужны.
+    pub fn drop_source(&self, plugin: &str) -> bool {
+        self.drop_notes(|m| m.source.as_deref() == Some(plugin))
+    }
+
+    fn drop_notes(&self, gone: impl Fn(&Missed) -> bool) -> bool {
+        let mut list = self.missed.lock().unwrap();
+        let before = list.len();
+        list.retain(|m| !gone(m));
+        let found = list.len() != before;
+        if found {
+            self.save_missed(&list);
+        }
+        found
+    }
+
+    /// Ответит ли `missed_reply` на эту фразу: «что нового» — только когда есть что сказать.
+    pub fn answers(&self, text: &str, now: i64) -> bool {
+        asks_missed(text) || (asks_news(text) && self.missed.lock().unwrap().iter().any(|m| now < expires(m)))
+    }
+
+    /// Уведомления плагинов лежат отдельно: прежняя версия после отката прочитала бы их
+    /// как объявления самой колонки.
     fn save_missed(&self, list: &[Missed]) {
-        let path = self.path.with_file_name(missed_file(&self.path));
-        let result = serde_json::to_vec(list).map_err(std::io::Error::other)
-            .and_then(|bytes| crate::settings::write_atomic(&path, &bytes, 0o600));
-        if let Err(e) = result {
-            log::warn!("пропущенное: не сохранил: {e}");
+        let (notes, own): (Vec<&Missed>, Vec<&Missed>) = list.iter().partition(|m| m.source.is_some());
+        for (name, part) in [(missed_file(&self.path), own), (notes_file(&self.path), notes)] {
+            let path = self.path.with_file_name(name);
+            if part.is_empty() && !path.exists() {
+                continue;
+            }
+            let result = serde_json::to_vec(&part).map_err(std::io::Error::other)
+                .and_then(|bytes| crate::settings::write_atomic(&path, &bytes, 0o600));
+            if let Err(e) = result {
+                log::warn!("пропущенное: не сохранил: {e}");
+            }
         }
     }
 
-    /// Ответ на «что я пропустил»; отданное забывается. `None` — спрашивают не об этом.
+    /// Ответ на «что я пропустил» и «что нового»; отданное забывается. `None` — спрашивают не об этом.
+    /// «Что нового» без записей — обычный вопрос ассистенту.
     pub fn missed_reply(&self, text: &str, now: &jiff::Zoned) -> Option<String> {
-        if !asks_missed(text) {
+        let news = !asks_missed(text) && asks_news(text);
+        if !news && !asks_missed(text) {
             return None;
         }
         let now_s = now.timestamp().as_second();
-        let list = {
+        let (list, left) = {
             let mut list = self.missed.lock().unwrap();
-            let taken = std::mem::take(&mut *list);
-            if !taken.is_empty() {
+            if news && !list.iter().any(|m| now_s < expires(m)) {
+                return None;
+            }
+            let before = list.len();
+            list.retain(|m| now_s < expires(m));
+            let (mut notes, mut chars) = (0, 0);
+            let (taken, rest): (Vec<_>, Vec<_>) = list.drain(..).partition(|m| {
+                if m.source.is_none() {
+                    return true;
+                }
+                notes += 1;
+                chars += m.text.chars().count();
+                notes == 1 || (notes <= READ_AT_ONCE && chars <= READ_CHARS)
+            });
+            *list = rest;
+            if before != list.len() {
                 self.save_missed(&list);
             }
-            taken
+            (taken, list.len())
         };
-        let lines = list.iter().filter(|m| now_s - m.at < MISSED_FOR_S).map(|m| {
+        let lines = list.iter().map(|m| {
             let when = jiff::Timestamp::from_second(m.at).ok().map(|t| t.to_zoned(now.time_zone().clone()));
             let when = when.map_or_else(String::new, |t| {
                 let day = match (now.date() - t.date()).get_days() {
-                    0 => "",
-                    1 => "вчера ",
-                    _ => "позавчера ",
+                    0 => String::new(),
+                    1 => "вчера ".into(),
+                    2 => "позавчера ".into(),
+                    _ => format!("{} {} ", t.day(), MONTHS_OF[(t.month() as usize).clamp(1, 12) - 1]),
                 };
                 format!("{day}в {:02}:{:02} ", t.hour(), t.minute())
             });
-            let kind = if m.reminder { "напоминание" } else { "объявление" };
+            // Слово «плагин» добавляет ядро: плагин с именем «Напоминание» не выдаст себя за своё напоминание колонки.
+            let kind = match (&m.source, &m.source_name) {
+                (Some(id), name) => format!("плагин «{}»", name.as_deref().unwrap_or(id.as_str())),
+                (None, _) if m.reminder => "напоминание".into(),
+                (None, _) => "объявление".into(),
+            };
             format!("{when}{kind}: {}.", m.text.trim_end_matches(['.', '!', ' ']))
         }).collect::<Vec<_>>();
-        Some(if lines.is_empty() { "Вы ничего не пропустили.".into() } else { format!("Вот что вы пропустили. {}", lines.join(" ")) })
+        if lines.is_empty() {
+            return Some("Вы ничего не пропустили.".into());
+        }
+        let start = if news { "Вот что нового." } else { "Вот что вы пропустили." };
+        let more = if left > 0 { format!(" Осталось ещё {left}: спросите ещё раз.") } else { String::new() };
+        Some(format!("{start} {}{more}", lines.join(" ")))
     }
 
     /// Откуда узнавать, включены ли повторы. Не задано — выключены.
@@ -745,7 +899,30 @@ impl Timers {
         })
     }
 
+    /// Ответ о заданной длительности, а не о текущем остатке. Не изменяет таймеры.
+    fn configured_duration(&self, id: Option<&str>, query: &str) -> String {
+        let mut items: Vec<_> = self.list().into_iter()
+            .filter(|i| i.kind == Kind::Timer && (i.active() || i.paused_s.is_some()))
+            .filter(|i| id.is_none_or(|id| i.id == id)).collect();
+        if id.is_none() {
+            let q = format!(" {} ", norm(query));
+            let named: Vec<_> = items.iter().filter(|i| !i.label.is_empty()
+                && q.contains(&format!(" {} ", norm(&i.label)))).cloned().collect();
+            if !named.is_empty() { items = named; }
+        }
+        if items.is_empty() { return "Подходящих таймеров нет.".into(); }
+        items.iter().enumerate().map(|(pos, i)| {
+            let name = if i.label.is_empty() && items.len() > 1 {
+                format!("Таймер {}", pos + 1)
+            } else if i.label.is_empty() { "Таймер".into() }
+            else { format!("Таймер «{}»", i.label) };
+            format!("{name} поставлен на {}.{}", format_duration_spoken_ru(i.duration_s),
+                if i.paused_s.is_some() { " На паузе." } else { "" })
+        }).collect::<Vec<_>>().join(" ")
+    }
+
     fn control(&self, action: &str, query: &str, now: i64) -> String {
+        if action == "duration" { return self.configured_duration(None, query); }
         let items = self.list();
         // «Сбрось таймер» относится к секундомеру только при отсутствии обычных таймеров.
         if action == "cancel" && !items.iter().any(|i| i.kind == Kind::Timer) && !self.is_ringing() {
@@ -1083,6 +1260,7 @@ impl Timers {
             "remaining" if args["kind"] == "reminder" =>
                 self.until_reminder(args["id"].as_str().filter(|v| !v.is_empty()), &label, now_u),
             "remaining" => self.control(act,&label,now_u),
+            "duration" => self.configured_duration(args["id"].as_str().filter(|id| !id.is_empty()), &label),
             "snooze" => {
                 if self.ringing_dismiss_mode().is_some_and(|m| !m.allows_voice()) { return ALARM_BUTTON_ONLY_REPLY.into(); }
                 self.snooze(now_u, args["minutes"].as_i64().unwrap_or(10).saturating_mul(60))
@@ -1115,6 +1293,7 @@ impl Timers {
                             .ok();
                         json!({
                             "id": i.id, "kind": i.kind, "label": i.label,
+                            "duration_s": (i.kind == Kind::Timer).then_some(i.duration_s),
                             "remaining_s": i.remaining(now_u), "paused": i.paused_s.is_some(),
                             "at": z.map(|z| format!("{:02}:{:02}", z.hour(), z.minute()))
                         })
@@ -1548,8 +1727,16 @@ fn missed_file(schedule: &Path) -> String {
     format!("{stem}-missed.json")
 }
 
-/// «Что я пропустил?» — только целая фраза, с обычными концовками.
-pub fn asks_missed(text: &str) -> bool {
+fn notes_file(schedule: &Path) -> String {
+    let stem = schedule.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    format!("{stem}-notes.json")
+}
+
+const MONTHS_OF: [&str; 12] = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
+    "сентября", "октября", "ноября", "декабря"];
+
+/// Фраза без обращения, «пожалуйста» и обычных концовок.
+fn bare_question(text: &str) -> String {
     let n = norm(text);
     let mut n = n.as_str();
     for prefix in ["джарвис ", "алиса ", "яндекс ", "а ", "ну ", "скажи ", "расскажи "] {
@@ -1558,7 +1745,18 @@ pub fn asks_missed(text: &str) -> bool {
     for suffix in [" пожалуйста", " пока спал", " пока спала", " пока меня не было", " за ночь"] {
         n = n.strip_suffix(suffix).unwrap_or(n);
     }
-    matches!(n, "что я пропустил" | "что я пропустила" | "что мы пропустили" | "что пропущено" | "что я тут пропустил"
+    n.to_string()
+}
+
+/// «Что нового?» — только целая фраза. Без «какие новости»: это вопрос о новостях в мире.
+pub fn asks_news(text: &str) -> bool {
+    matches!(bare_question(text).as_str(), "что нового" | "что новенького" | "есть что нибудь новое")
+}
+
+/// «Что я пропустил?» — только целая фраза, с обычными концовками.
+pub fn asks_missed(text: &str) -> bool {
+    let n = bare_question(text);
+    matches!(n.as_str(), "что я пропустил" | "что я пропустила" | "что мы пропустили" | "что пропущено" | "что я тут пропустил"
         | "пропущенные напоминания" | "пропущенные объявления" | "пропущенные сообщения" | "есть пропущенные" | "есть ли пропущенные")
 }
 
@@ -1827,6 +2025,27 @@ fn voice_reminder_repeat(words: &[&str], now: &jiff::Zoned) -> Option<TimerCmd> 
     None
 }
 
+/// Только вопросы о заданной длительности, без запросов на изменение таймера.
+/// «Сколько осталось» имеет прежний смысл, даже если во фразе есть «на сколько».
+pub(crate) fn asks_timer_duration(text: &str) -> bool {
+    let clean = norm(text);
+    let words: Vec<_> = clean.split_whitespace().collect();
+    if !words.iter().any(|w| w.starts_with("таймер"))
+        || words.iter().any(|w| w.starts_with("остал") || w.starts_with("остат"))
+        || words.iter().any(|w| matches!(*w, "не" | "поставь" | "поставить" | "создай" | "добавь"
+            | "установи" | "заведи" | "запусти" | "включи" | "сделай" | "отмени" | "удали"
+            | "убери" | "останови" | "выключи" | "отключи" | "продли" | "перенеси"
+            | "возобнови" | "перезапусти" | "ставить" | "ставь" | "ставят" | "продлить" | "перенести")) {
+        return false;
+    }
+    words.windows(2).any(|w| w == ["на", "сколько"])
+        || (words.iter().any(|w| w.starts_with("длительност") || w.starts_with("продолжительност"))
+            && !words.iter().any(|w| matches!(*w, "измени" | "увеличь" | "уменьши")))
+        || (words.iter().any(|w| *w == "сколько")
+            && words.iter().any(|w| w.starts_with("поставлен") || w.starts_with("установлен")
+                || matches!(*w, "поставил" | "поставила" | "поставили")))
+}
+
 pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     let raw = norm(text);
     let mut words: Vec<&str> = raw.split_whitespace().collect();
@@ -1942,6 +2161,7 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     // «Поставь таймер на 9 минут и скажи, сколько будет 12 на 12»: здесь две просьбы, и «сколько»
     // не про остаток. Такую фразу целиком разбирает модель, она умеет и поставить таймер, и ответить.
     if sets_timer_and_asks(&words) { return None; }
+    if asks_timer_duration(&clean) { return Some(TimerCmd::Control("duration",clean)); }
     if clean.contains("таймер") || clean == "сколько осталось" || clean == "сколько времени осталось" {
         let action = if clean.contains("сколько") || clean.contains("остаток") { Some("remaining") }
             else if clean.contains("на пауз") || clean.starts_with("пауза таймер") || clean.contains("приостанови") { Some("pause") }
@@ -2592,6 +2812,73 @@ mod tests {
     }
 
     #[test]
+    fn plugin_notes_wait_for_what_is_new() {
+        let p = std::env::temp_dir().join(format!("notes-{}.json", rand_hex(6)));
+        let t = Timers::open(&p);
+        let z = test_now();
+        let now = z.timestamp().as_second();
+        // Пусто: «что нового» уходит ассистенту, «что я пропустил» отвечает сама колонка.
+        assert!(!t.answers("Джарвис, что нового?", now));
+        assert_eq!(t.missed_reply("что нового", &z), None);
+        assert_eq!(t.missed_reply("какие новости", &z), None);
+        assert_eq!(t.missed_reply("что я пропустил", &z).unwrap(), "Вы ничего не пропустили.");
+        assert_eq!(t.add_note("books", "Аудиокниги", "  ", None, None, now), Err("empty"));
+        assert_eq!(t.add_note("books", "Аудиокниги", &"я".repeat(301), None, None, now), Err("too_long"));
+        assert_eq!(t.add_note("books", "Аудиокниги", "x", Some(""), None, now), Err("invalid_id"));
+        let week_ago = now - 6 * 86400;
+        assert_eq!(t.add_note("books", "Аудиокниги", "Вышла новая глава.", Some("ch"), None, week_ago), Ok(true));
+        assert_eq!(t.add_note("books", "Аудиокниги", "Вышла новая глава.", Some("ch"), None, week_ago), Ok(false));
+        assert_eq!(t.add_note("books", "Аудиокниги", "Вышла глава 7.", Some("ch"), None, week_ago), Ok(true), "тот же ключ заменяет");
+        assert_eq!(t.add_note("short", "", "Короткая", None, Some(60), now - 2 * 3600), Ok(true), "срок не меньше часа");
+        assert_eq!(t.add_note("gone", "Ушёл", "Удалят", None, None, now), Ok(true));
+        assert!(t.drop_source("gone") && !t.drop_source("gone"));
+        // Своя запись ядра не стирает недельную запись плагина.
+        t.add_missed(true, "Позвонить маме", now);
+        assert!(t.answers("что новенького", now));
+        // переживает перезапуск; старый файл без новых полей тоже читается
+        let t = Timers::open(&p);
+        let reply = t.missed_reply("Джарвис, что нового?", &z).unwrap();
+        assert!(reply.starts_with("Вот что нового."), "{reply}");
+        assert!(reply.contains("в 10:00 плагин «Аудиокниги»: Вышла глава 7."), "{reply}");
+        assert!(reply.contains("22 ноября"), "{reply}");
+        assert!(!reply.contains("новая глава") && !reply.contains("Короткая"), "{reply}");
+        assert!(reply.contains("напоминание: Позвонить маме."), "{reply}");
+        assert_eq!(t.missed_reply("что нового", &z), None, "рассказано один раз");
+        let old: Vec<Missed> = serde_json::from_str(r#"[{"at":1,"reminder":true,"text":"старое"}]"#).unwrap();
+        assert_eq!(old[0], Missed { at: 1, reminder: true, text: "старое".into(), ..Default::default() });
+        // Ключ отменяет, у плагина не больше пяти записей, а звать часто нельзя.
+        assert_eq!(t.add_note("books", "Аудиокниги", "Отменят", Some("x"), None, now), Ok(true));
+        assert!(t.cancel_note("books", "x") && !t.cancel_note("books", "x") && !t.cancel_note("other", "ch"));
+        for i in 0..7 {
+            t.add_note("books", "Аудиокниги", &format!("глава {i}"), None, None, now).unwrap();
+        }
+        for i in 0..12 {
+            t.add_note("books", "Аудиокниги", &format!("лишнее {i}"), None, None, now).unwrap();
+        }
+        assert_eq!(t.add_note("books", "Аудиокниги", "ещё", None, None, now), Err("rate_limited"));
+        assert_eq!(t.add_note("books", "Аудиокниги", "ещё", None, None, now + 3600), Ok(true));
+        let reply = t.missed_reply("что я пропустил", &z).unwrap();
+        assert_eq!(reply.matches("плагин «Аудиокниги»").count(), NOTES_PER_PLUGIN, "{reply}");
+        // Длинный список читаем частями, а прежняя версия уведомлений плагинов не увидит.
+        for i in 0..4 {
+            t.add_note("a", "А", &format!("{i}{}", "я".repeat(290)), None, None, now).unwrap();
+            t.add_note("b", "Б", &format!("коротко {i}"), None, None, now).unwrap();
+        }
+        assert!(!p.with_file_name(missed_file(&p)).exists()
+            || std::fs::read_to_string(p.with_file_name(missed_file(&p))).unwrap() == "[]");
+        let mut parts = 0;
+        while let Some(reply) = t.missed_reply("что нового", &z) {
+            parts += 1;
+            assert_eq!(reply.contains("спросите ещё раз"), t.answers("что нового", now), "{reply}");
+            assert!(parts < 9);
+        }
+        assert!(parts > 1);
+        let _ = std::fs::remove_file(p.with_file_name(missed_file(&p)));
+        let _ = std::fs::remove_file(p.with_file_name(notes_file(&p)));
+        let _ = std::fs::remove_file(p);
+    }
+
+    #[test]
     fn bluetooth_confusion_only_dismisses_a_ringing_alarm() {
         let p = std::env::temp_dir().join(format!("dismiss-{}.json", rand_hex(6)));
         let t = Timers::open(&p);
@@ -2706,6 +2993,43 @@ mod tests {
         assert!(matches!(parse_voice_command("поставь таймер на 9 минут яйца и чай", &z), Some(TimerCmd::SetTimer { secs: 540, .. })));
         assert!(matches!(parse_voice_command("сколько осталось на таймере", &z), Some(TimerCmd::Control("remaining", _))));
         assert!(matches!(parse_voice_command("скажи сколько осталось на таймере на 5 минут", &z), Some(TimerCmd::Control("remaining", _))));
+    }
+
+    #[test]
+    fn configured_timer_duration_is_not_remaining() {
+        let path = std::env::temp_dir().join(format!("timers-duration-{}.json", rand_hex(6)));
+        let t = Timers::open(&path);
+        let now = test_now();
+        let u = now.timestamp().as_second();
+        let tea = t.add(Kind::Timer, u+120, 300, "чай".into(), vec![]);
+        let rice = t.add(Kind::Timer, u+60, 600, "рис".into(), vec![]);
+        t.timer_action(&rice.id, "pause", u).unwrap();
+        let before = t.list();
+        for phrase in ["на сколько поставлены таймеры", "Джарвис, скажи на сколько были поставлены таймеры",
+            "какая исходная длительность таймеров", "сколько минут поставил таймер чай"] {
+            assert!(matches!(parse_voice_command(phrase, &now), Some(TimerCmd::Control("duration", _))), "{phrase}");
+        }
+        for phrase in ["сколько осталось на таймере", "на сколько еще осталось таймеру", "сколько таймеров"] {
+            assert!(!asks_timer_duration(phrase), "{phrase}");
+        }
+        assert!(!asks_timer_duration("поставь таймер на пять минут"));
+        assert!(!asks_timer_duration("на сколько ставить таймер для яиц"));
+        assert!(!asks_timer_duration("на сколько продлить таймер"));
+        assert!(!asks_timer_duration("отмени таймер на сколько он поставлен"));
+        let all = t.handle_voice("на сколько поставлены таймеры", &now).unwrap();
+        assert!(all.contains("5 минут") && all.contains("10 минут") && all.contains("На паузе"), "{all}");
+        assert!(!all.contains("осталось"));
+        let named = t.handle_voice("на сколько поставлен таймер чай", &now).unwrap();
+        assert!(named.contains("5 минут") && !named.contains("10 минут"), "{named}");
+        assert!(t.handle_voice("сколько осталось на таймере чай", &now).unwrap().contains("2 минуты"));
+        let by_id = t.handle_tool(&json!({"action":"duration", "kind":"timer", "id":tea.id}), &now);
+        assert!(by_id.contains("5 минут") && !by_id.contains("10 минут"));
+        let values: Value = serde_json::from_str(&t.handle_tool(&json!({"action":"list", "kind":"timer"}), &now)).unwrap();
+        let first = values.as_array().unwrap().iter().find(|v| v["label"] == "чай").unwrap();
+        assert_eq!(first["duration_s"], 300);
+        assert_eq!(first["remaining_s"], 120);
+        assert_eq!(t.list(), before);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

@@ -44,6 +44,17 @@ export function chatMessages(journal, phase, who = () => "") {
       rows.push({ key: "day:" + id, kind: "day", text: dayLabel(date, today) });
       previousDay = day;
     }
+    if (turn.plugin && turn.answer) {
+      rows.push({
+        key: "plugin:" + id,
+        kind: "plugin",
+        plugin: turn.plugin,
+        label: turn.model || "",
+        text: turn.answer,
+        time,
+      });
+      continue;
+    }
     const service = services.get(turn.route);
     const answered = Boolean(turn.answer || turn.error || service);
     if (turn.text) {

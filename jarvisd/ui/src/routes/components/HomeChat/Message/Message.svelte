@@ -2,6 +2,7 @@
   const messageClasses = {
     day: "svc day",
     service: "svc",
+    plugin: "svc plugin",
     message: "b me",
     listening: "b me live",
     answer: "b him ans",
@@ -63,6 +64,10 @@
 <div bind:this={node} class={messageClasses[row.kind]} class:new={entering && row.kind !== "answer"} aria-label={messageLabels[row.kind]}>
   {#if row.kind === "day" || row.kind === "service"}
     {row.text}
+  {:else if row.kind === "plugin"}
+    <span class="plugin-head">Плагин «{row.plugin}»{#if row.label} · {row.label}{/if}</span>
+    <span class="plugin-text">{row.text}</span>
+    <span class="plugin-time">{row.time}</span>
   {:else if row.kind === "message" || row.kind === "error"}
     <span class="t">{row.text}</span>
     <span class="m">

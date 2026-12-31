@@ -1,6 +1,12 @@
 <script>
   import { onMount } from "svelte";
   import { api, toast } from "#helpers/core.js";
+  import {
+    applyDiagnosticsRefresh,
+    applyDiagnosticsSaved,
+    isDiagnosticsDirty,
+    rollbackDiagnostics,
+  } from "#helpers/wake-diagnostics.js";
 
   const url = "/api/train/wake/diagnostics";
   const conditions = { quiet: "Без воспроизведения", music: "Музыка", reply: "Ответ колонки" };
@@ -13,7 +19,7 @@
   let reply = $state(0);
   let error = $state("");
   let saving = $state(false);
-  let dirty = $derived(data && (music !== data.music || reply !== data.reply));
+  let dirty = $derived(isDiagnosticsDirty(data, music, reply));
   let loading = false;
   let saveVersion = 0;
 
@@ -32,13 +38,11 @@
     const version = saveVersion;
     try {
       const current = await api("GET", url, undefined, { signal });
-      if (version !== saveVersion) return;
-      if (!dirty) {
-        music = current.music;
-        reply = current.reply;
-      }
-      data = current;
-      error = "";
+      const next = applyDiagnosticsRefresh({ data, music, reply, error, saveVersion }, current, version);
+      data = next.data;
+      music = next.music;
+      reply = next.reply;
+      error = next.error;
     } catch (failure) {
       if (!signal.aborted && version === saveVersion) error = failure.message;
     } finally {
@@ -51,14 +55,26 @@
     if (!dirty || saving) return;
     saving = true;
     saveVersion++;
+    let failed = false;
     try {
-      data = await api("PUT", url, { music, reply }, { signal });
-      error = "";
+      const saved = await api("PUT", url, { music, reply }, { signal });
+      const next = applyDiagnosticsSaved({ data, music, reply, error, saveVersion }, saved);
+      data = next.data;
+      music = next.music;
+      reply = next.reply;
+      error = next.error;
     } catch (failure) {
-      if (!signal.aborted) toast(failure.message, true);
+      if (!signal.aborted) {
+        failed = true;
+        const rolled = rollbackDiagnostics({ data, music, reply, error, saveVersion });
+        music = rolled.music;
+        reply = rolled.reply;
+        toast(failure.message, true);
+      }
     } finally {
       saving = false;
     }
+    if (failed && !signal.aborted) void refresh();
   }
 </script>
 

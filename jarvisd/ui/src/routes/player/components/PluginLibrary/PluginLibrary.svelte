@@ -1,5 +1,6 @@
 <script>
   import { onMount } from "svelte";
+  import FolderBrowser from "./FolderBrowser.svelte";
   import { icon, toast } from "#helpers/core.js";
   import { providerLikes, subscribeMusic, music, musicLibrary, musicPlaylistItems, playMusicAction } from "#state/player.js";
   import qStyles from "../PlayerQueue/PlayerQueue.module.css";
@@ -66,9 +67,10 @@
   const matches = (pl) => !needle || (pl.Title || "").toLowerCase().includes(needle) || (pl.Author || "").toLowerCase().includes(needle);
   let mine = $derived(playlists.filter((pl) => !pl.Generated && matches(pl)));
   let forYou = $derived(playlists.filter((pl) => pl.Generated && matches(pl)));
+  let folderRefresh = $state(0);
   let shownAlbums = $derived(albums.filter(matches));
   let shownArtists = $derived(artists.filter(matches));
-  let collectionTab = $derived(tab === "playlists" || tab === "albums" || tab === "artists");
+  let collectionTab = $derived(tab === "playlists" || tab === "albums" || tab === "artists" || tab === "folders");
   let filteredTracks = $derived(
     playlistTracks
       .map((track, index) => ({ track, index }))
@@ -199,9 +201,11 @@
         likedCount,
         albums: data?.albums || [],
         artists: data?.artists || [],
+        folderTree: data?.folder_tree?.version === 1 && data.folder_tree.root?.ID ? data.folder_tree : null,
         sections,
       });
       if (refresh && selectedPlaylist) void openPlaylist(selectedPlaylist, true);
+      if (refresh && tab === "folders") folderRefresh += 1;
     } catch (error) {
       if (seq === librarySeq) loadError = error?.message || "Не удалось загрузить медиатеку";
     } finally {
@@ -340,7 +344,7 @@
   </div>
   {:else if tab !== "wave" && !(selectedPlaylist?.query && (selectedPlaylist.kind === "wave" || selectedPlaylist.kind === "mix"))}
     <div class={styles.embedHead}>
-      <h2 id="plugin-library-title">{selectedPlaylist ? selectedPlaylist.Title : tab === "albums" ? "Альбомы" : tab === "artists" ? "Исполнители" : "Плейлисты"}</h2>
+      <h2 id="plugin-library-title">{selectedPlaylist ? selectedPlaylist.Title : tab === "albums" ? "Альбомы" : tab === "artists" ? "Исполнители" : tab === "folders" ? "Папки" : "Плейлисты"}</h2>
       {#if tab !== "wave"}
         <button
           class={["cbtn", styles.refreshBtn]}
@@ -356,7 +360,17 @@
     </div>
   {/if}
 
-  {#if tab === "wave"}
+  {#if tab === "folders"}
+    {#if library?.folder_tree?.version === 1 && library.folder_tree.root?.ID}
+      {#key `${source}:${folderRefresh}:${externalPlaylist?.key || library.folder_tree.root.ID}`}
+        <FolderBrowser {source} root={library.folder_tree.root} />
+      {/key}
+    {:else if loading}
+      <p class="empty">Загружаю папки…</p>
+    {:else}
+      <p class="empty">{loadError || "Источник пока не поддерживает дерево папок."}</p>
+    {/if}
+  {:else if tab === "wave"}
     <div class="wave-stage">
       <svg class="wave-mark" viewBox="0 0 300 110" aria-hidden="true">
         {#each Array(49) as _, i}

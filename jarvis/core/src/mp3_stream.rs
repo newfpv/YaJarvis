@@ -183,6 +183,15 @@ impl Eq {
     }
 }
 
+/// Громкость музыки идёт к новой цели плавно, отсчёт за отсчётом. Раньше убавление под голос
+/// применялось разом на весь блок: ступенька в 13 дБ в начале каждого ответа слышна как щелчок.
+/// Вниз — за сотые доли секунды (голос уже начинает говорить), вверх — около четверти секунды, как и было.
+fn glide_gain(gain: f32, target: f32) -> f32 {
+    const DOWN: f32 = 1.0 / (0.015 * TARGET_RATE as f32);
+    const UP: f32 = 1.0 / (0.25 * TARGET_RATE as f32);
+    gain + (target - gain) * if target < gain { DOWN } else { UP }
+}
+
 /// Громкость точки перехода 0..1 по кривой постоянной мощности: sin для входа, cos для выхода.
 fn fade_in_gain(pos: u64, total: u64) -> f32 {
     if total == 0 || pos >= total {
@@ -994,11 +1003,6 @@ async fn stream_mp3(
             continue;
         }
         let target_gain = f32::from_bits(gain_atomic.load(Ordering::Relaxed)).clamp(0.0, 1.0);
-        gain = if target_gain < gain {
-            target_gain
-        } else {
-            gain + (target_gain - gain) * 0.1
-        };
         if fading.is_none() {
             let ms = fade_out.load(Ordering::SeqCst);
             if ms > 0 {
@@ -1015,6 +1019,7 @@ async fn stream_mp3(
         eq.refresh();
         for &(l, r) in &resampled {
             let (l, r) = if group.is_some() { (l,r) } else { eq.process(l, r) };
+            gain = glide_gain(gain, target_gain);
             let mut k = gain * fade_in_gain(written, fade_in_total);
             written += 1;
             if let Some((pos, total)) = &mut fading {
@@ -1267,6 +1272,37 @@ rmdir busy
         let mut bass2 = Biquad::new(0, 120.0, 6.0);
         let high = amp(&mut bass2, 5000.0);
         assert!(low > 1.7 && (high - 1.0).abs() < 0.05, "low {low} high {high}");
+    }
+
+    #[test]
+    fn music_ducks_under_the_voice_without_a_click() {
+        // Музыка на 50 % (0,475), Джарвис начинает говорить: цель 0,10.
+        let (from, to) = (0.475_f32, 0.10_f32);
+        let mut gain = from;
+        let mut biggest_step = 0.0_f32;
+        let mut after_50_ms = 0.0;
+        for i in 0..TARGET_RATE {
+            let next = glide_gain(gain, to);
+            biggest_step = biggest_step.max((gain - next).abs());
+            gain = next;
+            if i == TARGET_RATE / 20 {
+                after_50_ms = gain;
+            }
+        }
+        // Раньше весь перепад (0,375) приходился на один отсчёт. Теперь шаг в сотни раз меньше.
+        assert!(biggest_step < 0.001, "{biggest_step}");
+        assert!(after_50_ms < to + 0.02, "за 50 мс музыка уже тихая: {after_50_ms}");
+        assert!((gain - to).abs() < 1e-4);
+        // Обратно громкость возвращается плавнее: через 50 мс ещё далеко, через секунду на месте.
+        let mut gain = to;
+        for i in 0..TARGET_RATE {
+            gain = glide_gain(gain, from);
+            if i == TARGET_RATE / 20 {
+                assert!(gain < to + (from - to) * 0.3, "{gain}");
+            }
+        }
+        assert!((gain - from).abs() < 0.01, "{gain}");
+        assert_eq!(glide_gain(0.3, 0.3), 0.3);
     }
 
     #[test]

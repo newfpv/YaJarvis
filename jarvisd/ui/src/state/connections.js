@@ -239,7 +239,8 @@ function connBody(key, items = connItems()) {
     item,
     state: S,
     status: tileState(item),
-    services: plugin ? connDefs().filter((service) => service.plugin === plugin.id) : [],
+    services: plugin ? connDefs().filter((service) => service.plugin === plugin.id ||
+      (service.id === "chatgpt" && plugin.provides?.includes("llm_chatgpt"))) : [],
     refresh: () => refreshConnectionState(view),
   });
   return true;

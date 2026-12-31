@@ -398,6 +398,25 @@ pub fn is_stop_all(text: &str) -> bool {
     is_stop(text) && STOP_ALL.is_match(&n)
 }
 
+re!(STOP_FAREWELL, concat!(
+    r"(?:^|\s)(?:пока|можешь идти|свободен|свободна|на этом все|",
+    r"(?:закрой|закончи|заверши|выключи|останови|прекрати)\s+(?:чат|разговор|диалог|сессию|беседу))(?:\s|$)"
+));
+
+/// Ставить ли музыку на паузу вместе с концом разговора. «Стоп», «остановись» и «прекрати» — всегда.
+/// С настройкой `any_stop_word` — и любое слово, которым просят замолчать («хватит», «заткнись», «тихо»).
+/// Прощание («пока», «закончи разговор») музыку не трогает.
+pub fn stop_pauses_music(text: &str, any_stop_word: bool) -> bool {
+    is_stop_all(text) || any_stop_word && is_stop(text) && !STOP_FAREWELL.is_match(&norm_text(text))
+}
+
+/// Короткая просьба только о музыке: «останови музыку», «поставь на паузу». После неё разговор закрывают.
+pub fn only_music_stop(text: &str) -> bool {
+    let n = norm_text(text);
+    (1..=5).contains(&n.split_whitespace().count())
+        && ["пауз", "останов", "выключ", "выруб", "стоп"].iter().any(|w| n.contains(w))
+}
+
 /// Чистая команда умного дома («выключи свет», «сделай лампу синей»).
 pub fn home_like(n: &str) -> bool {
     FAST_CMD.is_match(n) || COLOR.is_match(n)
@@ -407,6 +426,21 @@ pub fn home_like(n: &str) -> bool {
 pub fn home_request(text: &str) -> bool {
     let n = norm_text(text);
     home_like(&n) || HOME_WORDS.is_match(&n) || n.split_whitespace().any(crate::delayed::is_verb)
+}
+
+/// A single immediate device command. Keep questions, media, delayed or mixed
+/// requests with the selected assistant or the speaker's scheduler.
+pub(crate) fn direct_home_command(text: &str) -> bool {
+    let n = norm_text(text);
+    let bare = strip_lead(&n);
+    if bare.split_whitespace().count() > 9 || ALICE_THINGS.is_match(&bare)
+        || bare.split_whitespace().any(|w| matches!(w,
+            "и" | "или" | "а" | "если" | "когда" | "потом" | "не" | "через" | "завтра" | "позже" | "после" | "пока" | "перед"))
+    {
+        return false;
+    }
+    home_command_local(text).is_some()
+        || (bare.starts_with("установи ") && HOME_WORDS.is_match(&bare))
 }
 
 pub fn strip_lead(n: &str) -> String {
@@ -436,6 +470,11 @@ pub fn alice_music_request(bare: &str) -> bool {
     MUSIC_PLAY.is_match(bare) && MUSIC_WORDS.is_match(bare) && !NOT_MUSIC.is_match(bare)
 }
 
+/// Запуск музыки и управление плеером должны учитывать один и тот же выбор источника.
+pub(crate) fn music_intent(bare: &str) -> bool {
+    alice_music_request(bare) || crate::music::command(bare).is_some()
+}
+
 /// Просьба из тех, что выполняет только Алиса: вернуть её без имени, чтобы отдать Алисе.
 pub fn alice_skill(text: &str) -> Option<String> {
     let bare = strip_lead(&norm_text(text));
@@ -463,7 +502,7 @@ pub fn alice_skill_for_opts(text: &str, yandex_music: bool, allow_schedule: bool
     if !allow_schedule && alice_schedule(text) != AliceSchedule::None {
         return None;
     }
-    alice_skill(text).filter(|b| yandex_music || !alice_music_request(b))
+    alice_skill(text).filter(|b| yandex_music || !music_intent(b))
 }
 
 /// Короткая команда умного дома без обращения к каталогу устройств — её можно отдать Алисе целиком.
@@ -708,6 +747,22 @@ mod tests {
         assert!(is_stop("Сервис, стоп, стоп!"));
         assert!(is_stop_all("стоп"));
         assert!(is_stop("хватит") && !is_stop_all("хватит"));
+        // Музыку вместе с разговором останавливают «стоп» и «остановись»; остальные — только с настройкой.
+        for text in ["стоп", "Джарвис, остановись", "стоп стоп", "прекрати"] {
+            assert!(stop_pauses_music(text, false) && stop_pauses_music(text, true), "{text}");
+        }
+        for text in ["хватит", "заткнись", "Джарвис, замолчи", "тихо", "отбой"] {
+            assert!(!stop_pauses_music(text, false) && stop_pauses_music(text, true), "{text}");
+        }
+        for text in ["пока", "спасибо, пока", "закончи разговор", "на этом всё", "не останавливайся", "стоп?", "включи свет"] {
+            assert!(!stop_pauses_music(text, true), "{text}");
+        }
+        for text in ["останови музыку", "Джарвис, поставь на паузу", "выключи музыку пожалуйста", "пауза"] {
+            assert!(only_music_stop(text), "{text}");
+        }
+        for text in ["останови музыку и расскажи анекдот про кота", "какая погода", ""] {
+            assert!(!only_music_stop(text), "{text}");
+        }
         assert!(is_stop("закрой чат"));
         assert!(is_stop("Выключи меня."));
         assert!(!is_stop("Выключи меня из списка."));
@@ -1017,6 +1072,14 @@ pub fn no_schedule_action(text: &str) -> bool {
             .iter().any(|phrase| format!(" {n} ").contains(&format!(" {phrase} ")))
 }
 
+re!(RESET_THEME, concat!(r"^(?:пожалуйста )?(?:сбрось (?:тему|оформление)|(?:верни|поставь|включи) ",
+    r"(?:(?:обычную|стандартную) тему|(?:обычное|стандартное) оформление))(?: панели)?(?: пожалуйста)?$"));
+
+/// «Сбрось тему»: вернуть панели стандартный вид. Только целая фраза: тему разговора это не трогает.
+pub fn resets_theme(text: &str) -> bool {
+    RESET_THEME.is_match(&norm_text(text))
+}
+
 /// Есть ли во фразе одно из слов без «не» перед ним.
 fn asks_any(text: &str, verbs: &[&str]) -> bool {
     let n = norm_text(text);
@@ -1039,6 +1102,34 @@ pub fn wake_confusion(text: &str) -> bool {
     let n = norm_text(text);
     matches!(n.split_whitespace().next(), Some("жара" | "жарюсь" | "жарится" | "жарю"))
         && !n.split_whitespace().any(|w| matches!(w, "джарвис" | "jarvis"))
+}
+
+re!(RESTART_SELF, concat!(r"^(?:пожалуйста )?(?:перезапустись|перезагрузись|(?:перезапусти|перезагрузи) (?:себя|джарвиса?))",
+    r"(?: пожалуйста)?$"));
+
+/// «Перезагрузись» (#607): перезапустить самого Джарвиса. Только целая фраза: колонку, роутер и лампу это не трогает.
+pub fn restarts_self(text: &str) -> bool {
+    RESTART_SELF.is_match(&norm_text(text))
+}
+
+#[test]
+fn only_jarvis_himself_is_restarted_by_voice() {
+    for text in ["Перезагрузись", "перезапустись, пожалуйста", "Перезагрузи себя", "перезапусти Джарвиса"] {
+        assert!(restarts_self(text), "{text}");
+    }
+    for text in ["перезагрузи роутер", "перезагрузи колонку", "перезапусти таймер", "он сказал перезагрузись", "как перезагрузить Джарвиса", "перезапусти песню"] {
+        assert!(!restarts_self(text), "{text}");
+    }
+}
+
+#[test]
+fn theme_is_reset_only_by_a_whole_phrase() {
+    for text in ["Сбрось тему", "сбрось тему панели, пожалуйста", "Верни обычную тему", "поставь стандартное оформление панели"] {
+        assert!(resets_theme(text), "{text}");
+    }
+    for text in ["сбрось тему разговора", "смени тему", "верни тему", "включи тему из «Игры престолов»", "сбрось таймер"] {
+        assert!(!resets_theme(text), "{text}");
+    }
 }
 
 #[test]

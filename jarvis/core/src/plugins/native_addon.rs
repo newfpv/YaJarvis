@@ -31,6 +31,7 @@ mod tests {
             .plugin_chat(
                 "native-echo",
                 json!({"messages":[{"role":"user","content":"echo"}]}),
+                None,
             )
             .await;
         assert_eq!(reply.unwrap(), "Rust: echo");

@@ -23,6 +23,9 @@ fn color(s: &str) -> bool {
 }
 fn led(l: &mut crate::settings::LedSettings) -> Result<(), std::io::Error> {
     l.brightness = l.brightness.clamp(5, 100);
+    l.music_brightness = l.music_brightness.clamp(5, 100);
+    l.music_sensitivity = l.music_sensitivity.clamp(10, 100);
+    l.music_smoothness = l.music_smoothness.clamp(0, 100);
     if [&l.listening, &l.thinking, &l.speaking]
         .iter()
         .any(|c| !color(c))
@@ -71,12 +74,14 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "memory",
         "context",
         "follow_up_s",
+        "chat_quiet_min",
         "city",
         "timezone",
         "volume",
         "music_volume",
         "alice_duck",
         "alice_duck_db",
+        "stop_pauses_music",
         "lan_only",
         "home_via",
         "home_use",
@@ -110,6 +115,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "bio_thresholds",
         "counteractivation_enabled",
         "gemini_voice_likes",
+        "gemini_tts_stream_allowed",
         "bt_name",
         "bt_mode",
         "bt_codec_quality",
@@ -258,6 +264,18 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
                 out[k]["music_brightness"] = value.into();
                 updated = true;
             }
+            if let Some(value) = obj.get("music_sensitivity") {
+                let value = value.as_i64().filter(|v| (10..=100).contains(v))
+                    .ok_or_else(|| invalid("Чувствительность подсветки музыки — от 10 до 100"))?;
+                out[k]["music_sensitivity"] = value.into();
+                updated = true;
+            }
+            if let Some(value) = obj.get("music_smoothness") {
+                let value = value.as_i64().filter(|v| (0..=100).contains(v))
+                    .ok_or_else(|| invalid("Плавность подсветки музыки — от 0 до 100"))?;
+                out[k]["music_smoothness"] = value.into();
+                updated = true;
+            }
             if let Some(value) = obj.get("alice_preset") {
                 let preset: crate::settings::AliceSpectrum = serde_json::from_value(value.clone())
                     .map_err(|_| invalid("Неизвестный эффект подсветки Алисы"))?;
@@ -313,12 +331,18 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
     next.mic_boost_db = next.mic_boost_db.clamp(MIC_BOOST_DB.0, MIC_BOOST_DB.1);
     next.mic_gain_db = next.mic_gain_db.clamp(MIC_GAIN_DB.0, MIC_GAIN_DB.1);
     next.follow_up_s = next.follow_up_s.clamp(0.0, 30.0);
+    next.chat_quiet_min = next.chat_quiet_min.clamp(1, 30);
     next.volume = next.volume.clamp(0, 100);
     next.music_volume = next.music_volume.clamp(10, 100);
     next.alice_duck_db = next.alice_duck_db.clamp(ALICE_DUCK_DB.0, ALICE_DUCK_DB.1);
     next.room_eq = next.room_eq.map(|v|v.clamp(-6,0));
     next.music_eq = next.music_eq.map(|d| d.clamp(-12, 12));
     next.train_limit_mb = next.train_limit_mb.clamp(1, MAX_TRAIN_LIMIT_MB);
+    if next.memory.provider.starts_with("plugin:") &&
+        (crate::llm::memory_plugin(&next.memory.provider).is_none()
+        || next.memory.model.len() > 160 || next.memory.model.chars().any(char::is_control)) {
+        return Err(invalid("Проверьте идентификатор плагина и модель для памяти"));
+    }
     if next.context.memory_chars != 0 && !(500..=30_000).contains(&next.context.memory_chars) {
         return Err(invalid("Лимит памяти — 0 (стандарт) или от 500 до 30000 символов"));
     }
@@ -387,12 +411,32 @@ async fn apply_dns(app: &App, v: &Value) -> Result<(), String> {
     patch_settings(&mut next, v).map_err(|e| e.to_string())?;
     let data_dir = app.data_dir.clone();
     tokio::task::spawn_blocking(move || {
+        // Режим и серверы панель сохраняет разными запросами: применяем их строго по очереди,
+        // иначе откат одного вернул бы пересыльщику DoH серверы другого.
+        static DNS_APPLY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = DNS_APPLY.lock().unwrap_or_else(|e| e.into_inner());
         let mode = crate::dns::Mode::effective(&next.dns_mode, &next.dns_servers);
         let entries = crate::dns::servers(&next.dns_servers);
+        crate::dns::check_supported(mode, &entries)?;
         if mode == crate::dns::Mode::Custom {
             crate::dns::answers(&entries)?;
         }
-        crate::dns::apply(&data_dir, mode, &entries)
+        // Пересыльщик DoH настраивается до Unbound: проверка после применения идёт уже через него.
+        let doh = crate::dns::wants_doh(mode, &entries);
+        let prev = crate::doh::snapshot();
+        let res = (|| {
+            if doh {
+                crate::doh::configure(&entries, &data_dir)
+                    .map_err(|e| format!("DoH не включился: {e}. Настройка не изменилась."))?;
+            }
+            crate::dns::apply_verified(&data_dir, mode, &entries)
+        })();
+        if res.is_err() && doh {
+            crate::doh::restore(prev);
+        } else if res.is_ok() && !doh {
+            crate::doh::restore(None);
+        }
+        res
     })
     .await
     .map_err(|_| "внутренняя ошибка".to_string())?
@@ -528,8 +572,13 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
     p.llm_plugin = p.llm_plugin.trim().into();
     p.live_delegate_plugin = p.live_delegate_plugin.trim().into();
     p.stt_model = p.stt_model.trim().into();
-    if p.stt_engine == "elevenlabs" && (p.stt_model.contains("realtime") || p.stt_model.ends_with("_live")) {
-        p.stt_model = "scribe_v2".into(); // старая страница панели прислала realtime-модель (#60)
+    p.stt_vocabulary = p.stt_vocabulary.replace('\r', "").trim().into();
+    if p.stt_vocabulary.len() > 8192
+        || p.stt_vocabulary
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return bad("Словарь STT — до 8192 байт без управляющих символов");
     }
     p.llm_model = p.llm_model.trim().into();
     p.gemini_thinking_level = p.gemini_thinking_level.trim().to_ascii_lowercase();
@@ -724,6 +773,9 @@ pub async fn delete_prompt(
     let Some(id) = q.get("id") else {
         return bad("Нужен id");
     };
+    if app.bio.uses_character(id) {
+        return bad("Этот характер выбран у человека в разделе «Люди». Сначала уберите его там");
+    }
     match app.store.update(|s| -> Result<(), std::io::Error> {
         if s.profiles.iter().any(|p| &p.prompt == id) {
             return Err(invalid("Этот характер использует ассистент"));
@@ -889,6 +941,27 @@ mod tests {
         }
         assert!(patch_settings(&mut s, &json!({"led":{"music_display":"orion_unknown"}})).is_err());
         assert_eq!(json!(s.led.music_display), "off");
+    }
+
+    #[test]
+    fn music_sensitivity_and_smoothness_are_validated_and_saved() {
+        let mut s = Settings::default();
+        assert_eq!((s.led.music_sensitivity, s.led.music_smoothness), (100, 0));
+        patch_settings(&mut s, &json!({"led":{"music_sensitivity":45,"music_smoothness":70}})).unwrap();
+        assert_eq!((s.led.music_sensitivity, s.led.music_smoothness), (45, 70));
+        let saved = serde_json::to_value(&s).unwrap();
+        let back: Settings = serde_json::from_value(saved).unwrap();
+        assert_eq!((back.led.music_sensitivity, back.led.music_smoothness), (45, 70));
+        for bad in [json!(5), json!(101), json!("50"), json!(null)] {
+            assert!(patch_settings(&mut s, &json!({"led":{"music_sensitivity":bad}})).is_err(), "{bad}");
+        }
+        for bad in [json!(-1), json!(101), json!("50"), json!(null)] {
+            assert!(patch_settings(&mut s, &json!({"led":{"music_smoothness":bad}})).is_err(), "{bad}");
+        }
+        assert_eq!((s.led.music_sensitivity, s.led.music_smoothness), (45, 70));
+        // Старые настройки без новых полей получают прежнее поведение.
+        let old: Settings = serde_json::from_value(json!({"led":{"music":true,"music_mode":"cover_two","music_color":"#8d5cff","music_brightness":100,"music_display":"bars"}})).unwrap();
+        assert_eq!((old.led.music_sensitivity, old.led.music_smoothness), (100, 0));
     }
 
     #[test]

@@ -9,6 +9,7 @@ mod launchpatch;
 mod audio;
 mod bio;
 mod bluetooth;
+mod chat_mode;
 mod chatgpt;
 mod clock_sync;
 mod chatgpt_accounts;
@@ -22,6 +23,7 @@ mod counter;
 mod deferred;
 mod delayed;
 mod dmix;
+mod mcp;
 mod memory;
 mod mp3_stream;
 mod music;
@@ -38,6 +40,7 @@ mod hardware;
 #[cfg(target_os = "linux")]
 mod cradle;
 mod dns;
+mod doh;
 mod mini1;
 mod home;
 mod jlog;
@@ -499,7 +502,10 @@ fn info(store: &settings::Store) -> Value {
     store.with(|s| {
         let p = s.active_profile();
         json!({"city": s.city, "timezone": s.timezone, "room": s.speaker_room, "language": s.language,
-               "model": hardware::station_model().id, "assistant": p.name, "dialog_prompt": true, "dialog_rephrase": true, "dialog_cancel_announcement": true})
+               "model": hardware::station_model().id, "assistant": p.name, "voice_command_profile": true,
+               "dialog_prompt": true, "dialog_prompt_options": true, "dialog_listen_profile": true,
+               "dialog_rephrase": true, "dialog_rephrase_profile": true,
+               "dialog_cancel_announcement": true, "profiles_list": true, "journal_append": true, "notify": true})
     })
 }
 
@@ -527,6 +533,8 @@ async fn run(f: Flags, store: settings::Store) {
         speakervol::set_duck_depth(move || st.with(|s| s.alice_duck_db) as f64);
         speakervol::recover_stale_duck();
     }
+    // Раньше плагинов: они могут оставить уведомление сразу при запуске.
+    let timers = timers::Timers::open(f.data.join("timers.json"));
     let host_cell: Arc<std::sync::OnceLock<std::sync::Weak<plugins::Host>>> = Arc::default();
     let engine_cell: Arc<std::sync::OnceLock<std::sync::Weak<engine::Engine>>> = Arc::default();
     let svc = {
@@ -576,13 +584,29 @@ async fn run(f: Flags, store: settings::Store) {
                     }
                 })
             },
+            notify: {
+                let (timers, st) = (timers.clone(), store.clone());
+                Box::new(move |plugin, name, note| match note {
+                    plugins::Note::Add { text, key, ttl_s } => {
+                        let fresh = timers.add_note(plugin, name, text, key, ttl_s, st.now().timestamp().as_second())?;
+                        // Тихий знак, что есть новое: только на новую запись, не ночью и не в «Не беспокоить».
+                        if fresh && !st.with(|s| s.dnd()) && !st.is_night() {
+                            led::station_event("notification_passive");
+                        }
+                        log::info!("плагин {plugin}: оставил уведомление");
+                        Ok(fresh)
+                    }
+                    plugins::Note::Cancel(key) => Ok(timers.cancel_note(plugin, key)),
+                    plugins::Note::Forget => Ok(timers.drop_source(plugin)),
+                })
+            },
             rephrase: {
                 let cell = engine_cell.clone();
-                Arc::new(move |instructions, text| {
+                Box::new(move |req| {
                     let engine = cell.get().and_then(std::sync::Weak::upgrade);
                     Box::pin(async move {
                         let e = engine.ok_or("Движок ещё запускается")?;
-                        llm::rephrase(&e, &instructions, &text).await
+                        llm::rephrase(&e, req).await
                     })
                 })
             },
@@ -604,8 +628,8 @@ async fn run(f: Flags, store: settings::Store) {
             },
             listen: {
                 let cell = engine_cell.clone();
-                Box::new(move |id| {
-                    cell.get().and_then(std::sync::Weak::upgrade).ok_or("Движок ещё запускается")?.listen_by_plugin(id)
+                Box::new(move |id, profile| {
+                    cell.get().and_then(std::sync::Weak::upgrade).ok_or("Движок ещё запускается")?.listen_by_plugin(id, profile)
                 })
             },
             dialog_close: {
@@ -626,12 +650,30 @@ async fn run(f: Flags, store: settings::Store) {
             },
             dialog_start: {
                 let cell = engine_cell.clone();
-                Box::new(move |plugin, text, prompt| {
+                Box::new(move |plugin, text, prompt, options, quiet| {
                     let e = cell.get().and_then(std::sync::Weak::upgrade).ok_or("unavailable")?;
-                    e.start_dialog_by_plugin(plugin, text, prompt)
+                    e.start_dialog_by_plugin(plugin, text, prompt, options, quiet)
                 })
             },
-            info: Box::new(move || info(&st)),
+            journal_append: {
+                let cell = engine_cell.clone();
+                Box::new(move |plugin_id, plugin_name, label, text| {
+                    let e = cell.get().and_then(std::sync::Weak::upgrade).ok_or("Движок ещё запускается")?;
+                    e.journal.append_plugin(plugin_id, plugin_name, label, text)
+                })
+            },
+            info: {
+                let st = st.clone();
+                Box::new(move || info(&st))
+            },
+            profiles: Box::new(move || {
+                st.with(|s| {
+                    s.profiles
+                        .iter()
+                        .map(|p| json!({"id": p.id, "name": p.name, "active": p.id == s.active}))
+                        .collect()
+                })
+            }),
             ask: {
                 let cell = engine_cell.clone();
                 Box::new(move |plugin_id, text, speak| {
@@ -695,6 +737,17 @@ async fn run(f: Flags, store: settings::Store) {
     };
     let host = plugins::Host::new(f.data.clone(), hooks);
     let _ = host_cell.set(Arc::downgrade(&host));
+    {
+        // Громкость меняют и из потоков без tokio: рассылаем через рантайм.
+        let (host, rt) = (Arc::downgrade(&host), tokio::runtime::Handle::current());
+        speakervol::set_volume_event(move |percent| {
+            let Some(host) = host.upgrade() else { return };
+            let ts = jiff::Timestamp::now().as_millisecond();
+            rt.spawn(async move {
+                host.emit_event(json!({"type": "speaker.volume", "ts": ts, "percent": percent, "max": percent >= 100}));
+            });
+        });
+    }
     {
         let (host, proxy, store) = (host.clone(), proxy.clone(), store.clone());
         let installing = std::env::var_os("JARVIS_INSTALL_MODULE").is_some();
@@ -796,8 +849,7 @@ async fn run(f: Flags, store: settings::Store) {
         leds.set_display_events(led_midi::load_events(&led_midi::events_dir(&f.data)));
         leds.fire("boot");
     }
-    log::info!("запуск: подсветка готова, загружаю таймеры");
-    let timers = timers::Timers::open(f.data.join("timers.json"));
+    log::info!("запуск: подсветка готова");
     {
         // Пока идёт таймер, дисплей вместо часов показывает отсчёт: ММ:СС, от часа — Ч:ММ.
         let (t, st_clock) = (timers.clone(), store.clone());
@@ -940,6 +992,9 @@ async fn run(f: Flags, store: settings::Store) {
     };
     tools.memory = Some(memory.clone());
     tools.timers = Some(timers.clone());
+    let mcp = mcp::Mcp::new(store.clone(), proxy.clone(), &f.data);
+    mcp.spawn();
+    tools.mcp = Some(mcp.clone());
     for (target, queue) in [(&mut tools.music, false), (&mut tools.music_queue, true)] {
         let (music, host, player_music) = (music.clone(), host.clone(), player.clone());
         *target = Some(Arc::new(move |req: tools::MusicPlayRequest| {

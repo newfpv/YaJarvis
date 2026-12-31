@@ -110,7 +110,7 @@
   }
 </script>
 
-<header class="ph"><h1>Характеры</h1><p class="sub">Стиль общения. Выбирается в профиле ассистента.</p></header>
+<header class="ph"><h1>Характеры</h1><p class="sub">Стиль общения. Выбирается в профиле ассистента или у человека в разделе «Люди».</p></header>
 
 {#if prompts.length > 4 || query}
   <label class="service-search">{@html icon("search")}<input type="search" aria-label="Поиск по характерам" placeholder="Найти характер" bind:value={query}/></label>

@@ -1,5 +1,5 @@
 //! Кастомные темы панели (JSON/CSS/ZIP + обои), раскладка виджетов главной, заметки и погода.
-use super::{App, Tree, bad, fonts, icon_packs, reply};
+use super::{App, Tree, bad, fonts, icon_packs, reply, theme_style::ThemeStyle};
 use crate::settings::{HomeLayoutSettings, rand_hex, read_tree, write_atomic};
 use axum::{
     body::{Body, Bytes},
@@ -85,6 +85,13 @@ pub struct ThemeManifest {
     /// Название шрифта Google Fonts или `file:<id>` своего (`fonts.rs`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub font: String,
+    /// Рамки, тени, кнопки, фон (`theme_style.rs`).
+    #[serde(skip_serializing_if = "is_plain_style")]
+    pub style: ThemeStyle,
+}
+
+fn is_plain_style(style: &ThemeStyle) -> bool {
+    *style == ThemeStyle::default()
 }
 
 /// Разобранный файл темы: сама тема, обои, её иконки и свой шрифт.
@@ -470,6 +477,7 @@ fn read_custom_theme(dir: &FsPath) -> Option<ThemeManifest> {
         t.scheme = "dark".into();
     }
     t.vars = sanitize_vars(&t.vars).unwrap_or_default();
+    t.style.normalize();
     if let Ok(css) = fs::read_to_string(dir.join("custom.css")) {
         t.custom_css = sanitize_custom_css(&css).unwrap_or_default();
     }
@@ -514,6 +522,7 @@ fn find_theme(data_dir: &FsPath, id: &str) -> Option<(ThemeManifest, bool)> {
                 screenshots: Vec::new(),
                 icon_pack: String::new(),
                 font: String::new(),
+                style: ThemeStyle::default(),
             },
             true,
         ));
@@ -539,6 +548,7 @@ fn save_custom_theme(
     theme.author = theme.author.trim().chars().take(60).collect();
     theme.scheme = if theme.scheme == "light" { "light".into() } else { "dark".into() };
     theme.vars = sanitize_vars(&theme.vars)?;
+    theme.style.normalize();
     theme.backdrop_blur = theme.backdrop_blur.min(40);
     theme.bg_opacity = theme.bg_opacity.clamp(0.05, 1.0);
     if !theme.custom_css.is_empty() {
@@ -626,7 +636,10 @@ fn build_theme_css(data_dir: &FsPath, active_id: &str, overrides: &BTreeMap<Stri
             theme.vars.insert(k, v);
         }
     }
+    render_theme_css(&theme, rev)
+}
 
+fn render_theme_css(theme: &ThemeManifest, rev: u64) -> String {
     let is_light = theme.scheme == "light";
     let base = if is_light { &LIGHT_BASE } else { &DEFAULT_THEME };
     let mut resolved = BTreeMap::<String, String>::new();
@@ -716,19 +729,25 @@ fn build_theme_css(data_dir: &FsPath, active_id: &str, overrides: &BTreeMap<Stri
         css.push_str(&format!(
             "body::before {{\n\
                background-image: url('/api/panel/themes/{}/bg?v={rev}');\n\
-               background-size: cover;\n\
                background-position: center;\n\
-               background-repeat: no-repeat;\n\
+               {}\n\
                opacity: {opacity:.2};\n\
              }}\n",
-            theme.id
+            theme.id, theme.style.wallpaper_css()
         ));
     }
 
     // Размытие видно, только если карточка полупрозрачная; боковое меню размываем только поверх обоев.
+    let card_opacity = theme.style.card_opacity.unwrap_or(if theme.backdrop_blur > 0 { 72 } else { 100 });
+    if theme.style.card_opacity.is_some() {
+        css.push_str(&format!(
+            "html:root {{ --group-bg: color-mix(in srgb, var(--card) {card_opacity}%, transparent); }}\n\
+             .view :is(.card, .sec, .tg, .kpi, .np), .dashboard :is(.card, .tg, .kpi) {{ background: color-mix(in srgb, var(--card) {card_opacity}%, transparent); }}\n"
+        ));
+    }
     if theme.backdrop_blur > 0 {
         css.push_str(&format!(
-            ".view :is(.card, .sec, .tg, .kpi, .np), .dashboard :is(.card, .tg, .kpi) {{ backdrop-filter: blur({0}px); -webkit-backdrop-filter: blur({0}px); background: color-mix(in srgb, var(--card) 72%, transparent); }}\n\
+            ".view :is(.card, .sec, .tg, .kpi, .np), .dashboard :is(.card, .tg, .kpi) {{ backdrop-filter: blur({0}px); -webkit-backdrop-filter: blur({0}px); background: color-mix(in srgb, var(--card) {card_opacity}%, transparent); }}\n\
              .dashboard .tg-body, .tg-body {{ background-color: color-mix(in srgb, var(--chat-bg) 45%, transparent); }}\n",
             theme.backdrop_blur
         ));
@@ -740,6 +759,15 @@ fn build_theme_css(data_dir: &FsPath, active_id: &str, overrides: &BTreeMap<Stri
         }
     }
 
+    // На главной и в окне настроек у панели свои размеры: без этого скругление темы видно не везде.
+    if let Some(radius) = theme.vars.get("--radius").filter(|r| r.as_str() != "16px") {
+        css.push_str(&format!(
+            "html:root body .app .view[data-route=home], html:root body .settings-frame.overlay {{ --radius: {radius}; }}\n\
+             #view#view.settings-list .sec > .sec-b:not(:has(.sec)):not(dialog *) {{ border-radius: min({radius}, 22px); }}\n\
+             @media (min-width: 861px) {{ html:root body .settings-frame.overlay {{ border-radius: min(calc({radius} + 4px), 28px); }} }}\n"
+        ));
+    }
+    css.push_str(&theme.style.css(!theme.bg_file.is_empty()));
     if !theme.custom_css.is_empty() {
         css.push('\n');
         css.push_str(&theme.custom_css);
@@ -827,6 +855,7 @@ fn theme_summary(t: &ThemeManifest, builtin: bool) -> Value {
         "screenshots": t.screenshots,
         "icon_pack": t.icon_pack,
         "font": t.font,
+        "style": t.style,
     });
     if builtin && let Some(b) = BUILTIN_THEMES.iter().find(|b| b.id == t.id) {
         v["description"] = json!(b.description);
@@ -939,6 +968,9 @@ pub struct SaveThemeReq {
     pub icon_pack: String,
     #[serde(default)]
     pub font: String,
+    /// Нет — оставить прежнее: старая вкладка о нём не знает.
+    #[serde(default)]
+    pub style: Option<ThemeStyle>,
     #[serde(default = "default_true_val")]
     pub activate: bool,
 }
@@ -962,7 +994,7 @@ pub async fn theme_save(State(app): State<App>, Tree(req): Tree<SaveThemeReq>) -
         .filter(|(_, builtin)| !*builtin)
         .map(|(t, _)| t);
     let prev_bg = prev_theme.as_ref().map(|t| t.bg_file.clone()).unwrap_or_default();
-    let (prev_shots, prev_author) = prev_theme.map(|t| (t.screenshots, t.author)).unwrap_or_default();
+    let (prev_shots, prev_author, prev_style) = prev_theme.map(|t| (t.screenshots, t.author, t.style)).unwrap_or_default();
 
     let manifest = ThemeManifest {
         id: id.clone(),
@@ -977,6 +1009,7 @@ pub async fn theme_save(State(app): State<App>, Tree(req): Tree<SaveThemeReq>) -
         screenshots: prev_shots,
         icon_pack: req.icon_pack,
         font: req.font,
+        style: req.style.unwrap_or(prev_style),
     };
     let saved = match save_custom_theme(&app.data_dir, manifest, None) {
         Ok(t) => t,
@@ -996,6 +1029,38 @@ pub async fn theme_save(State(app): State<App>, Tree(req): Tree<SaveThemeReq>) -
         StatusCode::OK,
         json!({ "ok": true, "theme": theme_summary(&saved, false), "revision": revision }),
     )
+}
+
+/// Стили несохранённой темы: редактор примеряет их прямо на панели.
+pub async fn theme_preview(State(app): State<App>, Tree(req): Tree<SaveThemeReq>) -> Response {
+    let vars = match sanitize_vars(&req.vars) {
+        Ok(vars) => vars,
+        Err(e) => return bad(e),
+    };
+    let custom_css = match sanitize_custom_css(&req.custom_css) {
+        Ok(css) => css,
+        Err(e) => return bad(e),
+    };
+    let mut style = req.style.unwrap_or_default();
+    style.normalize();
+    let id = req.id.trim();
+    let theme = ThemeManifest {
+        id: id.to_string(),
+        scheme: if req.scheme == "light" { "light".into() } else { "dark".into() },
+        vars,
+        backdrop_blur: req.backdrop_blur.min(40),
+        bg_opacity: req.bg_opacity,
+        bg_file: find_theme(&app.data_dir, id).map(|(t, _)| t.bg_file).unwrap_or_default(),
+        custom_css,
+        style,
+        ..Default::default()
+    };
+    let (rev, own_font) = app.store.with(|s| (s.panel.theme.revision, s.panel.font.clone()));
+    let mut css = render_theme_css(&theme, rev);
+    if fonts::valid(&app.data_dir, &req.font) {
+        css.push_str(&fonts::css(&app.data_dir, fonts::resolve(&own_font, &req.font)));
+    }
+    reply(StatusCode::OK, json!({ "css": css }))
 }
 
 pub(super) fn valid_theme_id(id: &str) -> bool {
@@ -1058,6 +1123,7 @@ pub(super) fn install_theme_bytes(
     };
     // Плохие иконки или шрифт не повод отказываться от темы: ставим её без них и говорим почему.
     let mut warnings: Vec<String> = drop_foreign_css(&mut manifest, origin).into_iter().collect();
+    let css_skipped = !warnings.is_empty();
     match icon_packs::install_embedded(&app.data_dir, &icons, &manifest.name) {
         Ok(id) => manifest.icon_pack = id,
         Err(e) => warnings.push(format!("Иконки темы не загрузились: {e}")),
@@ -1079,7 +1145,7 @@ pub(super) fn install_theme_bytes(
             Ok::<(), std::io::Error>(())
         });
     }
-    Ok(json!({ "ok": true, "theme": theme_summary(&saved, false), "revision": revision, "warning": warnings.join(". ") }))
+    Ok(json!({ "ok": true, "theme": theme_summary(&saved, false), "revision": revision, "warning": warnings.join(". "), "css_skipped": css_skipped }))
 }
 
 #[derive(Deserialize)]
@@ -1153,6 +1219,7 @@ fn parse_theme_json(bytes: &[u8], fallback_name: &str) -> Result<ThemeFile, Stri
             .unwrap_or_default(),
         icon_pack: String::new(),
         font: v["font"].as_str().unwrap_or("").to_string(),
+        style: ThemeStyle::from_json(&v["style"]),
     };
     Ok(ThemeFile { manifest, bg, icons: v["icons"].clone(), font: v["font_file"].clone() })
 }
@@ -1252,6 +1319,9 @@ fn theme_json(theme: &ThemeManifest, bg: Option<&[u8]>, icons: Option<Value>, fo
     }
     if !theme.screenshots.is_empty() {
         out["screenshots"] = json!(theme.screenshots);
+    }
+    if !is_plain_style(&theme.style) {
+        out["style"] = json!(theme.style);
     }
     if let Some(icons) = icons {
         out["icons"] = icons;
@@ -1422,6 +1492,33 @@ pub async fn theme_delete(State(app): State<App>, Path(id): Path<String>) -> Res
         Ok::<(), std::io::Error>(())
     });
     reply(StatusCode::OK, json!({ "ok": true, "revision": rev }))
+}
+
+/// Отключить свой CSS темы: цвета, обои, шрифт и иконки остаются.
+pub async fn theme_css_off(State(app): State<App>, Path(id): Path<String>) -> Response {
+    if let Err(e) = remove_theme_css(&app.data_dir, &id) {
+        return bad(e);
+    }
+    let mut rev = 0u64;
+    let saved = app.store.update(|s| {
+        s.panel.theme.revision = s.panel.theme.revision.saturating_add(1);
+        rev = s.panel.theme.revision;
+        Ok::<(), std::io::Error>(())
+    });
+    match saved {
+        Ok::<(), std::io::Error>(()) => reply(StatusCode::OK, json!({ "ok": true, "revision": rev })),
+        Err(e) => bad(e.to_string()),
+    }
+}
+
+fn remove_theme_css(data_dir: &FsPath, id: &str) -> Result<(), String> {
+    if !valid_id(id) || is_builtin_id(id) {
+        return Err("У встроенной темы нет своих стилей".into());
+    }
+    match fs::remove_file(themes_root(data_dir).join(id).join("custom.css")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("Не удалось отключить стили темы: {e}")),
+        _ => Ok(()),
+    }
 }
 
 pub async fn home_get(State(app): State<App>) -> Response {
@@ -1824,6 +1921,45 @@ mod tests {
         assert!(!own.custom_css.is_empty());
         assert!(drop_foreign_css(&mut foreign, ThemeOrigin::Community).unwrap().contains("CSS"));
         assert!(foreign.custom_css.is_empty());
+    }
+
+    #[test]
+    fn style_survives_saving_and_export() {
+        let dir = temp_dir("style");
+        let source = br##"{"id":"retro","name":"Retro","scheme":"light","style":{"border":2,"shadow":"bevel","headers":"plate","background":"dots","laser":1}}"##;
+        let theme = parse_theme_json(source, "x").unwrap().manifest;
+        save_custom_theme(&dir, theme, None).unwrap();
+        let saved = find_theme(&dir, "retro").unwrap().0;
+        assert_eq!((saved.style.border, saved.style.shadow.as_str()), (Some(2), "bevel"));
+        let again = parse_theme_json(&theme_json(&saved, None, None, None), "x").unwrap().manifest;
+        assert_eq!(again.style, saved.style);
+        let css = build_theme_css(&dir, "retro", &BTreeMap::new(), 1);
+        assert!(css.contains("border-width: 2px") && css.contains("radial-gradient"), "{css}");
+        // Свой CSS сильнее готовых вариантов: он идёт последним.
+        let own = render_theme_css(&ThemeManifest { custom_css: ".card { color: red; }".into(), ..saved }, 1);
+        assert!(own.trim_end().ends_with(".card { color: red; }"));
+        let round = render_theme_css(&ThemeManifest { vars: BTreeMap::from([("--radius".to_string(), "4px".to_string())]), ..Default::default() }, 1);
+        assert!(round.contains("[data-route=home]") && round.contains("min(4px, 22px)"), "скругление темы видно на главной и в настройках");
+        // У стандартной темы ничего не меняется.
+        assert!(!build_theme_css(&dir, "default", &BTreeMap::new(), 1).contains("settings-list"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn theme_css_can_be_switched_off_alone() {
+        let dir = temp_dir("css-off");
+        let theme = ThemeManifest {
+            id: "retro".into(), name: "Ретро".into(), custom_css: ".card { display: none; }".into(),
+            vars: BTreeMap::from([("--acc".to_string(), "#123456".to_string())]), ..Default::default()
+        };
+        save_custom_theme(&dir, theme, None).unwrap();
+        assert!(!find_theme(&dir, "retro").unwrap().0.custom_css.is_empty());
+        remove_theme_css(&dir, "retro").unwrap();
+        let left = find_theme(&dir, "retro").unwrap().0;
+        assert!(left.custom_css.is_empty() && left.vars["--acc"] == "#123456");
+        assert!(remove_theme_css(&dir, "retro").is_ok(), "повторно — не ошибка");
+        assert!(remove_theme_css(&dir, "default").is_err() && remove_theme_css(&dir, "../x").is_err());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

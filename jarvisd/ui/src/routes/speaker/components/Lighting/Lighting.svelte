@@ -76,6 +76,8 @@
   let musicColorLabel = $derived(usesCover ? "Цвет без обложки" : station2 ? "Цвет панели" : "Цвет капель");
   let musicColor = $state(led.music_color || "#8d5cff");
   let musicBrightness = $state(led.music_brightness || 100);
+  let musicSensitivity = $state(led.music_sensitivity ?? 100);
+  let musicSmoothness = $state(led.music_smoothness ?? 0);
   let ringBrightness = $state(led.brightness || 45);
   let clockOptions = $derived(S.speaker.model_id === "station3"
     ? [clockDisplayStyles[0], ...orionStyles, ...clockDisplayStyles.slice(1)] : clockDisplayStyles);
@@ -316,6 +318,7 @@
           <label for="led-enabled">Подсветка во время разговора</label>
           <SettingSelect id="led-enabled" label="Подсветка во время разговора" value={enabled} disabled={!!saving}
             onchange={(next) => toggle(next, "enabled", (v) => enabled = v, "Подсветка включена", "Подсветка выключена")} />
+          <small>Цвета из профилей ассистентов применяются, только когда подсветка включена.</small>
         </div>
         {#if enabled}
           {#if station2}
@@ -411,6 +414,18 @@
               <label for="led-music-brightness">Яркость</label>
               <SettingRange id="led-music-brightness" label={station2 ? "Яркость панели при воспроизведении" : "Яркость капель"} min={5} max={100} step={5} value={musicBrightness} format={percent}
                 onchange={(value) => change("music_brightness", { music_brightness: value }, () => musicBrightness = value)} />
+            </div>
+            <div class="f">
+              <label for="led-music-sensitivity">Чувствительность</label>
+              <SettingRange id="led-music-sensitivity" label="Чувствительность" min={10} max={100} step={5} value={musicSensitivity} format={percent}
+                onchange={(value) => change("music_sensitivity", { music_sensitivity: value }, () => musicSensitivity = value)} />
+              <small>Чем ниже, тем спокойнее кольцо: вспыхивает только на сильных ударах и меньше дёргается от каждого звука.</small>
+            </div>
+            <div class="f">
+              <label for="led-music-smoothness">Плавность</label>
+              <SettingRange id="led-music-smoothness" label="Плавность" min={0} max={100} step={5} value={musicSmoothness} format={percent}
+                onchange={(value) => change("music_smoothness", { music_smoothness: value }, () => musicSmoothness = value)} />
+              <small>Чем выше, тем мягче нарастание и дольше затухание: свет разгорается и гаснет плавно, без резких вспышек.</small>
             </div>
           {/if}
           {#if supportsDisplay}

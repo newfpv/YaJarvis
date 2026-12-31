@@ -83,7 +83,11 @@ pub async fn say(State(app):State<App>,axum::Json(value):axum::Json<serde_json::
     tokio::spawn(async move{engine.text_turn(text,speak).await;});ok()
 }
 
-pub async fn talk(State(app): State<App>) -> Response {
+/// «Поговорить», а с `?mode=chat` — режим общения: в идущем разговоре он просто включается.
+pub async fn talk(State(app): State<App>, query: ProfileQuery) -> Response {
+    if query.get("mode").map(String::as_str) == Some("chat") {
+        return if app.engine.start_chat("кнопка в настройках") { ok() } else { super::bad("Сейчас начать разговор не получается: колонка занята или микрофон выключен") };
+    }
     app.engine.trigger("кнопка в настройках", 1.0);
     ok()
 }
@@ -142,9 +146,9 @@ pub async fn journal(State(app): State<App>, axum::extract::Query(query): axum::
     let phase = if talking { e.leds.phase().name() } else { "" };
     reply(
         StatusCode::OK,
-        json!({"items": items, "has_more": has_more, "mic": e.mic.online(), "muted": e.mic.is_muted(), "mic_why": e.mic.why(), "talking": talking, "phase": phase,
+        json!({"items": items, "has_more": has_more, "mic": e.mic.online(), "muted": e.mic.is_muted(), "mic_why": e.mic.why(), "talking": talking, "chat": talking && e.chat.on(), "phase": phase,
                "active": app.store.with(|s| s.active.clone()), "last_profile": e.last_profile(),
-               "sys": sys, "volume": vol, "volume_pct": pct, "version": crate::version()}),
+               "sys": sys, "volume": vol, "volume_pct": pct, "theme_revision": app.store.with(|s| s.panel.theme.revision), "version": crate::version()}),
     )
 }
 

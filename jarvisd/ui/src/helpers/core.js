@@ -58,6 +58,7 @@ export const ICONS = {
   home: `<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/>`,
   bolt: `<path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/>`,
   heart: `<path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/>`,
+  ban: `<circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/>`,
   shuffle: `<path d="m18 14 4 4-4 4"/><path d="m18 2 4 4-4 4"/><path d="M2 18h1.973a4 4 0 0 0 3.3-1.7l5.454-8.6a4 4 0 0 1 3.3-1.7H22"/><path d="M2 6h1.972a4 4 0 0 1 3.6 2.2"/><path d="M22 18h-6.041a4 4 0 0 1-3.3-1.8l-.359-.45"/>`,
   refresh: `<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>`,
   left: `<path d="m15 18-6-6 6-6"/>`,
@@ -238,7 +239,11 @@ function trackToast(element) {
   };
   const observer = new ResizeObserver(move);
   observer.observe(element);
-  window.addEventListener("scroll", move, {capture:true, passive:true, signal});
+  // Место ищем, когда прокрутка остановилась: поиск обходит все кнопки страницы, на каждом кадре это рывки.
+  let idle;
+  const settle = () => { clearTimeout(idle); idle = setTimeout(move, 150); };
+  window.addEventListener("scroll", settle, {capture:true, passive:true, signal});
+  signal.addEventListener("abort", () => clearTimeout(idle), {once:true});
   window.addEventListener("resize", move, {signal});
   window.visualViewport?.addEventListener("resize", move, {signal});
   window.visualViewport?.addEventListener("scroll", move, {signal});

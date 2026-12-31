@@ -13,6 +13,7 @@
     music,
     musicAct,
     musicLink,
+    musicWithReply,
     setArt,
     setYoutubeLike,
     subscribeLikes,
@@ -35,6 +36,8 @@
   let videoOpen = $state(readVideoOpen());
   let markTrackId = $state("");
   let markPending = $state(false);
+  let blockTarget = $state("");
+  let blockPending = $state(false);
   let lookupTarget = $state("");
   let replacement = $state("");
 
@@ -66,6 +69,9 @@
     ? state?.uncensored_suggestions : undefined);
   let markTarget = $derived(state?.censor_target || track.ID);
   let markLabel = $derived(state?.censored ? "Изменить отметку о цензуре" : "Пометить как зацензурированный");
+  let blockKey = $derived(JSON.stringify([state?.source, state?.account_id, track?.ID]));
+  let blockOpen = $derived(blockTarget === blockKey);
+  let canBlock = $derived(active && Boolean(track?.ID) && !state?.loading);
   let isLiked = $derived(
     Boolean(!yandex && active && track?.ID && ((isYoutube && likedSet.has(track.ID)) || state?.liked)),
   );
@@ -112,6 +118,26 @@
     } finally {
       markPending = false;
       lookupTarget = "";
+    }
+  }
+
+  async function dontRecommend(kind) {
+    if (blockPending || !canBlock) return;
+    blockPending = true;
+    try {
+      const reply = await musicWithReply({
+        action: "dont_recommend",
+        kind,
+        id: track.ID || "",
+        account: state?.account_id || undefined,
+        source: yandex ? "alice" : state?.source || undefined,
+      });
+      if (reply) {
+        blockTarget = "";
+        toast(reply.message || "Исключено из рекомендаций");
+      }
+    } finally {
+      blockPending = false;
     }
   }
 
@@ -211,6 +237,19 @@
     </form>
   {/if}
 
+  {#if canBlock && blockOpen}
+    <div class={styles.blockBar} role="group" aria-label="Не рекомендовать">
+      <button class="btn sm" type="button" disabled={blockPending}
+        onclick={() => dontRecommend("track")}>Не рекомендовать этот трек</button>
+      {#if track?.Author}
+        <button class="btn sm" type="button" disabled={blockPending}
+          onclick={() => dontRecommend("artist")}>{track.Artists?.length > 1 ? "Не рекомендовать всех исполнителей" : "Не рекомендовать исполнителя"}</button>
+      {/if}
+      <button class="btn sm" type="button" disabled={blockPending}
+        onclick={() => { blockTarget = ""; }}>Отмена</button>
+    </div>
+  {/if}
+
   <div class={styles.bottom}>
     <div class={["progress", styles.seek]} aria-hidden={!active}>
       <span class="roll" id="pl-cur" bind:this={time}></span><div bind:this={seek}></div><span>{duration}</span>
@@ -233,6 +272,11 @@
           <button class="cbtn" class:on={videoOpen} id="pl-video" type="button"
             data-tip={videoOpen ? "Скрыть видео" : "Показать клип: звук на колонке, видео здесь"}
             aria-label="Видео" aria-pressed={videoOpen} onclick={toggleVideo}>{@html icon("video")}<span>Клип</span></button>
+        {/if}
+        {#if canBlock}
+          <button class="cbtn" class:on={blockOpen} id="pl-ban" type="button" disabled={blockPending}
+            data-tip="Не рекомендовать трек или исполнителя" aria-label="Не рекомендовать"
+            aria-expanded={blockOpen} onclick={() => { blockTarget = blockOpen ? "" : blockKey; }}>{@html icon("ban")}<span>Скрыть</span></button>
         {/if}
         {#if canMark}
           <button class="cbtn" class:on={state?.censored} type="button" disabled={markPending}

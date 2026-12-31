@@ -1,14 +1,30 @@
 <script>
-  import { icon } from "#helpers/core.js";
+  import SettingSelect from "#components/SettingSelect.svelte";
+  import { api, icon, toast } from "#helpers/core.js";
   import VpnSwitch from "./VpnSwitch.svelte";
 
-  let { service, state: snapshot, action, keydown } = $props();
+  let { service, state: snapshot, action, keydown, refresh } = $props();
   let id = $derived(service.id);
   let gemini = $derived(snapshot.gemini_keys || []);
   let pool = $derived(snapshot.gemini_pool || null);
   let eleven = $derived(snapshot.eleven_keys || []);
   let append = $derived(service.on && ["gemini", "elevenlabs"].includes(id));
   let keyDraft = $state("");
+  let savingTtsStream = $state(false);
+
+  async function toggleGeminiTtsStream(next) {
+    if (savingTtsStream) return;
+    savingTtsStream = true;
+    try {
+      await api("PUT", "/api/settings", { gemini_tts_stream_allowed: next });
+      await refresh?.();
+      toast(next ? "Потоковый TTS для Gemini разрешён" : "Потоковый TTS для Gemini выключен");
+    } catch (error) {
+      toast(error.message || "Не удалось сохранить настройку", true);
+    } finally {
+      savingTtsStream = false;
+    }
+  }
   const date = (seconds) => new Date(seconds * 1000).toLocaleDateString("ru-RU", { day: "numeric", month: "long" });
   const isBad = (status) => status === "invalid" || status === "quota_zero";
   const isRest = (status) => ["minute", "suspected", "daily", "partial", "access_denied"].includes(status);
@@ -128,5 +144,15 @@
       {/if}
     </ol>
   </section>
+{/if}
+{#if id === "gemini"}
+  <div class="f">
+    <label for="k-gemini-tts-stream">Разрешить потоковый TTS</label>
+    <SettingSelect id="k-gemini-tts-stream" label="Разрешить потоковый TTS"
+      value={Boolean(snapshot.settings?.gemini_tts_stream_allowed)}
+      disabled={savingTtsStream}
+      onchange={toggleGeminiTtsStream} />
+    <small>Влияет на количество обращений к API: на бесплатном ключе Gemini может быстро исчерпать дневной лимит запросов.</small>
+  </div>
 {/if}
 <VpnSwitch {id} state={snapshot} {action} />

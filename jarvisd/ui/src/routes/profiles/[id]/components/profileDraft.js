@@ -20,9 +20,11 @@ export function createProfile(base, state) {
   profile.chatgpt_dot = Boolean(profile.chatgpt_dot_id);
   profile.gemini_agent = Boolean(profile.gemini_agent_id);
   profile.gemini_thinking_level = profile.gemini_thinking_level || "minimal";
+  profile.gemini_tts_stream = Boolean(profile.gemini_tts_stream);
   profile.wake_words = profileWakeWords(profile);
   delete profile.wake_word;
   profile.stt_silence_s ||= 0.7;
+  profile.stt_vocabulary ??= "";
   profile.led = profile.led ? { ...profile.led, style: profile.led.style || "" } : { ...state.settings.led, style: "" };
   profile.led.brightness ||= 45;
   profile.volume ||= state.settings.volume || 40;
@@ -73,6 +75,7 @@ export function profilePayload(profile, models) {
     wake_words: profileWakeWords(profile),
     idle_s: models.idle || 8,
     stt_silence_s: models.sttSilence || 0.7,
+    stt_vocabulary: (profile.stt_vocabulary || "").trim(),
     effort: models.effort,
   };
   delete payload.wake_word;
@@ -89,7 +92,8 @@ export function profilePayload(profile, models) {
   if (profile.engine === "classic") {
     payload.mode = "classic";
     payload.stt_model = models.stt;
-    payload.tts_model = profile.tts_engine === "none" ? "" : models.tts;
+    payload.tts_model = ["none", "alice"].includes(profile.tts_engine) ? "" : models.tts;
+    payload.gemini_tts_stream = profile.tts_engine === "gemini" && Boolean(profile.gemini_tts_stream);
     payload.live_model = "";
     payload.gemini_models = [];
     payload.llm_plugin = builtInLlm.includes(profile.llm_engine) ? "" : profile.llm_engine;
@@ -98,7 +102,7 @@ export function profilePayload(profile, models) {
     } else {
       payload.llm_model = profile.llm_engine === "local" ? "" : models.customLlm;
     }
-    if (profile.tts_engine === "none") payload.voice = payload.tts_voice = "";
+    if (["none", "alice"].includes(profile.tts_engine)) payload.voice = payload.tts_voice = "";
     else if (profile.tts_engine === "openai") payload.voice = payload.tts_voice = profile.tts_voice || "alloy";
     else if (profile.tts_engine !== "elevenlabs") payload.voice = profile.tts_voice;
   } else {

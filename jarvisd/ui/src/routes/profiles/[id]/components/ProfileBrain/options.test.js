@@ -38,3 +38,11 @@ test("Dot, API и свой пайплайн скрывают выбор GPT-Live
     assert.equal(profilePayload(current, models).live_delegate_plugin, plugin.id);
   }
 });
+
+test("словарь STT сохраняется с обрезкой пробелов и не теряется при смене режима", () => {
+  const classic = { ...profile, engine: "classic", mode: "classic", stt_engine: "elevenlabs", stt_vocabulary: "  WLED, Теппо\n  " };
+  const saved = profilePayload(classic, { ...models, stt: "scribe_v2", tts: "" });
+  assert.equal(saved.stt_vocabulary, "WLED, Теппо");
+  const live = { ...saved, engine: "gemini", mode: "live" };
+  assert.equal(profilePayload(live, models).stt_vocabulary, "WLED, Теппо");
+});

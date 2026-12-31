@@ -24,6 +24,17 @@ fn legacy_user_transcripts_with_deltas_are_still_finalized_by_added() {
 }
 
 #[test]
+fn only_explicit_plugin_calls_extend_the_brain_timeout() {
+    let standard = Duration::from_secs(55);
+    let plugin = json!({"plugin_wait": true});
+    assert_eq!(brain_timeout(&plugin, false), Duration::from_secs(190));
+    assert_eq!(brain_timeout(&plugin, true), standard);
+    for params in [json!({}), json!({"plugin_wait": false}), json!({"plugin_wait": "true"})] {
+        assert_eq!(brain_timeout(&params, false), standard);
+    }
+}
+
+#[test]
 fn client_delegations_are_consumed_once_across_wire_formats() {
     let mut seen = std::collections::HashSet::new();
     let item = json!({
@@ -548,6 +559,8 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
             }
             let length:usize=headers.lines().find_map(|line|line.strip_prefix("content-length:").map(str::trim)).unwrap().parse().unwrap();while request.len()<header_end+length{let n=socket.read(&mut chunk).await.unwrap();assert!(n>0);request.extend(&chunk[..n]);}
             let body:Value=serde_json::from_slice(&request[header_end..header_end+length]).unwrap();
+            assert!(body.get("plugin_wait").is_none());
+            assert!(body["session"].get("plugin_wait").is_none());
             if dot {
                 assert_eq!(body["instant_connect"], true);
                 assert!(body.get("session").is_none());
@@ -606,7 +619,7 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
             remote.close().await.unwrap();
             return;
         }
-        let opened = provider.request("voice.open",json!({"id":"local-call","profile":{"voice":"aube","thread":"thread-stable"},"instructions":"You are Jarvis"})).await.unwrap();
+        let opened = provider.request("voice.open",json!({"id":"local-call","plugin_wait":true,"profile":{"voice":"aube","thread":"thread-stable"},"instructions":"You are Jarvis"})).await.unwrap();
         assert_eq!(opened["requested_model"], if fallback { LIVE_1 } else { LIVE_11 });
         server.await.unwrap();
         if let Some(transport) = transport {

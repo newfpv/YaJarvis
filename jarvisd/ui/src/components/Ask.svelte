@@ -33,7 +33,7 @@
       <p id="ask-text">{request.text}</p>
     {/if}
     <footer>
-      <button type="button" class="btn ghost" data-no onclick={() => reply(false)}>Отмена</button>
+      <button type="button" class="btn ghost" data-no onclick={() => reply(false)}>{labels.no}</button>
       <button type="button" class="btn {labels.danger ? 'danger' : 'primary'}" data-yes onclick={() => reply(true)}>{labels.ok}</button>
     </footer>
   </dialog>

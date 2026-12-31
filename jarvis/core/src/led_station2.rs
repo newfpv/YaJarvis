@@ -465,6 +465,8 @@ mod tests {
             mode: crate::settings::MusicLedMode::CoverTwo,
             display: crate::music::PluginDisplayMode::Off,
             alice_preset: Default::default(),
+            sensitivity: 100,
+            smoothness: 0,
         }
     }
 
@@ -537,6 +539,8 @@ mod tests {
             mode: crate::settings::MusicLedMode::CoverTwo,
             display: crate::music::PluginDisplayMode::Off,
             alice_preset: Default::default(),
+            sensitivity: 100,
+            smoothness: 0,
         };
         let a = cover_color(look, 0.20, 0.0);
         let b = cover_color(look, 0.20, 1.0);
@@ -557,6 +561,8 @@ mod tests {
             mode: crate::settings::MusicLedMode::CoverThree,
             display: crate::music::PluginDisplayMode::Off,
             alice_preset: Default::default(),
+            sensitivity: 100,
+            smoothness: 0,
         };
         let a = cover_color(look, 0.10, 0.0);
         let b = cover_color(look, 0.35, 25.0);

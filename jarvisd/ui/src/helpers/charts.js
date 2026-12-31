@@ -21,6 +21,8 @@ export function countTo(el, v, dec = 0) {
 
 // край карточки светится там, где указатель
 globalThis.document?.addEventListener("pointermove", (e) => {
+  // Под пальцем свечения нет, а каждый свайп начинался бы с пересчёта стилей карточки.
+  if (e.pointerType === "touch") return;
   const c = e.target.closest?.(".card, .sec, .np, .kpi");
   if (!c) return;
   const r = c.getBoundingClientRect();

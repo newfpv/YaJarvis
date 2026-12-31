@@ -297,6 +297,30 @@ pub async fn dialog_prompt_access(State(app): State<App>, Path(id): Path<String>
     }
 }
 
+pub async fn dialog_memory_access(State(app): State<App>, Path(id): Path<String>,
+    Json(req): Json<crate::plugins::dialog_access::Request>) -> Response {
+    let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
+    match app.plugins.set_dialog_memory_allowed(&id, req.allowed) {
+        Ok(()) => {
+            if !req.allowed { app.engine.cancel_revoked_plugin_dialog(&id); }
+            ok()
+        },
+        Err(reason) => bad(reason),
+    }
+}
+
+pub async fn dialog_tools_access(State(app): State<App>, Path(id): Path<String>,
+    Json(req): Json<crate::plugins::dialog_access::Request>) -> Response {
+    let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
+    match app.plugins.set_dialog_tools_allowed(&id, req.allowed) {
+        Ok(()) => {
+            if !req.allowed { app.engine.cancel_revoked_plugin_dialog(&id); }
+            ok()
+        },
+        Err(reason) => bad(reason),
+    }
+}
+
 pub async fn enable(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
     let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
@@ -365,8 +389,12 @@ pub async fn icon(State(app): State<App>, Path(id): Path<String>) -> Response {
 
 pub async fn remove(State(app): State<App>, Path(id): Path<String>) -> Response {
     let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
+    let may_have_voice = app.plugins.inner.lock().unwrap().plugins.get(&id).is_some_and(|p| {
+        p.manifest.provides("tts") || p.manifest.provides("voice")
+    });
     match app.plugins.uninstall(&id).await {
         Ok(()) => {
+            app.engine.forget_plugin_wake_replies(&id, may_have_voice);
             app.engine.cancel_plugin_dialog(&id);
             if id == "training" { app.engine.set_background_training(None); }
             if id == "vpn" { app.proxy.refresh(&app.plugins).await; }

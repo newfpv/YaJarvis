@@ -16,6 +16,7 @@ pub mod install;
 mod builtin;
 pub mod bridge;
 mod process;
+mod llm_stream;
 mod ring;
 mod official;
 pub(crate) mod modules;
@@ -524,7 +525,7 @@ const NETWORK_WAIT: Duration = Duration::from_secs(60);
 /// Lua не отличает пустой список от пустого объекта: `required = {}` приходит как `{}`. Gemini из-за
 /// одного такого инструмента отклоняет весь разговор («value at top-level must be a list»), поэтому
 /// схемы плагинов приводим в порядок до отправки.
-fn tidy_schema(schema: &mut Value) {
+pub(crate) fn tidy_schema(schema: &mut Value) {
     let Some(map) = schema.as_object_mut() else { return };
     map.retain(|key, value| match key.as_str() {
         "required" => value.is_array(),
@@ -699,6 +700,11 @@ impl Manifest {
         card::validate(&self.actions)?;
         widget::validate(&self.widgets)?;
         validate_settings(&self.settings, 0)?;
+        if self.provides("llm_chatgpt") && (self.kind != "rust" || self.api != 2 || !self.provides("llm")
+            || !self.settings.iter().any(|f| f.key == "use_chatgpt" && f.kind == "bool" && f.default == Some(Value::Bool(false))))
+        {
+            return Err("Для llm_chatgpt нужен Rust-плагин API 2 с llm и выключенным по умолчанию переключателем use_chatgpt".into());
+        }
         self.validate_realtime()?;
         if self.name.trim().is_empty() {
             return Err("у плагина нет name".into());
@@ -753,6 +759,9 @@ impl Manifest {
         {
             return Err("Для Rust-пакета нужны подходящая архитектура, api: 1 или 2 и имя бинарника в корне ZIP".into());
         }
+        if self.provides("llm_stream") && (self.kind != "rust" || self.api != 2 || !self.provides("llm")) {
+            return Err("Для llm_stream нужен Rust-плагин с API 2 и поддержкой llm".into());
+        }
         if self.provides(jarvis_plugin_sdk::streaming_stt::CAPABILITY)
             && !self.supports_streaming_stt()
         {
@@ -803,6 +812,10 @@ pub fn newer(a: &str, b: &str) -> bool {
 #[serde(default)]
 pub struct PluginState {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dialog_memory_allowed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dialog_tools_allowed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dialog_prompt_allowed: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dialog_start_allowed: bool,
@@ -831,12 +844,19 @@ pub struct PluginState {
 
 impl Default for PluginState {
     fn default() -> Self {
-        PluginState { dialog_prompt_allowed: false, dialog_start_allowed: false, approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), auto_update: false, access_note: String::new(), verified: String::new(), settings: Map::new() }
+        PluginState { dialog_memory_allowed: false, dialog_tools_allowed: false, dialog_prompt_allowed: false, dialog_start_allowed: false, approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), auto_update: false, access_note: String::new(), verified: String::new(), settings: Map::new() }
     }
 }
 
 pub fn now_rfc3339() -> String {
     jiff::Timestamp::now().to_string()
+}
+
+pub struct Rephrase {
+    pub prompt: String,
+    pub text: String,
+    pub profile: Option<String>,
+    pub use_persona: bool,
 }
 
 pub type BoxFut<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -868,6 +888,14 @@ fn parse_command_value(value: Value) -> CommandOutcome {
     }
 }
 
+/// Отложенное уведомление плагина (`jarvis.notify`, RPC `notify.add`), доступно с 0.11.10.
+pub enum Note<'a> {
+    Add { text: &'a str, key: Option<&'a str>, ttl_s: Option<i64> },
+    Cancel(&'a str),
+    /// Плагин удалён.
+    Forget,
+}
+
 #[cfg(feature = "lua")]
 type StationDiagnostics = dyn Fn(&str, Option<&str>, Option<u32>) -> Result<Value, &'static str> + Send + Sync;
 
@@ -881,12 +909,15 @@ pub struct Hooks {
     /// Событие плагина; "exit" — процесс завершился.
     pub event: Box<dyn Fn(&Manifest, &str, Value) + Send + Sync>,
     pub say: Box<dyn Fn(String) + Send + Sync>,
+    /// Уведомления плагина до вопроса «что нового»: (id, имя из манифеста, что сделать).
+    /// Add: `true` — запись новая; Cancel и Forget: `true` — что-то убрали. Ошибка — короткая причина.
+    pub notify: Box<dyn Fn(&str, &str, Note<'_>) -> Result<bool, &'static str> + Send + Sync>,
     /// `dialog.announce` и `dialog.cancel_announcement`.
     pub announce: Box<dyn Fn(Value) -> BoxFut<Result<Value, String>> + Send + Sync>,
-    /// Послушать ответ на объявление плагина (id). `false`: сейчас нельзя.
-    pub listen: Box<dyn Fn(&str) -> Result<bool, String> + Send + Sync>,
-    /// Один запрос к модели активного ассистента: инструкция, текст.
-    pub rephrase: crate::memory::Summarizer,
+    /// Послушать ответ на объявление плагина (id плагина, необязательный id ассистента). `false`: сейчас нельзя.
+    pub listen: Box<dyn Fn(&str, Option<&str>) -> Result<bool, String> + Send + Sync>,
+    /// Один запрос к текстовой модели без истории и инструментов.
+    pub rephrase: Box<dyn Fn(Rephrase) -> BoxFut<Result<String, String>> + Send + Sync>,
     /// Закончить текущий разговор с ассистентом (`true`: сразу). false, если разговора нет.
     pub dialog_close: Box<dyn Fn(&str, bool) -> bool + Send + Sync>,
     /// Сыграть звук из плагина. Ошибка — почему сейчас нельзя.
@@ -894,9 +925,13 @@ pub struct Hooks {
     /// Идёт ли сейчас разговор с ассистентом.
     pub dialog_active: Box<dyn Fn() -> bool + Send + Sync>,
     /// Начать разговор с первой реплики плагина (id, текст, необязательные инструкции). При отказе вернуть причину.
-    pub dialog_start: Box<dyn Fn(&str, &str, Option<&str>) -> Result<(), &'static str> + Send + Sync>,
+    pub dialog_start: Box<dyn Fn(&str, &str, Option<&str>, dialog_access::PromptOptions, Option<&Value>) -> Result<(), &'static str> + Send + Sync>,
+    /// Добавить в ленту чата запись от плагина (id, имя, метка, текст) без истории и памяти LLM.
+    pub journal_append: Box<dyn Fn(&str, &str, &str, &str) -> Result<i64, String> + Send + Sync>,
     pub alice: Box<dyn Fn(String, bool) -> BoxFut<bool> + Send + Sync>,
     pub info: Box<dyn Fn() -> Value + Send + Sync>,
+    /// Минимальный список ассистентов (`id`, `name`, `active`) без ключей и текстов характеров.
+    pub profiles: Box<dyn Fn() -> Vec<Value> + Send + Sync>,
     pub ask: Box<dyn Fn(String, String, bool) -> BoxFut<Result<String, String>> + Send + Sync>,
     pub transcribe: Box<dyn Fn(String, String, Option<String>) -> BoxFut<Result<String, String>> + Send + Sync>,
 }
@@ -910,15 +945,18 @@ impl Default for Hooks {
             request: Box::new(|_, _, _| Box::pin(async { Err("метод ядра недоступен".to_string()) })),
             event: Box::new(|_, _, _| {}),
             say: Box::new(|_| {}),
+            notify: Box::new(|_, _, _| Err("unavailable")),
             announce: Box::new(|_| Box::pin(async { Err("Озвучка недоступна".into()) })),
-            listen: Box::new(|_| Ok(false)),
-            rephrase: Arc::new(|_, _| Box::pin(async { Err("Модель недоступна".into()) })),
+            listen: Box::new(|_, _| Ok(false)),
+            rephrase: Box::new(|_| Box::pin(async { Err("Модель недоступна".into()) })),
             dialog_close: Box::new(|_, _| false),
             sound: Box::new(|_, _| Err("busy")),
             dialog_active: Box::new(|| false),
-            dialog_start: Box::new(|_, _, _| Err("unavailable")),
+            dialog_start: Box::new(|_, _, _, _, _| Err("unavailable")),
+            journal_append: Box::new(|_, _, _, _| Err("Журнал недоступен".into())),
             alice: Box::new(|_, _| Box::pin(async { false })),
             info: Box::new(|| json!({})),
+            profiles: Box::new(Vec::new),
             ask: Box::new(|_, _, _| Box::pin(async { Err("Запросы к ассистенту недоступны".to_string()) })),
             transcribe: Box::new(|_, _, _| Box::pin(async { Err("Распознавание речи недоступно".to_string()) })),
         }
@@ -1104,6 +1142,13 @@ impl Runtime {
         match self {
             Self::Builtin(b) => b.speak(params, timeout, sound).await,
             _ => Err("Провайдер не отдаёт речь потоком".into()),
+        }
+    }
+    /// Потоковое WebSocket-распознавание речи (`elevenlabs`, `gemini`). Умеет только встроенный провайдер.
+    pub async fn stt_socket(&self, key: &str, model: &str, language: &str, keyterms: &[String], timeout: Duration) -> Result<jarvis_cloud::Socket, String> {
+        match self {
+            Self::Builtin(b) => b.stt_socket(key, model, language, keyterms, timeout).await,
+            _ => Err("Провайдер не поддерживает потоковое распознавание".into()),
         }
     }
     /// Потоковый запрос к встроенному LLM-провайдеру; для внешних процессов/Lua работает как обычный `request`.
@@ -1815,7 +1860,17 @@ impl Host {
         self.tts_stream_plugins.lock().unwrap().clear();
     }
 
+    /// Добавить подписанную запись плагина в ленту чата веб-панели.
+    pub fn append_journal(&self, m: &Manifest, text: &str, label: Option<&str>) -> Result<i64, String> {
+        let name = if m.name.trim().is_empty() { m.id.as_str() } else { m.name.as_str() };
+        (self.hooks.journal_append)(&m.id, name, label.unwrap_or_default(), text)
+    }
+
     /// Запущенные плагины по алфавиту id (при одинаковых именах инструментов побеждает первый).
+    pub fn profile_directory(&self) -> Vec<Value> {
+        (self.hooks.profiles)()
+    }
+
     pub fn running(&self) -> Vec<Runtime> {
         self.inner.lock().unwrap().plugins.values().filter_map(|p| p.rt.clone()).collect()
     }
@@ -1825,6 +1880,11 @@ impl Host {
         let commands = p.manifest.provides("commands")
             || p.manifest.permissions.iter().any(|perm| perm == "commands");
         p.rt.as_ref().filter(|rt| commands && rt.running())
+    }
+
+    /// Подписи плагинов по id — без обхода диска.
+    pub fn plugin_names(&self) -> Vec<(String, String)> {
+        self.inner.lock().unwrap().plugins.iter().map(|(id, p)| (id.clone(), p.manifest.name.clone())).collect()
     }
 
     pub fn scenario_targets(&self) -> Vec<Value> {
@@ -1845,6 +1905,22 @@ impl Host {
 
     pub fn wake_training(&self) -> bool {
         self.wake_training_cached.load(Ordering::Acquire)
+    }
+
+    /// Только явный выбор владельца. Токены и запрос остаются у штатного провайдера.
+    pub(crate) fn subscription_model(&self, id: &str) -> Option<String> {
+        let g = self.inner.lock().unwrap();
+        let plugin = g.plugins.get(id)?;
+        if !plugin.manifest.provides("llm_chatgpt") || !plugin.rt.as_ref()?.supports_chat() {
+            return None;
+        }
+        let settings = &g.state.get(id)?.settings;
+        if settings.get("use_chatgpt") != Some(&Value::Bool(true)) {
+            return None;
+        }
+        let model = plugin.manifest.settings.iter().find(|f| f.key == "chatgpt_model" && f.kind == "text")
+            .and_then(|_| settings.get("chatgpt_model")?.as_str()).unwrap_or("").trim();
+        Some(model.to_owned())
     }
 
     pub fn supports_chat(&self, id: &str) -> bool {
@@ -2008,7 +2084,9 @@ impl Host {
         self.music_providers().into_iter().find(|p| p.id == id)
     }
 
-    pub async fn plugin_chat(&self, id: &str, request: Value) -> Result<Value, String> {
+    pub async fn plugin_chat(
+        &self, id: &str, request: Value, on_delta: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<Value, String> {
         let runtime = {
             let installed = self.inner.lock().unwrap();
             installed.plugins.get(id).and_then(|plugin| plugin.rt.as_ref())
@@ -2016,7 +2094,7 @@ impl Host {
                 .ok_or_else(|| format!("Включите текстовый плагин «{id}» в «Подключениях»"))?
         };
         let result = match runtime {
-            Runtime::Process(plugin) => plugin.request("llm.chat", request, Duration::from_secs(30)).await,
+            Runtime::Process(plugin) => plugin.chat(request, on_delta).await,
             #[cfg(feature = "lua")]
             Runtime::Lua(script) => script.chat(request).await,
             #[cfg(feature = "native-plugins")]
@@ -2312,16 +2390,23 @@ impl Host {
     }
 
     pub fn tools_except(&self, skip_id: Option<&str>) -> Vec<Value> {
-        let running: Vec<Runtime> = {
-            let g = self.inner.lock().unwrap();
-            g.plugins
-                .iter()
-                .filter_map(|(id, p)| (skip_id != Some(id.as_str())).then(|| p.rt.clone()).flatten())
-                .collect()
-        };
+        self.tools_excluding(skip_id, None)
+    }
+
+    // Исключаем и голосовой движок, и автора инструкций. Отбираем исполнителей
+    // до устранения дублей по имени инструмента, в том же порядке, что при вызове.
+    fn tool_providers(&self, skip_id: Option<&str>, initiator: Option<&str>) -> Vec<Runtime> {
+        let g = self.inner.lock().unwrap();
+        g.plugins.iter()
+            .filter(|(id, _)| skip_id != Some(id.as_str()) && initiator != Some(id.as_str()))
+            .filter_map(|(_, p)| p.rt.clone())
+            .collect()
+    }
+
+    pub(crate) fn tools_excluding(&self, skip_id: Option<&str>, initiator: Option<&str>) -> Vec<Value> {
         let mut seen = std::collections::HashSet::new();
         let mut out = vec![];
-        for rt in running {
+        for rt in self.tool_providers(skip_id, initiator) {
             for mut t in rt.tools() {
                 tidy_schema(&mut t["parameters"]);
                 let name = t.get("name").and_then(Value::as_str).unwrap_or("").to_string();
@@ -2342,7 +2427,14 @@ impl Host {
         &self, name: &str, args: &str,
         speaker: Option<&crate::bio::SpeakerMatch>, turn: Option<&crate::session::UserTurnSnapshot>,
     ) -> Option<String> {
-        for rt in self.running() {
+        self.call_tool_excluding(name, args, speaker, turn, None, None).await
+    }
+
+    pub(crate) async fn call_tool_excluding(
+        &self, name: &str, args: &str, speaker: Option<&crate::bio::SpeakerMatch>,
+        turn: Option<&crate::session::UserTurnSnapshot>, skip_id: Option<&str>, initiator: Option<&str>,
+    ) -> Option<String> {
+        for rt in self.tool_providers(skip_id, initiator) {
             if let Some(r) = rt.call_tool(name, args, speaker, turn).await {
                 return Some(r);
             }
@@ -2417,12 +2509,16 @@ impl Host {
         Self::scenario_target(p).filter(|rt| matches!(rt, Runtime::Process(_))).cloned()
     }
 
-    /// Разослать событие жизненного цикла диалога всем запущенным подписчикам без блокировки.
+    /// Разослать событие всем запущенным подписчикам без блокировки. dialog.* — всем с правом events,
+    /// остальные типы (speaker.volume) — только тем, кто назвал тип в permissions: старые плагины их не ждут.
     pub fn emit_event(&self, payload: Value) {
+        let kind = payload.get("type").and_then(Value::as_str).unwrap_or_default();
+        let wanted = |m: &Manifest| kind.starts_with("dialog.") || m.permissions.iter().any(|p| p == kind);
         let runtimes: Vec<Runtime> = {
             let g = self.inner.lock().unwrap();
             g.plugins
                 .values()
+                .filter(|p| wanted(&p.manifest))
                 .filter_map(|p| p.rt.clone())
                 .filter(|rt| rt.running())
                 .collect()
@@ -2436,7 +2532,7 @@ impl Host {
     pub fn provider(&self, cap: &str) -> Result<Runtime, String> {
         self.provider_named(cap).map(|(_,runtime)|runtime)
     }
-    fn provider_named(&self,cap:&str)->Result<(String,Runtime),String> {
+    pub(crate) fn provider_named(&self,cap:&str)->Result<(String,Runtime),String> {
         if modules::is_embedded(cap) {
             return Ok((cap.to_owned(), self.builtin_provider(cap)?));
         }
@@ -2495,6 +2591,7 @@ impl Host {
         }
         if !on && was {
             self.stop(id).await;
+            let _ = (self.hooks.notify)(id, "", Note::Forget);
         }
         Ok(())
     }
@@ -2610,10 +2707,18 @@ impl Host {
             log::info!("плагин {id}: уборка перед удалением: {}", clip(&error, 200));
         }
         self.stop(id).await;
+        let _ = (self.hooks.notify)(id, "", Note::Forget);
         for path in [dir, self.dir().join(format!("{id}.old")), self.dir().join(format!("{id}.tmp"))] {
             std::fs::remove_dir_all(path).or_else(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(error) }
             }).map_err(|error| error.to_string())?;
+        }
+        // Недокачанный архив этого плагина: стартовая уборка убрала бы его только после перезагрузки.
+        // Ошибка здесь не должна срывать завершение удаления уже стёртой папки и рассинхронизировать plugins.json.
+        if let Err(error) = std::fs::remove_file(self.dir().join(format!("{id}.dl.zip")))
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("плагин {id}: не удалось удалить недокачанный архив: {error}");
         }
         self.forget_data(id).map_err(|error| error.to_string())?;
         let mut g = self.inner.lock().unwrap();
@@ -2756,6 +2861,8 @@ impl Host {
                 o.insert("enabled".into(), st.enabled.into());
                 o.insert("dialog_start_allowed".into(), st.dialog_start_allowed.into());
                 o.insert("dialog_prompt_allowed".into(), st.dialog_prompt_allowed.into());
+                o.insert("dialog_memory_allowed".into(), st.dialog_memory_allowed.into());
+                o.insert("dialog_tools_allowed".into(), st.dialog_tools_allowed.into());
                 o.insert("running".into(), rt.as_ref().is_some_and(Runtime::running).into());
                 o.insert("auto_update".into(), st.auto_update.into());
                 if !st.access_note.is_empty() {
@@ -2911,6 +3018,27 @@ mod tests {
         }
     }
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn subscription_requires_explicit_opt_in() {
+        let mut m = Manifest {
+            id: "sample-llm".into(), name: "Sample".into(), category: "assistant".into(),
+            kind: "rust".into(), api: 2, arch: arch().into(), main: "plugin".into(),
+            provides: vec!["llm".into(), "llm_chatgpt".into()], ..Default::default()
+        };
+        assert!(m.validate().is_err());
+        m.settings.push(Setting { key: "use_chatgpt".into(), kind: "bool".into(),
+            label: "ChatGPT".into(), default: Some(json!(true)), ..Default::default() });
+        assert!(m.validate().is_err());
+        m.settings[0].default = Some(json!(false));
+        m.validate().unwrap();
+        m.api = 1;
+        assert!(m.validate().is_err());
+        m.api = 2;
+        m.provides.remove(0);
+        assert!(m.validate().is_err());
+    }
 
     #[test]
     fn manifest_errors_explain_options_and_actions() {

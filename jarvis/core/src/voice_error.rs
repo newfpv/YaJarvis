@@ -119,6 +119,9 @@ impl VoiceFailure {
             "или добавьте ключ с другого аккаунта"
         };
         match self.kind {
+            FailureKind::MissingConfig if self.provider == "none" => {
+                "Джарвис не настроен: выберите голосовой движок в настройках ассистента.".into()
+            }
             FailureKind::MissingConfig => {
                 format!("Джарвис не настроен: подключите {svc} в настройках.")
             }
@@ -567,7 +570,8 @@ pub fn classify(
             let kind = if provider == "chatgpt" { chatgpt_limit_kind(&lower) } else { FailureKind::QuotaMinute };
             return mk(stage, kind, retry_after_s, "Подождите окончания ограничения или переключите ассистента на другой движок.", true);
         }
-        return mk(stage, FailureKind::MissingConfig, None, "Откройте «Подключения» и настройте выбранный сервис.", false);
+        let action = if provider == "none" { "Откройте ассистента в панели и выберите голосовой движок." } else { "Откройте «Подключения» и настройте выбранный сервис." };
+        return mk(stage, FailureKind::MissingConfig, None, action, false);
     }
 
     // Подтверждённый сбой локального VPN-туннеля (никогда не объявляем по обычному таймауту!).
@@ -770,6 +774,15 @@ mod tests {
     #[test]
     fn classifies_quota_auth_vpn_and_network_accurately() {
         let tz = TimeZone::get("Europe/Moscow").unwrap();
+
+        // Движок не выбран вовсе: называть OpenAI незачем (#478).
+        let unset = classify("none", Stage::Config, "Выберите голосовой движок в настройках ассистента", None, false);
+        assert_eq!(unset.kind, FailureKind::MissingConfig);
+        let phrase = unset.alice_phrase(&tz);
+        assert!(phrase.contains("выберите голосовой движок") && !phrase.contains("Опен"), "{phrase}");
+        assert!(unset.action.contains("голосовой движок"));
+        let no_key = classify("openai", Stage::Config, "Добавьте ключ OpenAI", None, false);
+        assert!(no_key.alice_phrase(&tz).contains("подключите Опен Эй Ай"));
 
         let rpm = classify(
             "gemini",

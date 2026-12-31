@@ -388,6 +388,13 @@ fn refusal(err: &str, sent_hwid: bool) -> String {
     }
 }
 
+fn is_dummy_user(raw: &str) -> bool {
+    let user = raw.replace('-', "").to_ascii_lowercase();
+    !user.is_empty()
+        && (user.bytes().all(|b| b == b'0')
+            || (user.len() >= 16 && user.bytes().all(|b| b == user.as_bytes()[0])))
+}
+
 /// Узел-заглушка «в никуда». Такими Remnawave отвечает неподдерживаемому приложению,
 /// а также истёкшей, отключённой или исчерпанной подписке: текст — в названии узла.
 fn is_stub_link(link: &str) -> bool {
@@ -395,14 +402,18 @@ fn is_stub_link(link: &str) -> bool {
         return false;
     };
     let host = url.host_str().unwrap_or("").trim_start_matches('[').trim_end_matches(']');
-    let nowhere = host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_unspecified() || ip.is_loopback());
-    let user = url.username().replace('-', "");
-    nowhere
-        || matches!(url.port(), Some(0 | 1))
-        || (!user.is_empty() && user.bytes().all(|b| b == b'0'))
+    let ip = host.parse::<std::net::IpAddr>().ok();
+    let is_unspec = ip.is_some_and(|ip| ip.is_unspecified());
+    let is_loopback = host.eq_ignore_ascii_case("localhost") || ip.is_some_and(|ip| ip.is_loopback());
+    let security = url
+        .query_pairs()
+        .find(|(k, _)| k.eq_ignore_ascii_case("security"))
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .unwrap_or_default();
+    let no_tls = security.is_empty() || security == "none";
+    let bad_port = matches!(url.port(), Some(0 | 1));
+    let dummy_user = is_dummy_user(url.username());
+    is_unspec || bad_port || dummy_user || (is_loopback && no_tls)
 }
 
 /// Все узлы — заглушки. Отдельные заглушки среди настоящих узлов (срок, трафик) не мешают.
@@ -447,10 +458,12 @@ async fn fetch_as_clients(
         let err = match send_fetch(&client, url, headers).await {
             Ok((title, body)) => match parse_body(&body) {
                 // Заглушку считаем отказом этому приложению и пробуем следующее.
+                // Сохраняем ответ более нового кандидата (v2rayNG/Happ), т.к. YaJarvis часто получает общую заглушку.
                 Ok(parsed) if is_stub_list(&parsed) => {
-                    stub.get_or_insert_with(|| {
-                        parse_node_fallback(&parsed.links[0]).name.chars().take(120).collect()
-                    });
+                    let name: String = parse_node_fallback(&parsed.links[0]).name.chars().take(120).collect();
+                    if stub.is_none() || !name.trim().is_empty() {
+                        stub = Some(name);
+                    }
                     continue;
                 }
                 Ok(parsed) => {
@@ -1581,6 +1594,10 @@ vless://22222222-2222-2222-2222-222222222222@fi.example.org:8443?type=ws&securit
         assert!(!is_stub_list(&list(&[STUB, REAL])));
         assert!(!is_stub_list(&list(&[REAL])));
         assert!(!is_stub_list(&list(&[])));
+        // Реальный локальный туннель (TLS/Reality с живым UUID и портом) — не заглушка.
+        assert!(!is_stub_list(&list(&[
+            "vless://9b8c7d6e-5f4a-4b3c-8d2e-1f0a9b8c7d6e@127.0.0.1:443?security=reality&sni=example.org#LocalTunnel"
+        ])));
     }
 
     #[tokio::test]

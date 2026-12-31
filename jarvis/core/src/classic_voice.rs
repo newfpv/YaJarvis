@@ -859,7 +859,7 @@ impl Classic {
                     // У Gemini лимит TTS считается по запросам (на бесплатном ключе небольшой),
                     // поэтому потоковый LLM→TTS включается только двумя флагами: разрешением
                     // в настройках ключа Gemini и переключателем в профиле ассистента.
-                    let stream_llm_to_tts = allows_llm_to_tts_stream(
+                    let stream_llm_to_tts = context.profile.effective_tts_engine() != "alice" && allows_llm_to_tts_stream(
                         context.profile.effective_tts_engine(),
                         context.settings.gemini_tts_stream_allowed,
                         context.profile.gemini_tts_stream,
@@ -1266,6 +1266,35 @@ impl Classic {
     async fn speak(&self, context: &Context, text: &str, generation: u64) -> Result<(), String> {
         self.check_prompt_access()?;
         let provider = context.profile.effective_tts_engine();
+        if provider == "alice" {
+            if self.silenced(generation) || text.trim().is_empty() { return Ok(()); }
+            if context.settings.standalone_no_alice || !crate::alice::present() {
+                return Err("Штатная Алиса недоступна".into());
+            }
+            let _sounding = Sounding::new(&self.sounding);
+            let phrase = text.to_owned();
+            // При отмене задачи закрывается приёмник, и поток останавливает свою озвучку.
+            let (stop, guard) = tokio::sync::oneshot::channel::<()>();
+            let mut speech = tokio::task::spawn_blocking(move || {
+                crate::alice::vocalize(&phrase, Duration::from_secs(90), || stop.is_closed())
+            });
+            loop {
+                tokio::select! {
+                    result = &mut speech => {
+                        result.map_err(|_| "Сбой озвучки Алисы")??;
+                        if !self.silenced(generation) { self.dialog.heard_voice(); }
+                        return Ok(());
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                        if self.silenced(generation) {
+                            drop(guard);
+                            let _ = speech.await;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
         if provider == "none" {
             crate::lat::mark("TTS: старт");
             let ok = !text.starts_with("Не ")

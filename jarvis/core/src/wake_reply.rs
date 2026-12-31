@@ -171,7 +171,7 @@ impl ReplySet {
 
 
 fn tts_missing_for_replies(host: &crate::plugins::Host, settings: &Settings, profile: &Profile) -> String {
-    if profile.is_classic() && profile.effective_tts_engine() == "none" {
+    if profile.is_classic() && matches!(profile.effective_tts_engine(), "none" | "alice") {
         return "Озвучка отключена (выбран режим «Без озвучки»)".into();
     }
     crate::engine::tts_missing(host, settings, profile)

@@ -1687,6 +1687,8 @@ pub fn tts_missing(host: &Host, s: &Settings, p: &Profile) -> String {
         return key_missing(host, s, &p.engine);
     }
     match p.effective_tts_engine() {
+        "alice" if s.standalone_no_alice || !alice::present() => "Включите штатную Алису на колонке".into(),
+        "alice" => String::new(),
         "none" => String::new(),
         "openai" => key_missing(host, s, "openai"),
         "elevenlabs" => key_missing(host, s, "elevenlabs"),
@@ -7437,6 +7439,9 @@ impl Engine {
         &self, profile: &Profile, trimmed: &str, limit: Duration, cancelled: &impl Fn() -> bool, for_dialog: bool,
     ) -> Result<voice_preview::Sample, String> {
         let s = self.store.get();
+        if profile.is_classic() && profile.effective_tts_engine() == "alice" {
+            return Err("Алиса говорит прямо на колонке и не возвращает аудиофайл".into());
+        }
         if profile.is_classic() && profile.effective_tts_engine() == "none" {
             return Err("У выбранного ассистента отключена озвучка".into());
         }
@@ -7549,6 +7554,10 @@ impl Engine {
             return Err(missing);
         }
         let t0 = Instant::now();
+        if p.is_classic() && p.effective_tts_engine() == "alice" {
+            let _ = started.send(());
+            return alice::vocalize(text, Duration::from_secs(40), || self.speech_epoch.load(Ordering::SeqCst) != epoch);
+        }
         let sess = self.open_say_session(&s, &p, READ_ALOUD);
         if let Err(err) = sess.ready(Duration::from_secs(10)) {
             sess.close();
@@ -7646,6 +7655,10 @@ impl Engine {
             return Err(missing);
         }
         let t0 = Instant::now();
+        if p.is_classic() && p.effective_tts_engine() == "alice" {
+            alice::vocalize(text, limit, || self.speech_epoch.load(Ordering::SeqCst) != epoch)?;
+            return Ok(false);
+        }
         let sess = self.open_say_session(&s, &p, READ_ALOUD);
         let max_record_secs = if matches!(cache, SayCache::HomeAssistant) { 21 } else { 5 };
         // A second read request could arrive while the first answer is still in flight.

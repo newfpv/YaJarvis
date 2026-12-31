@@ -119,22 +119,30 @@ fn nightly(name: &str) -> bool {
     name.starts_with("nightly-") && name.ends_with(".zip")
 }
 
+fn is_local_dir(path: &Path, root_dev: u64) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && device(&m) == root_dev)
+}
+
+fn is_local_file(path: &Path, root_dev: u64) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && device(&m) == root_dev)
+}
+
 /// Снимок занятого места. `names` — подписи плагинов по id.
 fn snapshot(data: &Path, names: &[(String, String)], now: SystemTime) -> Value {
-    let root_dev = std::fs::metadata(data).map(|m| device(&m)).unwrap_or(0);
+    let root_dev = std::fs::symlink_metadata(data).map(|m| device(&m)).unwrap_or(0);
     let mut groups: HashMap<&str, u64> = HashMap::new();
     let mut plugins: Vec<(String, u64)> = Vec::new();
     for entry in std::fs::read_dir(data).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let group = group_of(&name);
-        if name == "plugins" {
+        if name == "plugins" && is_local_dir(&entry.path(), root_dev) {
             // Свои строки у папок плагинов; недокачанное и запасные копии идут в общий счёт группы.
             for plugin in std::fs::read_dir(entry.path()).into_iter().flatten().flatten() {
                 let id = plugin.file_name().to_string_lossy().into_owned();
                 let mut size = Sizes::default();
                 walk(&plugin.path(), root_dev, now, &mut size);
                 *groups.entry("plugins").or_default() += size.bytes;
-                if crate::plugins::valid_id(&id) && plugin.file_type().is_ok_and(|t| t.is_dir()) {
+                if crate::plugins::valid_id(&id) && is_local_dir(&plugin.path(), root_dev) {
                     plugins.push((id, size.bytes));
                 }
             }
@@ -148,9 +156,12 @@ fn snapshot(data: &Path, names: &[(String, String)], now: SystemTime) -> Value {
         *groups.entry("leftovers").or_default() += stale;
     }
     // Хранилище Lua-плагина лежит отдельным файлом: прибавляем к его строке.
-    for (id, bytes) in &mut plugins {
-        if let Ok(meta) = std::fs::symlink_metadata(data.join("plugins-data").join(format!("{id}.json"))) {
-            *bytes += used(&meta);
+    if is_local_dir(&data.join("plugins-data"), root_dev) {
+        for (id, bytes) in &mut plugins {
+            let p = data.join("plugins-data").join(format!("{id}.json"));
+            if let Ok(meta) = std::fs::symlink_metadata(&p) && meta.is_file() && device(&meta) == root_dev {
+                *bytes += used(&meta);
+            }
         }
     }
     plugins.retain(|(_, bytes)| *bytes > 0);
@@ -163,8 +174,8 @@ fn snapshot(data: &Path, names: &[(String, String)], now: SystemTime) -> Value {
             // Сколько освободит кнопка: у журналов и копий это меньше, чем группа занимает.
             let clearable = match *id {
                 "cache" | "leftovers" => bytes,
-                "logs" => used_by(&old_logs(data)),
-                "backups" => used_by(&old_backups(data)),
+                "logs" => used_by(&old_logs(data, root_dev)),
+                "backups" => used_by(&old_backups(data, root_dev)),
                 _ => 0,
             };
             json!({"id": id, "bytes": bytes, "clear": clear, "clearable": clearable})
@@ -177,15 +188,26 @@ fn snapshot(data: &Path, names: &[(String, String)], now: SystemTime) -> Value {
 }
 
 /// Журналы, которые уберёт очистка. Живой журнал старых установок и журнал запусков в их число не входят.
-fn old_logs(data: &Path) -> Vec<PathBuf> {
-    LOG_FILES.iter().map(|file| data.join(file)).filter(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())).collect()
+fn old_logs(data: &Path, root_dev: u64) -> Vec<PathBuf> {
+    let journal_ok = is_local_dir(&data.join("journal"), root_dev);
+    LOG_FILES
+        .iter()
+        .filter(|file| journal_ok || !file.starts_with("journal/"))
+        .map(|file| data.join(file))
+        .filter(|path| is_local_file(path, root_dev))
+        .collect()
 }
 
 /// Ночные копии, которые уберёт очистка: все, кроме самой новой (в имени дата).
-fn old_backups(data: &Path) -> Vec<PathBuf> {
+fn old_backups(data: &Path, root_dev: u64) -> Vec<PathBuf> {
     let dir = data.join("backups");
+    if !is_local_dir(&dir, root_dev) {
+        return Vec::new();
+    }
     let mut copies: Vec<String> = std::fs::read_dir(&dir).into_iter().flatten().flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned()).filter(|name| nightly(name)).collect();
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| nightly(name) && is_local_file(&dir.join(name), root_dev))
+        .collect();
     copies.sort_by(|a, b| b.cmp(a));
     copies.iter().skip(1).map(|name| dir.join(name)).collect()
 }
@@ -209,15 +231,15 @@ fn remove(path: &Path) -> u64 {
     freed
 }
 
-fn remove_stale_tmp(dir: &Path, now: SystemTime, top: bool) -> u64 {
+fn remove_stale_tmp(dir: &Path, root_dev: u64, now: SystemTime, top: bool) -> u64 {
     let mut freed = 0;
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Ok(meta) = std::fs::symlink_metadata(entry.path()) else { continue };
         if meta.is_dir() {
-            // В папки плагинов не заходим: что там временное, знает только сам плагин.
-            if !(top && matches!(name.as_str(), "plugins" | "plugins-data")) {
-                freed += remove_stale_tmp(&entry.path(), now, false);
+            // В папки плагинов и на другие разделы не заходим.
+            if device(&meta) == root_dev && !(top && matches!(name.as_str(), "plugins" | "plugins-data")) {
+                freed += remove_stale_tmp(&entry.path(), root_dev, now, false);
             }
         } else if stale_tmp(&name, &meta, now) && std::fs::remove_file(entry.path()).is_ok() {
             freed += used(&meta);
@@ -228,18 +250,19 @@ fn remove_stale_tmp(dir: &Path, now: SystemTime, top: bool) -> u64 {
 
 /// Очистка одной группы. None — такую группу здесь не чистят.
 fn clear_group(data: &Path, id: &str, now: SystemTime) -> Option<u64> {
+    let root_dev = std::fs::symlink_metadata(data).map(|m| device(&m)).unwrap_or(0);
     Some(match id {
         "cache" => ["say-cache", "voice-samples"].iter().map(|dir| {
             let dir = data.join(dir);
             // Папка-ссылка ведёт не к нам: в неё не заходим. Саму папку оставляем, ядро кладёт в неё новые фразы.
-            if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            if !is_local_dir(&dir, root_dev) {
                 return 0;
             }
             std::fs::read_dir(&dir).into_iter().flatten().flatten().map(|e| remove(&e.path())).sum::<u64>()
         }).sum(),
-        "leftovers" => remove_stale_tmp(data, now, true),
-        "logs" => old_logs(data).iter().map(|path| remove(path)).sum(),
-        "backups" => old_backups(data).iter().map(|path| remove(path)).sum(),
+        "leftovers" => remove_stale_tmp(data, root_dev, now, true),
+        "logs" => old_logs(data, root_dev).iter().map(|path| remove(path)).sum(),
+        "backups" => old_backups(data, root_dev).iter().map(|path| remove(path)).sum(),
         _ => return None,
     })
 }
@@ -434,14 +457,33 @@ mod tests {
         let dir = scratch("links");
         let outside = scratch("outside");
         put(&outside.join("precious.bin"), 50_000);
+        put(&outside.join("jarvis.log"), 12_000);
+        put(&outside.join("nightly-2026-12-20.zip"), 12_000);
         std::os::unix::fs::symlink(&outside, dir.join("say-cache")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("journal")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("backups")).unwrap();
         std::fs::create_dir_all(dir.join("voice-samples")).unwrap();
         std::os::unix::fs::symlink(&outside, dir.join("voice-samples/link")).unwrap();
         let view = snapshot(&dir, &[], SystemTime::now());
         assert!(bytes(&view, "cache") < 20_000, "чужая папка не наша");
-        clear_group(&dir, "cache", SystemTime::now()).unwrap();
+        assert_eq!(clear_group(&dir, "cache", SystemTime::now()), Some(0));
+        assert_eq!(clear_group(&dir, "logs", SystemTime::now()), Some(0));
+        assert_eq!(clear_group(&dir, "backups", SystemTime::now()), Some(0));
         assert!(outside.join("precious.bin").exists());
+        assert!(outside.join("jarvis.log").exists());
+        assert!(outside.join("nightly-2026-12-20.zip").exists());
         assert!(!dir.join("voice-samples/link").exists(), "сама ссылка убрана");
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(outside);
+
+        let dir = scratch("backup-link");
+        let outside = scratch("backup-outside");
+        put(&outside.join("real.zip"), 12_000);
+        put(&dir.join("backups/nightly-2026-12-28.zip"), 6_000);
+        std::os::unix::fs::symlink(outside.join("real.zip"), dir.join("backups/nightly-2026-12-27.zip")).unwrap();
+        assert_eq!(clear_group(&dir, "backups", SystemTime::now()), Some(0));
+        assert!(outside.join("real.zip").exists());
+        assert!(dir.join("backups/nightly-2026-12-27.zip").exists());
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(outside);
     }

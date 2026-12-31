@@ -50,6 +50,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "wake_enabled",
         "wake_interrupt",
         "voice_barge_in",
+        "log_stt_text",
         "ignore_mentions",
         "keep_assistant",
         "whisper_reply",
@@ -952,6 +953,20 @@ mod tests {
         patch_settings(&mut s, &json!({"echo_raw_mic": true, "alice_wake_channels": true})).unwrap();
         let s: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
         assert_eq!(on(&s), [true; 2]);
+    }
+
+    #[test]
+    fn transcript_logging_is_opt_in_and_reversible() {
+        let mut s = Settings::default();
+        assert!(!s.log_stt_text);
+        for enabled in [true, false] {
+            patch_settings(&mut s, &json!({"log_stt_text": enabled})).unwrap();
+            s = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+            assert_eq!(s.log_stt_text, enabled);
+        }
+        let mut old = serde_json::to_value(s).unwrap();
+        old.as_object_mut().unwrap().remove("log_stt_text");
+        assert!(!serde_json::from_value::<Settings>(old).unwrap().log_stt_text);
     }
 
     #[test]

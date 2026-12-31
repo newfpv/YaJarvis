@@ -1414,13 +1414,8 @@ impl Tools {
                 .as_ref()
                 .map(|ctx| (ctx.user_turn)().text));
             let normalized = normalize_play_music_query(&q, user_text.as_deref());
-            if self.prompt_access.is_none() && normalized != q
-                && let Some(u) = user_text.as_deref()
-            {
-                log::info!(
-                    "play_music: модель передала «{q}», но пользователь сказал «{}» — уточняю запрос («{normalized}»)",
-                    crate::plugins::clip(u, 80)
-                );
+            if normalized != q && user_text.is_some() {
+                log::info!("play_music: уточнён запрос");
             }
             let src = field("source");
             let mut source = (!src.is_empty()).then_some(src);
@@ -1436,9 +1431,7 @@ impl Tools {
                 && let Some(user) = user_text.as_deref()
                 && let Some(drop_source) = guessed_music(&self.host.music_providers(), &normalized, user)
             {
-                if self.prompt_access.is_none() {
-                    log::info!("play_music: попросили просто музыку, а модель передала «{normalized}» — включаю основной источник");
-                }
+                log::info!("play_music: выбран основной источник");
                 normalized = "музыка".into();
                 if drop_source {
                     source = None;
@@ -1485,13 +1478,8 @@ impl Tools {
                 .as_ref()
                 .map(|ctx| (ctx.user_turn)().text);
             let normalized = normalize_music_control_command(&c, user_text.as_deref());
-            if self.prompt_access.is_none() && normalized != c
-                && let Some(u) = user_text.as_deref()
-            {
-                log::info!(
-                    "music_control: модель передала «{c}», но пользователь сказал «{}» без «назад» — перематываю вперёд («{normalized}»)",
-                    crate::plugins::clip(u, 80)
-                );
+            if normalized != c && user_text.is_some() {
+                log::info!("music_control: уточнено направление");
             }
             let reply = self.music_call(m(normalized)).await;
             // Короткая просьба «останови музыку» — это и конец разговора: возвращаться к прежней теме незачем.
@@ -1589,12 +1577,7 @@ impl Tools {
                 || snap.since_last_user_chunk > Duration::from_secs(15)
                 || fastcmd::has_stop_negation(&snap.text)
             {
-                if self.prompt_access.is_none() {
-                    log::info!(
-                        "end_conversation отклонён (turn={}, turns={}, complete={}, text=«{}»)",
-                        snap.turn_id, snap.user_turns, snap.turn_complete, crate::plugins::clip(&snap.text, 120)
-                    );
-                }
+                log::info!("end_conversation отклонён");
                 return DENIED.into();
             }
             let approved = if fastcmd::has_user_stop_intent(&snap.text) {
@@ -1625,17 +1608,12 @@ impl Tools {
             };
             if self.prompt_denied() { return "Разрешение на разговор отозвано.".into(); }
             if approved {
-                if self.prompt_access.is_none() {
-                    log::info!("end_conversation подтверждён по реплике пользователя: «{}»", crate::plugins::clip(&snap.text, 120));
-                }
+                log::info!("end_conversation подтверждён");
                 ctx.stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
                 (ctx.stop_session)();
                 return "Разговор остановлен по просьбе пользователя. Молчи.".into();
             }
-            if self.prompt_access.is_none() {
-                log::info!("end_conversation отклонён: реплика пользователя «{}» не содержит просьбы остановиться",
-                    crate::plugins::clip(&snap.text, 120));
-            }
+            log::info!("end_conversation отклонён, просьба остановиться не подтверждена");
             return DENIED.into();
         }
         if name == "review_current_wake" {
@@ -1750,11 +1728,8 @@ impl Tools {
                         sched_args["kind"]=json!("alarm");
                     }
                 }
-                if normalize_schedule_args(&mut sched_args, user_text.as_deref()) && self.prompt_access.is_none() {
-                    log::info!(
-                        "schedule: перенаправляю ошибочный set_timer → set_alarm (фраза: «{}»)",
-                        crate::plugins::clip(user_text.as_deref().unwrap_or(""), 80)
-                    );
+                if normalize_schedule_args(&mut sched_args, user_text.as_deref()) {
+                    log::info!("schedule: set_timer → set_alarm");
                 }
                 let (now, alarm_button_only) = self.store.with(|s| (s.now(), s.alarm_button_only));
                 let default_dismiss = if alarm_button_only {
@@ -1844,7 +1819,6 @@ impl Tools {
             return match tokio::task::spawn_blocking(move || crate::alice::text(&c2, !alice_responds)).await.unwrap_or_else(|e| Err(e.to_string())) {
                 Err(e) => format!("Алиса недоступна: {e}"),
                 Ok(()) => {
-                    if self.prompt_access.is_none() { log::info!("инструмент: «{cmd}» → Алисе"); }
                     if alice_responds {
                         "Команда передана. Алиса ответит своим голосом. Не утверждай, что команда выполнена.".into()
                     } else {
@@ -1872,9 +1846,6 @@ impl Tools {
                 self.host.call_tool_by(name, &args, speaker.as_ref(), turn.as_ref()).await
             };
             if let Some(res) = result {
-                if self.prompt_access.is_none() {
-                    log::info!("инструмент плагина {name} → {}", crate::plugins::clip(&res, 200));
-                }
                 if name == "get_weather" {
                     crate::led::show_weather_text(&res);
                 }

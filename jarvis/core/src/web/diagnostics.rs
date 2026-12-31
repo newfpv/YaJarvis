@@ -1283,6 +1283,7 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
         match lines {
             Ok(items) if !items.is_empty() => {
                 for line in items {
+                    if !reportable_line(&line) { continue; }
                     let _ = writeln!(out, "{}", redact_secrets(line, extra_secrets));
                 }
             }
@@ -1832,4 +1833,14 @@ openai: [REDACTED]"));
         assert!(report_text.contains("[maind.log (архив — Алиса выключена)]"));
         assert!(!report_text.contains("\n[maind.log]\n"));
     }
+}
+
+fn reportable_line(line: &str) -> bool {
+    !line.contains("STT [transcript]")
+}
+
+#[test]
+fn report_filters_transcript_markers_but_keeps_timing() {
+    assert!(!reportable_line("STT [transcript]"));
+    assert!(reportable_line("STT elapsed_ms=240"));
 }

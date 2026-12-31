@@ -166,6 +166,7 @@ pub struct Dialog {
     stop_requested: AtomicBool,
     stop_all_requested: AtomicBool,
     /// Запись отправленного в облако звука (0 — ещё ничего не отправляли).
+    pub(crate) log_settings: std::sync::OnceLock<crate::settings::Store>,
     tape: std::sync::atomic::AtomicU64,
 }
 
@@ -203,6 +204,7 @@ impl Dialog {
             followups_blocked: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
             stop_all_requested: AtomicBool::new(false),
+            log_settings: Default::default(),
             tape: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -521,7 +523,20 @@ impl Dialog {
         self.finish_transcript(d, true);
     }
 
+    fn diagnostic_text(&self, d: &str) -> Option<String> {
+        let text = d.trim();
+        if text.is_empty() || !self.log_settings.get()?.with(|s| s.log_stt_text) {
+            return None;
+        }
+        // One bounded, quoted line even if the transcript contains control characters.
+        let mut chars = text.chars();
+        let mut line: String = chars.by_ref().take(512).collect();
+        if chars.next().is_some() { line.push('…'); }
+        Some(format!("{line:?}"))
+    }
+
     fn finish_transcript(&self, d: &str, streamed: bool) {
+        let diagnostic = self.diagnostic_text(d);
         let mut st = self.st.lock().unwrap();
         if st.reading_saved_answer && self.followups_blocked() {
             return;
@@ -537,6 +552,9 @@ impl Dialog {
         let correcting = streamed && st.turn != 0 && !st.user_finalized && !st.turn_user.is_empty();
         if !correcting {
             self.begin_user_fragment(&mut st, now);
+        }
+        if let Some(line) = diagnostic {
+            log::info!("STT [transcript] turn={} {}", st.turn, line);
         }
         let d_trim = d.trim();
         if !d_trim.is_empty() {
@@ -892,6 +910,22 @@ fn turn_answer(st: &DState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_toggle_applies_to_open_dialog() {
+        let dir = std::env::temp_dir().join(format!("voice-log-{}-{}", std::process::id(), crate::settings::rand_hex(8)));
+        std::fs::create_dir(&dir).unwrap();
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let d = Dialog::new(Arc::new(Journal::default()), "test", "test");
+        assert!(d.log_settings.set(store.clone()).is_ok());
+        assert_eq!(d.diagnostic_text("тест"), None);
+        for on in [true, false] {
+            store.update::<std::io::Error>(|s| { s.log_stt_text = on; Ok(()) }).unwrap();
+            assert_eq!(d.diagnostic_text("раз\nдва").as_deref(), on.then_some("\"раз\\nдва\""));
+            assert_eq!(d.diagnostic_text("  "), None);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn unsolicited_greeting_does_not_answer_a_plugin_question() {

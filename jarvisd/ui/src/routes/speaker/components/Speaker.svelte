@@ -596,6 +596,9 @@
 {/snippet}
 
 {#snippet diagnosticsFields()}
+  {@render toggle("Текст распознанных фраз в логах", "log_stt_text", !!settings.log_stt_text,
+    (value) => saveToggle("log_stt_text", value, "Запись распознанных фраз включена", "Запись распознанных фраз выключена"),
+    "В «Логи → Джарвис» по фильтру STT будут видны слова, которые услышал ассистент, в том числе случайные разговоры. Аудио не сохраняется этой настройкой. Выключение не удаляет старые записи.")}
   {@render toggle("Защита от ложных срабатываний", "counteractivation_enabled", !!settings.counteractivation_enabled,
     (value) => saveToggle("counteractivation_enabled", value, "Защита от ложных срабатываний включена", "Защита от ложных срабатываний выключена"),
     "Отличает живой голос от телевизора. Нужен модуль jarvis-bio.")}

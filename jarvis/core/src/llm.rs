@@ -514,9 +514,11 @@ async fn run_tool(
         return Ok(if access.is_some() { "Инструмент недоступен. Ответь без него.".into() } else { no_such_tool(&call.name) });
     }
     let limit = if call.name == "play_music" { 35 } else { 15 };
-    crate::lat::mark(&format!("инструмент {}: старт", call.name));
+    let started = std::time::Instant::now();
+    log::info!("инструмент {}: старт", call.name);
     let tool_result = tokio::time::timeout(Duration::from_secs(limit), tools.call(&call.name, &call.arguments)).await;
-    crate::lat::mark(&format!("инструмент {}: готов", call.name));
+    log::info!("инструмент {}: {} elapsed_ms={}", call.name,
+        if tool_result.is_ok() { "готов" } else { "таймаут" }, started.elapsed().as_millis());
     Ok(match tool_result {
         Ok(result) => result,
         Err(_) => {

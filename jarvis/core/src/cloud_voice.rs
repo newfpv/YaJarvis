@@ -1425,7 +1425,11 @@ impl Voice {
         if bytes.is_empty() {
             return Ok(());
         }
-        self.dialog.heard_voice();
+        // A GPT-Live connection keeps sending PCM during silence. Only speech
+        // should extend the idle timeout. Still forward every sample to the player.
+        if self.id != "openai" || live_audio_active(&bytes) {
+            self.dialog.heard_voice();
+        }
         let output = self.output.lock().unwrap().clone();
         if let Some(output) = output {
             for bytes in bytes.chunks(2400) {
@@ -1562,6 +1566,10 @@ fn take_eleven_calls(pending: &mut Vec<Value>, event: &Value) -> Vec<Value> {
 }
 
 /// Живая модель OpenAI по ключу API, если в профиле не выбрана другая.
+fn live_audio_active(bytes:&[u8]) -> bool {
+    bytes.chunks_exact(2).any(|v| i16::from_le_bytes([v[0],v[1]]).unsigned_abs()>80)
+}
+
 pub const LIVE_MODEL: &str = "gpt-live-1.2";
 
 /// Ответ инструмента. У GPT-Live своё имя события: `conversation.item.create` она отвергает и закрывает разговор (#209).
@@ -1899,6 +1907,14 @@ mod tests {
         assert_eq!(candidates[0].key, keys[0]);
         assert_eq!(candidates[0].model, models[1]);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn live_silence_is_not_voice_activity() {
+        assert!(!super::live_audio_active(&[0; 3200]));
+        assert!(!super::live_audio_active(&(-80i16).to_le_bytes()));
+        assert!(super::live_audio_active(&(-81i16).to_le_bytes()));
+        assert!(super::live_audio_active(&i16::MIN.to_le_bytes()));
     }
 
     #[test]

@@ -3,8 +3,8 @@
   import { S } from "#state/panelState.js";
   let { profile, visible, components } = $props();
   let rows = $state([]), selected = $state(0), offline = $state(false);
-  let now = $state(0), busy = $state(false), config = $state(null);
-  let settings = $derived(config ?? S.settings ?? {});
+  let now = $state(0);
+  let settings = $derived(S.settings ?? {});
   let classic = $derived(profile.engine === "classic");
   let run = $derived(selected ? rows.find(r=>r.id===selected) : rows[0]);
   let e = $derived(Object.fromEntries(run?.events ?? []));
@@ -19,7 +19,6 @@
   const titles = {wake:"Активация по имени", start:"Начало сессии", open:"Создана сессия", Ready:"Плеер готов", Speech:"Начало речи", EstimatedEnd:"Последний звук речи · оценка по микрофону",VadEnd:"Сигнал конца речи", NativeEnd:"Конец фразы по сигналу Алисы", Pause:"Конец фразы по паузе", Stream:"Поток STT", Batch:"Пакетный STT", Recognized:"Вопрос распознан", Plugins:"Проверка команд", Checked:"Проверка завершена", Think:"Запрос к модели", Token:"Первый фрагмент ответа", Answer:"Ответ модели получен", Tool:"Вызов инструмента", Synthesis:"Начало синтеза", Audio:"Звук передан плееру", NativeAudio:"Начало озвучки Алисы", Drained:"Плеер завершил вывод (оценка)",NativeDone:"Алиса закончила озвучку", Error:"Ошибка", Timeout:"Тайм-аут", Rejected:"Имя не подтверждено", LiveInput:"Текст вопроса",LiveText:"Текст ответа",LiveDone:"Модель завершила реплику"};
   let error = $derived(["Rejected","Error","Timeout"].find(k=>e[k]!=null));
   let match = $derived(run && run.classic === classic && (classic || run.engine===profile.engine));
-  const nativeInput = false;
   let tracks = $derived(classic ? [
     ["mic","Микрофон",e.wake??e.start,run?.stt==="alice" ? e.Stream : e.Ready??e.open,"Вход"],
     ["vad","Конец речи",run?.stt==="alice"?e.EstimatedEnd:e.Speech,run?.stt==="alice"?(e.EstimatedEnd!=null?e.Recognized:null):stop,run?.stt==="alice"?"Яндекс":e.NativeEnd!=null?"Алиса":e.Pause!=null?"Пауза":"VAD"],
@@ -33,7 +32,6 @@
     ["extra","Инструменты",e.Tool,e.Tool,"Поручения"],
     ["output","Динамик",answer,e.Drained,"Плеер"]
   ]);
-  let notice = $state("");
   $effect(()=>{
     if(!visible || !profile.id) return;
     const id=profile.id, ctrl=new AbortController();
@@ -59,7 +57,7 @@
   {:else if key==="vad"}
     <div class="pause">{@render components("pause")}<span>с</span></div>
   {:else if key==="output"}
-    <span>{classic && profile.tts_engine==="none"?"Озвучка отключена":classic && "Плеер Джарвиса"}</span>
+    <span>{classic && profile.tts_engine==="none"?"Озвучка отключена":"Плеер Джарвиса"}</span>
   {:else}
     {@render components(key)}
   {/if}
@@ -90,7 +88,7 @@
       </div>
     {/if}
     <div class="step" class:working class:seen={seen || (match && key==="vad" && e.Stream!=null && run.stt==="alice")}>
-      <div class="name"><i></i><div>{title}{classic && !nativeInput && ["mic","vad"].includes(key)?" *":""}<small>{hint}</small></div></div>
+      <div class="name"><i></i><div>{title}<small>{hint}</small></div></div>
       <div class="inputs" class:realtime={!classic}>{@render setting(key)}</div>
       <div class="meter">
         <span>{!seen && match && key==="vad" && run.stt==="alice" && e.Stream!=null?"В STT":!seen?"—":working?"идёт":start!=null && end>start ? ((key==="output" && e.NativeDone==null)||(key==="vad" && e.EstimatedEnd!=null)?"≈ ":"")+fmt(end-start) : end!=null?"+"+fmt(end):"—"}</span>
@@ -102,12 +100,12 @@
       </div>
     </div>
   {/each}
+  {#if settings.command_model}
   <div class="branch" title="Изменить в настройках «Алиса и Джарвис»">
     <span>↳ Офлайн-команды</span>
     <strong>{settings.command_model==="recognizer" ? "SpotterRecognizer" : settings.command_model==="compare" ? "Сравнение · выполняет Command" : "Command"}</strong>
   </div>
-  <small>* Применяется сразу для всех профилей колонки или выбранного плагина. Остальные изменения сохраняются с профилем.</small>
-  {#if notice}<small role="alert">{notice}</small>{/if}
+  {/if}
   {#if run}
     <details>
       <summary>События сеанса · {run.events.length} · {run.classic?"Classic":"Realtime"}</summary>

@@ -6134,6 +6134,7 @@ impl Engine {
                                 }
                                 speaking = false;
                                 x.dialog().touch();
+                                x.dialog().flow.hit(crate::flow::Event::Drained);
                                 x.playback("drained_est");
                                 events.speaking_end(false);
                                 if !x.dialog().followups_blocked() {
@@ -6251,6 +6252,7 @@ impl Engine {
                 drop(st);
                 speaking = false;
                 x.dialog().touch();
+                x.dialog().flow.hit(crate::flow::Event::Drained);
                 x.playback("drained_est");
                 events.speaking_end(false);
                 if !x.dialog().followups_blocked() {

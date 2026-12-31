@@ -185,6 +185,8 @@
                 <span class={styles.wakeNote}>Занято: {opt.owner.name}</span>
               {:else if !opt.available}
                 <span class={styles.wakeNote}>Модель не найдена на этой прошивке</span>
+              {:else if opt.value === "alice" && opt.needStandalone}
+                <span class={styles.wakeNote}>В совместном режиме назначьте имя активному профилю в «Алиса и Джарвис». Этот переключатель действует в режиме без Алисы.</span>
               {:else if opt.needStandalone}
                 <span class={styles.wakeNote}>Нужен «Режим без Алисы» в разделе «Алиса и Джарвис»</span>
               {:else if opt.value.startsWith("profile:") && !wakeTraining}
@@ -200,7 +202,7 @@
         {/each}
       </div>
       {#if wakeOptions.some((opt) => opt.checked && opt.needStandalone)}
-        <small class="muted">Включите «Режим без Алисы» в разделе «Алиса и Джарвис» и перезагрузите станцию, чтобы слово запускало выбранного ассистента.</small>
+        <small class="muted">Выбранные здесь штатные имена применяются в режиме без Алисы. Для совместной работы настройте «Алиса и Джарвис».</small>
       {:else if wakeTraining}
         <small class="muted">Свои слова можно записать и обучить в разделе <a href="/plugins/training">Обучение слова</a>.</small>
       {:else}

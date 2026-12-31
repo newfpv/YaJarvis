@@ -202,6 +202,9 @@
       }
       state = { ...state, settings: next };
       await refresh();
+      if (key === "hybrid_alice" && state.standalone?.local_wake) {
+        void followWake(changes.hybrid_alice);
+      }
       if (!signal.aborted) toast(typeof message === "function" ? message(changes) : message);
     });
   }
@@ -213,6 +216,23 @@
     const next = index < 0 ? [0, 0, 0] : [...(settings.music_eq || [0, 0, 0])];
     if (index >= 0) next[index] = value;
     await save("music_eq", () => ({ music_eq: next }), index < 0 ? "Эквалайзер сброшен" : "Эквалайзер сохранён");
+  }
+
+  let wakeCheck = 0;
+  async function followWake(value) {
+    const id = ++wakeCheck;
+    const desired = value ? "yandex" : "alice";
+    for (let attempt = 0; attempt < 26; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      if (signal.aborted || id !== wakeCheck) return;
+      try { await refresh(); } catch { continue; }
+      if (signal.aborted || id !== wakeCheck || settings.hybrid_alice !== value) return;
+      if (state.standalone?.factory_wake === desired && state.speaker?.mic) {
+        toast(value ? "«Алиса» вызывает Джарвиса" : "Штатная «Алиса» снова включена");
+        return;
+      }
+    }
+    if (!signal.aborted && id === wakeCheck) toast("Смена имени не подтверждена. Проверьте микрофон и журнал.", true);
   }
 
   function saveToggle(key, value, onMessage, offMessage) {
@@ -345,10 +365,10 @@
   </section>
 {/snippet}
 
-{#snippet toggle(label, key, checked, onChange, hint = "")}
+{#snippet toggle(label, key, checked, onChange, hint = "", blocked = false)}
   <div class="f">
     <label for={"speaker-" + key}>{label}</label>
-    <SettingSelect id={"speaker-" + key} {label} value={checked} disabled={pending.has(key)} onchange={onChange} />
+    <SettingSelect id={"speaker-" + key} {label} value={checked} disabled={blocked || pending.has(key)} onchange={onChange} />
     {#if hint}<small>{hint}</small>{/if}
   </div>
 {/snippet}
@@ -408,10 +428,19 @@
     {/each}
 {/snippet}
 
-{#snippet standaloneFields()}
+{#snippet aliceModeFields()}
   {@render toggle("Режим без Алисы", "standalone_no_alice", !!settings.standalone_no_alice,
     saveNoAlice,
-    "Таймеры, громкость, Bluetooth и умный дом — у Джарвиса. Переключается сразу; если микрофоны или часы не подхватятся, перезагрузите колонку.")}
+    settings.hybrid_alice ? "Сначала отключите вызов Джарвиса по имени «Алиса»." : "Джарвис управляет таймерами, громкостью, Bluetooth и умным домом. Штатный ассистент отключается.",
+    !settings.standalone_no_alice && (!!settings.hybrid_alice || pending.has("hybrid_alice") || state.standalone?.factory_wake === "switching"))}
+  {@render toggle("Использовать «Алиса» в контуре Джарвиса", "hybrid_alice", !!settings.hybrid_alice,
+    (value) => saveToggle("hybrid_alice", value, state.standalone?.local_wake ? "Переключаю модель на «Яндекс»" : "Проверяю имя", state.standalone?.local_wake ? "Возвращаю штатную «Алису»" : "Дополнительный вызов отключён"),
+    settings.standalone_no_alice ? "Сначала выключите режим без Алисы."
+      : state.standalone?.factory_wake === "switching" ? "Переключаю модель. Микрофон скоро подключится."
+      : state.standalone?.alice_wake_available === false ? "На колонке нет модели «Алиса»."
+      : !state.standalone?.local_wake && state.standalone?.factory_wake !== "yandex" ? "Выберите имя «Яндекс» в приложении «Дом с Алисой», затем обновите страницу."
+      : "«Алиса» вызывает активный профиль Джарвиса, «Яндекс» — штатного ассистента. Имя профиля тоже работает.",
+    !settings.hybrid_alice && (!!settings.standalone_no_alice || pending.has("standalone_no_alice") || state.standalone?.alice_wake_available === false))}
   {#if state.standalone?.reboot_required}
     <div class="f">
       <label for="speaker-reboot">{settings.standalone_no_alice ? "Алиса ещё работает" : "Алиса ещё не вернулась"}</label>
@@ -427,6 +456,9 @@
     <p class="muted">Микрофон работает в резервном режиме без штатного VQE/шумоподавления — на громкой музыке распознавание может ухудшаться.</p>
   {/if}
 
+{/snippet}
+
+{#snippet standaloneFields()}
   {#if !settings.standalone_no_alice}
   {@render toggle("Локальные таймеры и будильники", "native_timers", settings.native_timers !== false,
     (value) => saveToggle("native_timers", value, "Локальные таймеры и будильники включены", "Локальные таймеры и будильники выключены"),
@@ -445,6 +477,19 @@
       (value) => saveToggle("offline_home_commands", value, "Офлайн-команды умного дома включены", "Офлайн-команды умного дома выключены"),
       "«Включи свет», «закрой шторы» — без слова активации и без интернета.")}
   {/if}
+  <div class="f">
+    <label for="command-model">Обработчик офлайн-команд</label>
+    <select id="command-model" value={settings.command_model || "command"} disabled={pending.has("command_model")}
+      onchange={(event) => {
+        const mode = event.currentTarget.value;
+        void save("command_model", () => ({ command_model: mode }), "Модель команд сохранена");
+      }}>
+      <option value="command">Command</option>
+      <option value="compare" disabled={!state.standalone?.recognizer_ready}>Сравнить обе</option>
+      <option value="recognizer" disabled={!state.standalone?.recognizer_ready}>SpotterRecognizer</option>
+    </select>
+    <small>{#if !state.standalone?.recognizer_ready}Доступен только Command.{:else if settings.command_model === "compare"}Command выполняет короткие команды. Результаты обеих моделей можно сравнить в логах.{:else}Распознаёт короткие команды для музыки, громкости и умного дома.{/if}</small>
+  </div>
 {/snippet}
 
 
@@ -638,9 +683,31 @@
 {/snippet}
 
 {#snippet diagnosticsFields()}
+  <div class="f">
+    <label for="classic-mic">Звук для распознавания в Classic</label>
+    <select id="classic-mic" value={settings.classic_mic || "auto"} disabled={pending.has("classic_mic")}
+      onchange={(event) => {
+        const value = event.currentTarget.value;
+        void save("classic_mic", () => ({classic_mic: value}), "Обработка изменится со следующего диалога");
+      }}>
+      <option value="auto">Авто · обработка Джарвиса</option>
+      <option value="vqe">Только штатный звук VQE</option>
+      <option value="compare">Сравнить VQE и Авто в логах</option>
+    </select>
+    <small>В режиме сравнения распознаётся только «Авто». В логах появятся уровни обоих сигналов без записи звука. Выбор действует со следующего диалога. Защита от собственного голоса остаётся включённой.</small>
+    {#if settings.echo_raw_mic}
+      <small>В «Авто» включено усиленное эхоподавление с сырого микрофона. Отключите его для сравнения с обработкой после VQE.</small>
+    {/if}
+  </div>
   {@render toggle("Проверять речь перед распознаванием", "classic_native_vad", settings.classic_native_vad !== false,
     (value) => saveToggle("classic_native_vad", value, "Проверка речи со следующего диалога включена", "Проверка речи со следующего диалога выключена"),
     "В классическом режиме штатный детектор Станции отсеивает шум до отправки звука в STT. Может пропустить тихие слова. Действует со следующего диалога при наличии модели.")}
+  {@render toggle("Учитывать конец речи по сигналу Алисы", "classic_native_end", !!settings.classic_native_end,
+    (value) => saveToggle("classic_native_end", value, "Конец речи будет проверять и Алиса", "Оставлена обычная пауза"),
+    "Эксперимент для Classic. Нужна проверка речи выше. При паузе до 700 мс Джарвис ждёт как минимум 420 мс тишины и отменяет раннее завершение при продолжении речи. Действует со следующего диалога.")}
+  {@render toggle("Текст распознанных фраз в логах", "log_stt_text", !!settings.log_stt_text,
+    (value) => saveToggle("log_stt_text", value, "Запись распознанных фраз включена", "Запись распознанных фраз выключена"),
+    "В «Логи → Джарвис» по фильтру STT будут видны слова, которые услышал ассистент, в том числе случайные разговоры. Аудио не сохраняется этой настройкой. Выключение не удаляет старые записи.")}
   {@render toggle("Защита от ложных срабатываний", "counteractivation_enabled", !!settings.counteractivation_enabled,
     (value) => saveToggle("counteractivation_enabled", value, "Защита от ложных срабатываний включена", "Защита от ложных срабатываний выключена"),
     "Отличает живой голос от телевизора. Нужен модуль jarvis-bio.")}
@@ -823,6 +890,7 @@
 <NightMode {night} now={settings.night_now} leds={state.speaker.leds} {pending} save={saveNight} />
 
 {:else if section==="alice"}
+  {@render settingSection("Режимы работы с Алисой", "Если оба режима выключены, Алиса и Джарвис откликаются каждый на своё имя.", aliceModeFields)}
   {@render settingSection("Кто выполняет команды","Выберите, какие задачи Джарвис выполняет на колонке.",standaloneFields)}
 {:else if section==="system"}
   {#if supportsBattery && battery?.present}

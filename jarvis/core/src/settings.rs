@@ -151,6 +151,24 @@ pub struct LikedVoice {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum CommandModel {
+    #[default]
+    Command,
+    Compare,
+    Recognizer,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassicMic {
+    #[default]
+    Auto,
+    Vqe,
+    Compare,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MusicLedMode {
     CoverOne,
     Gradient,
@@ -469,8 +487,12 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "is_false")]
     pub gemini_tts_stream: bool,
     pub stt_engine: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub alice_asr: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub stt_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stt_mode: String,
     pub volume: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eleven_volume_boost: Option<bool>,
@@ -524,6 +546,10 @@ impl Profile {
             && !self.live_delegate_plugin.is_empty()).then_some(&self.live_delegate_plugin)
     }
 
+    pub fn native_stt(&self) -> bool {
+        self.is_classic() && self.alice_asr == "hybrid"
+    }
+
     pub fn is_classic(&self) -> bool {
         self.engine != "eleven_realtime"
             && (self.mode == "classic" || self.engine == "elevenlabs" || self.engine == "classic")
@@ -545,6 +571,11 @@ impl Profile {
         } else {
             self.idle_s.clamp(2.0, 60.0)
         }
+    }
+
+    pub fn openai_stream_stt(&self) -> bool {
+        self.effective_stt_engine() == "openai" && self.stt_mode != "batch"
+            && (self.stt_mode == "stream" || self.stt_model == "gpt-live-transcribe")
     }
 
     pub fn effective_stt_engine(&self) -> &str {
@@ -976,6 +1007,14 @@ pub struct Settings {
     pub voice_barge_in: bool,
     #[serde(default = "default_true")]
     pub classic_native_vad: bool,
+    #[serde(default)]
+    pub classic_native_end: bool,
+    #[serde(default)]
+    pub hybrid_alice: bool,
+    #[serde(default)]
+    pub command_model: CommandModel,
+    #[serde(default)]
+    pub classic_mic: ClassicMic,
     /// Молчать, когда имя прозвучало в чужом разговоре: говорят об ассистенте, а не с ним.
     #[serde(default = "default_true")]
     pub ignore_mentions: bool,
@@ -1238,6 +1277,10 @@ impl Default for Settings {
             wake_interrupt: true,
             voice_barge_in: true,
             classic_native_vad: true,
+            classic_native_end: false,
+            hybrid_alice: false,
+            command_model: CommandModel::Command,
+            classic_mic: ClassicMic::Auto,
             ignore_mentions: true,
             keep_assistant: true,
             whisper_reply: true,
@@ -1583,6 +1626,9 @@ impl Settings {
     }
 
     pub fn normalize(&mut self) {
+        if self.standalone_no_alice {
+            self.hybrid_alice = false;
+        }
         self.normalize_music_display(crate::hardware::station_model().id);
         self.migrate_wake_words();
         self.migrate_gemini_agent();
@@ -2574,6 +2620,19 @@ mod tests {
 
 #[cfg(test)]
 mod stt_model_tests {
+    #[test]
+    fn streaming_stt_preserves_existing_batch_profiles() {
+        let mut p = super::Profile { stt_engine:"openai".into(),stt_model:"whisper-1".into(),..Default::default() };
+        assert!(!p.openai_stream_stt());
+        p.stt_mode = "stream".into();
+        assert!(p.openai_stream_stt());
+        p.stt_mode = "auto".into();
+        p.stt_model = "gpt-live-transcribe".into();
+        assert!(p.openai_stream_stt());
+        p.stt_engine = "gemini".into();
+        assert!(!p.openai_stream_stt());
+    }
+
     #[test]
     fn realtime_scribe_models_fall_back_to_batch_model() {
         use super::batch_stt_model as m;

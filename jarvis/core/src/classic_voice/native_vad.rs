@@ -33,6 +33,8 @@ pub(super) struct Gate {
     prefix: usize,
     offset: usize,
     decision: Option<bool>,
+    pub(super) track_end: bool,
+    pending_end: Option<usize>,
 }
 
 impl Gate {
@@ -41,7 +43,7 @@ impl Gate {
         let supported = enabled && helper.is_file()
             && crate::cmdspot::model_ready(Path::new(crate::engine::HUMAN_VAD_MODEL));
         log::info!("Classic VAD: mode={}", if supported { "native" } else if enabled { "unavailable" } else { "off" });
-        Self { helper: supported.then_some(helper), probe: None, prefix: 0, offset: 0, decision: None }
+        Self { helper: supported.then_some(helper), probe: None, prefix: 0, offset: 0, decision: None, track_end: false, pending_end: None }
     }
 
     pub fn enabled(&self) -> bool { self.helper.is_some() }
@@ -49,6 +51,7 @@ impl Gate {
     pub fn reset(&mut self) {
         self.probe = None;
         self.decision = None;
+        self.pending_end = None;
         self.offset = 0;
         self.prefix = 0;
     }
@@ -61,10 +64,36 @@ impl Gate {
         self.prefix = prefix;
     }
 
+    // A native end is a hint. Ignore it during speech or a short intra-word
+    // gap. Require a local pause and a further 120 ms without renewed speech.
+    pub fn should_finish(&mut self, silence: usize, limit: usize) -> bool {
+        if !self.track_end || self.decision != Some(true) { return false; }
+        let signal = self.probe.as_mut().and_then(|p| {
+            let mut signal = None;
+            while let Ok(event) = p.events.try_recv() { signal = Some(event); }
+            signal
+        });
+        self.consider_end(signal, silence, limit)
+    }
+
+    fn consider_end(&mut self, signal: Option<bool>, silence: usize, limit: usize) -> bool {
+        if silence < 160*16 || signal == Some(true) {
+            self.pending_end = None;
+        } else if signal == Some(false) {
+            self.pending_end = Some(silence);
+        }
+        // Respect deliberately longer user pauses. A shorter configured
+        // timeout also wins without waiting for the model.
+        limit <= 700*16 && silence >= 420*16 && self.pending_end
+            .is_some_and(|at| silence >= at + 120*16)
+    }
+
     pub async fn check(&mut self, pcm: &[i16], trailing_silence: Option<usize>) -> bool {
         let Some(helper) = &self.helper else { return true };
-        if let Some(accepted) = self.decision { return accepted; }
-        let probe = self.probe.get_or_insert_with(|| Probe::new(helper.clone()));
+        if let Some(accepted) = self.decision {
+            if !self.track_end || !accepted || trailing_silence.is_some() { return accepted; }
+        }
+        let probe = self.probe.get_or_insert_with(|| Probe::new(helper.clone(),self.track_end));
         if !probe.task.is_finished() && self.offset < pcm.len() {
             let samples = &pcm[self.offset..];
             let bytes: Vec<u8> = samples.iter().flat_map(|x| x.to_le_bytes()).collect();
@@ -75,6 +104,12 @@ impl Gate {
                     probe.tx = None;
                 }
             }
+        }
+        if self.decision == Some(true) { return true; }
+        if self.track_end && probe.events.try_recv() == Ok(true) {
+            self.decision = Some(true);
+            log::info!("Classic VAD: result=speech buffered_ms={}",pcm.len()/16);
+            return true;
         }
         if trailing_silence.is_none() && !probe.task.is_finished() { return false; }
         probe.tx = None;
@@ -99,12 +134,14 @@ impl Gate {
 struct Probe {
     tx: Option<mpsc::Sender<Vec<u8>>>,
     task: JoinHandle<io::Result<bool>>,
+    events: mpsc::Receiver<bool>,
 }
 
 impl Probe {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf, track_end: bool) -> Self {
         let (tx, rx) = mpsc::channel(128);
-        Self { tx: Some(tx), task: tokio::spawn(detect(path, rx)) }
+        let (send,events) = mpsc::channel(16);
+        Self { tx: Some(tx), events, task: tokio::spawn(detect(path, rx, track_end.then_some(send))) }
     }
 }
 
@@ -112,7 +149,7 @@ impl Drop for Probe {
     fn drop(&mut self) { self.task.abort(); }
 }
 
-async fn detect(path: PathBuf, mut rx: mpsc::Receiver<Vec<u8>>) -> io::Result<bool> {
+async fn detect(path: PathBuf, mut rx: mpsc::Receiver<Vec<u8>>, events: Option<mpsc::Sender<bool>>) -> io::Result<bool> {
     let mut child = tokio::process::Command::new(path)
         .arg(crate::engine::HUMAN_VAD_MODEL)
         .env_remove("JARVIS_SPOT_CH3")
@@ -129,17 +166,24 @@ async fn detect(path: PathBuf, mut rx: mpsc::Receiver<Vec<u8>>) -> io::Result<bo
         Ok::<_, io::Error>(())
     };
     tokio::pin!(writer);
+    let mut started = false;
     let mut sent = false;
     loop {
         tokio::select! {
             status = &mut writer, if !sent => { status?; sent = true; }
             line = lines.next_line() => match line? {
                 Some(line) => {
-                    if crate::cmdspot::parse_hit_line(&line).is_some_and(|(word, _)| word == "<speech_started>") {
-                        return Ok(true);
+                    if let Some((word,_)) = crate::cmdspot::parse_hit_line(&line) {
+                        if word == "<speech_started>" {
+                            started = true;
+                            let Some(events) = &events else { return Ok(true) };
+                            let _ = events.try_send(true);
+                        } else if started && word == "<speech_finished>" && let Some(events) = &events {
+                            let _ = events.try_send(false);
+                        }
                     }
                 }
-                None => return if sent && child.wait().await?.success() { Ok(false) }
+                None => return if sent && child.wait().await?.success() { Ok(started) }
                     else { Err(io::Error::other("spotcmd unavailable")) },
             },
         }
@@ -155,7 +199,38 @@ mod tests {
         let path = std::env::temp_dir().join(format!("vad-{}", crate::settings::rand_hex(10)));
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        Gate { helper: Some(path), probe: None, prefix: 0, offset: 0, decision: None }
+        Gate { helper: Some(path), probe: None, prefix: 0, offset: 0, decision: None, track_end: false, pending_end: None }
+    }
+
+    #[test]
+    fn end_hint_needs_pause_and_is_revoked_by_resumed_speech() {
+        let mut g = Gate::new(Path::new("/no/such/station"),false);
+        assert!(!g.consider_end(Some(false), 260*16, 700*16));
+        assert!(!g.consider_end(None, 0, 700*16));
+        assert!(!g.consider_end(None, 500*16, 700*16));
+        assert!(!g.consider_end(Some(false), 320*16, 700*16));
+        assert!(!g.consider_end(None, 420*16, 700*16));
+        assert!(g.consider_end(None, 440*16, 700*16));
+        assert!(!g.consider_end(None, 440*16, 1500*16));
+        assert!(!g.consider_end(Some(true), 480*16, 700*16));
+    }
+
+    #[tokio::test]
+    async fn follow_end_after_start_in_same_process() {
+        let mut g = mock("echo 'HIT <speech_started>'; echo 'HIT <speech_finished>'; cat >/dev/null");
+        g.track_end = true;
+        g.start(0);
+        tokio::time::timeout(Duration::from_secs(2),async {
+            while !g.check(&[1;640], None).await { tokio::time::sleep(Duration::from_millis(5)).await; }
+            while g.pending_end.is_none() {
+                assert!(!g.should_finish(300*16,700*16));
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert!(g.should_finish(440*16,700*16));
+        g.reset();
+        assert!(!g.should_finish(500*16,700*16));
+        std::fs::remove_file(g.helper.unwrap()).unwrap();
     }
 
     #[test]

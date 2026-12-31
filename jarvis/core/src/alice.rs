@@ -807,6 +807,87 @@ fn request_clock_off() {
     });
 }
 
+// A second wake owner is safe only when the voice service has a single,
+ // unambiguous Yandex activation model. Unknown layouts stay disabled.
+fn mapped_wake(maps: &str) -> &'static str {
+    let mut found = "unknown";
+    for line in maps.lines() {
+        let Some((_,path)) = line.split_once("/spotter_models/activation/") else { continue };
+        let name = match path.split('/').next() {
+            Some("alisa") => "alice",
+            Some("yandex") => "yandex",
+            _ => return "unknown",
+        };
+        if found != "unknown" && found != name { return "unknown"; }
+        found = name;
+    }
+    found
+}
+
+fn configured_wake(raw: &[u8], mapped: &'static str) -> &'static str {
+    // The Station 2 cache wraps JSON in binary data. A device override may
+    // differ from the account default. Require a matching live model too.
+    #[derive(serde::Deserialize)]
+    struct WakeConfig<'a> {
+        #[serde(borrow)]
+        spotter: &'a str,
+    }
+    let marker = br#""device_config":"#;
+    let mut offsets = raw.windows(marker.len()).enumerate()
+        .filter_map(|(i, w)| (w == marker).then_some(i + marker.len()));
+    if let Some(start) = offsets.next() {
+        if offsets.next().is_some() { return "unknown"; }
+        let mut de = serde_json::Deserializer::from_slice(&raw[start..]);
+        let Ok(WakeConfig { spotter }) = serde::Deserialize::deserialize(&mut de) else {
+            return "unknown";
+        };
+        return match (mapped, spotter) {
+            ("alice", "alisa") | ("yandex", "yandex") => mapped,
+            _ => "unknown",
+        };
+    }
+    // Older caches have only a single setting.
+    let has = |key: &[u8]| raw.windows(key.len()).any(|w| w == key);
+    match (mapped, has(br#""spotter":"alisa""#), has(br#""spotter":"yandex""#)) {
+        ("alice",true,false) => "alice",
+        ("yandex",false,true) => "yandex",
+        _ => "unknown",
+    }
+}
+
+#[path = "local_wake.rs"]
+pub(crate) mod local_wake;
+
+pub(crate) fn factory_wake() -> &'static str {
+    let mut roles = voice_daemon_processes();
+    let Some((path,_)) = roles.next() else { return "unknown" };
+    if roles.next().is_some() { return "unknown"; }
+    if local_wake::enabled() { return local_wake::current(&path); }
+    let mapped = std::fs::read_to_string(path.join("maps")).map(|m| mapped_wake(&m)).unwrap_or("unknown");
+    let Ok(config) = std::fs::read("/data/quasar/data/user_config.dat") else { return "unknown" };
+    configured_wake(&config,mapped)
+}
+
+#[test]
+fn hybrid_requires_unambiguous_native_name() {
+    let y = "/system/vendor/quasar/spotter_models/activation/yandex/acoustic_model.nnet";
+    let a = "/system/vendor/quasar/spotter_models/activation/alisa/acoustic_model.nnet";
+    assert_eq!(mapped_wake(y),"yandex");
+    assert_eq!(mapped_wake(a),"alice");
+    assert_eq!(mapped_wake(&format!("{y}\n{a}")),"unknown");
+    assert_eq!(mapped_wake(""),"unknown");
+    let scoped = br#"prefix{"account_config":{"spotter":"alisa"},"device_config":{"spotter":"yandex","extra":1}}suffix"#;
+    assert_eq!(configured_wake(scoped, "yandex"), "yandex");
+    assert_eq!(configured_wake(scoped, "alice"), "unknown");
+    assert_eq!(configured_wake(br#"{"device_config":{"spotter":"yandex""#, "yandex"), "unknown");
+    assert_eq!(configured_wake(br#"{"device_config":{},"account_config":{"spotter":"yandex"}}"#, "yandex"), "unknown");
+    assert_eq!(configured_wake(br#"{"device_config":{"spotter":"alisa","spotter":"yandex"}}"#, "yandex"), "unknown");
+    let cfg = br#"{"spotter":"yandex"}"#;
+    assert_eq!(configured_wake(cfg, "yandex"),"yandex");
+    assert_eq!(configured_wake(cfg, "alice"),"unknown");
+    assert_eq!(configured_wake(br#"["spotter":"yandex","spotter":"alisa"]"#, "yandex"),"unknown");
+}
+
 pub(crate) fn voice_daemon_maps() -> Vec<String> {
     voice_daemon_processes()
         .filter_map(|(path, _)| std::fs::read_to_string(path.join("maps")).ok())

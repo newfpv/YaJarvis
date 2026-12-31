@@ -648,6 +648,18 @@ impl CmdSpotter {
         })
     }
 
+    pub fn recognizer(data: &Path, on_hit: OnHit) -> Option<Self> {
+        let dir = Path::new("/system/vendor/quasar/spotter_models/spotterRecognizer");
+        let words = model_words(dir)?;
+        if words != station_words()? { return None; }
+        let mut spot = Self::new_with_model(data, vec![dir.to_owned()], "spotterRecognizer", on_hit)?;
+        spot.words = Some(words);
+        spot.ch3 = false;
+        // Propagate Ear through the same callback path as command.
+        spot.tune_stop = true;
+        Some(spot)
+    }
+
     pub fn stop_now(&self) {
         if !self.active.load(Ordering::Acquire) && self.st.lock().unwrap().child.is_none() {
             return;
@@ -661,6 +673,10 @@ impl CmdSpotter {
     /// false — библиотека прошивки отвергла все модели, распознаватель не работает.
     pub fn usable(&self) -> bool {
         !self.st.lock().unwrap().exhausted
+    }
+
+    pub fn command_index(&self, phrase: &str) -> Option<usize> {
+        self.words.as_ref()?.iter().position(|word| word == phrase)
     }
 
     pub fn recognizes(&self, phrase: &str) -> Option<bool> {
@@ -1087,6 +1103,10 @@ fn station_words() -> Option<std::collections::BTreeSet<String>> {
     let dir = config.as_ref().and_then(|v| model_by_type(v, "command"))
         .filter(|p| model_ready(p))
         .unwrap_or(Path::new("/system/vendor/quasar/spotter_models/command"));
+    model_words(dir)
+}
+
+fn model_words(dir: &Path) -> Option<std::collections::BTreeSet<String>> {
     let text = std::fs::read_to_string(dir.join("words.txt")).ok()?;
     let words: std::collections::BTreeSet<_> = text.lines().filter_map(|line| {
         let (word, index) = line.trim().rsplit_once(char::is_whitespace)?;

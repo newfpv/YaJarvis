@@ -20,7 +20,10 @@ pub struct Classic {
     capture_epoch: AtomicU64,
     out:Mutex<Option<SyncSender<Vec<i16>>>>,audio:Mutex<Option<Receiver<Vec<i16>>>>,
     closed:AtomicBool,generation:AtomicU64,interrupted:AtomicBool,sounding:AtomicBool,stop:tokio::sync::Notify,
+    native_stt: bool,
     streaming_stt: bool,
+    mic_mode: crate::settings::ClassicMic,
+    capture_progress: Mutex<Option<std::time::Instant>>,
     lost_pcm: AtomicBool,
     capture_overflow: tokio::sync::Notify,
     capture_queued: AtomicU64,
@@ -30,7 +33,7 @@ pub struct Classic {
     last_failure:Mutex<Option<crate::voice_error::VoiceFailure>>,
     prompt_access:Option<crate::plugins::dialog_access::PromptAccess>,
 }
-enum Speech { Say(String), Result(crate::deferred::Delivery) }
+enum Speech { Native(String), Say(String), Result(crate::deferred::Delivery) }
 struct Context {
     host:Arc<Host>,tools:Arc<Tools>,settings:Settings,profile:Profile,instructions:String,phrase:String,
     prompt_access:Option<crate::plugins::dialog_access::PromptAccess>,
@@ -281,15 +284,23 @@ impl Classic {
         let context_access=prompt_access.clone();
         let (out,audio)=sync_channel(64);let (frames,mut input)=mpsc::channel(64);let (say,mut messages)=mpsc::channel(8);
         let model={let m=profile.effective_llm_model();let e=profile.effective_llm_engine();if !m.is_empty(){m}else if !e.is_empty(){e}else{&profile.backend_model}};
-        let streaming_stt = host.supports_streaming_stt(profile.effective_stt_engine());
-        let me=Arc::new(Self{dialog:Dialog::new(journal,"классический",model).with_plugin_opening(prompt_access.is_some()),frames,say,capture_epoch:AtomicU64::new(0),out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),onset:tokio::sync::Notify::new(),streaming_stt, lost_pcm: AtomicBool::new(false),capture_overflow: Default::default(),capture_queued: Default::default(),capture_peak: Default::default(),reply_echo:Default::default(),last_failure:Mutex::new(None),prompt_access});
+        let native_stt = profile.stt_engine == "alice" && profile.native_stt();
+        let openai_stream = profile.openai_stream_stt();
+        let streaming_stt = !native_stt && (openai_stream || (profile.stt_mode != "batch"
+            && host.supports_streaming_stt(profile.effective_stt_engine())));
+        let me=Arc::new(Self{native_stt,dialog:Dialog::new(journal,"классический",model).with_plugin_opening(prompt_access.is_some()),frames,say,capture_epoch:AtomicU64::new(0),out:Mutex::new(Some(out)),audio:Mutex::new(Some(audio)),closed:AtomicBool::new(false),generation:AtomicU64::new(0),interrupted:AtomicBool::new(false),sounding:AtomicBool::new(false),stop:tokio::sync::Notify::new(),onset:tokio::sync::Notify::new(),streaming_stt, mic_mode:settings.classic_mic, capture_progress:Mutex::new(None), lost_pcm: AtomicBool::new(false),capture_overflow: Default::default(),capture_queued: Default::default(),capture_peak: Default::default(),reply_echo:Default::default(),last_failure:Mutex::new(None),prompt_access});
         let single_reply = profile.single_reply;
         let history = opening.into_iter().map(|text| crate::llm::Turn {
             role: "assistant", content: text.to_owned(),
         }).collect();
         let actor=me.clone();let silence_s=profile.effective_stt_silence_s();let boost_db=settings.mic_boost_db;let barge=settings.voice_barge_in;let context=Arc::new(Context{host,tools,settings,profile,instructions,phrase,speaker,history:Mutex::new(history),gemini_pool,proxy,prompt_access:context_access});
         rt.spawn(async move {
+            log::info!("Classic MIC: mode={:?} pause_ms={} native_vad={} streaming={}",
+                actor.mic_mode, (silence_s * 1000.0).round(), context.settings.classic_native_vad, actor.streaming_stt);
+            let dialogue_link = streaming::DialogueLink::default();
             let mut gate = native_vad::Gate::new(&context.host.data_dir, context.settings.classic_native_vad);
+            gate.track_end = context.settings.classic_native_end && gate.enabled();
+            log::info!("Classic VAD: track_end={}",gate.track_end);
             let mut vad=Capture::boosted(silence_s,initial_background,boost_db);
             // Ответ (`tasks`) живёт, пока не распознана новая фраза: шум сам по себе его не отменяет (#238).
             let mut tasks=tokio::task::JoinSet::new();
@@ -336,6 +347,16 @@ impl Classic {
                     }
                 },
                 Some(message)=messages.recv()=>match message {
+                    Speech::Native(text) => {
+                        if !actor.native_stt || actor.closed.load(Ordering::SeqCst) || actor.dialog.muted()
+                            || actor.dialog.stop_requested() || actor.dialog.close_requested() {continue;}
+                        if single_reply { actor.dialog.block_followups(); }
+                        phrases+=1;
+                        let phrase=phrases;
+                        actor.dialog.waiting_for_stt(phrase);
+                        actor.dialog.working(1);
+                        hearing.spawn(async move { (phrase, Recognition::Other(Ok(text))) });
+                    },
                     Speech::Result(mut delivery) => {
                         if vad.speaking || !hearing.is_empty() || !tasks.is_empty() || actor.dialog.muted() || actor.prompt_access.is_some()
                             || actor.dialog.stop_requested() || actor.dialog.close_requested() || actor.dialog.close_after_reply_requested() {
@@ -380,7 +401,7 @@ impl Classic {
                 },
                 result=tasks.join_next(),if !tasks.is_empty()=>{
                     actor.dialog.working(-1);
-                    if (single_reply || actor.dialog.close_after_reply_requested()) && matches!(result, Some(Ok(Ok(_)))) {
+                    if (actor.native_stt || single_reply || actor.dialog.close_after_reply_requested()) && matches!(result, Some(Ok(Ok(_)))) {
                         actor.dialog.provider_turn_complete();
                     }
                     if let Some(Ok(Err(error)))=result {
@@ -481,11 +502,18 @@ impl Classic {
                         }
                         let was_speaking = vad.speaking;
                         let was_confirmed = was_speaking && vad.voiced_frames >= 2;
-                        let (started, finished) = vad.feed_chunks(chunk);
+                        let (started, mut finished) = vad.feed_chunks(chunk);
                         let confirmed = (vad.speaking && vad.voiced_frames >= 2) || !finished.is_empty();
                         let verified = if gate.enabled() {
                             if started { gate.start(vad.speech.len().saturating_sub(chunk.len())); }
                             let accepted = confirmed && gate.check(finished.first().unwrap_or(&vad.speech), finished.first().map(|_| vad.silence_limit)).await;
+                            if accepted && vad.speaking && gate.should_finish(vad.silence,vad.silence_limit) {
+                                actor.dialog.flow.hit(crate::flow::Event::NativeEnd); log::info!("Classic VAD: endpoint=native pause_ms={} audio_ms={}",vad.silence/16,vad.speech.len()/16);
+                                finished.push(std::mem::take(&mut vad.speech));
+                                vad.reset_stream();
+                            } else if !finished.is_empty() && gate.track_end {
+                                actor.dialog.flow.hit(crate::flow::Event::Pause); log::info!("Classic VAD: endpoint=local audio_ms={}",finished[0].len()/16);
+                            }
                             if !vad.speaking {
                                 gate.reset();
                                 if !accepted {
@@ -501,14 +529,23 @@ impl Classic {
                                 let keep = streaming::MAX_PREROLL - PREROLL;
                                 vad.preroll.drain(..vad.preroll.len() - keep);
                             }
-                            if stream.should_open(started, confirmed && verified, gate.enabled() || pending_phrase.is_some()) {
+                            if stream.should_open(started, confirmed && verified, gate.enabled() || pending_phrase.is_some() || openai_stream) {
                                 if pending_phrase.take().is_some() {
                                     hearing.abort_all();
                                 }
                                 let engine = context.profile.effective_stt_engine();
-                                stream = match context.host.stt_stream_peer(engine) {
+                                stream = if openai_stream {
+                                    match context.host.provider("openai") {
+                                        Ok(provider) => {
+                                            actor.dialog.flow.hit(crate::flow::Event::Stream); let mut turn = streaming::Turn::openai(provider, context.settings.openai_key.clone(), dialogue_link.clone());
+                                            turn.push(finished.first().unwrap_or(&vad.speech));
+                                            Candidate::Active(turn)
+                                        }
+                                        Err(_) => Candidate::Unavailable,
+                                    }
+                                } else { match context.host.stt_stream_peer(engine) {
                                     Some(link) => {
-                                        let mut turn = streaming::Turn::open(
+                                        actor.dialog.flow.hit(crate::flow::Event::Stream); let mut turn = streaming::Turn::open(
                                             link.peer, context.profile.stt_model.clone(),
                                             context.settings.language.clone(), link.stream_lock,
                                         );
@@ -517,7 +554,7 @@ impl Classic {
                                         Candidate::Active(turn)
                                     }
                                     None => Candidate::Unavailable,
-                                };
+                                }};
                             } else if let Candidate::Active(turn) = &mut stream {
                                 turn.push(chunk);
                             }
@@ -526,7 +563,9 @@ impl Classic {
                             }
                         }
                         if verified && vad.speaking && (!actor.streaming_stt || confirmed) {
-                            actor.dialog.confirmed_speech(std::time::Instant::now());
+                            let now = std::time::Instant::now();
+                            *actor.capture_progress.lock().unwrap() = Some(now);
+                            actor.dialog.flow.hit(crate::flow::Event::Speech); actor.dialog.confirmed_speech(now);
                         }
                         let barge_start = if actor.streaming_stt { confirmed && !was_confirmed } else { started };
                         if verified && barge_start && barge && actor.sounding.load(Ordering::SeqCst) {
@@ -615,7 +654,10 @@ impl Classic {
     async fn recognize(&self,context:&Context,pcm:Vec<i16>)->Result<String,String>{
         self.check_prompt_access()?;
         let stt=context.profile.effective_stt_engine();
-        let wav_b64=B64.encode(wav(&pcm));
+        if context.profile.stt_mode == "stream" || context.profile.openai_stream_stt() {
+            return Err("Потоковый STT недоступен. Запись повторно не отправлена.".into());
+        }
+        self.dialog.flow.hit(crate::flow::Event::Batch); let wav_b64=B64.encode(wav(&pcm));
         let response=match stt {
             "openai"|"elevenlabs"=>{
                 let key=if stt=="openai"{&context.settings.openai_key}else{&context.settings.elevenlabs_key};
@@ -646,7 +688,7 @@ impl Classic {
     async fn answer(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
         self.check_prompt_access()?;
         crate::lat::mark(&format!("Тайминг: STT готов input_chars={}", text.chars().count()));
-        self.dialog.on_user_final(text);
+        self.dialog.flow.hit(crate::flow::Event::Recognized); self.dialog.on_user_final(text);
         if self.prompt_access.is_some() {
             return self.answer_prompt(context,text,generation).await;
         }
@@ -775,15 +817,23 @@ impl Classic {
             }
         }
         let mut close_after = false;
-        crate::lat::mark("быстрые проверки пройдены, плагины");
+        self.dialog.flow.hit(crate::flow::Event::Plugins); crate::lat::mark("быстрые проверки пройдены, плагины");
         let speaker = context.tools.wait_session_speaker(Duration::from_millis(600)).await;
         let (outcome, _) = context
             .host
             .command_outcome_detail_with_speaker(command, None, speaker.as_ref())
             .await;
-        crate::lat::mark("плагины ответили");
+        self.dialog.flow.hit(crate::flow::Event::Checked); crate::lat::mark("плагины ответили");
         let answer = match outcome {
-            crate::plugins::CommandOutcome::Handled(answer) => answer,
+            crate::plugins::CommandOutcome::Handled(answer) => {
+                if !answer.trim().is_empty() && self.generation.load(Ordering::SeqCst)==generation {
+                    let mut h=context.history.lock().unwrap();
+                    h.push(crate::llm::Turn{role:"user",content:text.to_owned()});
+                    h.push(crate::llm::Turn{role:"assistant",content:answer.clone()});
+                    if h.len()>12 {let n=h.len()-12;h.drain(..n);}
+                }
+                answer
+            },
             crate::plugins::CommandOutcome::Passthrough => {
                 if context.profile.is_classic() && context.profile.effective_llm_engine() == "local" {
                     "Локальный режим: команда не распознана.".to_string()
@@ -796,12 +846,13 @@ impl Classic {
                         let e = context.profile.effective_llm_engine();
                         if e.is_empty() { "classic" } else { e }
                     };
+                    self.dialog.flow.hit(crate::flow::Event::Think);
                     crate::lat::mark("LLM: старт");
                     let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}{}\n{}\n{extra}",context.instructions,crate::bio::speaker_note(context.speaker.clone(), first_turn).await,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
                         Ok(r) => r,
                         Err(e) => return Err(self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e)),
                     };
-                    crate::lat::mark("LLM: ответ получен");
+                    self.dialog.flow.hit(crate::flow::Event::Answer); crate::lat::mark("LLM: ответ получен");
                     if self.dialog.stop_requested() || self.dialog.close_requested() {
                         self.dialog.finish_turn("");
                         self.close();
@@ -903,6 +954,7 @@ impl Classic {
                     let announced = AtomicBool::new(false);
 
                     let llm_fut = async {
+                        self.dialog.flow.hit(crate::flow::Event::Think);
                         let reply = crate::llm::ask_with_history_detail_pool_stream(
                             &context.host,
                             &context.settings,
@@ -917,6 +969,7 @@ impl Classic {
                         )
                         .await
                         .map_err(StreamTurnErr::Llm)?;
+                        self.dialog.flow.hit(crate::flow::Event::Answer);
                         if self.generation.load(Ordering::SeqCst) == generation
                             && !self.dialog.stop_requested()
                             && !self.dialog.close_requested()
@@ -944,7 +997,7 @@ impl Classic {
                                     Ok(d) => {
                                         if !saw_first_delta {
                                             saw_first_delta = true;
-                                            crate::lat::mark("LLM: первый токен");
+                                            self.dialog.flow.hit(crate::flow::Event::Token); crate::lat::mark("LLM: первый токен");
                                         }
                                         chunker.push(&d);
                                     }
@@ -984,7 +1037,7 @@ impl Classic {
                                 Some(d) => {
                                     if !saw_first_delta {
                                         saw_first_delta = true;
-                                        crate::lat::mark("LLM: первый токен");
+                                        self.dialog.flow.hit(crate::flow::Event::Token); crate::lat::mark("LLM: первый токен");
                                     }
                                     chunker.push(&d);
                                 }
@@ -1058,6 +1111,7 @@ impl Classic {
         }
         let history=context.history.lock().unwrap().clone();
         let access=self.prompt_access.as_ref().ok_or("Нет разрешения на разговор")?;
+        self.dialog.flow.hit(crate::flow::Event::Think);
         // Инструменты доступны только после распознанного ответа человека.
         let (extra, defs) = if access.options().tools {
             context.tools.prepare().await
@@ -1073,6 +1127,7 @@ impl Classic {
             &context.host,&context.settings,&context.profile,&instructions,&history,text,
             access.options().tools.then_some(context.tools.as_ref()),defs,context.gemini_pool.as_deref(),access,
         ).await?;
+        self.dialog.flow.hit(crate::flow::Event::Answer);
         self.check_prompt_access()?;
         if self.generation.load(Ordering::SeqCst)!=generation || self.closed.load(Ordering::SeqCst) { return Ok(()); }
         {
@@ -1239,7 +1294,7 @@ impl Classic {
     ) -> Result<bool, String> {
         if context.profile.effective_tts_engine() == "alice" {
             if self.silenced(generation) { return Ok(false); }
-            crate::lat::mark(&format!("Тайминг Алиса: сегмент first={first} chars={}", seg.chars().count()));
+            self.dialog.flow.hit(crate::flow::Event::Synthesis); crate::lat::mark(&format!("Тайминг Алиса: сегмент first={first} chars={}", seg.chars().count()));
             self.speak_alice(context, seg, generation).await?;
             return Ok(!self.silenced(generation));
         }
@@ -1311,7 +1366,7 @@ impl Classic {
             return Err(self.record_failure(context, "alice", crate::voice_error::Stage::Connect, "Штатная Алиса недоступна"));
         }
         let _sounding = Sounding::new(&self.sounding);
-        crate::lat::mark("Тайминг Алиса: передача ответа");
+        self.dialog.flow.hit(crate::flow::Event::Synthesis); crate::lat::mark("Тайминг Алиса: передача ответа");
         let phrase = text.to_owned();
         // При отмене задачи закрывается приёмник, и поток останавливает свою озвучку.
         let (stop, guard) = tokio::sync::oneshot::channel::<()>();
@@ -1344,7 +1399,7 @@ impl Classic {
             return self.speak_alice(context, text, generation).await;
         }
         if provider == "none" {
-            crate::lat::mark("TTS: старт");
+            self.dialog.flow.hit(crate::flow::Event::Synthesis); crate::lat::mark("TTS: старт");
             let ok = !text.starts_with("Не ")
                 && !text.starts_with("Локальный режим")
                 && !text.starts_with("Ошибка");
@@ -1378,7 +1433,7 @@ impl Classic {
         // Плагин озвучки, чья поддержка `stream` ещё не подтверждена (или буферный плагин):
         // первую часть запрашиваем с `stream = true`. Если плагин вернул поток — запоминаем это
         // и склеиваем остаток в один потоковый запрос; иначе идём конвейером `speech_parts`.
-        crate::lat::mark("TTS: старт");
+        self.dialog.flow.hit(crate::flow::Event::Synthesis); crate::lat::mark("TTS: старт");
         let voice = tts_voice(context);
         let first_req = json!({"text": &parts[0], "voice": voice, "model": context.profile.tts_model, "language": context.settings.language, "stream": true});
         let first_res = match context.host.plugin_tts(provider, first_req).await {
@@ -1597,7 +1652,7 @@ impl Classic {
         first_segment: bool,
     ) -> Result<(), String> {
         if first_segment {
-            crate::lat::mark("TTS: старт");
+            self.dialog.flow.hit(crate::flow::Event::Synthesis); crate::lat::mark("TTS: старт");
         }
         let provider = context.profile.effective_tts_engine();
         if provider == "none" {
@@ -1679,8 +1734,17 @@ impl Classic {
     }
 }
 impl Session for Classic {
+    fn capturing_phrase(&self) -> bool {
+        self.capture_progress.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+    }
+    fn classic_mic(&self) -> crate::settings::ClassicMic { self.mic_mode }
     fn handles_commands(&self)->bool{true}
+    fn submit_native(&self,text:String)->bool {
+        self.native_stt && !self.closed.load(Ordering::SeqCst) && !text.trim().is_empty()
+            && self.say.try_send(Speech::Native(text)).is_ok()
+    }
     fn feed(&self,pcm:&[i16]){
+        if self.native_stt { return; }
         if self.closed.load(Ordering::SeqCst) || self.prompt_revoked() { return; }
         if !self.streaming_stt {
             let _ = self.frames.try_send(CapturePacket { epoch: 0, echo: 0, pcm: pcm.to_vec() });
@@ -1854,6 +1918,7 @@ impl Capture {
     }
 
     fn reset_stream(&mut self) {
+        self.levels.clear();
         self.preroll.clear();
         self.speech.clear();
         self.speaking = false;
@@ -1907,12 +1972,31 @@ impl Capture {
     /// Шум, который стал громче запомненного фона (чайник, вентилятор), иначе выглядит как речь без конца:
     /// пока «человек говорит», фон не переучивается, и модель зря ждёт решения распознавателя.
     fn steady_noise(&mut self, chunk: &[i16]) -> bool {
-        if self.use_peak || chunk.len() < 320 { return false; }
+        if chunk.len() < 320 { return false; }
+        if self.use_peak {
+            // Classic can see sustained vowels. Only learn a stable noise floor
+            // with no pitch evidence and a noise-like crest factor.
+            if !self.speaking || self.voiced_frames < 2 {
+                self.levels.clear();
+                return false;
+            }
+            let mean = chunk.iter().map(|v| f32::from(v.unsigned_abs())).sum::<f32>() / chunk.len() as f32;
+            let peak = chunk.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0) as f32;
+            if mean < 1.0 || (peak < mean * 2.2 && mean > self.activity.background() * 2.0)
+                || crate::engine::voice_input::voiced(chunk) {
+                self.levels.clear();
+                return false;
+            }
+        }
         if self.levels.len() == STEADY_CHUNKS { self.levels.pop_front(); }
         self.levels.push_back(chunk.iter().map(|v| f32::from(v.unsigned_abs())).sum::<f32>() / chunk.len() as f32);
         let (min, max) = self.levels.iter().fold((f32::MAX, 0f32), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
         if self.levels.len() < STEADY_CHUNKS || max >= min * 2.0 { return false; }
         self.activity.settle(self.levels.iter().sum::<f32>() / STEADY_CHUNKS as f32);
+        if self.use_peak {
+            self.levels.clear();
+            log::debug!("Classic VAD: steady_background_ms={}", STEADY_CHUNKS * 20);
+        }
         true
     }
 
@@ -1935,8 +2019,13 @@ impl Capture {
         let mut started = false;
         let mut finished = Vec::new();
         for chunk in pcm.chunks(320) {
+            // An isolated click must not restart the pause. Keep a peak fallback
+            // for actual loud onsets with enough samples above the room floor.
+            let level = self.activity.background();
             let voiced = (chunk.len() >= 64 && self.activity.observe(chunk, true, self.boost_db))
-                || (self.use_peak && crate::engine::loud(chunk));
+                || (self.use_peak && crate::engine::loud(chunk)
+                    && chunk.iter().filter(|v| f32::from(v.unsigned_abs()) > (level * 3.0).max(300.0))
+                        .take(12).count() >= 12);
             let steady = self.steady_noise(chunk);
             let voiced = voiced && !steady;
             let echo = self.echo > 0;
@@ -2034,6 +2123,25 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         let tools=Arc::new(Tools::new(host.clone(),store));
         let journal=Arc::new(Journal::default());
         let profile=Profile{mode:"classic".into(),engine:"classic".into(),stt_engine:"my-stt".into(),stt_model:"whisper-x".into(),llm_engine:"my-llm".into(),llm_model:"custom-m".into(),tts_engine:"my-tts".into(),tts_voice:"v1".into(),..Default::default()};
+        assert!(!profile.native_stt());
+        for name in ["Ася","Алиса","Джарвис"] {
+            let native=Profile{alice_asr:"hybrid".into(),stt_engine:"alice".into(),..profile.clone()};
+            let log=Arc::new(Journal::default());
+            let test=Classic::open(&tokio::runtime::Handle::current(),host.clone(),tools.clone(),log.clone(),Settings::default(),native,"inst".into(),name.into());
+            let audio=test.take_audio().unwrap();
+            assert!(!test.submit_native(String::new()));
+            for n in 1..=2 {
+                assert!(test.submit_native(format!("вопрос {n}")));
+                tokio::time::timeout(Duration::from_secs(3),async{
+                    while audio.try_recv().is_err() {tokio::time::sleep(Duration::from_millis(10)).await;}
+                }).await.unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(2),async{
+                while !test.dialog.is_turn_complete(){tokio::time::sleep(Duration::from_millis(10)).await;}
+            }).await.unwrap();
+            assert!(log.items(10).iter().any(|t|t.answer=="ответ 2"));
+            test.close();
+        }
         let sess=Classic::open(&tokio::runtime::Handle::current(),host.clone(),tools.clone(),journal.clone(),Settings::default(),profile.clone(),"inst".into(),"Джарвис".into());
         let rx=sess.take_audio().unwrap();
         let ctx=Context{host:host.clone(),tools,settings:Settings::default(),profile,instructions:"inst".into(),phrase:"Джарвис".into(),speaker:None,history:Mutex::new(Vec::new()),gemini_pool:None,proxy:None,prompt_access:None};
@@ -2199,6 +2307,48 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         assert!(capture.feed_chunks(&command).0);
         assert!(capture.in_speech());
         assert_eq!(capture.feed_chunks(&noise(35)).1.len(), 1);
+    }
+
+    #[test]
+    fn classic_clicks_do_not_restart_pause() {
+        let mut cap = Capture::new(0.7,24.,0);
+        let mut clicks = vec![0i16;11200];
+        for i in (0..clicks.len()).step_by(1600) { clicks[i]=25000; }
+        assert!(!cap.feed_chunks(&clicks).0);
+        assert!(cap.feed_chunks(&sine_wave(8000,1200)).0);
+        assert!(cap.feed_chunks(&clicks[..10880]).1.is_empty());
+        assert_eq!(cap.feed_chunks(&clicks[10880..]).1.len(),1);
+    }
+
+    #[test]
+    fn classic_steady_fan_after_speech_ends_but_long_tone_survives() {
+        let mut cap = Capture::new(0.7,20.,0);
+        assert!(cap.feed_chunks(&sine_wave(16*16000,1200)).1.is_empty());
+        assert!(cap.speaking);
+        let mut seed = 23u32;
+        let fan: Vec<i16> = (0..16000).map(|_| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let a = (seed>>24) as i16;
+            let b = ((seed>>16)&255) as i16;
+            a+b-255
+        }).collect();
+        assert_eq!(cap.feed_chunks(&fan).1.len(),1);
+        assert!(!cap.speaking);
+        assert!(cap.feed_chunks(&sine_wave(6400,1200)).0);
+    }
+
+    #[test]
+    fn classic_varying_speech_survives_small_pauses_and_room_clicks() {
+        let mut cap = Capture::new(0.7, 30., 0);
+        let mut input = vec![];
+        for i in 0..100 {
+            input.extend(sine_wave(2400, if i%2==0 { 1300 } else { 370 }));
+            input.extend(vec![18i16;1600]);
+        }
+        assert!(cap.feed_chunks(&input).1.is_empty());
+        let mut pause = vec![22i16;11200];
+        for idx in (0..pause.len()).step_by(1920) { pause[idx] = 7000; }
+        assert_eq!(cap.feed_chunks(&pause).1.len(), 1);
     }
 
     #[test]

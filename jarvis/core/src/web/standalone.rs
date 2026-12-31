@@ -1185,7 +1185,23 @@ pub async fn no_alice(State(app): State<App>, Json(v): Json<Value>) -> Response 
     )
 }
 
+// The standalone script changes services before it commits settings. Serialize
+// it with changes to the hybrid detector, including multiroom voice requests.
+pub(super) static ALICE_MODE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub(super) fn check_modes(standalone: bool, hybrid: bool) -> Result<(), &'static str> {
+    if standalone && hybrid {
+        return Err("Сначала выключите текущий режим работы с Алисой");
+    }
+    Ok(())
+}
+
 pub(crate) async fn set_no_alice(app: &App, enabled: bool) -> Result<(bool, bool), String> {
+    let _mode = ALICE_MODE_LOCK.lock().await;
+    check_modes(enabled, app.store.with(|s| s.hybrid_alice))?;
+    if enabled && app.engine.factory_wake() == "switching" {
+        return Err("Дождитесь переключения модели Алисы".into());
+    }
     if enabled && let Err(msg) = crate::vqe_ctl::verify_no_alice_ready(&app.data_dir) {
         return Err(msg);
     }

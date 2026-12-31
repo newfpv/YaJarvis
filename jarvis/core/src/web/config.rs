@@ -46,11 +46,18 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
     let input = v
         .as_object()
         .ok_or_else(|| invalid("Нужен объект настроек"))?;
+    if let Some(hybrid) = input.get("hybrid_alice").and_then(Value::as_bool) {
+        super::standalone::check_modes(s.standalone_no_alice, hybrid).map_err(|msg| invalid(msg))?;
+    }
     const ALLOWED: &[&str] = &[
         "wake_enabled",
         "wake_interrupt",
         "voice_barge_in",
         "classic_native_vad",
+        "classic_native_end",
+        "hybrid_alice",
+        "command_model",
+        "classic_mic",
         "ignore_mentions",
         "keep_assistant",
         "whisper_reply",
@@ -438,9 +445,13 @@ pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response 
     {
         return bad(e);
     }
+    let mode = if v.get("hybrid_alice").is_some() {
+        Some(super::standalone::ALICE_MODE_LOCK.lock().await)
+    } else { None };
     if let Err(e) = app.store.update(|s| patch_settings(s, &v)) {
         return bad(e.to_string());
     }
+    drop(mode);
     if v.get("voice_barge_in").is_some() {
         app.engine.own_voice.reset();
     }
@@ -562,6 +573,16 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
     p.llm_plugin = p.llm_plugin.trim().into();
     p.live_delegate_plugin = p.live_delegate_plugin.trim().into();
     p.stt_model = p.stt_model.trim().into();
+    if !matches!(p.stt_mode.as_str(), "" | "auto" | "stream" | "batch") {
+        return bad("Неизвестный режим распознавания");
+    }
+    if p.stt_mode == "stream" && matches!(p.effective_stt_engine(), "elevenlabs" | "gemini") {
+        return bad("У выбранного встроенного распознавателя нет потока");
+    }
+    if p.openai_stream_stt() { p.stt_model = "gpt-live-transcribe".into(); }
+    if p.stt_mode == "batch" && p.stt_model == "gpt-live-transcribe" {
+        return bad("GPT-Live Transcribe работает только в потоке");
+    }
     if p.stt_engine == "elevenlabs" && (p.stt_model.contains("realtime") || p.stt_model.ends_with("_live")) {
         p.stt_model = "scribe_v2".into(); // старая страница панели прислала realtime-модель (#60)
     }
@@ -972,9 +993,37 @@ mod tests {
     }
 
     #[test]
+    fn alice_modes_cannot_be_combined() {
+        let mut s = Settings::default();
+        s.standalone_no_alice = true;
+        assert!(patch_settings(&mut s, &json!({"hybrid_alice":true})).is_err());
+        assert!(!s.hybrid_alice);
+        patch_settings(&mut s, &json!({"hybrid_alice":false})).unwrap();
+        s.standalone_no_alice = false;
+        patch_settings(&mut s, &json!({"hybrid_alice":true})).unwrap();
+        assert!(crate::web::standalone::check_modes(true, s.hybrid_alice).is_err());
+        assert!(crate::web::standalone::check_modes(false, s.hybrid_alice).is_ok());
+        s.standalone_no_alice = true;
+        s.normalize();
+        assert!(s.standalone_no_alice && !s.hybrid_alice);
+    }
+
+    #[test]
     fn classic_vad_defaults_to_auto_and_can_be_disabled() {
         let mut s = Settings::default();
         assert!(s.classic_native_vad);
+        assert!(!s.hybrid_alice && !s.classic_native_end);
+        assert_eq!(json!(s.command_model),"command");
+        patch_settings(&mut s,&json!({"hybrid_alice":true,"classic_native_end":true,"command_model":"compare"})).unwrap();
+        assert!(s.hybrid_alice && s.classic_native_end);
+        assert_eq!(json!(s.command_model),"compare");
+        assert!(patch_settings(&mut s,&json!({"command_model":"bad"})).is_err());
+        assert_eq!(s.classic_mic, crate::settings::ClassicMic::Auto);
+        for mode in ["compare","vqe","auto"] {
+            patch_settings(&mut s,&json!({"classic_mic":mode})).unwrap();
+            assert_eq!(json!(s.classic_mic), mode);
+        }
+        assert!(patch_settings(&mut s,&json!({"classic_mic":"invalid"})).is_err());
         patch_settings(&mut s, &json!({"classic_native_vad":false})).unwrap();
         assert!(!s.classic_native_vad);
         let mut old = serde_json::to_value(&s).unwrap();

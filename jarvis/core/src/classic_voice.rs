@@ -506,7 +506,7 @@ impl Classic {
                             actor.interrupted.store(true,Ordering::SeqCst);
                         }
                         for utt in finished {
-                            crate::lat::mark("конец фразы (VAD)");
+                            crate::lat::mark("Тайминг: конец фразы (VAD)");
                             if single_reply {
                                 actor.dialog.block_followups();
                             }
@@ -615,6 +615,7 @@ impl Classic {
     }
     async fn answer(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
         self.check_prompt_access()?;
+        crate::lat::mark(&format!("Тайминг: STT готов input_chars={}", text.chars().count()));
         self.dialog.on_user_final(text);
         if self.prompt_access.is_some() {
             return self.answer_prompt(context,text,generation).await;
@@ -1272,6 +1273,7 @@ impl Classic {
                 return Err("Штатная Алиса недоступна".into());
             }
             let _sounding = Sounding::new(&self.sounding);
+            crate::lat::mark("Тайминг Алиса: передача ответа");
             let phrase = text.to_owned();
             // При отмене задачи закрывается приёмник, и поток останавливает свою озвучку.
             let (stop, guard) = tokio::sync::oneshot::channel::<()>();

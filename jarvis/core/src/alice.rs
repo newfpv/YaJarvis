@@ -332,7 +332,13 @@ fn vocalize_on(
                 }
                 if let Some(code) = extract_alice_event(&body) {
                     match code {
-                        6 => tts_started = true,            // TTS_STARTED
+                        6 => {
+                            if !tts_started {
+                                crate::lat::mark("Тайминг Алиса: начало озвучки");
+                                log::info!("Тайминг Алиса: tts_start_ms={} chars={}", started_at.elapsed().as_millis(), text.chars().count());
+                            }
+                            tts_started = true;
+                        }
                         1 if tts_started => return Ok(()),  // TTS_COMPLETED
                         4 => return Err("штатный TTS Алисы сообщил об ошибке".into()), // ON_ALICE_ERROR
                         _ => {}

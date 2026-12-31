@@ -2371,15 +2371,15 @@ mod tests {
     }
 }
 
-struct Link {
+pub(crate) struct Link {
     provider: Runtime,
     id: Value,
-    events: tokio::sync::mpsc::Receiver<Result<Value, String>>,
+    pub(crate) events: tokio::sync::mpsc::Receiver<Result<Value, String>>,
     receiver: tokio::task::JoinHandle<()>,
 }
 
 impl Link {
-    async fn open(provider: Runtime, key: &str, session: Value) -> Result<Self, String> {
+    pub(crate) async fn open(provider: Runtime, key: &str, session: Value) -> Result<Self, String> {
         let opened = provider
             .request("live.open", json!({"key":key,"session":session}), Duration::from_secs(20))
             .await?;
@@ -2425,7 +2425,7 @@ impl Drop for Link {
     }
 }
 
-async fn send(socket: &Link, value: Value) -> Result<(), String> {
+pub(crate) async fn send(socket: &Link, value: Value) -> Result<(), String> {
     socket
         .provider
         .request("live.send", json!({"id":socket.id,"event":value}), Duration::from_secs(5))

@@ -21,6 +21,7 @@ const sttModels = {
     ["gpt-4o-mini-transcribe", "GPT-4o mini Transcribe"],
     ["gpt-4o-transcribe", "GPT-4o Transcribe"],
     ["whisper-1", "Whisper v1"],
+    ["gpt-live-transcribe", "GPT-Live Transcribe — потоковый"],
   ],
   gemini: [
     ["gemini-3.5-transcribe", "Gemini 3.5 Transcribe — быстрая расшифровка"],

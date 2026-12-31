@@ -35,6 +35,7 @@ impl Provider {
             Some(value["value"].as_str().filter(|s|!s.is_empty()&&s.len()<=4096&&s.bytes().all(|b|(33..=126).contains(&b))).ok_or("ElevenLabs не выдал вход для сессии")?.to_string())
         }else{None};
         let path=match self.id{
+            #[cfg(feature="openai")] "openai" if session.is_some_and(|v| v["type"] == "transcription") => "v1/realtime?intent=transcription",
             #[cfg(feature="openai")] "openai"=>"v1/live/sessions",
             #[cfg(feature="grok")] "grok"=>"v1/realtime",
             #[cfg(feature="gemini")] "gemini"=>"ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",

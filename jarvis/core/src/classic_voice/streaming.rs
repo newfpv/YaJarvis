@@ -180,15 +180,43 @@ impl Candidate {
     }
 }
 
+// Owned by one Classic dialogue. Only a cleanly completed turn is reusable.
+pub(super) type DialogueLink = Arc<Mutex<Option<crate::cloud_voice::Link>>>;
+
 pub(super) struct Turn {
     tx: Option<mpsc::Sender<Vec<i16>>>,
     tail: Vec<i16>,
     status: watch::Sender<Status>,
     result: oneshot::Receiver<Result<Outcome, Failure>>,
     queue: Arc<QueueStats>,
+    max_pending: usize,
 }
 
 impl Turn {
+    pub(super) fn openai(provider: crate::plugins::Runtime, key: String, link: DialogueLink) -> Self {
+        // Late VAD confirmation can deliver an entire utterance in one callback.
+        let max_pending = sdk::MAX_SAMPLES as usize;
+        let (tx, rx) = mpsc::channel(max_pending.div_ceil(BLOCK) + 1);
+        let (status, mut state) = watch::channel(Status::Listening);
+        let (done, result) = oneshot::channel();
+        let queue = Arc::new(QueueStats::default());
+        let counters = queue.clone();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let outcome = tokio::select! {
+                biased;
+                reason = stopped(&mut state) => Err(reason),
+                result = openai_transcribe(provider, key, rx, &counters, link) => result,
+            };
+            let code = match &outcome { Ok(_) => "ok", Err(e) => e.code() };
+            log::info!("Тайминг: OpenAI STT stream status={code} elapsed_ms={} input_ms={} peak_queue_ms={} queue_at_end_ms={}",
+                started.elapsed().as_millis(), counters.admitted.load(Relaxed)/16,
+                counters.peak_pending.load(Relaxed)/16, counters.pending_at_end.load(Relaxed)/16);
+            let _ = done.send(outcome);
+        });
+        Self { tx: Some(tx), tail: Vec::new(), status, result, queue, max_pending }
+    }
+
     #[cfg(test)]
     fn new(peer: Peer, model: String, language: String) -> Self {
         Self::open(peer, model, language, Arc::default())
@@ -283,6 +311,7 @@ impl Turn {
             status,
             result,
             queue,
+            max_pending: QUEUE_BLOCKS * BLOCK,
         }
     }
 
@@ -293,7 +322,7 @@ impl Turn {
         }
         let samples = pcm.len() as u64;
         let pending = self.queue.pending.fetch_add(samples, Relaxed);
-        if pending + samples > (QUEUE_BLOCKS * BLOCK) as u64 {
+        if pending + samples > self.max_pending as u64 {
             self.queue.pending.fetch_sub(samples, Relaxed);
             self.status
                 .send_replace(Status::Stopped(Failure::QueueOverflow));
@@ -375,6 +404,112 @@ impl Drop for Turn {
             *status = Status::Stopped(Failure::Cancelled);
             true
         });
+    }
+}
+
+fn transcription_config() -> serde_json::Value {
+    json!({"type":"session.update","session":{"type":"transcription","audio":{"input":{
+        "format":{"type":"audio/pcm","rate":24000},
+        "transcription":{"model":"gpt-live-transcribe"},"turn_detection":null
+    }}}})
+}
+
+trait SttWire {
+    async fn send(&self, value: serde_json::Value) -> Result<(), String>;
+    async fn recv(&mut self) -> Option<Result<serde_json::Value, String>>;
+}
+
+impl SttWire for crate::cloud_voice::Link {
+    async fn send(&self, value: serde_json::Value) -> Result<(), String> {
+        crate::cloud_voice::send(self, value).await
+    }
+    async fn recv(&mut self) -> Option<Result<serde_json::Value, String>> {
+        self.events.recv().await
+    }
+}
+
+async fn openai_transcribe(provider: crate::plugins::Runtime, key: String,
+    rx: mpsc::Receiver<Vec<i16>>, queue: &QueueStats, link: DialogueLink) -> Result<Outcome, Failure> {
+    let started = Instant::now();
+    let mut idle = link.lock().await;
+    // Never replay a partially sent utterance. A stale link is replaced before sending.
+    let previous = idle.take().filter(|s| !s.events.is_closed() && s.events.is_empty());
+    let reused = previous.is_some();
+    let mut socket = match previous {
+        Some(s) => s,
+        None => crate::cloud_voice::Link::open(provider, &key, transcription_config()["session"].clone())
+            .await.map_err(|_| Failure::OpenFailed)?,
+    };
+    log::info!("Тайминг: STT socket_open_ms={} reused={reused}", started.elapsed().as_millis());
+    let (result, reusable) = transcribe_wire(&mut socket, rx, queue, started, reused).await?;
+    if reusable { *idle = Some(socket); }
+    Ok(result)
+}
+
+async fn transcribe_wire(socket: &mut impl SttWire, mut rx: mpsc::Receiver<Vec<i16>>,
+    queue: &QueueStats, started: Instant, reused: bool) -> Result<(Outcome, bool), Failure> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    if !reused { socket.send(transcription_config()).await.map_err(|_| Failure::OpenFailed)?; }
+    let mut ready = reused;
+    let mut item: Option<String> = None;
+    let mut committed: Option<Instant> = None;
+    let mut first_delta = true;
+    let mut sent = 0usize;
+    loop {
+        tokio::select! {
+            biased;
+            _ = sleep_until(started + Duration::from_secs(8)), if !ready => return Err(Failure::OpenFailed),
+            event = socket.recv() => {
+                let event = event.and_then(Result::ok).ok_or(Failure::Disconnected)?;
+                if event.get("close").is_some() { return Err(Failure::Disconnected); }
+                // live.recv wraps provider messages, but transport close is top-level.
+                let event = event.get("event").unwrap_or(&event);
+                match event["type"].as_str().unwrap_or("") {
+                    "session.updated" => {
+                        if event["session"]["type"] != "transcription" ||
+                            event["session"]["audio"]["input"]["transcription"]["model"] != "gpt-live-transcribe"
+                        { return Err(Failure::InvalidOpenReply); }
+                        ready = true;
+                        log::info!("Тайминг: поток STT готов open_ms={}", started.elapsed().as_millis());
+                    }
+                    "input_audio_buffer.committed" if committed.is_some() && item.is_none() => {
+                        item = event["item_id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned);
+                    }
+                    "conversation.item.input_audio_transcription.delta" if first_delta => {
+                        first_delta = false;
+                        log::info!("Тайминг: STT первый фрагмент elapsed_ms={}", started.elapsed().as_millis());
+                    }
+                    "conversation.item.input_audio_transcription.completed" if committed.is_some() => {
+                        let matched = item.as_deref().is_some_and(|id| Some(id) == event["item_id"].as_str());
+                        if (reused || item.is_some()) && !matched { continue; }
+                        log::info!("Тайминг: STT final after_commit_ms={}", committed.unwrap().elapsed().as_millis());
+                        let text = event["transcript"].as_str().ok_or(Failure::InvalidFinal)?;
+                        return Ok((Outcome::Final(text.trim().to_owned()), matched));
+                    }
+                    "error" | "conversation.item.input_audio_transcription.failed" => return Err(Failure::EndFailed),
+                    _ => {}
+                }
+            }
+            frame = rx.recv(), if ready && committed.is_none() => {
+                if let Some(pcm) = frame {
+                    queue.pending.fetch_sub(pcm.len() as u64, Relaxed);
+                    sent += pcm.len();
+                    if sent > sdk::MAX_SAMPLES as usize { return Err(Failure::InvalidFrame); }
+                    let samples = super::resample_pcm(&pcm, 16000, 24000);
+                    let bytes = samples.into_iter().flat_map(i16::to_le_bytes).collect::<Vec<_>>();
+                    socket.send(json!({"type":"input_audio_buffer.append","audio":STANDARD.encode(bytes)}))
+                        .await.map_err(|_| Failure::FeedFailed)?;
+                    if sent == pcm.len() {
+                        log::info!("Тайминг: STT first_append_ms={}", started.elapsed().as_millis());
+                    }
+                } else {
+                    if sent == 0 { return Err(Failure::InvalidFrame); }
+                    socket.send(json!({"type":"input_audio_buffer.commit"})).await.map_err(|_| Failure::EndFailed)?;
+                    committed = Some(Instant::now());
+                    log::info!("Тайминг: STT commit_ms={} audio_ms={}", started.elapsed().as_millis(), sent/16);
+                }
+            }
+        }
     }
 }
 
@@ -499,6 +634,110 @@ mod process_tests;
 mod fault_tests {
     use super::*;
     use tokio::io::{duplex, split};
+
+    struct MockWire {
+        events: mpsc::UnboundedReceiver<serde_json::Value>,
+        out: mpsc::UnboundedSender<serde_json::Value>,
+    }
+    impl SttWire for MockWire {
+        async fn send(&self, value: serde_json::Value) -> Result<(), String> {
+            self.out.send(value).unwrap();
+            Ok(())
+        }
+        async fn recv(&mut self) -> Option<Result<serde_json::Value, String>> {
+            self.events.recv().await.map(Ok)
+        }
+    }
+
+    #[tokio::test]
+    async fn wrapped_session_drains_late_vad_once() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let (reply, events) = mpsc::unbounded_channel();
+        let (out, mut requests) = mpsc::unbounded_channel::<serde_json::Value>();
+        let max_pending = sdk::MAX_SAMPLES as usize;
+        let (tx, rx) = mpsc::channel(max_pending.div_ceil(BLOCK) + 1);
+        let (status, _state) = watch::channel(Status::Listening);
+        let (_done, result) = oneshot::channel();
+        let queue = Arc::new(QueueStats::default());
+        let mut turn = Turn { tx: Some(tx), tail: vec![], status, result, queue:queue.clone(), max_pending };
+        let pcm = vec![123i16; 11760 * 16];
+        turn.push(&pcm);
+        turn.flush();
+        drop(turn.tx.take());
+        assert_eq!(queue.pending.load(Relaxed), pcm.len() as u64);
+        let server = async {
+            assert_eq!(requests.recv().await.unwrap(), transcription_config());
+            reply.send(json!({"event":{"type":"session.created"}})).unwrap();
+            let mut ready = transcription_config();
+            ready["type"] = json!("session.updated");
+            reply.send(json!({"event":ready})).unwrap();
+            let mut bytes = Vec::new();
+            while let Some(msg) = requests.recv().await {
+                if msg["type"] == "input_audio_buffer.commit" { break; }
+                assert_eq!(msg["type"], "input_audio_buffer.append");
+                let frame = STANDARD.decode(msg["audio"].as_str().unwrap()).unwrap();
+                assert!(frame.len() <= BLOCK * 3);
+                bytes.extend(frame);
+            }
+            assert_eq!(bytes.len(), pcm.len() * 3);
+            assert_eq!(queue.pending.load(Relaxed), 0);
+            for kind in ["delta","completed"] {
+                reply.send(json!({"event":{"type":format!("conversation.item.input_audio_transcription.{kind}"), "transcript":" ok "}})).unwrap();
+            }
+            assert!(requests.recv().await.is_none());
+        };
+        let wire = async { transcribe_wire(&mut MockWire{events, out}, rx, &queue, Instant::now(), false).await };
+        let (res, _) = tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(wire, server) }).await.unwrap();
+        assert!(matches!(res, Ok((Outcome::Final(text),false)) if text == "ok"));
+    }
+
+    #[tokio::test]
+    async fn two_turns_one_socket_reject_stale_final() {
+        let (reply, events) = mpsc::unbounded_channel();
+        let (out, mut requests) = mpsc::unbounded_channel::<serde_json::Value>();
+        let mut wire = MockWire { events, out };
+        for (id, reused) in [("one",false),("two",true)] {
+            let (tx,rx) = mpsc::channel(1);
+            tx.send(vec![1; BLOCK]).await.unwrap();
+            drop(tx);
+            let queue = QueueStats::default();
+            queue.pending.store(BLOCK as u64, Relaxed);
+            let server = async {
+                if !reused {
+                    let mut cfg = requests.recv().await.unwrap();
+                    assert_eq!(cfg, transcription_config());
+                    cfg["type"] = json!("session.updated");
+                    reply.send(json!({"event":cfg})).unwrap();
+                }
+                assert_eq!(requests.recv().await.unwrap()["type"], "input_audio_buffer.append");
+                assert_eq!(requests.recv().await.unwrap()["type"], "input_audio_buffer.commit");
+                reply.send(json!({"event":{"type":"input_audio_buffer.committed","item_id":id}})).unwrap();
+                for key in ["stale",id] {
+                    reply.send(json!({"event":{"type":"conversation.item.input_audio_transcription.completed","item_id":key,"transcript":key}})).unwrap();
+                }
+            };
+            let client = transcribe_wire(&mut wire,rx,&queue,Instant::now(),reused);
+            let (result,_) = tokio::time::timeout(Duration::from_secs(2),async {tokio::join!(client,server)}).await.unwrap();
+            assert!(matches!(result,Ok((Outcome::Final(text),true)) if text == id));
+            assert!(requests.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn wrapped_error_and_transport_close_end_immediately() {
+        for msg in [json!({"event":{"type":"error"}}),json!({"close":"","code":1000})] {
+            let (reply, events) = mpsc::unbounded_channel();
+            let (out, _requests) = mpsc::unbounded_channel();
+            let (_tx, rx) = mpsc::channel(1);
+            reply.send(msg.clone()).unwrap();
+            let res = transcribe_wire(&mut MockWire{events,out},rx,&QueueStats::default(),Instant::now(),false).await;
+            if msg.get("close").is_some() {
+                assert!(matches!(res,Err(Failure::Disconnected)));
+            } else {
+                assert!(matches!(res,Err(Failure::EndFailed)));
+            }
+        }
+    }
 
     fn pair(handler: jarvis_plugin_sdk::process::rpc::Handler) -> Peer {
         let (h, p) = duplex(32 * 1024);

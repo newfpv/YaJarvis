@@ -942,9 +942,6 @@ impl Music {
 
     pub(crate) fn resolve_provider(&self, host: &Host, requested: Option<&str>) -> Result<MusicProvider, String> {
         let providers = host.music_providers();
-        if providers.is_empty() {
-            return Err("Установите и включите музыкальный плагин на странице «Плагины».".into());
-        }
         if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(exact) = providers
                 .iter()
@@ -954,6 +951,16 @@ impl Music {
             }
             if let Some(matched) = providers.iter().find(|p| matches_requested_source(p, raw)) {
                 return Ok(matched.clone());
+            }
+            if let Some(hidden) = host
+                .all_music_providers()
+                .into_iter()
+                .find(|p| p.hidden && p.id.eq_ignore_ascii_case(raw))
+            {
+                return Ok(hidden);
+            }
+            if providers.is_empty() {
+                return Err("Установите и включите музыкальный плагин на странице «Плагины».".into());
             }
             let avail: Vec<String> = providers
                 .iter()
@@ -968,9 +975,12 @@ impl Music {
         let is_active = self.state.lock().unwrap().active;
         if let Some(id) = active_id
             && is_active
-            && let Some(active) = providers.iter().find(|p| p.id == id)
+            && let Some(active) = host.music_provider(&id)
         {
-            return Ok(active.clone());
+            return Ok(active);
+        }
+        if providers.is_empty() {
+            return Err("Установите и включите музыкальный плагин на странице «Плагины».".into());
         }
         let preferred = self.preferred.get().map(|f| f()).unwrap_or_default();
         Ok(default_provider(providers, &preferred))
@@ -1150,7 +1160,7 @@ impl Music {
             if let Some(target) = active_target {
                 let _ = self.call_resolved(host, target, "pause", Value::Null, false).await;
             } else {
-                let providers = host.music_providers();
+                let providers = host.all_music_providers();
                 futures_util::future::join_all(providers.into_iter().map(|p| async move {
                     let _ = p.runtime
                         .request("music", json!({"op": "pause", "args": Value::Null}), Duration::from_secs(3))
@@ -1170,7 +1180,7 @@ impl Music {
         }
         self.bump_transport_seq();
         let stop_alice = self.alice.lock().unwrap().active();
-        let providers = host.music_providers();
+        let providers = host.all_music_providers();
         self.cancel.send_modify(|n| *n = n.wrapping_add(1));
         *self.active_provider.lock().unwrap() = None;
         self.set_remote(Remote::default());
@@ -4951,9 +4961,78 @@ mod tests {
             name: "VK Музыка".into(),
             pushes_state: false,
             ready: false,
+            hidden: false,
             runtime: providers[0].runtime.clone(),
         });
         assert_eq!(default_provider(with_vk, "vk-music").id, "vk-music");
+
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn passive_music_provider_is_hidden_from_sources_but_active_when_playing() {
+        let dir = std::env::temp_dir().join(format!("jarvis-hidden-music-{}", crate::settings::rand_hex(6)));
+        for (id, name, category, types) in [
+            ("audio-bridge", "Аудиомост", "system", json!(["other", "widget"])),
+            ("radio", "Радио", "media", json!(["music"])),
+        ] {
+            let pdir = dir.join("plugins").join(id);
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(
+                pdir.join("plugin.json"),
+                json!({
+                    "id": id,
+                    "name": name,
+                    "version": "0.6.0",
+                    "description": name,
+                    "kind": "lua",
+                    "category": category,
+                    "types": types,
+                    "main": "main.lua",
+                    "provides": ["music"],
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                pdir.join("main.lua"),
+                "return { music = function() return { value = { playing = true } } end }",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.join("plugins.json"),
+            r#"{"audio-bridge":{"enabled":true},"radio":{"enabled":true}}"#,
+        )
+        .unwrap();
+
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+
+        let visible: Vec<_> = host.music_providers().into_iter().map(|p| p.id).collect();
+        assert_eq!(visible, vec!["radio"]);
+        assert!(host.music_provider("audio-bridge").is_some_and(|p| p.hidden));
+
+        let music = Music::default();
+        assert_eq!(music.resolve_provider(&host, None).unwrap().id, "radio");
+
+        music.event_from("audio-bridge", "music.state", json!({
+            "playing": true,
+            "active": true,
+            "cur": {"ID": "bridge:pc", "Title": "Звук с ПК", "Author": "Аудиомост"}
+        }));
+        assert_eq!(music.resolve_provider(&host, None).unwrap().id, "audio-bridge");
+
+        let snap = music.snapshot(&host).await;
+        assert_eq!(snap["source"], "audio-bridge");
+        let source_ids: Vec<&str> = snap["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["id"].as_str())
+            .collect();
+        assert_eq!(source_ids, vec!["radio"]);
 
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);

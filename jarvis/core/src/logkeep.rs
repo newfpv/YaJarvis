@@ -247,6 +247,12 @@ pub fn tail(data_dir: &Path, lines: usize) -> String {
     all[all.len().saturating_sub(lines)..].join("\n")
 }
 
+/// Строки jarvisd.sh о запусках колонки: по ним видно, сработал ли автозапуск после перезагрузки (#369).
+pub fn boot_log(data_dir: &Path) -> String {
+    let text = std::fs::read(data_dir.join("boot.log")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    if text.trim().is_empty() { "(пусто)".into() } else { text.trim_end().to_string() }
+}
+
 /// Всё для разбора поломки одним текстом: сохранённый журнал и журнал текущего запуска, без секретов.
 pub fn export(data_dir: &Path, runtime_log: &Path) -> String {
     let (secrets, words) = known_secrets(data_dir);
@@ -257,8 +263,9 @@ pub fn export(data_dir: &Path, runtime_log: &Path) -> String {
     let current = read(Path::new(&rotated)) + &read(runtime_log);
     let previous = read(&data_dir.join("jarvisd.prev.log"));
     let mut out = format!(
-        "==== журнал jarvisd, формат jarvis-logs-export-v1 ====\n==== сохранённый журнал ====\n{}\n==== перед последней остановкой ====\n{previous}\n==== текущий запуск ====\n{current}",
-        saved(data_dir)
+        "==== журнал jarvisd, формат jarvis-logs-export-v1 ====\n==== сохранённый журнал ====\n{}\n==== перед последней остановкой ====\n{previous}\n==== запуски колонки (boot.log) ====\n{}\n==== текущий запуск ====\n{current}",
+        saved(data_dir),
+        boot_log(data_dir)
     );
     out = clean(&out, &secrets, &words);
     out
@@ -353,7 +360,10 @@ mod tests {
         let log = data.join("run.log");
         std::fs::write(&log, "a bridge-secret-value b music-secret-value c yandex-music обычный текст\n").unwrap();
         append(&data.join(DIR), "старое: token=abcdef123456\n", FILE_MAX).unwrap();
+        assert_eq!(boot_log(&data), "(пусто)");
+        std::fs::write(data.join("boot.log"), "2026-12-29 10:00:00 uptime=12.3 boot: maind=нет\n").unwrap();
         let out = export(&data, &log);
+        assert!(out.contains("(boot.log) ====\n2026-12-29 10:00:00 uptime=12.3 boot: maind=нет"), "{out}");
         assert!(!out.contains("bridge-secret-value") && !out.contains("music-secret-value"), "{out}");
         assert!(!out.contains("abcdef123456"), "{out}");
         assert!(out.contains("yandex-music обычный текст"));

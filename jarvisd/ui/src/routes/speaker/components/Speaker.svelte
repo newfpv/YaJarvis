@@ -84,6 +84,7 @@
   import House from "./House.svelte";
   import VoiceGlobal from "./VoiceGlobal.svelte";
   import Rooms from "./Rooms.svelte";
+  import MicTest from "./MicTest.svelte";
   import SystemSounds from "./SystemSounds.svelte";
   import HearingWizard from "./HearingWizard.svelte";
   import BluetoothCard from "./BluetoothCard/BluetoothCard.svelte";
@@ -93,6 +94,7 @@
   import { musicData } from "#state/player.js";
   import Lighting from "./Lighting/Lighting.svelte";
   import NightMode from "./NightMode/NightMode.svelte";
+  import { DNS_PROVIDERS, bestKind, findPreset, kindOf, kindsFor, presetValue, providerLabel } from "./dnsPresets.js";
 
   const controller = new AbortController();
   const { signal } = controller;
@@ -110,7 +112,21 @@
   let supportsBattery = $derived(state.speaker?.model_id === "mini3pro");
   let dnsBackend = $derived(state.dns?.backend || "none");
   let dnsDot = $derived(!!state.dns?.dot);
+  let dnsDoh = $derived(!!state.dns?.doh);
   let dnsMode = $derived(settings.dns_mode || "auto");
+  let dnsCaps = $derived({ dot: dnsDot, doh: dnsDoh });
+  let dnsKinds = $derived(kindsFor(dnsCaps));
+  // Готовый сервер считается выбранным, только пока действуют свои серверы.
+  let dnsPreset = $derived(dnsMode === "custom" ? findPreset(settings.dns_servers) : null);
+  let dnsProvider = $derived(DNS_PROVIDERS.find((p) => p.id === dnsPreset?.provider));
+  // Шифрование, выбранное раньше сервера: сохранится вместе с ним.
+  let dnsKindPick = $state("");
+  let dnsKind = $derived.by(() => {
+    const kind = dnsPreset?.kind || dnsKindPick || (dnsMode === "custom" && kindOf(settings.dns_servers)) || bestKind(dnsCaps);
+    return dnsKinds.some((k) => k.id === kind) ? kind : "plain";
+  });
+  // Режим и серверы применяются на колонке по очереди, поэтому второй выбор ждёт первого.
+  let dnsBusy = $derived(pending.has("dns_servers") || pending.has("dns_mode"));
   let battery = $state.raw(null);
   let readingBattery = $state(false);
   async function readBattery() {
@@ -315,10 +331,33 @@
           ? (value ? `DNS сохранён: ${value}` : "DNS снова берётся из системы")
           : value ? `Колонка стоит: ${value}` : "Комната колонки не задана";
     if (key === "dns_servers") {
+      // Свои серверы вписаны руками: прежний выбор шифрования к ним не относится.
+      dnsKindPick = "";
       void save("dns_servers", () => ({ dns_servers: value, dns_mode: value ? "custom" : "auto" }), message);
       return;
     }
     void save(key, () => ({ [key]: value }), message);
+  }
+
+  function applyDnsPreset(select, providerId, kind, shown) {
+    const provider = DNS_PROVIDERS.find((p) => p.id === providerId);
+    const value = presetValue(providerId, kind);
+    if (!provider || !value) return;
+    void save("dns_servers", () => ({ dns_servers: value, dns_mode: "custom" }), `DNS: ${provider.title}`)
+      // Колонка могла отказать (сервер не ответил): список показывает то, что действует на самом деле.
+      .finally(() => { select.value = shown(); });
+  }
+
+  function pickDnsProvider(event) {
+    const select = event.currentTarget;
+    applyDnsPreset(select, select.value, dnsKind, () => dnsPreset?.provider || "");
+  }
+
+  function pickDnsKind(event) {
+    const select = event.currentTarget;
+    // Выбор запоминаем всегда: он пригодится, когда сервер выберут заново.
+    dnsKindPick = select.value;
+    if (dnsPreset) applyDnsPreset(select, dnsPreset.provider, select.value, () => dnsKind);
   }
 
   function saveDnsMode(event) {
@@ -516,18 +555,47 @@
     {:else if dnsMode === "dhcp"}
       <small>Используется только DNS из DHCP/роутера, облачные серверы Яндекса убираются. Подходит для AdGuard Home по DHCP.</small>
     {:else if dnsMode === "custom"}
-      <small>Через запятую или пробел, до трёх адресов: 1.1.1.1, 8.8.8.8. {#if dnsDot}DoT: tls://1.1.1.1#cloudflare-dns.com.{/if} Локальные домены из DHCP идут через DNS из DHCP.</small>
+      <small>Через запятую или пробел, до трёх адресов одного вида: 1.1.1.1, 8.8.8.8. {#if dnsDot}DoT: tls://1.1.1.1#cloudflare-dns.com.{/if} {#if dnsDoh}DoH: https://cloudflare-dns.com/dns-query; для своего DoH-сервера добавьте его IP после #: https://dns.example/dns-query#203.0.113.1. Если DoH-сервер не ответит, колонка спросит DNS роутера или найдёт адрес сама, уже без шифрования.{/if} Локальные домены из DHCP идут через DNS из DHCP.</small>
     {:else}
-      <small>Штатный DNS колонки: серверы из облака и DHCP, локальные домены работают как настроено сетью.</small>
+      <small>Штатный DNS колонки: серверы из облака и DHCP, локальные домены работают как настроено сетью. Если на роутере свои правила DNS и какой-то сервис с колонки не открывается, выберите «Только DNS из DHCP».</small>
     {/if}
     {#if state.dns?.error}
       <p class="err" role="alert">{state.dns.error}</p>
     {/if}
   </div>
+  {#if dnsBackend !== "none"}
+    <div class="f">
+      <label for="s-dns-preset">Готовые DNS-серверы</label>
+      <select id="s-dns-preset" value={dnsPreset?.provider || ""} disabled={dnsBusy} onchange={pickDnsProvider}>
+        {#if !dnsPreset}
+          <option value="">{dnsMode === "custom" ? "Свои серверы" : "Выбрать…"}</option>
+        {/if}
+        {#each DNS_PROVIDERS as provider (provider.id)}
+          <option value={provider.id}>{providerLabel(provider)}</option>
+        {/each}
+      </select>
+      {#if dnsProvider}
+        <small>{dnsProvider.note} Адреса: {dnsProvider.ips.join(", ")}.</small>
+      {:else}
+        <small>Выбор сразу сохранит серверы и включит «Свои серверы». Сначала колонка проверит, что сервер отвечает: это занимает до 20 секунд.</small>
+      {/if}
+    </div>
+    {#if dnsKinds.length > 1}
+      <div class="f">
+        <label for="s-dns-kind">Шифрование DNS</label>
+        <select id="s-dns-kind" value={dnsKind} disabled={dnsBusy} onchange={pickDnsKind}>
+          {#each dnsKinds as kind (kind.id)}
+            <option value={kind.id}>{kind.title}</option>
+          {/each}
+        </select>
+        <small>С шифрованием провайдер обычно не видит, какие адреса запрашивает колонка. DoT надёжнее. DoH выручает, если DoT в вашей сети закрыт; когда сервер DoH медлит или недоступен, колонка спрашивает DNS роутера без шифрования, чтобы не остаться без интернета.{#if !dnsPreset}{" "}Действует для готовых серверов: применится, когда выберете сервер выше.{/if}</small>
+      </div>
+    {/if}
+  {/if}
   <div class="f">
     <label for="s-dns-servers">Свои DNS-серверы</label>
     <input id="s-dns-servers" type="text" value={settings.dns_servers || ""} disabled={pending.has("dns_servers") || dnsBackend === "none"}
-      placeholder={dnsDot ? "1.1.1.1 или tls://1.1.1.1#cloudflare-dns.com" : "1.1.1.1, 8.8.8.8"} autocomplete="off" spellcheck="false" onchange={(event) => saveText(event, "dns_servers")}>
+      placeholder={dnsDoh ? "1.1.1.1, tls://1.1.1.1#cloudflare-dns.com или https://cloudflare-dns.com/dns-query" : dnsDot ? "1.1.1.1 или tls://1.1.1.1#cloudflare-dns.com" : "1.1.1.1, 8.8.8.8"} autocomplete="off" spellcheck="false" onchange={(event) => saveText(event, "dns_servers")}>
   </div>
   <div class="f">
     <label for="wifi-ap">Другая сеть Wi-Fi</label>
@@ -586,6 +654,13 @@
   {@render toggle("Отвечать шёпотом на шёпот", "whisper_reply", settings.whisper_reply !== false,
     (value) => saveToggle("whisper_reply", value, "На шёпот Джарвис ответит шёпотом", "Джарвис всегда отвечает в голос"),
     "Позовите и спросите шёпотом. Шепчет голос Gemini, у остальных — свой голос, но совсем тихо.")}
+  <div class="f">
+    <label for="chat-quiet">Режим общения</label>
+    <SettingSelect id="chat-quiet" label="Когда закончить режим общения" value={settings.chat_quiet_min || 5}
+      options={[[1, "до минуты тишины"], [3, "до 3 минут тишины"], [5, "до 5 минут тишины"], [10, "до 10 минут тишины"], [20, "до 20 минут тишины"]]} disabled={pending.has("chat_quiet_min")}
+      onchange={(minutes) => save("chat_quiet_min", () => ({ chat_quiet_min: Number(minutes) }), "Режим общения настроен")} />
+    <small>Скажите «Джарвис, давай пообщаемся»: дальше имя не нужно, паузы и рассуждения вслух разговор не закроют. Закончить — «стоп» или «пока». Всё это время звук уходит голосовому ИИ, а кольцо светится.</small>
+  </div>
   {@render toggle("Звук окончания", "end_chime", settings.end_chime === true,
     (value) => saveToggle("end_chime", value, "Звук окончания включён", "Звук окончания выключен"),
     "Короткий нисходящий сигнал, когда Джарвис перестал слушать после ответа.")}
@@ -649,6 +724,9 @@
         value={settings[range.key] ?? range.min} format={range.format} disabled={pending.has(range.key)}
         onchange={(value) => saveRange(range, value)} />
       {#if range.hint}<small>{range.hint}</small>{/if}
+      {#if range.key === "mic_gain_db" && settings.standalone_no_alice && (settings.mic_gain_db ?? 0) > 12}
+        <small>Без Алисы звук уже усилен обработкой: больше +12 дБ обычно перегружает микрофон и мешает узнавать имя.</small>
+      {/if}
     </div>
   {/each}
   {#if state.speaker?.wake_model}
@@ -712,18 +790,20 @@
     (value) => saveToggle("counteractivation_enabled", value, "Защита от ложных срабатываний включена", "Защита от ложных срабатываний выключена"),
     "Отличает живой голос от телевизора. Нужен модуль jarvis-bio.")}
   <div class="f">
-    <label for="mic-check">Микрофоны</label>
-    <button id="mic-check" type="button" class="btn" onclick={checkMics}>Проверить</button>
+    <label for={settings.standalone_no_alice ? "mic-check" : "mic-sample"}>Микрофоны</label>
+    {#if settings.standalone_no_alice}<button id="mic-check" type="button" class="btn" onclick={checkMics}>Проверить</button>{/if}
     <small>
       {#if vqe?.mic_health?.length}
         {#each vqe.mic_health as value,i}<span class:err={value<0.5}>{i ? " · " : ""}№{i+1} {Math.round(value*100)}%</span>{/each}{#if vqe.degraded || vqe.mic_health.some(v=>v<0.5)}<span class="err"> · низкая оценка, повторите проверку во время речи</span>{/if}
-      {:else}Штатная оценка микрофонов сейчас недоступна.{/if}
+      {:else if !settings.standalone_no_alice}При включённой Алисе нет отдельных оценок микрофонов. Проверьте голос по общему сигналу ниже.
+      {:else}Служба обработки звука пока не передала оценки микрофонов. Доступна проверка голоса ниже.{/if}
       {#if state.speaker?.mics?.levels?.length}
         {@const mics = state.speaker.mics}
         Всего: {mics.levels.length}{#if mics.broken?.length}, <b class="err">похоже, не работает №{mics.broken.join(", №")}</b>{/if}{#if mics.ambient_spl != null} · шум в комнате ≈ {Math.round(mics.ambient_spl)} дБ{/if}.
       {/if}
     </small>
   </div>
+  <MicTest />
   {#if !state.speaker.wake_model}
     <p class="note">Модель слова ещё не установлена — пока Джарвиса можно позвать только кнопкой «Поговорить» на главной.</p>
   {/if}

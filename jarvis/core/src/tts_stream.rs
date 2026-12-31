@@ -267,7 +267,7 @@ fn try_parse_wav_header(buf: &[u8]) -> Result<WavHeaderState, String> {
 }
 
 /// Адаптивная разбивка потока текста от LLM для потокового TTS:
-/// - 1-й фрагмент: как можно раньше по первому предложению (или паузе на длинной фразе > 140 знаков),
+/// - 1-й фрагмент: по предложению, паузе или границе слова через 250 мс,
 ///   чтобы колонка заговорила без ожидания всей генерации LLM;
 /// - 2-й и далее: забирает ВСЕ полные предложения, успевшие накопиться, пока играл предыдущий фрагмент,
 ///   чтобы сохранить цельную интонацию и не дробить речь на лишние запросы.
@@ -277,9 +277,9 @@ pub struct SentenceChunker {
     max_segment_chars: usize,
 }
 
-const FIRST_MIN_CHARS: usize = 18;
-const FIRST_CLAUSE_TRIGGER_CHARS: usize = 140;
-const FIRST_CLAUSE_MIN_CHARS: usize = 50;
+const FIRST_MIN_CHARS: usize = 10;
+const FIRST_CLAUSE_MIN_CHARS: usize = 30;
+const FIRST_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 const NEXT_MIN_CHARS: usize = 120;
 const DEFAULT_MAX_SEGMENT_CHARS: usize = 1200;
 
@@ -316,8 +316,46 @@ impl SentenceChunker {
         self.buf.push_str(delta);
     }
 
-    /// Возвращает очередной готовый фрагмент текста, если граница уже достигнута.
-    pub fn take_ready(&mut self) -> Option<String> {
+    #[cfg(test)]
+    pub async fn next_batch(&mut self, rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Vec<String> {
+        self.next_batch_traced(rx, false, || {}).await
+    }
+
+    pub async fn next_batch_traced(&mut self, rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>, sentences: bool, first_token: impl Fn()) -> Vec<String> {
+        use tokio::time::{Instant, timeout_at};
+
+        let mut deadline = None;
+        loop {
+            while let Ok(next) = rx.try_recv() {
+                self.push(&next);
+            }
+            if self.emitted == 0 && deadline.is_none() && !self.buf.trim().is_empty() {
+                first_token();
+                crate::lat::mark("LLM: первый токен");
+                deadline = Some(Instant::now() + FIRST_WAIT);
+            }
+            if rx.is_closed() && rx.is_empty() {
+                return self.finish();
+            }
+            let expired = deadline.is_some_and(|at| Instant::now() >= at);
+            if let Some(seg) = if sentences { self.take_sentence() } else { self.take_ready(expired) } {
+                return vec![seg];
+            }
+            // После дедлайна без целого слова ждём следующий токен, не перезапуская таймер.
+            let delta = if let Some(at) = deadline.filter(|_| !expired) {
+                match timeout_at(at, rx.recv()).await {
+                    Ok(d) => d,
+                    Err(_) => continue,
+                }
+            } else {
+                rx.recv().await
+            };
+            let Some(delta) = delta else { return self.finish() };
+            self.push(&delta);
+        }
+    }
+
+    fn take_ready(&mut self, expired: bool) -> Option<String> {
         let trimmed_start = self.buf.len() - self.buf.trim_start().len();
         if trimmed_start > 0 {
             self.buf.drain(..trimmed_start);
@@ -327,14 +365,18 @@ impl SentenceChunker {
         }
         let total_chars = self.buf.chars().count();
         let cut = if self.emitted == 0 {
-            // 1-й фрагмент: первое завершённое предложение от FIRST_MIN_CHARS знаков.
-            first_sentence_break(&self.buf, FIRST_MIN_CHARS, self.max_segment_chars).or_else(|| {
-                if total_chars >= FIRST_CLAUSE_TRIGGER_CHARS {
-                    clause_break(&self.buf, FIRST_CLAUSE_MIN_CHARS, self.max_segment_chars)
-                } else {
-                    None
-                }
-            })
+            first_sentence_break(&self.buf, FIRST_MIN_CHARS, self.max_segment_chars)
+                .or_else(|| {
+                    if total_chars >= self.max_segment_chars {
+                        clause_break(&self.buf, FIRST_MIN_CHARS, self.max_segment_chars)
+                    } else {
+                        let cut = first_pause(&self.buf, expired);
+                        if cut.is_some() && expired {
+                            crate::lat::mark("TTS: первая часть по таймеру");
+                        }
+                        cut
+                    }
+                })
         } else {
             // 2+ фрагменты: забираем максимально крупный блок завершённых предложений (адаптивное склеивание).
             last_sentence_break(&self.buf, NEXT_MIN_CHARS, self.max_segment_chars).or_else(|| {
@@ -407,7 +449,7 @@ fn char_byte_index(s: &str, max_chars: usize) -> usize {
         .unwrap_or(s.len())
 }
 
-fn sentence_breaks(s: &str, max_chars: usize) -> Vec<(usize, usize)> {
+fn sentence_breaks(s: &str, max_chars: usize, first: bool) -> Vec<(usize, usize)> {
     let mut breaks = Vec::new();
     let chars: Vec<(usize, char)> = s.char_indices().collect();
     let limit = chars.len().min(max_chars);
@@ -432,11 +474,13 @@ fn sentence_breaks(s: &str, max_chars: usize) -> Vec<(usize, usize)> {
             while end < limit && matches!(chars[end].1, '»' | '"' | '\'' | ')' | ']' | '”' | '’') {
                 end += 1;
             }
-            // Граница предложения подтверждается пробелом/переносом ПОСЛЕ знака (чтобы не резать «3.14» или незавершённый токен).
-            if end < chars.len() && chars[end].1.is_whitespace() {
+            // Точка после цифры на краю фрагмента может быть началом дроби.
+            let ends_text = first && end == chars.len()
+                && (ch != '.' || !s[..byte_idx].ends_with(|c: char| c.is_ascii_digit()));
+            if ends_text || (end < chars.len() && chars[end].1.is_whitespace()) {
                 let is_dot = ch == '.' && punct_end == i + 1;
                 if !is_dot || !is_non_sentence_dot(s, byte_idx) {
-                    let cut = chars[end].0;
+                    let cut = chars.get(end).map_or(s.len(), |&(byte, _)| byte);
                     if speakable(&s[..cut]) {
                         breaks.push((end, cut));
                     }
@@ -485,18 +529,36 @@ fn is_non_sentence_dot(s: &str, dot_byte: usize) -> bool {
 }
 
 fn first_sentence_break(s: &str, min_chars: usize, max_chars: usize) -> Option<usize> {
-    sentence_breaks(s, max_chars)
+    sentence_breaks(s, max_chars, true)
         .into_iter()
         .find(|&(c_count, _)| c_count >= min_chars)
         .map(|(_, byte_cut)| byte_cut)
 }
 
 fn last_sentence_break(s: &str, min_chars: usize, max_chars: usize) -> Option<usize> {
-    sentence_breaks(s, max_chars)
+    sentence_breaks(s, max_chars, false)
         .into_iter()
         .rev()
         .find(|&(c_count, _)| c_count >= min_chars)
         .map(|(_, byte_cut)| byte_cut)
+}
+
+fn first_pause(s: &str, expired: bool) -> Option<usize> {
+    let mut word = None;
+    for (n, (i, ch)) in s.char_indices().enumerate() {
+        if n < FIRST_MIN_CHARS || !ch.is_whitespace() {
+            continue;
+        }
+        let prefix = s[..i].trim_end();
+        let Some(last) = prefix.chars().next_back() else { continue };
+        if matches!(last, ';' | ':' | '—' | ',') && (expired || n >= FIRST_CLAUSE_MIN_CHARS) {
+            return Some(prefix.len());
+        }
+        if expired && last.is_alphabetic() {
+            word = Some(prefix.len());
+        }
+    }
+    word
 }
 
 fn clause_break(s: &str, min_chars: usize, max_chars: usize) -> Option<usize> {
@@ -600,11 +662,11 @@ mod tests {
     fn sentence_chunker_emits_first_sentence_fast_and_coalesces_rest() {
         let mut c = SentenceChunker::default();
         c.push("Сейчас в Петербурге ");
-        assert_eq!(c.take_ready(), None);
+        assert_eq!(c.take_ready(false), None);
         c.push("около 3.14 градуса. ");
         // Не порвало на 3.14, но сразу отдало первое предложение!
         assert_eq!(
-            c.take_ready().as_deref(),
+            c.take_ready(false).as_deref(),
             Some("Сейчас в Петербурге около 3.14 градуса.")
         );
         // Пока играет первое предложение, из LLM прилетело сразу три предложения:
@@ -613,7 +675,7 @@ mod tests {
         c.push("Лучше надеть тёплую куртку и взять зонт на всякий случай. ");
         c.push("Удачного дня!");
         // Должно склеить все готовые предложения в один крупный фрагмент (до «случай.»), а хвост отдать в finish().
-        let next = c.take_ready().unwrap();
+        let next = c.take_ready(false).unwrap();
         assert!(next.starts_with("На ул. Невской"), "{next}");
         assert!(next.ends_with("случай."), "{next}");
         let tail = c.finish();
@@ -624,19 +686,70 @@ mod tests {
     fn sentence_chunker_does_not_split_numbered_list_marker_or_short_interjection() {
         let mut c = SentenceChunker::default();
         c.push("Да. ");
-        // Слишком коротко (< 18 симв.) — ждёт продолжения или finish().
-        assert_eq!(c.take_ready(), None);
+        // Слишком коротко (< 10 симв.) — ждёт продолжения или finish().
+        assert_eq!(c.take_ready(false), None);
         c.push("1. Включаю свет в гостиной. Следующий шаг.");
-        let first = c.take_ready().unwrap();
+        let first = c.take_ready(false).unwrap();
         assert_eq!(first, "Да. 1. Включаю свет в гостиной.");
         assert_eq!(c.finish(), vec!["Следующий шаг."]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_tts_deadline_survives_more_tokens_and_preserves_partial_word() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut c = SentenceChunker::default();
+        tx.send("Венера похожа ".into()).unwrap();
+        let start = tokio::time::Instant::now();
+        let more = async {
+            tokio::time::sleep(std::time::Duration::from_millis(170)).await;
+            tx.send("на Землю разм".into()).unwrap();
+        };
+        let (parts, ()) = tokio::join!(c.next_batch(&mut rx), more);
+        assert_eq!(start.elapsed(), FIRST_WAIT);
+        assert_eq!(parts, ["Венера похожа на Землю"]);
+        tx.send("ерами и массой.".into()).unwrap();
+        drop(tx);
+        assert_eq!(c.next_batch(&mut rx).await, ["размерами и массой."]);
+        assert!(c.next_batch(&mut rx).await.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_tts_waits_for_a_safe_cut_after_deadline() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut c = SentenceChunker::default();
+        tx.send("Земля".into()).unwrap();
+        let more = async {
+            tokio::time::sleep(FIRST_WAIT * 2).await;
+            tx.send(" вращается вокр".into()).unwrap();
+        };
+        let (parts, ()) = tokio::join!(c.next_batch(&mut rx), more);
+        assert_eq!(parts, ["Земля вращается"]);
+        tx.send("уг Солнца.".into()).unwrap();
+        drop(tx);
+        assert_eq!(c.next_batch(&mut rx).await, ["вокруг Солнца."]);
+    }
+
+    #[test]
+    fn first_tts_accepts_final_punctuation_but_not_abbreviations_or_decimals() {
+        let mut c = SentenceChunker::default();
+        c.push("Марс красный.");
+        assert_eq!(c.take_ready(false).as_deref(), Some("Марс красный."));
+        for text in ["Расстояние 3.", "Адрес дома ул.", "Учёный Иван А.", "Площадь 12,"] {
+            let mut c = SentenceChunker::default();
+            c.push(text);
+            assert_eq!(c.take_ready(false), None, "{text}");
+        }
+        let mut c = SentenceChunker::default();
+        c.push("Венера похожа на Землю размерами, но");
+        assert_eq!(c.take_ready(false).as_deref(), Some("Венера похожа на Землю размерами,"));
+        assert_eq!(c.finish(), ["но"]);
     }
 
     #[test]
     fn sentence_chunker_splits_long_run_on_first_sentence_at_clause() {
         let mut c = SentenceChunker::default();
         c.push("Это очень длинное первое предложение без единой точки в самом начале текста, которое продолжает объяснять детали погоды и ветра по районам города, чтобы колонка не молчала слишком долго ");
-        let first = c.take_ready().unwrap();
+        let first = c.take_ready(false).unwrap();
         assert!(first.ends_with(','), "{first}");
         assert!(first.chars().count() >= FIRST_CLAUSE_MIN_CHARS);
     }

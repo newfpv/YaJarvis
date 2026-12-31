@@ -74,7 +74,7 @@ const DEADLINE: &str = Failure::Deadline.code();
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug)]
-enum Failure {
+pub(super) enum Failure {
     Cancelled,
     Deadline,
     Disconnected,
@@ -135,9 +135,9 @@ impl Recognition {
 }
 
 #[derive(Default)]
-struct QueueStats {
+pub(super) struct QueueStats {
     admitted: AtomicU64,
-    pending: AtomicU64,
+    pub(super) pending: AtomicU64,
     peak_pending: AtomicU64,
     pending_at_end: AtomicU64,
 }
@@ -186,6 +186,7 @@ pub(super) type DialogueLink = Arc<Mutex<Option<crate::cloud_voice::Link>>>;
 pub(super) struct Turn {
     tx: Option<mpsc::Sender<Vec<i16>>>,
     tail: Vec<i16>,
+    min_chunk: usize,
     status: watch::Sender<Status>,
     result: oneshot::Receiver<Result<Outcome, Failure>>,
     queue: Arc<QueueStats>,
@@ -214,12 +215,60 @@ impl Turn {
                 counters.peak_pending.load(Relaxed)/16, counters.pending_at_end.load(Relaxed)/16);
             let _ = done.send(outcome);
         });
-        Self { tx: Some(tx), tail: Vec::new(), status, result, queue, max_pending }
+        Self { tx: Some(tx), tail: Vec::new(), status, result, queue, min_chunk: 1, max_pending }
     }
 
     #[cfg(test)]
     fn new(peer: Peer, model: String, language: String) -> Self {
         Self::open(peer, model, language, Arc::default())
+    }
+
+    pub(super) fn open_cloud(
+        context: Arc<super::Context>,
+        engine: String,
+        model: String,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel(QUEUE_BLOCKS + 1);
+        let (status, mut state) = watch::channel(Status::Listening);
+        let (done, result) = oneshot::channel();
+        let queue = Arc::new(QueueStats::default());
+        let counters = queue.clone();
+        tokio::spawn(async move {
+            let outcome = tokio::select! {
+                biased;
+                reason = stopped(&mut state) => Err(reason),
+                value = super::cloud_stt::run_cloud_stt(context, &engine, &model, rx, &counters) => value,
+            };
+            let outcome = if matches!(*state.borrow(), Status::Finishing(deadline) if Instant::now() >= deadline)
+            {
+                Err(Failure::Deadline)
+            } else {
+                outcome
+            };
+            let outcome = match outcome {
+                Err(reason) if !matches!(reason, Failure::Cancelled) => {
+                    log::warn!("потоковый STT ({engine}/{model}): {}, переключаюсь на обычный запрос", reason.code());
+                    Ok(Outcome::Wav)
+                }
+                other => other,
+            };
+            let label = match &outcome {
+                Ok(Outcome::Wav) => "fallback_wav",
+                Ok(Outcome::Final(text)) if text.is_empty() => "silence",
+                Ok(Outcome::Final(_)) => "final",
+                Err(reason) => reason.code(),
+            };
+            let _ = done.send(outcome);
+            log::debug!("Classic cloud streaming STT ({engine}/{model}): outcome={label}");
+        });
+        Self {
+            tx: Some(tx),
+            tail: Vec::new(),
+            min_chunk: 1600, max_pending: QUEUE_BLOCKS * BLOCK,
+            status,
+            result,
+            queue,
+        }
     }
 
     pub(super) fn open(
@@ -308,6 +357,7 @@ impl Turn {
         Self {
             tx: Some(tx),
             tail: Vec::new(),
+            min_chunk: 1,
             status,
             result,
             queue,
@@ -340,7 +390,7 @@ impl Turn {
             let take = pcm.len().min(BLOCK - self.tail.len());
             self.tail.extend_from_slice(&pcm[..take]);
             pcm = &pcm[take..];
-            if caught_up || self.tail.len() == BLOCK {
+            if (caught_up && self.tail.len() >= self.min_chunk) || self.tail.len() == BLOCK {
                 self.flush();
                 caught_up = false;
             }
@@ -659,7 +709,7 @@ mod fault_tests {
         let (status, _state) = watch::channel(Status::Listening);
         let (_done, result) = oneshot::channel();
         let queue = Arc::new(QueueStats::default());
-        let mut turn = Turn { tx: Some(tx), tail: vec![], status, result, queue:queue.clone(), max_pending };
+        let mut turn = Turn { tx: Some(tx), tail: vec![], status, result, queue:queue.clone(), min_chunk: 1, max_pending };
         let pcm = vec![123i16; 11760 * 16];
         turn.push(&pcm);
         turn.flush();

@@ -23,6 +23,8 @@
   let people = $derived(data?.voiceprints || []);
   let person = $derived(people.find((p) => p.id === personId));
   let assistants = $derived(data?.assistants || []);
+  let characters = $derived(data?.characters || []);
+  let knownCharacter = $derived(!person?.character || characters.some((c) => c.id === person.character));
   let facts = $derived((memory?.profile || "").split("\n").map((line) => line.trim()).filter(Boolean).map((line) => line.replace(/^[-•*]\s*/, "")));
   let linked = $derived(person ? assistants.some((a) => a.id === person.profile_id) : false);
   let assistantName = $derived(person?.profile_id ? (assistants.find((a) => a.id === person.profile_id)?.name || "профиль удалён") : "общий ассистент");
@@ -99,6 +101,22 @@
       await load();
       changed();
       toast(enabled ? "Ассистент будет выбираться по голосу" : "Ассистент по голосу выбираться не будет");
+    });
+  }
+
+  function pickCharacter(event) {
+    const select = event.currentTarget;
+    // Колонка могла отказать (характер удалили в другой вкладке): список показывает то, что действует.
+    void setCharacter(select.value).finally(() => { select.value = person?.character || ""; });
+  }
+
+  function setCharacter(value) {
+    if (!person) return Promise.resolve();
+    return run("character", async () => {
+      await api("POST", `/api/people/${encodeURIComponent(person.id)}/settings`, { character: value });
+      await load();
+      changed();
+      toast(value ? "Этому человеку будет отвечать выбранный характер" : "Будет отвечать характер ассистента");
     });
   }
 
@@ -297,7 +315,7 @@
 
   <div hidden={tab !== "main"}>
     <section class="sec">
-      <div class="sec-h"><h2>Основное</h2><p>Имя, ассистент и запоминание</p></div>
+      <div class="sec-h"><h2>Основное</h2><p>Имя, ассистент, характер и запоминание</p></div>
       <div class="sec-b">
         <div class="f">
           <label for="person-name">Имя {@html tip("Как человек называется в списке слева и в разговоре.")}</label>
@@ -315,6 +333,15 @@
         <div class="f">
           <label for="person-auto-assistant">Выбирать ассистента по голосу {@html tip("При уверенном узнавании голоса в начале разговора включится выбранный ассистент. При неуверенном совпадении останется текущий.")}</label>
           <SettingSelect id="person-auto-assistant" label="Выбирать ассистента по голосу" value={!!person.auto_assistant} disabled={!!busy || !person.profile_id} onchange={setAutoAssistant} />
+        </div>
+        <div class="f">
+          <label for="person-character">Характер {@html tip("Каким характером отвечать этому человеку, когда колонка уверенно узнала его голос. Работает с любым словом активации, и с «Алиса» тоже. Ассистент, его голос и ключи остаются те же. Если голос узнан неточно или говорит гость, отвечает характер ассистента.")}</label>
+          <select id="person-character" value={person.character || ""} disabled={!!busy || person.recognize === false} onchange={pickCharacter}>
+            <option value="">Как у ассистента</option>
+            {#each characters as c (c.id)}<option value={c.id}>{c.name}</option>{/each}
+            {#if !knownCharacter}<option value={person.character}>Характер удалён, отвечает характер ассистента</option>{/if}
+          </select>
+          <small>Характеры пишутся в разделе <a href="/characters">Характеры</a>. Выбор начнёт действовать со следующего разговора.</small>
         </div>
         <div class="f">
           <label for="person-recognize">Узнавать по голосу {@html tip("Если выключить, голос этого человека не узнаётся, пока не включите снова. Образцы сохраняются.")}</label>

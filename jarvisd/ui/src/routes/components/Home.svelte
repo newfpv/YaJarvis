@@ -256,6 +256,7 @@
 
   // Вид обложки хранится в настройках самого виджета, поэтому у ПК и телефона он свой.
   const coverOf = (w) => (w.config?.cover === "full" ? "full" : "card");
+  const storageOf = (w) => Boolean(w.config?.storage);
 
   async function saveEdit() {
     savingLayout = true;
@@ -707,7 +708,7 @@
             {@const pm = pluginMeta(w)}
             <PluginWidget pluginId={pm.plugin_id} widgetId={pm.widget_id} title={pm.title} refreshS={pm.refresh_s} iconName={pm.icon} />
           {:else if w.id === "metrics"}
-            <HomeMetrics bind:this={metrics} />
+            <HomeMetrics bind:this={metrics} showStorage={storageOf(w)} />
           {:else if w.id === "chat"}
             <section class="tg" id="home-chat" aria-label="Переписка с ассистентом">
               <HomeChat {poll} {overview} bind:this={chat} />
@@ -944,6 +945,7 @@
 
   /* Метрики: число не ложится на график. В низких плитках график справа, в высоких снизу. */
   .hw-body > :global(.kpis) { height: 100%; align-content: stretch; grid-auto-rows: minmax(0, 1fr) !important; grid-template-columns: repeat(5, minmax(0, 1fr)) !important; gap: clamp(6px, 1.6cqi, 14px) !important; }
+  .hw-body > :global(.kpis.has-storage) { grid-template-columns: repeat(6, minmax(0, 1fr)) !important; }
   .hw-body > :global(.kpis .kpi) { display: flex !important; min-height: 0 !important; height: 100%; justify-content: flex-start; gap: clamp(1px, 1.5cqh, 6px) !important; padding: clamp(10px, 9cqh, 16px) clamp(10px, 1.8cqi, 18px) !important; overflow: hidden; }
   .hw-body > :global(.kpis .kpi:last-child:nth-child(odd)) { grid-column: auto !important; }
   .hw-body > :global(.kpis .kpi .value b) { font-size: clamp(19px, min(3cqi, 18cqh), 36px) !important; line-height: 1.15 !important; }
@@ -954,20 +956,41 @@
     .hw-body > :global(.kpis .kpi:last-child:nth-child(odd)) { grid-column: 1 / -1 !important; }
     .hw-body > :global(.kpis .kpi .value b) { font-size: clamp(19px, min(7cqi, 8.5cqh), 36px) !important; }
     .hw-body > :global(.kpis .kpi .spark) { height: 28% !important; }
+    .hw-body > :global(.kpis .kpi .label) { font-size: clamp(10.5px, 5.6cqi, 13px) !important; }
+  }
+  /* Шести плиткам в ряд здесь тесно */
+  @container hw (min-width: 561px) and (max-width: 720px) {
+    .hw-body > :global(.kpis.has-storage) { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; }
+    .hw-body > :global(.kpis.has-storage .kpi .value b) { font-size: clamp(19px, min(4.4cqi, 9cqh), 36px) !important; }
   }
   @container hw (max-width: 560px) and (max-height: 290px) {
-    .hw-body > :global(.kpis) { gap: 6px !important; }
-    .hw-body > :global(.kpis .kpi) { justify-content: center; gap: 1px !important; padding: 4px 8px !important; border-radius: 12px !important; }
-    .hw-body > :global(.kpis .kpi .label) { font-size: 11px !important; line-height: 14px !important; }
-    .hw-body > :global(.kpis .kpi .value b) { font-size: clamp(15px, 8cqh, 20px) !important; }
-    .hw-body > :global(.kpis .kpi .value span) { font-size: 10.5px !important; }
-    .hw-body > :global(.kpis .kpi .detail) { display: none; }
-    .hw-body > :global(.kpis .kpi .spark) { left: auto; right: 0; width: 38% !important; height: 60% !important; opacity: .5 !important; }
+    .hw-body > :global(.kpis:not(.has-storage)) { gap: 6px !important; }
+    .hw-body > :global(.kpis:not(.has-storage) .kpi) { justify-content: center; gap: 1px !important; padding: 4px 8px !important; border-radius: 12px !important; }
+    .hw-body > :global(.kpis:not(.has-storage) .kpi .label) { font-size: 11px !important; line-height: 14px !important; }
+    .hw-body > :global(.kpis:not(.has-storage) .kpi .value b) { font-size: clamp(15px, 8cqh, 20px) !important; }
+    .hw-body > :global(.kpis:not(.has-storage) .kpi .value span) { font-size: 10.5px !important; }
+    .hw-body > :global(.kpis:not(.has-storage) .kpi .detail) { display: none; }
+    .hw-body > :global(.kpis:not(.has-storage) .kpi .spark) { left: auto; right: 0; width: 38% !important; height: 60% !important; opacity: .5 !important; }
   }
-  /* Два ряда: три плитки и две пошире, без дыры в углу */
+  @container hw ((max-width: 560px) and (max-height: 290px)) or ((max-width: 720px) and (max-height: 250px)) {
+    .hw-body > :global(.kpis.has-storage) { gap: 6px !important; }
+    .hw-body > :global(.kpis.has-storage .kpi) { justify-content: center; gap: 1px !important; padding: 4px 8px !important; border-radius: 12px !important; }
+    .hw-body > :global(.kpis.has-storage .kpi .label) { font-size: 11px !important; line-height: 14px !important; }
+    .hw-body > :global(.kpis.has-storage .kpi .value b) { font-size: clamp(15px, 8cqh, 20px) !important; }
+    .hw-body > :global(.kpis.has-storage .kpi .value span) { font-size: 10.5px !important; }
+    .hw-body > :global(.kpis.has-storage .kpi .detail) { display: none; }
+    .hw-body > :global(.kpis.has-storage .kpi .spark) { left: auto; right: 0; width: 38% !important; height: 60% !important; opacity: .5 !important; }
+  }
+  @container hw (max-width: 240px) {
+    .hw-body > :global(.kpis.has-storage .kpi) { padding-inline: 6px !important; }
+  }
+  @container hw (max-width: 180px) {
+    .hw-body > :global(.kpis.has-storage .kpi .label) { font-size: 9.5px !important; }
+  }
+  /* Два ряда: три+две для 5 плиток и три+три для 6 */
   @container hw (max-width: 560px) and (min-width: 321px) and (max-height: 195px) {
     .hw-body > :global(.kpis .kpi) { grid-column: span 2 !important; }
-    .hw-body > :global(.kpis .kpi:nth-child(n+4):nth-child(-n+5)) { grid-column: span 3 !important; }
+    .hw-body > :global(.kpis:not(.has-storage) .kpi:nth-child(n+4):nth-child(-n+5)) { grid-column: span 3 !important; }
   }
 
   /* Плеер: от компактного S до обложки по центру в высоких слотах */

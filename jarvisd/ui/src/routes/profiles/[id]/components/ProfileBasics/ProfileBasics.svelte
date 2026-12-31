@@ -23,6 +23,7 @@
     onedit,
     ring = "",
     previewAvailable = false,
+    ledEnabled = true,
     onlight = () => {},
   } = $props();
   let ringColor = $state(untrack(() => ring || ""));
@@ -32,7 +33,7 @@
       ringColor = next;
       onlight({ listening: next, thinking: next, speaking: next });
     }
-    if (show && previewAvailable) {
+    if (show && previewAvailable && ledEnabled) {
       void api("POST", "/api/leds/preview", { mode: "listening", color: next }).catch(() => {});
     }
   }
@@ -159,6 +160,9 @@
             onchange={(event) => chooseRing(event.currentTarget.value, true)}>
         </label>
       </div>
+      {#if previewAvailable && !ledEnabled}
+        <small>Подсветка во время разговора выключена, поэтому кольцо не загорится (цвет значка в списке сохранится). Включите её в <a class="lnk" href="/speaker#light">настройках колонки → Подсветка</a>.</small>
+      {/if}
     </div>
     <div class="f">
       <label for="p-prompt">Характер {@html tip("Системный промпт: кто такой Джарвис и как он общается. Характеры редактируются в разделе «Характеры».")}</label>

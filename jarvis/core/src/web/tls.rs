@@ -312,11 +312,13 @@ pub async fn set_mode(State(app): State<App>, req: Request) -> Response {
         return bad(e.to_string());
     }
     let s = app.store.get();
-    let mut resp = reply(StatusCode::OK, json!({"ok": true, "https": app.tls.info(&s, active_https)}));
+    let body = json!({"ok": true, "https": app.tls.info(&s, active_https)});
     if rotate_session {
-        resp.headers_mut().append(header::SET_COOKIE, super::auth::session_cookie(&app, true));
+        return super::auth::after_settings_saved(
+            &app, s.password_hash, true, body, "Режим только HTTPS включён. Войдите в панель заново.",
+        ).await;
     }
-    resp
+    reply(StatusCode::OK, body)
 }
 
 pub async fn rotate(State(app): State<App>, req: Request) -> Response {
@@ -583,23 +585,55 @@ mod tests {
         let (resp, der1) = raw_https(port, &setup_req).await;
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
         assert!(resp.contains("; Secure"), "HTTPS cookie must be Secure: {resp}");
-        let cookie = resp.lines().find_map(|l| l.strip_prefix("set-cookie: ").or_else(|| l.strip_prefix("Set-Cookie: "))).unwrap().split(';').next().unwrap().to_string();
+        let read_cookie = |response: &str| {
+            response.lines()
+                .find_map(|line| line.strip_prefix("set-cookie: ").or_else(|| line.strip_prefix("Set-Cookie: ")))
+                .unwrap().split(';').next().unwrap().to_owned()
+        };
+        let cookie = read_cookie(&resp);
+        assert!(cookie.starts_with("jarvis_session_s="));
         assert_eq!(sha256_colon(&der1), app.tls.fingerprint());
 
+        let state = |cookie: &str| format!(
+            "GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        );
+        let wrong_transport = raw_http(port, &state(&cookie)).await;
+        assert!(wrong_transport.starts_with("HTTP/1.1 401"), "HTTPS session used over HTTP: {wrong_transport}");
+
+        let login_req = setup_req.replace("/api/setup", "/api/login");
+        let plain_login = raw_http(port, &login_req).await;
+        assert!(plain_login.starts_with("HTTP/1.1 200 OK"), "{plain_login}");
+        let plain = read_cookie(&plain_login);
+        assert!(plain.starts_with("jarvis_session="));
+        let with_cookies = login_req.replace("X-Jarvis: 1\r\n", &format!("X-Jarvis: 1\r\nCookie: {plain}; {cookie}\r\n"));
+        let (secure_login, _) = raw_https(port, &with_cookies).await;
+        assert!(secure_login.starts_with("HTTP/1.1 200 OK"), "{secure_login}");
+        let secure = read_cookie(&secure_login);
+        assert_ne!(secure, cookie);
+        let (stale, _) = raw_https(port, &state(&cookie)).await;
+        assert!(stale.starts_with("HTTP/1.1 401"), "TLS login must rotate its previous session.");
+        let independent = raw_http(port, &state(&plain)).await;
+        assert!(independent.starts_with("HTTP/1.1 200 OK"), "HTTP session must stay active.");
+
         let enable_body = r#"{"only":true}"#;
-        let enable_http = raw_http(port, &format!(
+        let enable = |cookie: &str| format!(
             "PUT /api/security/https HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Jarvis: 1\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{enable_body}",
             enable_body.len()
-        )).await;
+        );
+        let enable_http = raw_http(port, &enable(&plain)).await;
         assert!(enable_http.starts_with("HTTP/1.1 400"), "cannot enable https_only over HTTP: {enable_http}");
 
-        let (enable_https, _) = raw_https(port, &format!(
-            "PUT /api/security/https HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Jarvis: 1\r\nCookie: {cookie}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{enable_body}",
-            enable_body.len()
+        let logout = raw_http(port, &format!(
+            "POST /api/logout HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Jarvis: 1\r\nCookie: {plain}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         )).await;
+        assert!(logout.starts_with("HTTP/1.1 200 OK"), "{logout}");
+        let stale_plain = raw_http(port, &state(&plain)).await;
+        assert!(stale_plain.starts_with("HTTP/1.1 401"), "HTTP logout must revoke the HTTP session.");
+
+        let (enable_https, _) = raw_https(port, &enable(&secure)).await;
         assert!(enable_https.starts_with("HTTP/1.1 200 OK"), "{enable_https}");
         assert!(enable_https.contains("; Secure"));
-        let new_cookie = enable_https.lines().find_map(|l| l.strip_prefix("set-cookie: ").or_else(|| l.strip_prefix("Set-Cookie: "))).unwrap().split(';').next().unwrap().to_string();
+        let new_cookie = read_cookie(&enable_https);
 
         // Plain HTTP page redirects 308, API returns 426, /healthz still responds 200.
         let redir = raw_http(port, &format!("GET /security HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
@@ -610,8 +644,8 @@ mod tests {
         let hz = raw_http(port, &format!("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
         assert!(hz.starts_with("HTTP/1.1 200 OK"), "{hz}");
 
-        // Old HTTP cookie invalidated; new HTTPS cookie rotates cert live.
-        let (old_state, _) = raw_https(port, &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n")).await;
+        // Enabling HTTPS-only revokes the prior login; the new session can rotate the certificate.
+        let (old_state, _) = raw_https(port, &state(&secure)).await;
         assert!(old_state.starts_with("HTTP/1.1 401"), "old session must be rotated: {old_state}");
         let (rot, _) = raw_https(port, &format!("POST /api/security/https/rotate HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Jarvis: 1\r\nCookie: {new_cookie}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
         assert!(rot.starts_with("HTTP/1.1 200 OK"), "{rot}");

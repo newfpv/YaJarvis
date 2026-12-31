@@ -10,11 +10,12 @@
   import { readMetrics } from "./metrics.js";
   import MetricCard from "./MetricCard/MetricCard.svelte";
 
+  let { showStorage = false } = $props();
   const controller = new AbortController();
   const { signal } = controller;
   let system = $state.raw(S.sys);
   let points = $state.raw(recentPoints);
-  let cards = $derived(readMetrics(system, points));
+  let cards = $derived(readMetrics(system, points, { showStorage }));
   let lastRequest = 0;
   let pending = false;
 
@@ -43,7 +44,7 @@
   }
 </script>
 
-<div class="kpis stagger" id="kpis">
+<div class={["kpis stagger", showStorage && "has-storage"]} id="kpis">
   {#each cards as card (card.id)}
     <MetricCard metric={card} />
   {/each}

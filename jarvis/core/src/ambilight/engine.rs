@@ -55,7 +55,7 @@ pub fn render24(s: &Settings, t: f64, audio: &Spectrum) -> Frame24 {
         let motion = s.music_motion.as_str();
         // Gentle, continuous motion: never a square on/off step.
         let motion_gain = match motion {
-            "wave" => 0.82 + 0.18 * (phase * 2. - xz * 6.28).sin(),
+            "wave" => 0.82 + 0.18 * (phase * 2. - xz * std::f64::consts::TAU).sin(),
             "breathe" => 0.82 + 0.18 * (phase * 2.).sin(),
             "flash" => 0.82 + 0.18 * (0.5 - 0.5 * (phase * 4.).cos()),
             _ => 1.,

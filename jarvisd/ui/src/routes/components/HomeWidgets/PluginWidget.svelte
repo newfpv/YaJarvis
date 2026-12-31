@@ -6,17 +6,35 @@
   let view = $state.raw(null);
   let loading = $state(false);
   let error = $state("");
-  let busy = $state("");
+  let busyKeys = $state({});
 
   function hasIcon(name) {
     return typeof name === "string" && name.length > 0 && (Boolean(packShape(name)) || Object.hasOwn(ICONS, name));
   }
 
+  function validRelPath(raw) {
+    if (typeof raw !== "string") return "";
+    const s = raw.trim();
+    if (
+      !s ||
+      !s.startsWith("/") ||
+      s.startsWith("//") ||
+      s.length > 120 ||
+      s.includes("\\") ||
+      /[\s\x00-\x1f\x7f]/.test(s)
+    ) {
+      return "";
+    }
+    return s;
+  }
+
   function resolveLink(link) {
     if (!link || typeof link !== "object" || typeof link.label !== "string" || !link.label) return null;
-    const path = typeof link.path === "string" && link.path.startsWith("/") && !link.path.startsWith("//")
-      ? link.path
-      : "";
+    let path = "";
+    if (link.path != null) {
+      path = validRelPath(link.path);
+      if (!path) return null;
+    }
     const port = Number.isInteger(link.port) && link.port >= 1024 && link.port <= 65535 ? link.port : 0;
     if (port && typeof location !== "undefined") {
       const host = location.hostname.includes(":") && !location.hostname.startsWith("[")
@@ -54,7 +72,8 @@
   }
 
   async function trigger(action, payload = null, key = action) {
-    busy = key;
+    if (busyKeys[key]) return;
+    busyKeys = { ...busyKeys, [key]: true };
     try {
       const res = await api(
         "POST",
@@ -67,14 +86,16 @@
     } catch (e) {
       toast(e.message, true);
     } finally {
-      busy = "";
+      const next = { ...busyKeys };
+      delete next[key];
+      busyKeys = next;
     }
   }
 
   onMount(() => {
     void load(false);
     const ms = Math.max(15, Number(refreshS) || 60) * 1000;
-    const id = setInterval(() => { if (!document.hidden && !busy) void load(false); }, ms);
+    const id = setInterval(() => { if (!document.hidden && !Object.keys(busyKeys).length) void load(false); }, ms);
     return () => clearInterval(id);
   });
 </script>
@@ -131,7 +152,7 @@
         {:else if b.type === "toggle"}
           <label class="sw pw-sw">
             <span>{b.label}{#if b.hint}<small>{b.hint}</small>{/if}</span>
-            <input type="checkbox" role="switch" checked={b.checked} disabled={busy === b.action}
+            <input type="checkbox" role="switch" checked={b.checked} disabled={Boolean(busyKeys[b.action])}
               onchange={() => trigger(b.action, { checked: !b.checked })}>
             <span class="tr"></span>
           </label>
@@ -141,7 +162,7 @@
               <button
                 type="button"
                 class={["btn sm", actItem.primary && "primary", actItem.danger && "ghost danger"]}
-                disabled={busy === actItem.action}
+                disabled={Boolean(busyKeys[actItem.action])}
                 onclick={() => trigger(actItem.action, actItem.payload)}
               >{actItem.label}</button>
             {/each}
@@ -153,12 +174,13 @@
               {#each b.items as it, j (j)}
                 {@const tileKey = `t:${idx}:${j}`}
                 {@const secKey = `ts:${idx}:${j}`}
-                <div class={["pw-tile", it.active && "on", it.offline && "lost", it.tone, !it.action && "ro", it.secondary && "has-sec"]}>
+                {@const showSec = Boolean(it.secondary && (hasIcon(it.secondary.icon) || it.secondary.label))}
+                <div class={["pw-tile", it.active && "on", it.offline && "lost", it.tone, !it.action && "ro", showSec && "has-sec"]}>
                   {#if it.action}
                     <button
                       type="button"
                       class="pw-tile-main"
-                      disabled={it.offline || busy === tileKey}
+                      disabled={it.offline || Boolean(busyKeys[tileKey])}
                       onclick={() => trigger(it.action, it.payload, tileKey)}
                     >
                       <span class="pw-tile-top">
@@ -180,11 +202,11 @@
                       {#if it.sub}<small title={it.sub}>{it.sub}</small>{/if}
                     </div>
                   {/if}
-                  {#if it.secondary}
+                  {#if showSec}
                     <button
                       type="button"
                       class={["pw-tile-sec", it.secondary.active && "on"]}
-                      disabled={it.offline || busy === secKey}
+                      disabled={it.offline || Boolean(busyKeys[secKey])}
                       title={it.secondary.label || undefined}
                       aria-label={it.secondary.label || it.secondary.action}
                       onclick={() => trigger(it.secondary.action, it.secondary.payload, secKey)}

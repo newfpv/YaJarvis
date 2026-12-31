@@ -68,3 +68,15 @@ test("настройка, которой на этой колонке нет, н
   // Пока панель не знает, что умеет колонка, ничего не прячем.
   assert.deepEqual(fresh(undefined), ["/speaker#bluetooth", "/speaker#light"]);
 });
+
+test("хотфикс не стирает непросмотренные новинки, а не-пути вроде @ не дают вечную точку", () => {
+  const withAction = [
+    ...index,
+    ["Действие", "@", "", "", "0.11.10"],
+  ];
+  let seen = seenNow(null, "0.11.9", true);
+  seen = seenNow(seen, "0.11.10", true);
+  seen = seenNow(seen, "0.11.10.1", true);
+  assert.deepEqual([...newSections(withAction, seen, "0.11.10.1")].sort(), ["/people", "/speaker#light"]);
+  assert.deepEqual(newLabels(withAction, seen, "0.11.10.1", "@"), []);
+});

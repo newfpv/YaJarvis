@@ -105,14 +105,44 @@ async fn startup_clears_what_interrupted_installs_and_earlier_removals_left() {
 }
 
 #[tokio::test]
-async fn startup_keeps_the_only_copy_of_a_package_it_cannot_bring_back() {
+async fn startup_brings_back_a_package_without_a_manifest_and_its_data() {
     let dir = temp();
-    put(&dir, "plugins/torn.old/main.lua", "манифест не читается");
+    put(&dir, "plugins/torn.old/main.lua", "манифеста нет");
     put(&dir, "plugins/torn.tmp/data/keep.txt", "мои данные");
     put(&dir, "plugins-data/torn.json", "{}");
+    // второй запуск: повреждённый пакет ждёт починки, его данные никто не стирает
+    for _ in 0..2 {
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        assert_eq!(files(&dir), ["plugins-data/torn.json", "plugins.json", "plugins/torn/data/keep.txt", "plugins/torn/main.lua"]);
+        assert!(host.running_ids().is_empty());
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("plugins/torn/data/keep.txt")).unwrap(), "мои данные");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_keeps_the_only_copy_of_a_package_it_cannot_bring_back() {
+    let dir = temp();
+    lua_package(&dir, "torn.old", "torn", "return {}");
+    put(&dir, "plugins/torn.tmp/data/keep.txt", "мои данные");
+    put(&dir, "plugins-data/torn.json", "{}");
+    // папка не переименовывается поверх ссылки, поэтому данные из .tmp вернуть не получится
+    std::os::unix::fs::symlink("нет такой папки", dir.join("plugins/torn.old/data")).unwrap();
     let host = Host::new(dir.clone(), Hooks::default());
     host.load().await;
-    assert_eq!(files(&dir), ["plugins-data/torn.json", "plugins.json", "plugins/torn.old/main.lua", "plugins/torn.tmp/data/keep.txt"]);
+    assert_eq!(
+        files(&dir),
+        [
+            "plugins-data/torn.json",
+            "plugins.json",
+            "plugins/torn.old/data",
+            "plugins/torn.old/main.lua",
+            "plugins/torn.old/plugin.json",
+            "plugins/torn.tmp/data/keep.txt",
+        ]
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 

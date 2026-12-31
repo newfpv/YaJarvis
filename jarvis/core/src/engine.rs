@@ -2095,6 +2095,11 @@ impl Engine {
         } else if event.contains("finished") {
             *until = Some(Instant::now() + Duration::from_millis(300));
         }
+        drop(until);
+        if let Ok(st) = self.st.try_lock() && let Some(live) = &st.live {
+            if event.contains("started") { live.dialog().flow.hit(crate::flow::Event::Speech); }
+            if event.contains("finished") { live.dialog().flow.hit(crate::flow::Event::VadEnd); }
+        }
     }
 
     /// «Перебивать голосом» включено, и предохранитель его не приостановил.
@@ -5466,6 +5471,7 @@ impl Engine {
         let mut speaker = None;
         // Сравнивать не с чем или программа недавно не смогла — не запускаем её на каждое имя.
         let recognize = by_word && self.bio.available() && self.bio.has_recognizable() && !self.bio.resting();
+        let before_wake_ms = if by_word { crate::flow::onset_ms(&clip) } else { None };
         let speaker_slot = if recognize && clip.len() >= 16000 {
             let slot = crate::bio::SpeakerSlot::pending();
             let slot_tx = slot.clone();
@@ -5752,6 +5758,7 @@ impl Engine {
             if cancelled() { return Err(None); }
             let session_from = opening_at.elapsed();
             let x = self.new_session_with_wake(&s, &p, &wake_phrase, speaker.clone(), opening.map(|(o, _)| o), recipient.is_some());
+            x.dialog().flow.begin(&p, opening_at, by_word, &s, before_wake_ms);
             let session_done = opening_at.elapsed();
             *active_session.lock().unwrap() = Some(Arc::downgrade(&x));
             // Отклик («Угу», «Да?») играет сразу, как только после слова короткая тишина, а не после
@@ -5879,6 +5886,7 @@ impl Engine {
             events.listening("ready", None, if sure { None } else { activation });
         }
         let x = sess.clone().unwrap();
+        x.dialog().flow.hit(crate::flow::Event::Ready);
         let _active = (!p.single_reply).then(|| x.dialog().deferred.activate());
         let out = out.unwrap();
         let mut tick = Instant::now();
@@ -6110,6 +6118,7 @@ impl Engine {
                             last_voice = Some(Instant::now());
                         }
                         self.leds.level(if wrote { peak(&pcm) / 9000.0 } else { 0.0 });
+                        if is_loud { x.dialog().flow.hit(crate::flow::Event::Audio); }
                         if is_loud && !speaking {
                             speaking = true;
                             self.leds.set(Mode::Speaking);

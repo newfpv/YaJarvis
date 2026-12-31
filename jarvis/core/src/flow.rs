@@ -86,7 +86,7 @@ impl Flow {
         p: &Profile,
         at: Instant,
         word: bool,
-        settings: &crate::settings::Settings,
+        _settings: &crate::settings::Settings,
         before_wake_ms: Option<u64>,
     ) {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -102,8 +102,8 @@ impl Flow {
             profile: p.id.clone(),
             before_wake_ms,
             classic: p.is_classic(),
-            mic: format!("{:?}", settings.classic_mic),
-            gate: settings.classic_native_vad,
+            mic: "Авто".into(),
+            gate: false,
             engine: p.engine.clone(),
             stt: p.effective_stt_engine().into(),
             llm: p.effective_llm_engine().into(),

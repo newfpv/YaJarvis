@@ -1,7 +1,8 @@
 <script>
+  import VoiceFlow from "./VoiceFlow.svelte";
   import SettingSelect from "#components/SettingSelect.svelte";
   import { untrack } from "svelte";
-  import { api, tip } from "#helpers/core.js";
+  import { api, tip, toast } from "#helpers/core.js";
   import { shownFor, neededFor } from "#helpers/conditions.js";
   import { realtimeDraft } from "../realtimeDraft.js";
   import { S } from "#state/panelState.js";
@@ -34,7 +35,7 @@
     { id: "gemini-3.8-flash", name: "Gemini 3.8 Flash (Interactions)", description: "Агент с серверной памятью (работает на бесплатных ключах; при лимите поиска отвечает без поиска)" },
     { id: "deep-research-preview-04-2026", name: "Deep Research (нужен Billing)", description: "Глубокое исследование (недоступно на бесплатном API — нужен биллинг Google Cloud)" },
   ];
-  let { initial, profile, engines, ttsProvider, engineReady, onedit, onchange, onrefreshvoices } = $props();
+  let { visible, initial, profile, engines, ttsProvider, engineReady, onedit, onchange, onrefreshvoices } = $props();
   const original = untrack(() => initial);
   const { providers, models, initial: defaults } = brainOptions(S, original);
   let draft = $state(defaults);
@@ -101,6 +102,24 @@
   let sttPlugins = $derived(S.stt_plugins || []);
   let llmPlugin = $derived(pluginModels(textPlugins, profile.llm_engine));
   let sttPlugin = $derived(pluginModels(sttPlugins, profile.stt_engine));
+  let reasoningPlugin = $derived(textPlugins.find(p=>p.id===profile.llm_engine && p.reasoning?.options?.length));
+  let effortUpdates = $state({});
+  let savingEffort = $state(false);
+  async function changePluginEffort(event) {
+    const field = event.currentTarget, plugin = reasoningPlugin, value = field.value;
+    if (!plugin || savingEffort) return;
+    const {id, reasoning} = plugin;
+    field.value = effortUpdates[id] ?? reasoning.value;
+    if (!reasoning.options.includes(value)) return;
+    savingEffort = true;
+    try {
+      await api("POST", "/api/plugins/"+encodeURIComponent(id)+"/settings", {effort:value});
+      effortUpdates[id] = value;
+      reasoning.value = value;
+      toast("Размышления сохранены для всех профилей плагина "+plugin.name);
+    } catch (err) { toast(err.message, true); }
+    finally { savingEffort = false; }
+  }
   let llmModelValue = $derived(llmPlugin && llmPlugin.models.includes(draft.customLlm) ? draft.customLlm : "");
   let sttModelValue = $derived(sttPlugin && sttPlugin.models.includes(draft.stt.custom) ? draft.stt.custom : "");
 
@@ -186,107 +205,7 @@
   </div>
 {/snippet}
 
-<section class="sec">
-  <div class="sec-h">
-    <h2>Модель</h2>
-    <p>Выберите живой разговор или свой пайплайн: распознавание речи → текстовая модель → озвучка</p>
-  </div>
-  <div class="sec-b">
-    {#if engines.length}
-      <div class="f">
-        <label for="p-engine">Голосовой режим</label>
-        <SettingSelect id="p-engine" label="Голосовой режим" value={profile.engine}
-          options={engines.map(item => [item.id, item.name])} onchange={(engine) => selectProvider(engine)} />
-        <small class="meta">{engines.find(item => item.id === profile.engine)?.description || ""}</small>
-      </div>
-    {:else}
-      <p class="note" id="p-no-engine">Установите и включите голосовой плагин в <a href="/connections/plugins">«Подключениях»</a>.</p>
-    {/if}
-    {#if spares.length}
-      <div class="f">
-        <label for="p-fallback">Запасной ассистент</label>
-        <SettingSelect id="p-fallback" label="Запасной ассистент" value={spares.some(([id]) => id === profile.fallback) ? profile.fallback : ""}
-          options={[["", "Нет"], ...spares]} onchange={(fallback) => onedit({ fallback })} />
-        <small class="meta">Ответит вместо этого, если у него лимит или сервис недоступен. Повторять вопрос не нужно. Когда лимит пройдёт, вернётся основной.</small>
-      </div>
-    {/if}
-
-    {#if (provider && !provider.running) || (!engineReady && profile.engine)}
-      <p class="note">Провайдер недоступен. Сохранённый выбор остаётся в профиле.</p>
-    {:else if catalogue}
-      <div class="f">
-        <label for="p-live-model">Разговорная модель</label>
-        <SettingSelect id="p-live-model" label="Разговорная модель" value={profile.live_model}
-          options={[...(model ? [] : [[profile.live_model, "Выберите доступную модель", true]]),
-            ...catalogue.models.map(m => [m.id, m.name])]} onchange={id => selectProvider(profile.engine, id)} />
-        {#if model?.description}<small class="meta">{model.description}</small>{/if}
-        {#if model && catalogue.missing.includes(model.id)}
-          <small class="note">Заполните обязательные поля в подключении провайдера.</small>
-        {/if}
-      </div>
-      {#each fields as field, i (field.key)}
-        {#if field.section && field.section !== fields[i - 1]?.section}<h3>{field.section}</h3>{/if}
-        {@const key = field.key}
-        {@const hint = field.model_hints?.[model.id] ?? field.hint}
-        {@const required = neededFor(field, values)}
-        <div class="f">
-          <label for={"p-live-" + key}>{field.label}{required ? " *" : ""}</label>
-          {#if field.type === "select" || field.type === "bool"}
-            <SettingSelect id={"p-live-" + key} label={field.label} value={values[key] ?? field.default}
-              options={field.type === "select" ? field.options.map((o, i) => [o, optionLabel(field, o, i)]) : undefined}
-              onchange={v => option(key, v)} />
-          {:else if field.type === "number"}
-            <input id={"p-live-" + key} type="number" {required} min={field.min} max={field.max}
-              value={Object.hasOwn(values, key) ? values[key] : field.default}
-              oninput={e => option(key, e.currentTarget.value === "" ? null : e.currentTarget.valueAsNumber)} />
-          {:else}
-            <input id={"p-live-" + key} {required} value={values[key] ?? field.default}
-              oninput={e => option(key, e.currentTarget.value)} />
-          {/if}
-          {#if hint}<small class="meta">{hint}</small>{/if}
-        </div>
-      {/each}
-    {/if}
-
-    {#if engineReady && profile.engine === "chatgpt"}
-      <div class="f">
-        <label for="p-chatgpt-call">Голосовой звонок</label>
-        <SettingSelect id="p-chatgpt-call" label="Голосовой звонок" value={dotEnabled ? "dot" : "live"}
-          options={[["live", "GPT-Live"], ["dot", "ChatGPT Dot"]]}
-          onchange={(choice) => onedit({ chatgpt_dot: choice === "dot" })} />
-      </div>
-      {#if dotEnabled}
-        <div class="f">
-          <label for="p-dot-id">ID Dot</label>
-          <input id="p-dot-id" autocomplete="off" spellcheck="false" maxlength="257" required
-            value={profile.chatgpt_dot_id?.trim() || ""} placeholder="Идентификатор вашего Dot"
-            oninput={event => onedit({ chatgpt_dot_id: event.currentTarget.value.trim() })} />
-          <small class="meta">Голос и инструкции звонка задаются в Dot. Если он недоступен, звонок завершится. Для местных команд и откликов используется голос из профиля.</small>
-        </div>
-      {:else if delegates.length}
-        <div class="f">
-          <label for="p-live-delegate">Кому GPT-Live передаёт вопросы</label>
-          <SettingSelect id="p-live-delegate" label="Кому GPT-Live передаёт вопросы" description="p-live-delegate-hint"
-            value={profile.live_delegate_plugin || ""} options={delegates}
-            onchange={(id) => onedit({ live_delegate_plugin: id })} />
-          <small class="meta" id="p-live-delegate-hint">
-            {#if profile.live_delegate_plugin}
-              GPT-Live получает инструкцию передавать вопросы плагину. Плагин получает текст задачи без журнала колонки и сам ведёт контекст. При сбое переключения на штатную модель нет.
-              {#if !textPlugins.some(({ id }) => id === profile.live_delegate_plugin)}
-                Включите плагин в <a href="/connections/plugins">«Подключениях»</a> или выберите штатную модель.
-              {/if}
-            {:else}
-              GPT-Live ведёт разговор и распознаёт речь. Текстовая модель и настройка «Сколько думать» относятся к переписке и поручениям, например к поиску музыки.
-              {#if !textPlugins.length}
-                Для выбора другого обработчика включите текстовый плагин в <a href="/connections/plugins">«Подключениях»</a>.
-              {/if}
-            {/if}
-          </small>
-        </div>
-      {/if}
-    {/if}
-
-    {#if engineReady && classic}
+{#snippet sttFields()}
       <div class="f">
         <label for="p-stt-engine">1. Распознавание речи (STT)</label>
         <select id="p-stt-engine" value={profile.stt_engine} onchange={(e) => onedit({ stt_engine: e.currentTarget.value })}>
@@ -305,6 +224,9 @@
       {:else}
         {@render stageModel("stt", "Модель STT", sttKind, models.stt[sttKind])}
       {/if}
+      {/snippet}
+
+{#snippet llmFields()}
       <div class="f">
         <label for="p-llm-engine">2. Текстовая модель (LLM)</label>
         <select id="p-llm-engine" value={profile.llm_engine} onchange={(e) => onedit({ llm_engine: e.currentTarget.value })}>
@@ -337,7 +259,23 @@
       {#if profile.llm_engine === "local"}
         <p class="note">Локальный режим без LLM: срабатывают умный дом, локальные таймеры, громкость, Bluetooth и локальные плагины. Нераспознанные фразы в облачную модель не отправляются.</p>
       {/if}
-    {:else if engineReady && profile.engine === "eleven_realtime"}
+  {#if reasoningPlugin && (profile.llm_engine !== "lua-alibaba-direct" || ["qwen-plus","qwen-flash"].includes(llmModelValue || reasoningPlugin.default))}
+    {@const r=reasoningPlugin.reasoning}
+    <div class="f flow-reasoning">
+      <label for="plugin-effort">Размышления *</label>
+      <select id="plugin-effort" aria-label="Размышления для всех профилей плагина" disabled={savingEffort}
+        value={effortUpdates[reasoningPlugin.id] ?? r.value} onchange={changePluginEffort}>
+        {#each r.options as key}
+          <option value={key}>{r.labels?.[key] || key}</option>
+        {/each}
+      </select>
+      <small class="meta">Меняется сразу для всех профилей плагина {reasoningPlugin.name}.</small>
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet liveFields()}
+    {#if engineReady && profile.engine === "eleven_realtime"}
       <div class="f">
         <label for="p-eleven-rtmodel">Разговорная модель</label>
         <select id="p-eleven-rtmodel" bind:value={draft.realtime} onchange={onchange}>
@@ -396,6 +334,185 @@
         </div>
       {/if}
     {/if}
+{/snippet}
+
+{#snippet backendFields()}
+    {#if engineReady && openAiModel && !dotEnabled}
+      <div class="f">
+        <label for="p-model">Текстовая модель {@html tip("Чем умнее модель, тем дольше она думает. Для голосового помощника обычно хватает самой быстрой.")}</label>
+        <select id="p-model" value={draft.backend} onchange={(e) => changeBackend(e.currentTarget.value)}>
+          {@render options(models.backend)}
+        </select>
+      </div>
+      <div class="f flow-reasoning">
+        <label for="p-effort">Сколько думать {@html tip("Доступные уровни зависят от выбранной текстовой модели: не все модели поддерживают «не думать». Немного — быстрее, средне и долго — для сложных вопросов.")}</label>
+        <SettingSelect id="p-effort" label="Сколько думать" value={effort} disabled={!efforts.length} options={efforts.length ? efforts.map(key => [key, effortLabels[key] || key]) : [[effort, "Авто"]]}
+          onchange={(next) => { requestedEffort = next; onchange(); }} />
+      </div>
+      {#if !subscription}
+        <div class="f flow-priority">
+          <label for="p-priority">Приоритет {@html tip("Запросы обрабатываются в быстрой очереди OpenAI: ответ быстрее, но стоит дороже.")}</label>
+          <SettingSelect label="Приоритет" id="p-priority" value={profile.priority} onchange={(next) => onedit({ priority: next })} />
+        </div>
+      {/if}
+    {/if}
+{/snippet}
+
+{#snippet delegateFields()}
+    {#if engineReady && !classic && providers.text.length}
+      <div class="f">
+        <label for="p-llm-plugin">Плагин для текста</label>
+        <select id="p-llm-plugin" value={profile.llm_plugin || ""} onchange={(e) => onedit({ llm_plugin: e.currentTarget.value })}>
+          <option value="">По настройкам ассистента</option>
+          {@render options(providers.text)}
+        </select>
+      </div>
+      <small>{delegates.length ? "Для переписки. Голосовые вопросы передаются выбранному обработчику GPT-Live." : "Для переписки и ответов голосовому плагину."}</small>
+    {/if}
+{/snippet}
+
+{#snippet ttsFields()}
+      <div class="f">
+        <label for="p-tts-engine">3. Озвучка (TTS)</label>
+        <select id="p-tts-engine" value={profile.tts_engine} onchange={(e) => onedit({ tts_engine: e.currentTarget.value })}>
+          {@render options(providers.tts)}
+        </select>
+      </div>
+      {#if profile.tts_engine !== "none"}
+        {@render stageModel("tts", "Модель озвучки", ttsKind, models.tts[ttsKind])}
+      {/if}
+      {#if profile.tts_engine === "gemini" && S.settings?.gemini_tts_stream_allowed}
+        <div class="f">
+          <label for="p-gemini-tts-stream">Использовать потоковый TTS</label>
+          <SettingSelect id="p-gemini-tts-stream" label="Использовать потоковый TTS"
+            value={Boolean(profile.gemini_tts_stream)}
+            onchange={(next) => onedit({ gemini_tts_stream: next })} />
+          <small>Озвучивает ответ по предложениям по мере генерации. Увеличивает число обращений к Gemini TTS.</small>
+        </div>
+      {/if}
+{/snippet}
+
+{#snippet pauseFields()}
+      <div class="f">
+        <label for="p-stt-silence">Пауза конца вопроса (STT), с {@html tip("Сколько тишины ждать после вашей фразы перед распознаванием. Больше — можно делать паузы, меньше — быстрее отвечает.")}</label>
+        <input type="number" id="p-stt-silence" min="0.4" max="5" step="0.1" bind:value={sttSilence} oninput={onchange}>
+      </div>
+{/snippet}
+
+{#snippet catalogFields()}
+      <div class="f">
+        <label for="p-live-model">Разговорная модель</label>
+        <SettingSelect id="p-live-model" label="Разговорная модель" value={profile.live_model}
+          options={[...(model ? [] : [[profile.live_model, "Выберите доступную модель", true]]),
+            ...catalogue.models.map(m => [m.id, m.name])]} onchange={id => selectProvider(profile.engine, id)} />
+        {#if model?.description}<small class="meta">{model.description}</small>{/if}
+        {#if model && catalogue.missing.includes(model.id)}
+          <small class="note">Заполните обязательные поля в подключении провайдера.</small>
+        {/if}
+      </div>
+{/snippet}
+
+{#snippet components(stage)}
+  {#if stage==="stt"}{@render sttFields()}
+  {:else if stage==="llm"}{@render llmFields()}{@render backendFields()}
+  {:else if stage==="tts"}{@render ttsFields()}
+  {:else if stage==="pause"}{@render pauseFields()}
+  {:else if stage==="live"}
+    {#if catalogue}{@render catalogFields()}{:else}{@render liveFields()}{/if}
+    {#if engineReady && profile.engine === "chatgpt"}
+      <div class="f">
+        <label for="p-chatgpt-call">Голосовой звонок</label>
+        <SettingSelect id="p-chatgpt-call" label="Голосовой звонок" value={dotEnabled ? "dot" : "live"}
+          options={[["live", "GPT-Live"], ["dot", "ChatGPT Dot"]]}
+          onchange={(choice) => onedit({ chatgpt_dot: choice === "dot" })} />
+      </div>
+      {#if dotEnabled}
+        <div class="f">
+          <label for="p-dot-id">ID Dot</label>
+          <input id="p-dot-id" autocomplete="off" spellcheck="false" maxlength="257" required
+            value={profile.chatgpt_dot_id?.trim() || ""} placeholder="Идентификатор вашего Dot"
+            oninput={event => onedit({ chatgpt_dot_id: event.currentTarget.value.trim() })} />
+          <small class="meta">Голос и инструкции звонка задаются в Dot. Если он недоступен, звонок завершится. Для местных команд и откликов используется голос из профиля.</small>
+        </div>
+      {:else if delegates.length}
+        <div class="f">
+          <label for="p-live-delegate">Обработчик вопросов</label>
+          <SettingSelect id="p-live-delegate" label="Кому GPT-Live передаёт вопросы" description="p-live-delegate-hint"
+            value={profile.live_delegate_plugin || ""} options={delegates}
+            onchange={(id) => onedit({ live_delegate_plugin: id })} />
+          <small class="meta" id="p-live-delegate-hint">
+            {#if profile.live_delegate_plugin}
+              GPT-Live получает инструкцию передавать вопросы плагину. Плагин получает текст задачи без журнала колонки и сам ведёт контекст. При сбое переключения на штатную модель нет.
+              {#if !textPlugins.some(({ id }) => id === profile.live_delegate_plugin)}
+                Включите плагин в <a href="/connections/plugins">«Подключениях»</a> или выберите штатную модель.
+              {/if}
+            {:else}
+              GPT-Live ведёт разговор и распознаёт речь. Текстовая модель и настройка «Сколько думать» относятся к переписке и поручениям, например к поиску музыки.
+              {#if !textPlugins.length}
+                Для выбора другого обработчика включите текстовый плагин в <a href="/connections/plugins">«Подключениях»</a>.
+              {/if}
+            {/if}
+          </small>
+        </div>
+      {/if}
+    {/if}
+
+
+  {:else if stage==="extra"}{@render backendFields()}{@render delegateFields()}{/if}
+{/snippet}
+
+<section class="sec">
+  <div class="sec-h"><h2>Модель</h2></div>
+  <div class="sec-b model-body">
+    <div class="model-grid model-head">
+    {#if engines.length}
+      <div class="f">
+        <label for="p-engine">Голосовой режим</label>
+        <SettingSelect id="p-engine" label="Голосовой режим" value={profile.engine}
+          options={engines.map(item => [item.id, item.name])} onchange={(engine) => selectProvider(engine)} />
+      </div>
+    {:else}
+      <p class="note" id="p-no-engine">Установите и включите голосовой плагин в <a href="/connections/plugins">«Подключениях»</a>.</p>
+    {/if}
+    {#if spares.length}
+      <div class="f">
+        <label for="p-fallback">Запасной ассистент {@html tip("Ответит, если основной сервис недоступен или исчерпан его лимит.")}</label>
+        <SettingSelect id="p-fallback" label="Запасной ассистент" value={spares.some(([id]) => id === profile.fallback) ? profile.fallback : ""}
+          options={[["", "Нет"], ...spares]} onchange={(fallback) => onedit({ fallback })} />
+      </div>
+    {/if}
+
+    </div>
+    {#if engineReady}
+      <VoiceFlow {profile} {visible} {components} />
+    {/if}
+    <div class="model-grid model-options">
+    {#if (provider && !provider.running) || (!engineReady && profile.engine)}
+      <p class="note">Провайдер недоступен. Сохранённый выбор остаётся в профиле.</p>
+    {:else if catalogue}
+      {#each fields as field, i (field.key)}
+        {#if field.section && field.section !== fields[i - 1]?.section}<h3>{field.section}</h3>{/if}
+        {@const key = field.key}
+        {@const hint = field.model_hints?.[model.id] ?? field.hint}
+        {@const required = neededFor(field, values)}
+        <div class="f">
+          <label for={"p-live-" + key}>{field.label}{required ? " *" : ""}</label>
+          {#if field.type === "select" || field.type === "bool"}
+            <SettingSelect id={"p-live-" + key} label={field.label} value={values[key] ?? field.default}
+              options={field.type === "select" ? field.options.map((o, i) => [o, optionLabel(field, o, i)]) : undefined}
+              onchange={v => option(key, v)} />
+          {:else if field.type === "number"}
+            <input id={"p-live-" + key} type="number" {required} min={field.min} max={field.max}
+              value={Object.hasOwn(values, key) ? values[key] : field.default}
+              oninput={e => option(key, e.currentTarget.value === "" ? null : e.currentTarget.valueAsNumber)} />
+          {:else}
+            <input id={"p-live-" + key} {required} value={values[key] ?? field.default}
+              oninput={e => option(key, e.currentTarget.value)} />
+          {/if}
+          {#if hint}<small class="meta">{hint}</small>{/if}
+        </div>
+      {/each}
+    {/if}
 
     {#if engineReady && usesGemini && !agentEnabled && !(profile.engine === "gemini" && profile.llm_plugin)}
       <div class="f">
@@ -429,55 +546,6 @@
       {/if}
     {/if}
 
-    {#if engineReady && openAiModel && !dotEnabled}
-      <div class="f">
-        <label for="p-model">Текстовая модель {@html tip("Чем умнее модель, тем дольше она думает. Для голосового помощника обычно хватает самой быстрой.")}</label>
-        <select id="p-model" value={draft.backend} onchange={(e) => changeBackend(e.currentTarget.value)}>
-          {@render options(models.backend)}
-        </select>
-      </div>
-      <div class="f">
-        <label for="p-effort">Сколько думать {@html tip("Доступные уровни зависят от выбранной текстовой модели: не все модели поддерживают «не думать». Немного — быстрее, средне и долго — для сложных вопросов.")}</label>
-        <SettingSelect id="p-effort" label="Сколько думать" value={effort} options={efforts.map(key => [key, effortLabels[key] || key])}
-          onchange={(next) => { requestedEffort = next; onchange(); }} />
-      </div>
-      {#if !subscription}
-        <div class="f">
-          <label for="p-priority">Приоритет {@html tip("Запросы обрабатываются в быстрой очереди OpenAI: ответ быстрее, но стоит дороже.")}</label>
-          <SettingSelect label="Приоритет" id="p-priority" value={profile.priority} onchange={(next) => onedit({ priority: next })} />
-        </div>
-      {/if}
-    {/if}
-    {#if engineReady && !classic && providers.text.length}
-      <div class="f">
-        <label for="p-llm-plugin">Текстовая модель из плагина</label>
-        <select id="p-llm-plugin" value={profile.llm_plugin || ""} onchange={(e) => onedit({ llm_plugin: e.currentTarget.value })}>
-          <option value="">По настройкам ассистента</option>
-          {@render options(providers.text)}
-        </select>
-        <small>{delegates.length ? "Для переписки. Обработчик голосовых вопросов GPT-Live выбирается отдельно выше." : "Используется в переписке и при ответе голосовому плагину."}</small>
-      </div>
-    {/if}
-    {#if engineReady && classic}
-      <div class="f">
-        <label for="p-tts-engine">3. Озвучка (TTS)</label>
-        <select id="p-tts-engine" value={profile.tts_engine} onchange={(e) => onedit({ tts_engine: e.currentTarget.value })}>
-          {@render options(providers.tts)}
-        </select>
-      </div>
-      {#if profile.tts_engine !== "none"}
-        {@render stageModel("tts", "Модель озвучки", ttsKind, models.tts[ttsKind])}
-      {/if}
-      {#if profile.tts_engine === "gemini" && S.settings?.gemini_tts_stream_allowed}
-        <div class="f">
-          <label for="p-gemini-tts-stream">Использовать потоковый TTS</label>
-          <SettingSelect id="p-gemini-tts-stream" label="Использовать потоковый TTS"
-            value={Boolean(profile.gemini_tts_stream)}
-            onchange={(next) => onedit({ gemini_tts_stream: next })} />
-          <small>Озвучивает ответ по предложениям по мере генерации. Увеличивает число обращений к Gemini TTS.</small>
-        </div>
-      {/if}
-    {/if}
     {#if engineReady && ttsProvider === "elevenlabs"}
       <div class="f" id="p-el-voices-bar">
         <label for="p-el-refresh">Голоса ElevenLabs</label>
@@ -498,20 +566,28 @@
         onchange={(next) => onedit({ single_reply: next !== "listen", listen_if_asked: next === "asked" })} />
       <small>{afterReplyHints[afterReply]}</small>
     </div>
-    {#if classic}
       <div class="f">
-        <label for="p-stt-silence">Пауза конца вопроса (STT), с {@html tip("Сколько тишины ждать после вашей фразы перед распознаванием. Больше — можно делать паузы, меньше — быстрее отвечает.")}</label>
-        <input type="number" id="p-stt-silence" min="0.4" max="5" step="0.1" bind:value={sttSilence} oninput={onchange}>
-      </div>
-      <div class="f">
-        <label for="p-idle">Конец разговора после ответа, с {@html tip("Если вы оба молчите столько секунд, разговор закрывается и колонка снова ждёт «Джарвис». Пока разговор открыт, звать по имени не нужно.")}</label>
+        <label for="p-idle">Ожидание продолжения, с {@html tip("Если вы оба молчите столько секунд, разговор закрывается и колонка снова ждёт «Джарвис». Пока разговор открыт, звать по имени не нужно.")}</label>
         <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange} disabled={afterReply === "name"}>
       </div>
-    {:else}
-      <div class="f">
-        <label for="p-idle">Конец разговора после ответа, с {@html tip("Если вы оба молчите столько секунд, разговор закрывается и колонка снова ждёт «Джарвис». Пока разговор открыт, звать по имени не нужно.")}</label>
-        <input type="number" id="p-idle" min="2" max="60" step="0.5" bind:value={idle} oninput={onchange} disabled={afterReply === "name"}>
-      </div>
-    {/if}
+
+    </div>
   </div>
 </section>
+
+<style>
+  .model-body{gap:12px;min-width:0}
+  .model-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:12px;align-items:start}
+  .model-grid:empty{display:none}
+  .model-grid>.f{min-width:0;gap:5px}
+  .model-grid>.f>label{min-width:0;line-height:1.25;align-self:end}
+  .model-grid :global(input:not([type=checkbox])),.model-grid :global(select){box-sizing:border-box;width:100%;min-width:0;max-width:100%;height:34px;font-size:13px;text-overflow:ellipsis}
+  .model-grid small{font-size:11px;line-height:1.35;color:var(--fg2);overflow-wrap:anywhere}
+  .model-grid h3,.model-grid .note{grid-column:1/-1;margin:0}
+  .model-options{border-top:1px solid #8883;padding-top:12px}
+  @supports (grid-template-rows:subgrid) {
+    .model-grid>.f{grid-row:span 3;grid-template-rows:subgrid}
+    .model-grid>.f>small{align-self:start}
+  }
+  @media(max-width:540px){.model-grid{grid-template-columns:1fr}.model-grid>.f{grid-row:auto;grid-template-rows:auto}}
+</style>

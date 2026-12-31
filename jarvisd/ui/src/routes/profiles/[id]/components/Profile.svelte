@@ -157,7 +157,7 @@
   wakeTraining={Boolean(S.settings.wake_training)} {isNew} {active} onedit={edit}
   ring={initial.led?.listening || ""} previewAvailable={Boolean(S.speaker.leds)} onlight={editLighting} />
 <div hidden={tab!=="brain"}>
-<ProfileBrain bind:this={brain} {initial} {profile} {engines} {ttsProvider} {engineReady}
+<ProfileBrain visible={tab==="brain"} bind:this={brain} {initial} {profile} {engines} {ttsProvider} {engineReady}
   onedit={edit} onchange={mark} onrefreshvoices={() => voice?.refreshEleven()} />
 </div>
 <div hidden={tab!=="voice"}>

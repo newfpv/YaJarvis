@@ -39,6 +39,13 @@
   const { providers, models, initial: defaults } = brainOptions(S, original);
   let draft = $state(defaults);
   let idle = $state(original.idle_s);
+  function changeSttMode(mode) {
+    if (profile.stt_engine === "openai") {
+      if (mode === "stream") draft.stt.openai = "gpt-live-transcribe";
+      if (mode === "batch" && draft.stt.openai === "gpt-live-transcribe") draft.stt.openai = "whisper-1";
+    }
+    onedit({ stt_mode: mode });
+  }
   let sttSilence = $state(original.stt_silence_s || 0.7);
   let requestedEffort = $state(original.effort);
   let geminiAgents = $state.raw(defaultAgentPresets);
@@ -186,6 +193,57 @@
   </div>
 {/snippet}
 
+{#snippet sttFields()}
+      {@const available = S.standalone?.alice_running && !S.settings?.standalone_no_alice}
+      {@const native = profile.alice_asr === "hybrid"}
+      <div class="f">
+        <label for="p-stt-engine">1. Распознавание речи (STT)</label>
+        <select id="p-stt-engine" value={native ? "native-alice" : profile.stt_engine} onchange={(e) => {
+          const id = e.currentTarget.value;
+          if (id === "native-alice") onedit({ alice_asr: "hybrid" });
+          else onedit({ alice_asr: "", stt_engine: id, stt_mode: id === profile.stt_engine ? profile.stt_mode : "auto" });
+        }}>
+          {#if available || native}<option value="native-alice" disabled={!available}>Алиса (штатное распознавание)</option>{/if}
+          {@render options(providers.stt)}
+        </select>
+      </div>
+      {#if !native}
+      <div class="f">
+        <label for="p-stt-mode">Режим распознавания</label>
+        <select id="p-stt-mode" value={profile.stt_mode || "auto"} onchange={(e) => changeSttMode(e.currentTarget.value)}>
+          <option value="auto">Автоматический</option>
+          <option value="batch">Обычный — запись целиком</option>
+          {#if !["gemini", "elevenlabs"].includes(profile.stt_engine)}
+            <option value="stream">Потоковый — во время речи</option>
+          {/if}
+        </select>
+        <small class="meta">Автоматический режим учитывает выбранную модель и поддержку потока в плагине. При сбое GPT-Live запись повторно не отправляется.</small>
+      </div>
+      {#if sttPlugin}
+        <div class="f" id="p-stt-model-plugin-box">
+          <label for="p-stt-model-plugin">Модель STT</label>
+          <select id="p-stt-model-plugin" value={sttModelValue} onchange={(e) => { draft.stt.custom = e.currentTarget.value; onchange(); }}>
+            <option value="">По умолчанию плагина{sttPlugin.default ? ` (${sttPlugin.default})` : ""}</option>
+            {#each sttPlugin.models as model (model)}<option value={model}>{model}</option>{/each}
+          </select>
+          <small class="meta">Список моделей — из настроек плагина «{sttPlugin.name}» в «Подключениях».</small>
+        </div>
+      {:else}
+        {#if sttKind === "openai"}
+          {@render stageModel("stt", "Модель STT", sttKind, models.stt.openai.filter(([id]) =>
+            profile.stt_mode === "stream" ? id === "gpt-live-transcribe" : profile.stt_mode !== "batch" || id !== "gpt-live-transcribe"))}
+          {#if draft.stt.openai === "gpt-live-transcribe"}
+            <small class="meta">Отдельная тарификация OpenAI. Соединение открывается на фразу и закрывается после итоговой расшифровки.</small>
+          {/if}
+        {:else}
+          {@render stageModel("stt", "Модель STT", sttKind, models.stt[sttKind])}
+        {/if}
+      {/if}
+      {:else}
+        <small style="flex: 1 0 100%">{available ? "После имени сделайте короткую паузу. Яндекс может успеть выполнить команду до отмены." : "Включите штатную Алису или выберите другой источник распознавания."}</small>
+      {/if}
+{/snippet}
+
 <section class="sec">
   <div class="sec-h">
     <h2>Модель</h2>
@@ -287,24 +345,7 @@
     {/if}
 
     {#if engineReady && classic}
-      <div class="f">
-        <label for="p-stt-engine">1. Распознавание речи (STT)</label>
-        <select id="p-stt-engine" value={profile.stt_engine} onchange={(e) => onedit({ stt_engine: e.currentTarget.value })}>
-          {@render options(providers.stt)}
-        </select>
-      </div>
-      {#if sttPlugin}
-        <div class="f" id="p-stt-model-plugin-box">
-          <label for="p-stt-model-plugin">Модель STT</label>
-          <select id="p-stt-model-plugin" value={sttModelValue} onchange={(e) => { draft.stt.custom = e.currentTarget.value; onchange(); }}>
-            <option value="">По умолчанию плагина{sttPlugin.default ? ` (${sttPlugin.default})` : ""}</option>
-            {#each sttPlugin.models as model (model)}<option value={model}>{model}</option>{/each}
-          </select>
-          <small class="meta">Список моделей — из настроек плагина «{sttPlugin.name}» в «Подключениях».</small>
-        </div>
-      {:else}
-        {@render stageModel("stt", "Модель STT", sttKind, models.stt[sttKind])}
-      {/if}
+      {@render sttFields()}
       <div class="f">
         <label for="p-llm-engine">2. Текстовая модель (LLM)</label>
         <select id="p-llm-engine" value={profile.llm_engine} onchange={(e) => onedit({ llm_engine: e.currentTarget.value })}>

@@ -1573,9 +1573,7 @@ impl Music {
                 op,
                 "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "account_wave" | "queue_play"
             );
-        if require_start_ack && err.is_none() && !confirms_playback(&out, state.as_ref()) {
-            return Err(unconfirmed_start_error(&out));
-        }
+        let confirmed = confirms_playback(&out, state.as_ref());
         if let Some(st) = state {
             let mut active = self.active_provider.lock().unwrap();
             // Ответ неактивного источника на library/search: его покой не затирает играющий плагин (#65).
@@ -1610,22 +1608,41 @@ impl Music {
                 op,
                 "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "resume_saved"
             ) {
-                let val = out.get("value").unwrap_or(&out);
-                let track = val.get("track").unwrap_or(val);
-                let synthesized = Remote {
-                    playing: true,
-                    active: true,
-                    paused: false,
-                    cur: track.clone(),
-                    status: format!("Играет «{}»", title(track)),
-                    ..Default::default()
-                };
-                *self.active_provider.lock().unwrap() = Some(target.id.clone());
-                self.set_remote(synthesized);
+                if !require_start_ack || confirmed {
+                    let val = out.get("value").unwrap_or(&out);
+                    let track = val.get("track").unwrap_or(val);
+                    let synthesized = Remote {
+                        playing: true,
+                        active: true,
+                        paused: false,
+                        cur: track.clone(),
+                        status: format!("Играет «{}»", title(track)),
+                        ..Default::default()
+                    };
+                    *self.active_provider.lock().unwrap() = Some(target.id.clone());
+                    self.set_remote(synthesized);
+                } else {
+                    let mut active = self.active_provider.lock().unwrap();
+                    if active.as_deref() == Some(target.id.as_str()) {
+                        *active = None;
+                        drop(active);
+                        self.set_remote(Remote::default());
+                    }
+                }
+            } else if require_start_ack && !confirmed {
+                let mut active = self.active_provider.lock().unwrap();
+                if active.as_deref() == Some(target.id.as_str()) {
+                    *active = None;
+                    drop(active);
+                    self.set_remote(Remote::default());
+                }
             }
         }
         if let Some(err) = err {
             return Err(err);
+        }
+        if require_start_ack && !confirmed {
+            return Err(unconfirmed_start_error(&out));
         }
         if !swipe && !removed_like { crate::led::transport_event(op); }
         let val = out.get("value").cloned().unwrap_or(Value::Null);
@@ -5285,5 +5302,57 @@ mod tests {
             "Ничего не найдено."
         );
         assert_eq!(unconfirmed_start_error(&json!({"value":null})), "Плеер не подтвердил запуск");
+    }
+
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn unconfirmed_start_clears_active_provider_instead_of_leaking_it() {
+        let dir = std::env::temp_dir().join(format!("jarvis-unconf-{}", crate::settings::rand_hex(6)));
+        let p1 = dir.join("plugins").join("prev");
+        let p2 = dir.join("plugins").join("next");
+        std::fs::create_dir_all(&p1).unwrap();
+        std::fs::create_dir_all(&p2).unwrap();
+        for (pdir, id, body) in [
+            (
+                &p1,
+                "prev",
+                "return { music = function(req) if req.op == 'stop' then return {state={active=false,playing=false}} end return {state={active=true,playing=true,cur={ID='1',Title='One'}}} end }",
+            ),
+            (
+                &p2,
+                "next",
+                "return { music = function(req) if req.op == 'account_wave' then return {value=nil} end return {state={active=false,playing=false}} end }",
+            ),
+        ] {
+            std::fs::write(
+                pdir.join("plugin.json"),
+                format!(r#"{{"id":"{id}","name":"{id}","version":"0.1.0","kind":"lua","category":"media","main":"main.lua","provides":["music"]}}"#),
+            ).unwrap();
+            std::fs::write(pdir.join("main.lua"), body).unwrap();
+        }
+        std::fs::write(dir.join("plugins.json"), r#"{"prev":{"enabled":true},"next":{"enabled":true}}"#).unwrap();
+
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        let music = Music::default();
+
+        // Случай 1: переход на второй плагин, который вернул неактивное state без playing.
+        music.call_provider(&host, "prev", "play", Value::Null).await.unwrap();
+        assert_eq!(music.active_provider_id().as_deref(), Some("prev"));
+        let err = music.call_provider(&host, "next", "play", Value::Null).await.unwrap_err();
+        assert_eq!(err, "Плеер не подтвердил запуск");
+        assert_eq!(music.active_provider_id(), None);
+        assert!(!music.playing());
+
+        // Случай 2: переход на account_wave без конверта state и без метаданных трека.
+        music.call_provider(&host, "prev", "play", Value::Null).await.unwrap();
+        assert_eq!(music.active_provider_id().as_deref(), Some("prev"));
+        let err = music.call_provider(&host, "next", "account_wave", Value::Null).await.unwrap_err();
+        assert_eq!(err, "Плеер не подтвердил запуск");
+        assert_eq!(music.active_provider_id(), None);
+        assert!(!music.playing());
+
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

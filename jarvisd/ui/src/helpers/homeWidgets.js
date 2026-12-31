@@ -4,7 +4,7 @@ import { COLS, MAX_H, clamp } from "./homeGrid.js";
 export const MAX_ROW = 120;
 
 export const BUILTIN_WIDGETS = [
-  { id: "metrics", title: "Метрики колонки", description: "Температура, память, процессор и Wi-Fi", defaultW: 12, defaultH: 2 },
+  { id: "metrics", title: "Метрики колонки", description: "Температура, память, хранилище, процессор и Wi-Fi", defaultW: 12, defaultH: 2 },
   { id: "chat", title: "Чат с ассистентом", description: "Переписка и голосовой ввод", defaultW: 8, defaultH: 7 },
   { id: "player", title: "Плеер", description: "Музыка, громкость и выбор колонок", defaultW: 4, defaultH: 4 },
   { id: "schedule", title: "Расписание", description: "Будильники, таймеры и напоминания", defaultW: 4, defaultH: 3 },

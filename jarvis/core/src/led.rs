@@ -2904,7 +2904,10 @@ impl St {
             // Алису выключили посреди отсчёта: её таймера на дисплее больше нет.
             self.midi.alice_timer &= alice;
         }
-        self.rear.tick(now);
+        // Один снимок спектра на кадр: экран и подсветка не должны дважды обновлять Meter.
+        let eq = self.orion_music() && self.mode == Mode::Off;
+        let orion_sound = (eq || self.rear.needs_audio()).then(|| self.midi.meter.orion_frame(now));
+        self.rear.tick(now, orion_sound.as_ref());
         if self.rear.fenced() && std::mem::take(&mut self.backlight) {
             // Native output now owns the rear channels. Retire only the legacy
             // button state and its snapshots; the physical gate lives in rear.
@@ -2915,10 +2918,7 @@ impl St {
                 }
             }
         }
-        // Один снимок спектра на кадр для штатного эквалайзера.
-        let orion_sound = (self.orion_music() && self.mode == Mode::Off)
-            .then(|| self.midi.meter.orion_frame(Instant::now()));
-        self.draw_station3_clock(orion_sound.as_ref());
+        self.draw_station3_clock(orion_sound.as_ref().filter(|_| eq));
         if self.midi.ring.is_some() {
             self.midi_frame();
             return;
@@ -3418,7 +3418,7 @@ impl Leds {
                                 p.refresh_black(Instant::now());
                                 p.exiting() || p.pending_refresh()
                             });
-                            if station2_exit || clock_animation || st.orion_music() || st.dialogue_face().is_some() || scene || st.mood.is_some() || ((!st.muted || st.logo_muted()) && st.midi.music_active()) || st.midi.fading() {
+                            if station2_exit || clock_animation || st.orion_music() || st.rear.needs_audio() || st.dialogue_face().is_some() || scene || st.mood.is_some() || ((!st.muted || st.logo_muted()) && st.midi.music_active()) || st.midi.fading() {
                                 st.frame();
                                 // Sysfs writes are per-channel, not a framebuffer commit.
                                 let wait = st.next_frame_wait(if st.plum_ring() {

@@ -128,8 +128,14 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
                 "source": source,
             }));
         }
-        let wants_cover = ring_count.is_some() || (feed && playing_now);
+        // The rear light can follow the track even with the front EQ disabled.
+        let rear_cover = orion && playing_now && crate::ambilight::current().is_some_and(|(s, silent)| {
+            s.enabled && s.scene != "off" && !silent && (s.auto_music || s.scene == "music")
+                && s.music_shape == "legacy" && s.music_colors == "cover"
+        });
+        let wants_cover = ring_count.is_some() || (feed && playing_now) || rear_cover;
         if !wants_cover {
+            if orion { leds.set_ambilight_track(playing_now, &[]); }
             if let Some(old) = pending.take() {
                 old.abort();
                 retry_at = Instant::now();
@@ -175,6 +181,7 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
             palette = None;
         }
         crate::plugin_feed::publish_cover(palette.as_deref().unwrap_or_default());
+        if orion { leds.set_ambilight_track(playing_now, palette.as_deref().unwrap_or_default()); }
         if has_midi_music {
             match ring_count {
                 Some(count) => {

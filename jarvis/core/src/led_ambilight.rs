@@ -1,11 +1,66 @@
 //! Station 3 rear light. The LED mutex serializes sysfs handoff, fb0 and the button.
-use crate::ambilight::engine::{self, Frame, Settings};
+use crate::{
+    ambilight::engine::{CoverColor, Engine, Frame, Settings, Spectrum, collapse24},
+    music_meter::Sound,
+};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+#[derive(Default)]
+struct Renderer {
+    engine: Engine,
+    audio: Spectrum,
+}
+
+impl Renderer {
+    fn track(&mut self, playing: bool, cover: &[[f64; 3]]) {
+        let byte = |v: f64| (v.clamp(0., 1.) * 255.).round() as u8;
+        self.audio.playing = playing;
+        self.audio.available = true;
+        self.audio.cover = cover
+            .iter()
+            .take(3)
+            .map(|rgb| {
+                let [r, g, b] = rgb.map(byte);
+                CoverColor { r, g, b }
+            })
+            .collect();
+    }
+
+    fn observe(&mut self, sound: &Sound) {
+        let a = &mut self.audio;
+        a.available = true;
+        a.beat_count = a.beat_count.wrapping_add(u64::from(sound.beat));
+        a.bands = sound.bands;
+        a.peaks = sound.peaks;
+        a.bass = sound.bands[..3].iter().sum::<f64>() / 3.;
+        a.kick = sound.kick;
+        a.hats = sound.hats;
+        a.level = sound.loud;
+    }
+
+    fn render(&mut self, s: &Settings, silent: bool, t: f64) -> [[u8; 3]; 12] {
+        if silent {
+            // Preview settings already force music even when paused (ambilight::api).
+            collapse24(&self.engine.frame24(s, t, &Spectrum::default()))
+        } else {
+            collapse24(&self.engine.frame24(s, t, &self.audio))
+        }
+    }
+
+    fn settled(&self, s: &Settings, silent: bool) -> bool {
+        // The custom music renderer does not use Engine::frame's settling flag.
+        let audio = Spectrum::default();
+        s.effective_scene(if silent { &audio } else { &self.audio }) != "music"
+            && self.engine.settled
+    }
+}
 use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
-    time::{Duration, Instant},
 };
 
 struct Backend {
@@ -157,7 +212,8 @@ pub struct Output {
     backend: Option<Backend>,
     blocked: bool,
     restoring: bool,
-    settings: Option<Arc<Settings>>,
+    settings: Option<(Arc<Settings>, bool)>,
+    renderer: Renderer,
     started: Option<Instant>,
     next: Option<Instant>,
     dirty: bool,
@@ -214,6 +270,10 @@ impl Output {
         self.settings.is_some()
     }
 
+    pub fn needs_audio(&self) -> bool {
+        self.renderer.audio.playing && self.settings.as_ref().is_some_and(|(_, silent)| !silent)
+    }
+
     pub fn wait(&self, now: Instant, usual: Duration) -> Duration {
         [self.next, self.report_at]
             .into_iter()
@@ -229,13 +289,13 @@ impl Output {
     // Only the LED thread changes ownership. Every mutation is under Inner::st.
     fn configure(
         &mut self,
-        current: Option<Arc<Settings>>,
+        current: Option<(Arc<Settings>, bool)>,
         now: Instant,
     ) -> Option<Result<(), String>> {
-        let current = current.filter(|s| s.enabled && s.scene != "off");
+        let current = current.filter(|(s, _)| s.enabled && s.scene != "off");
         let changed = match (&self.settings, &current) {
             (None, None) => false,
-            (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
+            (Some((a, x)), Some((b, y))) => !Arc::ptr_eq(a, b) || x != y,
             _ => true,
         };
         if changed {
@@ -245,6 +305,7 @@ impl Output {
             self.report_at = None;
             self.result = None;
             self.started = Some(now);
+            self.renderer.engine = Engine::default();
         }
         if !self.active() && (changed || (self.restoring && self.next.is_none_or(|at| now >= at))) {
             let result = self.release();
@@ -254,8 +315,11 @@ impl Output {
         None
     }
 
-    fn frame(&mut self, now: Instant) -> Option<Result<(), String>> {
-        let s = self.settings.as_ref()?;
+    fn frame(&mut self, now: Instant, sound: Option<&Sound>) -> Option<Result<(), String>> {
+        let (s, silent) = self.settings.as_ref()?;
+        if let Some(sound) = sound.filter(|_| !*silent) {
+            self.renderer.observe(sound);
+        }
         if !self.dirty && self.next.is_none_or(|at| now < at) {
             return None;
         }
@@ -266,9 +330,9 @@ impl Output {
         let pixels = if self.blocked {
             [[0; 3]; 12]
         } else {
-            engine::render(s, t)
+            self.renderer.render(s, *silent, t)
         };
-        let animated = !self.blocked && matches!(s.scene.as_str(), "candle" | "breathe" | "flow");
+        let animated = !self.blocked && !self.renderer.settled(s, *silent);
         let interval = Duration::from_secs_f64(1. / f64::from(s.fps.clamp(20, 30)));
         let result = self.show(&pixels);
         self.next = if result.is_err() {
@@ -315,8 +379,8 @@ impl Output {
         owned && !self.fenced()
     }
 
-    pub fn tick(&mut self, now: Instant) {
-        if let Some(result) = self.frame(now) {
+    pub fn tick(&mut self, now: Instant, sound: Option<&Sound>) {
+        if let Some(result) = self.frame(now, sound) {
             self.result = Some(result);
             self.report_at = None;
         }
@@ -333,12 +397,40 @@ impl Output {
 
     fn report(&self, result: &Result<(), String>) {
         let enabled = result.is_ok() && !self.blocked && self.active();
-        if let Some(settings) = &self.settings {
-            crate::ambilight::report(settings, enabled, result.as_ref().err().map(String::as_str));
+        if let Some((settings, silent)) = &self.settings {
+            crate::ambilight::report(
+                settings,
+                *silent,
+                &self.renderer.audio,
+                enabled,
+                result.as_ref().err().map(String::as_str),
+            );
         }
     }
 }
 
+impl super::Leds {
+    pub(crate) fn ambilight_available(&self) -> bool {
+        self.inner.st.lock().unwrap().rear.supported()
+    }
+
+    /// Supplied by music_art::follow even when the clock, not the EQ, is selected.
+    pub(crate) fn set_ambilight_track(&self, playing: bool, cover: &[crate::led_midi::Rgb]) {
+        let mut st = self.inner.st.lock().unwrap();
+        if !st.rear.supported() {
+            return;
+        }
+        if st.rear.renderer.audio.playing != playing {
+            st.rear.next = None;
+            st.rear.dirty = true;
+            if !playing {
+                st.rear.renderer.observe(&Sound::default());
+            }
+            self.inner.wake.notify_one();
+        }
+        st.rear.renderer.track(playing, cover);
+    }
+}
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
@@ -416,7 +508,7 @@ mod tests {
 
         let s = Settings::parse(&serde_json::json!({"enabled":true})).unwrap();
         let now = Instant::now();
-        st.rear.configure(Some(Arc::new(s)), now);
+        st.rear.configure(Some((Arc::new(s), false)), now);
         st.frame();
         assert!(st.rear.fenced());
         assert!(!st.backlight);
@@ -552,18 +644,18 @@ mod tests {
             scene: "static".into(),
             ..Default::default()
         });
-        output.configure(Some(s.clone()), now);
-        output.tick(now);
+        output.configure(Some((s.clone(), false)), now);
+        output.tick(now, None);
         assert_eq!(output.wait(now, Duration::from_secs(1)), HEARTBEAT);
         assert!(output.next.is_none());
         fs::write(&fb, [11; 72]).unwrap();
-        output.tick(now + HEARTBEAT);
+        output.tick(now + HEARTBEAT, None);
         assert_eq!(output.report_at, Some(now + HEARTBEAT * 2));
         assert_eq!(fs::read(&fb).unwrap(), [11; 72]);
         // A new settings snapshot with the same pixels must not write fb0.
         let later = now + Duration::from_secs(1);
-        output.configure(Some(Arc::new((*s).clone())), later);
-        output.frame(later).unwrap().unwrap();
+        output.configure(Some((Arc::new((*s).clone()), false)), later);
+        output.frame(later, None).unwrap().unwrap();
         assert_eq!(fs::read(&fb).unwrap(), [11; 72]);
         output.release().unwrap();
         fs::remove_dir_all(root).unwrap();
@@ -581,11 +673,11 @@ mod tests {
             ..Default::default()
         });
         fs::remove_file(&fb).unwrap();
-        output.configure(Some(s), now);
-        assert!(output.frame(now).unwrap().is_err());
+        output.configure(Some((s, false)), now);
+        assert!(output.frame(now, None).unwrap().is_err());
         fs::write(&fb, [7; 72]).unwrap();
-        assert!(output.frame(now + RETRY / 2).is_none());
-        output.frame(now + RETRY).unwrap().unwrap();
+        assert!(output.frame(now + RETRY / 2, None).is_none());
+        output.frame(now + RETRY, None).unwrap().unwrap();
         assert!(output.fenced());
         fs::remove_file(&fb).unwrap();
         assert!(output.configure(None, now + RETRY).unwrap().is_err());
@@ -595,6 +687,45 @@ mod tests {
         output.configure(None, now + RETRY * 2).unwrap().unwrap();
         assert!(!output.fenced());
         assert_eq!(fs::read(&fb).unwrap(), [7; 72]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ambilight_music_wakes_a_settled_static_scene_and_settles_again() {
+        use super::super::{Inner, Leds, tests::state_with_clock};
+        let (root, dev) = fixture();
+        let mut st = state_with_clock(vec![]);
+        st.rear = Output::new(Some(dev));
+        let now = Instant::now();
+        let s = Arc::new(Settings {
+            enabled: true,
+            scene: "static".into(),
+            ..Default::default()
+        });
+        st.rear.configure(Some((s, false)), now);
+        st.rear.tick(now, None);
+        assert!(st.rear.next.is_none());
+        let leds = Leds {
+            inner: Arc::new(Inner {
+                st: std::sync::Mutex::new(st),
+                wake: std::sync::Condvar::new(),
+                source: Box::new(crate::settings::default_led),
+            }),
+        };
+        leds.set_ambilight_track(true, &[]);
+        {
+            let mut st = leds.inner.st.lock().unwrap();
+            assert!(st.rear.needs_audio() && st.rear.dirty);
+            st.rear.tick(now + HEARTBEAT, Some(&Sound::default()));
+            assert!(st.rear.next.is_some());
+        }
+        leds.set_ambilight_track(false, &[]);
+        let mut st = leds.inner.st.lock().unwrap();
+        for i in 2..20 {
+            st.rear.tick(now + HEARTBEAT * i, None);
+        }
+        assert!(st.rear.next.is_none());
+        st.rear.release().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -609,16 +740,20 @@ mod tests {
             fps: 25,
             ..Default::default()
         });
-        assert!(output.configure(Some(s.clone()), now).is_none());
-        output.frame(now).unwrap().unwrap();
+        assert!(output.configure(Some((s.clone(), false)), now).is_none());
+        output.frame(now, None).unwrap().unwrap();
         assert!(output.fenced());
         assert_eq!(
             output.wait(now, Duration::from_secs(1)),
             Duration::from_millis(40)
         );
         fs::write(&fb, [11; 72]).unwrap();
-        assert!(output.configure(Some(s), now).is_none());
-        assert!(output.frame(now + Duration::from_millis(10)).is_none());
+        assert!(output.configure(Some((s, false)), now).is_none());
+        assert!(
+            output
+                .frame(now + Duration::from_millis(10), None)
+                .is_none()
+        );
         assert_eq!(fs::read(&fb).unwrap(), [11; 72]);
         output
             .configure(None, now + Duration::from_millis(11))
@@ -627,5 +762,47 @@ mod tests {
         assert!(!output.fenced());
         assert_eq!(fs::read(&fb).unwrap(), [7; 72]);
         fs::remove_dir_all(root).unwrap();
+    }
+}
+#[cfg(test)]
+mod audio_tests {
+    use super::*;
+    #[test]
+    fn ambilight_counts_beats_between_frames_and_silent_trial_ignores_playback() {
+        let mut r = Renderer::default();
+        r.track(true, &[[1., 0.5, 0.]]);
+        r.observe(&Sound {
+            beat: true,
+            ..Default::default()
+        });
+        r.observe(&Sound {
+            loud: 0.6,
+            bands: [0.3; 12],
+            ..Default::default()
+        });
+        assert_eq!(r.audio.beat_count, 1);
+        assert_eq!(r.audio.level, 0.6);
+        assert_eq!(r.audio.cover[0].g, 128);
+        assert!(r.audio.playing);
+        let s = Settings {
+            enabled: true,
+            ..Default::default()
+        };
+        let expected = Settings {
+            scene: "music".into(),
+            idle_scene: "music".into(),
+            music_shape: "gradient".into(),
+            music_react: 0.,
+            auto_music: false,
+            ..s.clone()
+        };
+        let trial = r.render(&expected, true, 0.);
+        assert_ne!(trial, [[0; 3]; 12]);
+        assert_eq!(
+            trial,
+            collapse24(&Engine::default().frame24(&expected, 0., &Spectrum::default()))
+        );
+        assert_eq!(s.scene, "candle");
+        assert_eq!(r.audio.beat_count, 1);
     }
 }

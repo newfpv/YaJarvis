@@ -1,4 +1,4 @@
-//! Native settings, pinned to the opened directory.
+//! Native settings and presets. Preset names are JSON keys, never paths.
 use super::engine::Settings;
 use serde_json::{Value, json};
 use std::{
@@ -13,6 +13,7 @@ use std::{
 
 const LIMIT: u64 = 65536;
 const SETTINGS: &str = "settings.json";
+const PRESETS: &str = "presets.json";
 
 // Pin the directory while opening its children.
 fn fd_path(file: &File) -> PathBuf {
@@ -67,13 +68,21 @@ impl Store {
         fd_path(&self.0).join(name)
     }
 
+    pub fn presets(&self) -> Result<Value, String> {
+        read(&self.path(PRESETS), LIMIT)
+            .map_err(|e| e.to_string())
+            .map(|v| v.unwrap_or_else(|| json!({})))
+    }
+    pub fn save_presets(&self, v: &Value) -> Result<(), String> {
+        self.write(PRESETS, v).map_err(|e| e.to_string())
+    }
     pub fn save(&self, s: &Settings) -> Result<(), String> {
         self.write(SETTINGS, &json!(s)).map_err(|e| e.to_string())
     }
     fn write(&self, name: &str, value: &Value) -> io::Result<()> {
         let bytes = serde_json::to_vec(value)?;
         if bytes.len() as u64 > LIMIT {
-            return Err(io::Error::other("Файл слишком велик"));
+            return Err(io::Error::other("Слишком много пресетов"));
         }
         let tmp = self.path(&format!(".{}.tmp", crate::settings::rand_hex(12)));
         let mut f = OpenOptions::new()

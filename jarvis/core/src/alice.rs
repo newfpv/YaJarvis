@@ -225,8 +225,49 @@ fn text_on(addr: SocketAddr, text: &str, silent: bool) -> Result<(), String> {
 /// Дословно озвучить фразу штатным голосом Алисы через `AliceCapability.START_VOCALIZE`.
 /// Не трактует текст как команду и не зависит от ключей AI / VPN.
 pub fn vocalize(text: &str, timeout: Duration, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    // A late CANCEL from a filler must never clear the actual reply.
+    VOICE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _owner = VOICE_OWNER.lock().unwrap_or_else(|e| e.into_inner());
     let addr: SocketAddr = "127.0.0.1:9875".parse().unwrap();
     vocalize_on(addr, text, timeout, cancelled)
+}
+
+static VOICE_OWNER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static VOICE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) struct ShortCue(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for ShortCue {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl ShortCue {
+    pub fn start(lines: &str, kind: &'static str) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let choices: Vec<_> = lines.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+        if choices.is_empty() || !present() { return None; }
+        let text = choices[NEXT.fetch_add(1, Ordering::Relaxed) % choices.len()].to_owned();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let token = stop.clone();
+        let epoch = VOICE_EPOCH.load(Ordering::SeqCst);
+        std::thread::Builder::new().name("short-cue".into()).spawn(move || {
+            let Ok(_owner) = VOICE_OWNER.try_lock() else {
+                log::info!("Тайминг: отклик Алисы kind={kind} status=busy");
+                return;
+            };
+            let start = Instant::now();
+            let cancelled = || token.load(Ordering::Acquire) || VOICE_EPOCH.load(Ordering::SeqCst) != epoch;
+            let result = vocalize_on("127.0.0.1:9875".parse().unwrap(), &text, Duration::from_secs(5),
+                || cancelled() || start.elapsed() >= Duration::from_secs(4));
+            let status = if cancelled() { "cancelled" } else if result.is_err() { "error" }
+                else if start.elapsed() >= Duration::from_secs(4) { "timeout" } else { "finished" };
+            log::info!("Тайминг: отклик Алисы kind={kind} status={status} elapsed_ms={}", start.elapsed().as_millis());
+        }).ok()?;
+        Some(Self(stop))
+    }
 }
 
 /// Отменить текущую озвучку Алисы (например, по «Стоп» или новой активации).
@@ -265,6 +306,7 @@ fn vocalize_on(
         .map_err(|e| format!("Алиса недоступна: {e}"))?;
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_read_timeout(Some(Duration::from_millis(150)));
+    if cancelled() { return Ok(()); }
     let mut payload = subscribe_frame();
     payload.extend_from_slice(&vocalize_frame(text));
     stream

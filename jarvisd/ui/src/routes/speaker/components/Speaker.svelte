@@ -183,6 +183,15 @@
     return operation;
   }
 
+  function saveCueText(key, value) {
+    const lines = value.split("\n").map((line) => line.trim()).filter(Boolean);
+    if (!lines.length || lines.length > 20 || lines.some((line) => [...line].length > 60)) {
+      toast("Введите от 1 до 20 фраз по 60 символов");
+      return;
+    }
+    return save(key, () => ({ [key]: lines.join("\n") }), "Фразы сохранены");
+  }
+
   function save(key, getChanges, message) {
     return enqueue(key, async () => {
       const changes = getChanges();
@@ -542,13 +551,46 @@
     <div class="f">
       <label for="wake-reply-sound">Чем откликаться</label>
       <SettingSelect id="wake-reply-sound" label="Чем откликаться" value={settings.wake_reply_sound || "voice"}
-        options={[["voice", "Голосом («угу»)"], ["alice", "Системным звуком"]]} disabled={pending.has("wake_reply_sound")}
-        onchange={(id) => save("wake_reply_sound", () => ({ wake_reply_sound: id }), id === "alice" ? "Отклик системным звуком" : "Отклик голосом")} />
+        options={[["voice", "Голосом из кеша"], ["alice", "Системным звуком"], ["factory", "Заводские отклики Станции"], ["native", "Алиса произносит фразу"]]} disabled={pending.has("wake_reply_sound")}
+        onchange={(id) => save("wake_reply_sound", () => ({ wake_reply_sound: id }), "Способ отклика сохранён")} />
     </div>
+    {#if settings.wake_reply_sound === "native"}
+      <div class="f">
+        <label for="alice-wake">Фразы вызова, по одной на строку</label>
+        <textarea id="alice-wake" rows="4" value={settings.alice_wake_phrases}
+          onchange={(e) => saveCueText("alice_wake_phrases", e.currentTarget.value)}></textarea>
+        <small>Алиса произнесёт текст после паузы. При музыке и в режиме без Алисы отклик пропускается.</small>
+      </div>
+    {:else}
+    {#if settings.wake_reply_sound === "factory"}
+      <small>Используются записи из прошивки Станции. Если их нет, колонка пропустит отклик.</small>
+    {/if}
     {@render toggle("Мгновенный отклик", "wake_reply_instant", !!settings.wake_reply_instant,
       (value) => saveToggle("wake_reply_instant", value, "Отклик сразу вместе с кольцом", "Отклик после короткой паузы"),
       "Звук сразу, вместе с кольцом. Выключено — ждёт четверть секунды и не перебивает слитную фразу.")}
+    {/if}
   {/if}
+  {@render toggle("Фраза во время ожидания", "wait_reply_enabled", !!settings.wait_reply_enabled,
+    (value) => saveToggle("wait_reply_enabled", value, "Фразы ожидания включены", "Фразы ожидания выключены"),
+    "Алиса произнесёт одну фразу, пока вы ждёте ответ. В своём пайплайне отсчёт идёт от конца речи, в онлайн-разговоре от расшифровки. При музыке отклика нет.")}
+  {#if settings.wait_reply_enabled}
+    <div class="f">
+      <label for="wait-ms">Задержка отклика, мс</label>
+      <input id="wait-ms" type="number" min="500" max="5000" step="100" value={settings.wait_reply_ms}
+        onchange={(e) => {
+          const ms = e.currentTarget.valueAsNumber;
+          if (e.currentTarget.checkValidity() && Number.isFinite(ms)) save("wait_reply_ms", () => ({ wait_reply_ms: ms }), "Задержка сохранена");
+          else e.currentTarget.value = String(settings.wait_reply_ms);
+        }} />
+      <label for="wait-lines">Фразы ожидания, по одной на строку</label>
+      <textarea id="wait-lines" rows="4" value={settings.wait_reply_phrases}
+        onchange={(e) => saveCueText("wait_reply_phrases", e.currentTarget.value)}></textarea>
+      <small>До 20 фраз по 60 символов. Используется голос штатной Алисы независимо от голоса ассистента.</small>
+    </div>
+  {/if}
+  {@render toggle("Озвучка Алисой по предложениям", "alice_stream_sentences", !!settings.alice_stream_sentences,
+    (value) => saveToggle("alice_stream_sentences", value, "Озвучка по предложениям включена", "Алиса дождётся полного ответа"),
+    "Эксперимент для своего пайплайна с озвучкой Алисой. При потоковом ответе модели первое предложение может прозвучать раньше.")}
   {@render toggle("Озвучивать ошибки Алисой", "voice_error_alice", settings.voice_error_alice !== false,
     (value) => saveToggle("voice_error_alice", value, "Алиса сообщит, если голосовой ИИ не ответит", "Голосовые уведомления об ошибках выключены"),
     "Если голосовой движок недоступен, Алиса коротко назовёт причину. Ночью молчит.")}

@@ -991,6 +991,11 @@ pub struct Settings {
     pub wake_reply_instant: bool,
     /// Чем откликаться: «voice» — фразой голосом модели из кеша, «alice» — звуком активации Алисы.
     pub wake_reply_sound: String,
+    pub wait_reply_enabled: bool,
+    pub wait_reply_ms: u64,
+    pub wait_reply_phrases: String,
+    pub alice_wake_phrases: String,
+    pub alice_stream_sentences: bool,
     #[serde(default = "default_true")]
     pub voice_error_alice: bool,
     pub wake_profile: String,
@@ -1237,6 +1242,11 @@ impl Default for Settings {
             wake_reply_enabled: true,
             wake_reply_instant: false,
             wake_reply_sound: "voice".into(),
+            wait_reply_enabled: false,
+            wait_reply_ms: 1000,
+            wait_reply_phrases: "Секундочку.\nДай-ка подумаю.\nОдин момент.\nТак, сейчас.".into(),
+            alice_wake_phrases: "Да?\nСлушаю.\nУгу.\nЯ здесь.".into(),
+            alice_stream_sentences: false,
             voice_error_alice: true,
             wake_profile: String::new(),
             wake_profile_bound: false,

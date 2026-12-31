@@ -305,6 +305,13 @@ impl SentenceChunker {
         }
     }
 
+    // Only speak complete sentences early. A trailing period may be a decimal point.
+    pub fn take_sentence(&mut self) -> Option<String> {
+        let cut = first_sentence_break(&self.buf, 1, self.max_segment_chars)?;
+        if self.buf[cut..].trim().is_empty() { return None; }
+        self.take_prefix(cut)
+    }
+
     pub fn push(&mut self, delta: &str) {
         self.buf.push_str(delta);
     }
@@ -576,6 +583,17 @@ mod tests {
         }
         assert_eq!(first_len, Some(FIRST_FRAME_SAMPLES));
         assert_eq!(total, 3000);
+    }
+
+    #[test]
+    fn native_sentences_keep_decimals_and_flush_the_tail_once() {
+        let mut c = SentenceChunker::default();
+        c.push("Цена 3.");
+        assert!(c.take_sentence().is_none());
+        c.push("14 рубля. Следующий ответ");
+        assert_eq!(c.take_sentence().as_deref(), Some("Цена 3.14 рубля."));
+        assert_eq!(c.finish(), vec!["Следующий ответ"]);
+        assert!(c.finish().is_empty());
     }
 
     #[test]

@@ -5742,7 +5742,8 @@ impl Engine {
         });
 
         // открыть разговор с моделью и отдать ему весь звук с момента слова
-        let open = |sess: &mut Option<Arc<dyn Session>>, out: &mut Option<std::sync::mpsc::Receiver<Vec<i16>>>, ready_at: &mut Instant| -> Result<(), Option<crate::voice_error::VoiceFailure>> {
+        let mut native_cue: Option<crate::alice::ShortCue> = None;
+        let mut open = |sess: &mut Option<Arc<dyn Session>>, out: &mut Option<std::sync::mpsc::Receiver<Vec<i16>>>, ready_at: &mut Instant| -> Result<(), Option<crate::voice_error::VoiceFailure>> {
             if by_word {
                 self.leds.set(Mode::Thinking); // соединяюсь с моделью — бегущий огонёк
                 emit_dialog_event_for(&self.host, "dialog.thinking", &p, serde_json::json!({}));
@@ -5761,30 +5762,71 @@ impl Engine {
             let mut reply_played = cue_played;
             // «Мгновенно» — звук вместе с кольцом, даже если фраза слитная.
             // Посреди чужого разговора отклик мешает: сначала поймём, звали ли нас. На шёпот не звеним.
-            if by_word && sure && !cue_played && !in_phrase && !whispered && s.wake_reply_enabled
-                && let Some(cue) = self.wake_cue(&s, &p)
-                && if s.wake_reply_instant {
-                    !self.st.lock().unwrap().aborted
+            if by_word {
+                log::info!("Тайминг: активация score={wake_prob:.3} below_check={} verify={} instant={}",
+                    unsure, !sure, s.wake_reply_instant);
+            }
+            let cue_trace = |status: &'static str, elapsed: Duration| {
+                let mode = if p.is_classic() { "classic" } else { "live" };
+                let kind = match s.wake_reply_sound.as_str() { "alice" => "sound", "native" => "native", "factory" => "factory", _ => "voice" };
+                let ms = elapsed.as_millis();
+                let wake_ms = opening_at.elapsed().as_millis();
+                if let Some(t) = &x.dialog().trace {
+                    t.emit("отклик", format_args!("mode={mode} kind={kind} status={status} wake_ms={wake_ms} player_ms={ms}"));
                 } else {
-                    self.quiet_after_wake(opening_at, wake_reply::FOLLOW_ON_GAP, &preroll)
+                    log::info!("Тайминг: отклик mode={mode} kind={kind} status={status} wake_ms={wake_ms} player_ms={ms}");
                 }
-            {
-                let cue_at = opening_at.elapsed();
-                if cue_at > Duration::from_millis(600) {
-                    log::info!(
-                        "отклик задержан: до сессии {:.2} с, сессия {:.2} с, выбор и тишина {:.2} с",
-                        session_from.as_secs_f64(),
-                        (session_done - session_from).as_secs_f64(),
-                        (cue_at - session_done).as_secs_f64()
-                    );
+            };
+            let candidate = || {
+                if !by_word { return Err("not_word"); }
+                if !s.wake_reply_enabled { return Err("disabled"); }
+                if cue_played { return Err("already_played"); }
+                if whispered { return Err("whisper"); }
+                if in_phrase { return Err("mention"); }
+                if !sure { return Err("name_pending"); }
+                let native = s.wake_reply_sound == "native";
+                let cue = if native {
+                    if s.standalone_no_alice || self.music_playing() { return Err("native_unavailable"); }
+                    None
+                } else {
+                    Some(self.wake_cue(&s, &p).ok_or("cache_miss")?)
+                };
+                if (native || !s.wake_reply_instant)
+                    && !self.quiet_after_wake(opening_at, wake_reply::FOLLOW_ON_GAP, &preroll)
+                {
+                    return Err(if self.st.lock().unwrap().aborted { "aborted" } else { "continued_speech" });
                 }
-                self.st.lock().unwrap().wake_cue = true;
-                self.play_wake_cue(&cue, &p.engine, opening_at);
-                reply_played = true;
-                // Отклик доиграл; остался его хвост в комнате и в буферах микрофона.
-                let mut st = self.st.lock().unwrap();
-                st.wake_cue = false;
-                st.hold_echo = st.hold.len() + RATE * ECHO_TAIL.as_millis() as usize / 1000;
+                if self.st.lock().unwrap().aborted { return Err("aborted"); }
+                Ok(cue)
+            };
+            match candidate() {
+                Err(reason) => cue_trace(reason, Duration::ZERO),
+                Ok(None) => {
+                    native_cue = crate::alice::ShortCue::start(&s.alice_wake_phrases, "wake");
+                    reply_played = native_cue.is_some();
+                    cue_trace(if reply_played { "scheduled" } else { "native_unavailable" }, Duration::ZERO);
+                }
+                Ok(Some(cue)) => {
+                    let cue_at = opening_at.elapsed();
+                    if cue_at > Duration::from_millis(600) {
+                        log::info!(
+                            "отклик задержан: до сессии {:.2} с, сессия {:.2} с, выбор и тишина {:.2} с",
+                            session_from.as_secs_f64(),
+                            (session_done - session_from).as_secs_f64(),
+                            (cue_at - session_done).as_secs_f64()
+                        );
+                    }
+                    self.st.lock().unwrap().wake_cue = true;
+                    let started = Instant::now();
+                    reply_played = self.play_wake_cue(&cue, &p.engine, opening_at);
+                    let duration = started.elapsed();
+                    // Отклик доиграл; остался его хвост в комнате и в буферах микрофона.
+                    let mut st = self.st.lock().unwrap();
+                    st.wake_cue = false;
+                    st.hold_echo = st.hold.len() + RATE * ECHO_TAIL.as_millis() as usize / 1000;
+                    drop(st);
+                    cue_trace(if reply_played { "written" } else { "player_error" }, duration);
+                }
             }
             if by_word {
                 self.wait_for_local_turn(opening_at);
@@ -5885,6 +5927,8 @@ impl Engine {
         let out = out.unwrap();
         let mut tick = Instant::now();
         let mut output_error = false;
+        let mut wait_turn = 0;
+        let mut cue_since = Instant::now();
         loop {
             if name.waiting() {
                 let heard = x.dialog().utterance().1;
@@ -5923,6 +5967,34 @@ impl Engine {
             }
             // Отменённое убираем из очереди раньше, чем его заберёт шёпот: счёт кусков идёт по очереди.
             let cut = x.cut_output(&out, &mut received);
+            if native_cue.is_some() || s.wait_reply_enabled && by_word && !s.standalone_no_alice {
+                let dialog = x.dialog();
+                let busy = cut || closed || speaking || dialog.stop_requested() || dialog.close_requested()
+                    || dialog.muted() || dialog.heard_input_since(cue_since)
+                    || matches!(&received, Ok(pcm) if loud(pcm))
+                    || matches!(&received, Err(RecvTimeoutError::Disconnected));
+                let candidate = if s.wait_reply_enabled && by_word && !s.standalone_no_alice
+                    && !whispered && !in_phrase && !name.waiting() && recipient.is_none()
+                    && !prompt_session && !self.human_speaking() {
+                    dialog.wait_candidate(&wake_phrase, p.is_classic())
+                } else { None };
+                if busy || wait_turn != 0 && candidate.is_none_or(|(id, _)| id != wait_turn) {
+                    native_cue = None;
+                }
+                if !cut && !closed && !speaking && !dialog.stop_requested() && !dialog.close_requested()
+                    && !matches!(&received, Ok(pcm) if loud(pcm))
+                    && let Some((id, delay)) = candidate
+                    && id != wait_turn && delay >= Duration::from_millis(s.wait_reply_ms)
+                {
+                    wait_turn = id;
+                    native_cue = None;
+                    if !self.music_playing() {
+                        cue_since = Instant::now();
+                        native_cue = crate::alice::ShortCue::start(&s.wait_reply_phrases, "wait");
+                        log::info!("Тайминг: ожидание scheduled={} wait_ms={}", native_cue.is_some(), delay.as_millis());
+                    }
+                }
+            }
             let cut_whisper = cut && whisper.take().is_some();
             let received = match (whisper.as_mut(), received) {
                 (Some(reply), Ok(pcm)) => {

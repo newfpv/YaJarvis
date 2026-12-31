@@ -57,6 +57,12 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "wake_reply_enabled",
         "wake_reply_instant",
         "wake_reply_sound",
+        "wait_reply_enabled",
+        "wait_reply_ms",
+        "wait_reply_phrases",
+        "alice_wake_phrases",
+        "alice_stream_sentences",
+
         "voice_error_alice",
         "wake_check",
         "vpn",
@@ -310,7 +316,17 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
     if !["", "ru", "en", "uk", "kk"].contains(&next.language.as_str()) {
         return Err(invalid("Неизвестный язык"));
     }
-    if !["voice", "alice"].contains(&next.wake_reply_sound.as_str()) {
+    if !(500..=5000).contains(&next.wait_reply_ms) {
+        return Err(invalid("Задержка отклика от 500 до 5000 мс"));
+    }
+    for phrases in [&next.alice_wake_phrases, &next.wait_reply_phrases] {
+        if phrases.trim().is_empty() || phrases.len() > 4096 || phrases.lines().count() > 20
+            || phrases.lines().any(|p| p.chars().count() > 60 || p.chars().any(char::is_control))
+        {
+            return Err(invalid("Укажите до 20 коротких фраз по 60 символов"));
+        }
+    }
+    if !["voice", "alice", "native", "factory"].contains(&next.wake_reply_sound.as_str()) {
         return Err(invalid("Неизвестный звук отклика"));
     }
     if !["alice", "jarvis"].contains(&next.home_via.as_str()) {
@@ -952,6 +968,22 @@ mod tests {
         patch_settings(&mut s, &json!({"echo_raw_mic": true, "alice_wake_channels": true})).unwrap();
         let s: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
         assert_eq!(on(&s), [true; 2]);
+    }
+
+    #[test]
+    fn optional_voice_features_are_validated_and_disabled_by_default() {
+        let mut s = Settings::default();
+        assert!(!s.wait_reply_enabled && !s.alice_stream_sentences);
+        for mode in ["factory", "native"] {
+            patch_settings(&mut s, &json!({"wake_reply_sound":mode, "wait_reply_enabled":true,
+                "wait_reply_ms":1250, "wait_reply_phrases":"Момент.\nДумаю.", "alice_stream_sentences":true})).unwrap();
+            assert_eq!(s.wake_reply_sound, mode);
+            assert_eq!(s.wait_reply_ms, 1250);
+            assert!(s.wait_reply_enabled && s.alice_stream_sentences);
+        }
+        assert!(patch_settings(&mut s, &json!({"wait_reply_ms":0})).is_err());
+        assert!(patch_settings(&mut s, &json!({"wait_reply_phrases":"  "})).is_err());
+        assert!(patch_settings(&mut s, &json!({"alice_wake_phrases":"x".repeat(61)})).is_err());
     }
 
     #[test]

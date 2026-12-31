@@ -395,7 +395,9 @@ impl Classic {
                         }
                         pending_phrase = None;
                     }
-                    match heard.accept() {
+                    let accepted = heard.accept();
+                    actor.dialog.stt_finished(phrase, accepted.as_ref().is_ok_and(|s| !s.is_empty()) && phrase >= answered);
+                    match accepted {
                         // Более новая фраза уже получила ответ: опоздавшая старая не нужна.
                         Ok(_) if phrase<answered => {},
                         Ok(text) if text.is_empty() => {
@@ -511,6 +513,7 @@ impl Classic {
                                 actor.dialog.block_followups();
                             }
                             phrases+=1;
+                            actor.dialog.waiting_for_stt(phrases);
                             let me=actor.clone();let context=context.clone();let phrase=phrases;
                             let deadline = tokio::time::Instant::now() + streaming::FINAL_BUDGET;
                             let finalizing = stream.take().map(|turn| turn.finish_by(deadline));
@@ -860,7 +863,7 @@ impl Classic {
                     // У Gemini лимит TTS считается по запросам (на бесплатном ключе небольшой),
                     // поэтому потоковый LLM→TTS включается только двумя флагами: разрешением
                     // в настройках ключа Gemini и переключателем в профиле ассистента.
-                    let stream_llm_to_tts = context.profile.effective_tts_engine() != "alice" && allows_llm_to_tts_stream(
+                    let stream_llm_to_tts = (context.profile.effective_tts_engine() != "alice" || context.settings.alice_stream_sentences) && allows_llm_to_tts_stream(
                         context.profile.effective_tts_engine(),
                         context.settings.gemini_tts_stream_allowed,
                         context.profile.gemini_tts_stream,
@@ -938,7 +941,11 @@ impl Classic {
                                 }
                                 return Ok(());
                             }
-                            if let Some(seg) = chunker.take_ready() {
+                            if let Some(seg) = if context.profile.effective_tts_engine() == "alice" {
+                                chunker.take_sentence()
+                            } else {
+                                chunker.take_ready()
+                            } {
                                 streamed_any.store(true, Ordering::SeqCst);
                                 if !self.speak_stream_part(context, &seg, generation, &mut sounding, &mut frames_sent, first).await.map_err(StreamTurnErr::Tts)? {
                                     return Ok(());
@@ -1203,6 +1210,12 @@ impl Classic {
         frames_sent: &mut usize,
         first: bool,
     ) -> Result<bool, String> {
+        if context.profile.effective_tts_engine() == "alice" {
+            if self.silenced(generation) { return Ok(false); }
+            crate::lat::mark(&format!("Тайминг Алиса: сегмент first={first} chars={}", seg.chars().count()));
+            self.speak_alice(context, seg, generation).await?;
+            return Ok(!self.silenced(generation));
+        }
         let before = *frames_sent;
         match self.speak_segment(context, seg, generation, sounding, frames_sent, first).await {
             Ok(()) => Ok(true),
@@ -1264,38 +1277,43 @@ impl Classic {
         }
     }
 
+    async fn speak_alice(&self, context: &Context, text: &str, generation: u64) -> Result<(), String> {
+        self.check_prompt_access()?;
+        if self.silenced(generation) || text.trim().is_empty() { return Ok(()); }
+        if context.settings.standalone_no_alice || !crate::alice::present() {
+            return Err("Штатная Алиса недоступна".into());
+        }
+        let _sounding = Sounding::new(&self.sounding);
+        crate::lat::mark("Тайминг Алиса: передача ответа");
+        let phrase = text.to_owned();
+        // При отмене задачи закрывается приёмник, и поток останавливает свою озвучку.
+        let (stop, guard) = tokio::sync::oneshot::channel::<()>();
+        let mut speech = tokio::task::spawn_blocking(move || {
+            crate::alice::vocalize(&phrase, Duration::from_secs(90), || stop.is_closed())
+        });
+        loop {
+            tokio::select! {
+                result = &mut speech => {
+                    result.map_err(|_| "Сбой озвучки Алисы")??;
+                    if !self.silenced(generation) { self.dialog.heard_voice(); }
+                    return Ok(());
+                }
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                    if self.silenced(generation) {
+                        drop(guard);
+                        let _ = speech.await;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
     async fn speak(&self, context: &Context, text: &str, generation: u64) -> Result<(), String> {
         self.check_prompt_access()?;
         let provider = context.profile.effective_tts_engine();
         if provider == "alice" {
-            if self.silenced(generation) || text.trim().is_empty() { return Ok(()); }
-            if context.settings.standalone_no_alice || !crate::alice::present() {
-                return Err("Штатная Алиса недоступна".into());
-            }
-            let _sounding = Sounding::new(&self.sounding);
-            crate::lat::mark("Тайминг Алиса: передача ответа");
-            let phrase = text.to_owned();
-            // При отмене задачи закрывается приёмник, и поток останавливает свою озвучку.
-            let (stop, guard) = tokio::sync::oneshot::channel::<()>();
-            let mut speech = tokio::task::spawn_blocking(move || {
-                crate::alice::vocalize(&phrase, Duration::from_secs(90), || stop.is_closed())
-            });
-            loop {
-                tokio::select! {
-                    result = &mut speech => {
-                        result.map_err(|_| "Сбой озвучки Алисы")??;
-                        if !self.silenced(generation) { self.dialog.heard_voice(); }
-                        return Ok(());
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                        if self.silenced(generation) {
-                            drop(guard);
-                            let _ = speech.await;
-                            return Ok(());
-                        }
-                    }
-                }
-            }
+            return self.speak_alice(context, text, generation).await;
         }
         if provider == "none" {
             crate::lat::mark("TTS: старт");

@@ -121,6 +121,7 @@ struct DState {
     schedule_calls: Vec<String>,
     turn_complete: bool,
     user_end: Option<Instant>,
+    classic_wait: Option<(u64, Instant, bool)>,
     muted: bool,
     muted_at: Option<Instant>,
     dictation: bool,
@@ -664,6 +665,45 @@ impl Dialog {
     }
 
     /// Текущая реплика человека: id, текст и сколько прошло с последнего кусочка расшифровки.
+    pub(crate) fn waiting_for_stt(&self, phrase: u64) {
+        self.st.lock().unwrap().classic_wait = Some((phrase, Instant::now(), true));
+    }
+
+    pub(crate) fn stt_finished(&self, phrase: u64, accepted: bool) {
+        let mut st = self.st.lock().unwrap();
+        if let Some((id, at, _)) = st.classic_wait && id == phrase {
+            st.classic_wait = accepted.then_some((id, at, false));
+        }
+    }
+
+    // Return only timing and an internal turn number. Never log transcript content.
+    pub(crate) fn wait_candidate(&self, wake: &str, classic: bool) -> Option<(i64, Duration)> {
+        let st = self.st.lock().unwrap();
+        if st.muted || self.plugin_opening { return None; }
+        if classic {
+            let (id, at, pending) = st.classic_wait?;
+            if st.last_mic.is_some_and(|t| t > at) || st.last_speech.is_some_and(|t| t > at)
+                || st.turn_bot_t0.is_some_and(|t| t >= at) || at.elapsed() > Duration::from_secs(10)
+            { return None; }
+            if pending { return Some((id as i64, at.elapsed())); }
+            if st.user_end.is_none_or(|t| t < at) { return None; }
+        }
+        if st.turn == 0 || st.reply_audio || !st.turn_bot.is_empty()
+            || st.turn_complete || st.reading_saved_answer || !st.turn_note.is_empty()
+            || st.tool_called_turn == st.turn
+            || st.turn_user.trim().is_empty() || !st.user_finalized && !st.fragments
+        { return None; }
+        let end = st.user_end?;
+        if st.last_mic.is_some_and(|at| at > end)
+            || crate::fastcmd::norm_text(&st.turn_user) == crate::fastcmd::norm_text(wake)
+        { return None; }
+        if classic {
+            let (id, at, _) = st.classic_wait?;
+            return Some((id as i64, at.elapsed()));
+        }
+        Some((st.turn, end.elapsed()))
+    }
+
     pub fn utterance(&self) -> (i64, String, Duration) {
         let st = self.st.lock().unwrap();
         if st.turn == 0 || st.turn_user.is_empty() {
@@ -892,6 +932,37 @@ fn turn_answer(st: &DState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waiting_cue_spans_stt_and_llm_once_and_respects_activity() {
+        let d = Dialog::new(Arc::new(Journal::default()), "test", "test");
+        assert!(d.wait_candidate("Роза", true).is_none());
+        d.waiting_for_stt(1);
+        d.stt_finished(1, false);
+        assert!(d.wait_candidate("Роза", true).is_none());
+        d.waiting_for_stt(2);
+        d.stt_finished(1, false);
+        assert_eq!(d.wait_candidate("Роза", true).unwrap().0, 2);
+        d.stt_finished(2, true);
+        d.on_user_final("Роза, назови цвет");
+        assert_eq!(d.wait_candidate("Роза", true).unwrap().0, 2);
+        d.on_bot("Синий");
+        assert!(d.wait_candidate("Роза", true).is_none());
+        d.waiting_for_stt(3);
+        d.confirmed_speech(Instant::now());
+        assert!(d.wait_candidate("Роза", true).is_none());
+    }
+
+    #[test]
+    fn live_wait_skips_name_only_and_stops_on_audio() {
+        let d = Dialog::new(Arc::new(Journal::default()), "test", "test");
+        d.on_user_final("Лунный свет!");
+        assert!(d.wait_candidate("Лунный свет", false).is_none());
+        d.on_user_final("Как дела?");
+        assert!(d.wait_candidate("Лунный свет", false).is_some());
+        d.heard_voice();
+        assert!(d.wait_candidate("Лунный свет", false).is_none());
+    }
 
     #[test]
     fn unsolicited_greeting_does_not_answer_a_plugin_question() {

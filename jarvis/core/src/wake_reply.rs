@@ -565,33 +565,46 @@ impl Engine {
         if settings.wake_reply_sound == "alice" {
             return Some(WakeCue::Alice);
         }
+        if settings.wake_reply_sound == "factory" {
+            let start = self.wake_reply_sequence.fetch_add(1, Ordering::Relaxed) as usize % 9;
+            return (0..9).find_map(|offset| {
+                let id = (start + offset) % 9 + 1;
+                let path = format!("/system/vendor/quasar/sounds/ru-RU/seam_activation_feedback_{id}.mp3");
+                let bytes = fs::read(path).ok()?;
+                let audio = crate::sounds::decode_mp3(&bytes, crate::sounds::NATIVE_RATE).ok()?;
+                let sample = voice_preview::Sample { pcm: audio.pcm, rate: audio.rate, boost: 1.0 };
+                (!sample.pcm.is_empty() && short_enough(&sample)).then_some(WakeCue::Voice(sample))
+            });
+        }
         self.cached_wake_reply(profile).map(WakeCue::Voice)
     }
 
-    pub(super) fn play_wake_cue(&self, cue: &WakeCue, engine: &str, opening_at: Instant) {
+    pub(super) fn play_wake_cue(&self, cue: &WakeCue, engine: &str, opening_at: Instant) -> bool {
         match cue {
             WakeCue::Voice(sample) => self.play_wake_reply(sample, engine, opening_at),
             WakeCue::Alice => {
                 let sound = crate::sounds::load(crate::sounds::Sound::SpotterStart, crate::sounds::NATIVE_RATE);
                 if self.player.start_with_role(sound.rate, crate::bluetooth::AudioRole::SystemSound).is_err() {
-                    return;
+                    return false;
                 }
                 self.player.set_direct(sound.native);
                 self.leds.set(Mode::Listening);
                 if self.player.write(trim_lead(&sound.pcm, sound.rate)).is_ok() {
                     log::info!("Отклик на активацию звуком Алисы за {:.2} с", opening_at.elapsed().as_secs_f64());
                     self.player.finish(MAX_REPLY + Duration::from_millis(200));
+                    true
                 } else {
                     self.player.stop(true);
+                    false
                 }
             }
         }
     }
 
-    pub(super) fn play_wake_reply(&self, sample: &voice_preview::Sample, engine: &str, opening_at: Instant) {
+    pub(super) fn play_wake_reply(&self, sample: &voice_preview::Sample, engine: &str, opening_at: Instant) -> bool {
         let before = opening_at.elapsed();
         if self.player.start(sample.rate).is_err() {
-            return;
+            return false;
         }
         let started = opening_at.elapsed();
         if started > Duration::from_millis(600) {
@@ -603,8 +616,10 @@ impl Engine {
             crate::lat::mark("отклик «Да?» (из кеша) готов");
             log::info!("Отклик на активацию из кеша ({engine}) за {:.2} с", opening_at.elapsed().as_secs_f64());
             self.player.finish(MAX_REPLY + Duration::from_millis(200));
+            true
         } else {
             self.player.stop(true);
+            false
         }
     }
 }

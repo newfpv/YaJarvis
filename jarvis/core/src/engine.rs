@@ -5975,14 +5975,12 @@ impl Engine {
                         let st = self.st.lock().unwrap();
                         (st.aborted, st.end_reason)
                     };
-                    let aborted = st_aborted || x.dialog().close_requested();
-                    if aborted {
-                        let reason = if x.dialog().stop_requested() {
-                            "stop"
-                        } else if x.dialog().close_requested() && !st_aborted {
-                            "command"
-                        } else {
-                            st_end_reason.unwrap_or("stop")
+                    let requested = x.dialog().requested_end(stop_session_flag.load(Ordering::SeqCst));
+                    if st_aborted || requested.is_some() {
+                        let reason = match requested {
+                            Some("stop") => "stop",
+                            _ if st_aborted => st_end_reason.unwrap_or("stop"),
+                            _ => "command",
                         };
                         if reason == "stop" { self.cancel_listening(); }
                         events.ended(reason);
@@ -6178,8 +6176,8 @@ impl Engine {
                 close(&sess);
                 return None;
             }
-            if x.dialog().close_requested() || stop_session_flag.load(Ordering::SeqCst) {
-                let is_stop = x.dialog().stop_requested() || stop_session_flag.load(Ordering::SeqCst);
+            if let Some(reason) = x.dialog().requested_end(stop_session_flag.load(Ordering::SeqCst)) {
+                let is_stop = reason == "stop";
                 // Модель закрыла разговор инструментом раньше, чем колонка разобрала «стоп»:
                 // музыку ставим на паузу здесь, иначе голос замолчит, а она продолжит играть.
                 if is_stop && fastcmd::stop_pauses_music(&x.dialog().user_turn_snapshot().text, self.store.with(|s| s.stop_pauses_music)) {

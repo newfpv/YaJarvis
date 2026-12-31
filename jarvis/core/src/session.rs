@@ -309,6 +309,12 @@ impl Dialog {
     }
 
     /// Отметить, что разговор завершается голосовой командой «стоп».
+    pub(crate) fn requested_end(&self, external_stop: bool) -> Option<&'static str> {
+        if external_stop || self.stop_requested() { Some("stop") }
+        else if self.close_requested() { Some("command") }
+        else { None }
+    }
+
     pub fn request_stop(&self) {
         self.stop_requested.store(true, Ordering::SeqCst);
     }
@@ -892,6 +898,17 @@ fn turn_answer(st: &DState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_stop_is_a_clean_end_even_before_first_audio() {
+        let d = Dialog::new(Arc::new(Journal::default()), "test", "test");
+        assert_eq!(d.requested_end(false), None);
+        assert_eq!(d.requested_end(true), Some("stop"));
+        d.request_stop();
+        assert_eq!(d.requested_end(false), Some("stop"));
+        d.request_close();
+        assert_eq!(d.requested_end(false), Some("stop"));
+    }
 
     #[test]
     fn unsolicited_greeting_does_not_answer_a_plugin_question() {

@@ -225,8 +225,12 @@ fn sweep_reply_cache(
 }
 
 fn tts_missing_for_replies(host: &crate::plugins::Host, settings: &Settings, profile: &Profile) -> String {
-    if profile.is_classic() && matches!(profile.effective_tts_engine(), "none" | "alice") {
-        return "Озвучка отключена (выбран режим «Без озвучки»)".into();
+    if profile.is_classic() {
+        match profile.effective_tts_engine() {
+            "none" => return "Озвучка отключена (выбран режим «Без озвучки»)".into(),
+            "alice" => return "Алиса говорит прямо на колонке и не сохраняет фразы быстрого отклика".into(),
+            _ => {}
+        }
     }
     crate::engine::tts_missing(host, settings, profile)
 }

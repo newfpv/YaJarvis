@@ -12497,7 +12497,10 @@ return {
         }
         // Одновременная активация: свежая строка onPhraseSpotted — сессия закрывается уступкой.
         engine.observe_alice_interaction(
-            &format!("[1970:1993] [{}] [sdk] [info] onPhraseSpotted: яндекс {{}}", utc_stamp(0)),
+            &format!(
+                "[1970:1993] [{}] [sdk] [info] [alice_capability.cpp:653] onPhraseSpotted: яндекс {{}}",
+                utc_stamp(0)
+            ),
             std::time::Instant::now(),
         );
         assert!(
@@ -12512,7 +12515,10 @@ return {
             st.last_wake_wall = Some(std::time::SystemTime::now());
         }
         engine.observe_alice_interaction(
-            &format!("[1970:1993] [{}] [sdk] [info] onPhraseSpotted: яндекс {{}}", utc_stamp(-60_000)),
+            &format!(
+                "[1970:1993] [{}] [sdk] [info] [alice_capability.cpp:653] onPhraseSpotted: яндекс {{}}",
+                utc_stamp(-60_000)
+            ),
             std::time::Instant::now(),
         );
         assert!(!engine.st.lock().unwrap().aborted, "устаревшая строка не уступает");

@@ -111,6 +111,8 @@ pub struct Tools {
     prompt_access: Option<PromptAccess>,
     /// Локальные таймеры, будильники и напоминания.
     pub timers: Option<Arc<crate::timers::Timers>>,
+    /// Инструменты внешних серверов MCP.
+    pub mcp: Option<Arc<crate::mcp::Mcp>>,
     /// Поставить текущую играющую песню стандартной мелодией будильника.
     pub set_default_alarm_music: Option<Arc<dyn Fn() -> crate::plugins::BoxFut<String> + Send + Sync>>,
     /// Общий пул ключей/лимитов Gemini (устанавливается при создании Engine).
@@ -284,6 +286,17 @@ pub(crate) fn parse_fast_reply(route: &'static str, v: &Value) -> Option<FastHom
     })
 }
 
+fn live_home_reply(route: &'static str, result: Result<Value, String>) -> Option<FastHomeReply> {
+    match result {
+        Ok(v) if v["handled"] == false => None,
+        Ok(v) if v["handled"] == true => parse_fast_reply(route, &v),
+        _ => Some(FastHomeReply {
+            route, ok: false, silent: false,
+            answer: format!("Не удалось подтвердить результат в {route}."),
+        }),
+    }
+}
+
 /// Анимация дисплея Миди на включение и выключение света/устройств по быстрой команде.
 fn home_light_event(text: &str, reply: Option<&FastHomeReply>) {
     if let Some(event) = reply.filter(|r| r.ok).and_then(|_| home_event_from_text(text)) {
@@ -402,6 +415,7 @@ impl Tools {
             memory: None,
             prompt_access: None,
             timers: None,
+            mcp: None,
             set_default_alarm_music: None,
             gemini_pool: Arc::default(),
             session_ctx: Arc::default(),
@@ -630,6 +644,25 @@ impl Tools {
         let v = self.vendor("homeassistant", "fast", text.into(), Duration::from_secs(6)).await
             .inspect_err(|e| log::warn!("Home Assistant: быстрая команда не выполнена: {e}")).ok()?;
         parse_fast_reply("Home Assistant", &v)
+    }
+
+    pub(crate) fn local_home_enabled(&self) -> bool {
+        crate::home::get().is_some() || ["homeassistant", "smartlife", "xiaomi"]
+            .into_iter().any(|ch| self.ready(ch) && self.use_ch(ch))
+    }
+
+    /// A provider can already have switched the device when its response is lost.
+    /// Only a definite miss permits delegation. Never split into partial writes.
+    pub(crate) async fn live_home_command(&self, text: &str) -> Option<FastHomeReply> {
+        let mut reply = self.native_fast(text).await;
+        for (ch, route) in [("homeassistant", "Home Assistant"), ("smartlife", "Smart Life"), ("xiaomi", "Xiaomi Home")] {
+            if reply.is_some() { break; }
+            if !self.ready(ch) || !self.use_ch(ch) { continue; }
+            let result = self.vendor(ch, "fast", text.into(), Duration::from_secs(6)).await;
+            reply = live_home_reply(route, result);
+        }
+        home_light_event(text, reply.as_ref());
+        reply
     }
 
     /// Xiaomi Home без модели.
@@ -996,7 +1029,7 @@ impl Tools {
             };
             let (desc, mut props) = if only_youtube {
                 (
-                    format!("Найти по всему YouTube и включить звук видео, плейлиста или лайков аккаунта на колонке: любой ролик, кавер, ремикс, концерт, подкаст, песню, сохранённый/публичный плейлист или понравившиеся треки. {who} Для любимых треков / раздела «Мне нравится» / «моё любимое» / «избранное» передавай в query \"мои лайки\" (или \"мои лайки вперемешку\"). Если просят включить плейлист — ОБЯЗАТЕЛЬНО сохраняй слово «плейлист» в начале query (например, \"плейлист В дорогу\"), иначе найдётся отдельный трек. На общую просьбу «включи музыку» / «включи мне музыку» передавай \"музыка\": колонка сама включит подборку. \"моя волна\" передавай, только если просят именно Мою волну. Если сказали только «включи на YouTube трек», сначала спроси название или исполнителя. Подбирай сам, когда об этом попросили. Не обещай «сейчас поищу» без вызова. Включай только когда хозяин прямо просит что-то включить или поставить (музыку, песню, видео, подкаст, YouTube). «Расскажи что-нибудь», «поговори со мной», «давай пообщаемся» — это просьба рассказать самому, голосом: ничего не включай. «Следующий», «дальше», «другой трек», «переключи», пока музыка играет, — это music_control «следующее», а не play_music."),
+                    format!("Найти по всему YouTube и включить звук видео, плейлиста или лайков аккаунта на колонке: любой ролик, кавер, ремикс, концерт, подкаст, песню, сохранённый/публичный плейлист или понравившиеся треки. {who} Для любимых треков / раздела «Мне нравится» / «моё любимое» / «избранное» передавай в query \"мои лайки\" (или \"мои лайки вперемешку\"). Для запуска с перемешиванием дописывай «вперемешку» в query. «Включи перемешивание» и «выключи перемешивание» для текущего плеера передавай в music_control. Если просят включить плейлист — ОБЯЗАТЕЛЬНО сохраняй слово «плейлист» в начале query (например, \"плейлист В дорогу\"), иначе найдётся отдельный трек. На общую просьбу «включи музыку» / «включи мне музыку» передавай \"музыка\": колонка сама включит подборку. \"моя волна\" передавай, только если просят именно Мою волну. Если сказали только «включи на YouTube трек», сначала спроси название или исполнителя. Подбирай сам, когда об этом попросили. Не обещай «сейчас поищу» без вызова. Включай только когда хозяин прямо просит что-то включить или поставить (музыку, песню, видео, подкаст, YouTube). «Расскажи что-нибудь», «поговори со мной», «давай пообщаемся» — это просьба рассказать самому, голосом: ничего не включай. «Следующий», «дальше», «другой трек», «переключи», пока музыка играет, — это music_control «следующее», а не play_music."),
                     json!({
                         "query": {"type": "string", "description": "что искать или включить: исполнитель и название, «мои лайки» / «мои лайки вперемешку» (для «Мне нравится», «моё любимое», «избранное»), «музыка» для просьбы без названия, «моя волна», только если её назвали, или ОБЯЗАТЕЛЬНО с префиксом «плейлист <название>» при запросе плейлиста (не отбрасывай слово «плейлист»!)"},
                         "queue": {"type": "boolean", "description": "true — не включать сразу, а добавить в очередь после того, что играет («добавь в очередь», «потом включи»)"},
@@ -1011,7 +1044,7 @@ impl Tools {
                 let ids_list: Vec<&str> = music_providers.iter().map(|p| p.id.as_str()).collect();
                 (
                     format!(
-                        "Найти и включить трек, песню, подкаст, плейлист или понравившиеся треки на колонке через установленные музыкальные плагины ({}). {who} Для любимых треков / раздела «Мне нравится» / «моё любимое» / «избранное» передавай в query \"мои лайки\" (или \"мои лайки вперемешку\"). Если просят включить плейлист — ОБЯЗАТЕЛЬНО сохраняй слово «плейлист» в начале query (например, \"плейлист В дорогу\"), иначе вместо плейлиста найдётся отдельный трек с похожим названием. На общую просьбу «включи музыку» / «включи мне музыку» передавай \"музыка\": колонка сама включит подборку. \"моя волна\" передавай, только если просят именно Мою волну. Если пользователь указал конкретный сервис (например, YouTube или другой плагин), передай его id в source. Если попросили просто «включи трек», сначала спроси название или исполнителя. Подбирай сам, когда об этом попросили. Не обещай «сейчас поищу» без вызова. Включай только когда хозяин прямо просит что-то включить или поставить (музыку, песню, видео, подкаст, YouTube). «Расскажи что-нибудь», «поговори со мной», «давай пообщаемся» — это просьба рассказать самому, голосом: ничего не включай. «Следующий», «дальше», «другой трек», «переключи», пока музыка играет, — это music_control «следующее», а не play_music.",
+                        "Найти и включить трек, песню, подкаст, плейлист или понравившиеся треки на колонке через установленные музыкальные плагины ({}). {who} Для любимых треков / раздела «Мне нравится» / «моё любимое» / «избранное» передавай в query \"мои лайки\" (или \"мои лайки вперемешку\"). Для запуска с перемешиванием дописывай «вперемешку» в query. «Включи перемешивание» и «выключи перемешивание» для текущего плеера передавай в music_control. Если просят включить плейлист — ОБЯЗАТЕЛЬНО сохраняй слово «плейлист» в начале query (например, \"плейлист В дорогу\"), иначе вместо плейлиста найдётся отдельный трек с похожим названием. На общую просьбу «включи музыку» / «включи мне музыку» передавай \"музыка\": колонка сама включит подборку. \"моя волна\" передавай, только если просят именно Мою волну. Если пользователь указал конкретный сервис (например, YouTube или другой плагин), передай его id в source. Если попросили просто «включи трек», сначала спроси название или исполнителя. Подбирай сам, когда об этом попросили. Не обещай «сейчас поищу» без вызова. Включай только когда хозяин прямо просит что-то включить или поставить (музыку, песню, видео, подкаст, YouTube). «Расскажи что-нибудь», «поговори со мной», «давай пообщаемся» — это просьба рассказать самому, голосом: ничего не включай. «Следующий», «дальше», «другой трек», «переключи», пока музыка играет, — это music_control «следующее», а не play_music.",
                         sources_list.join(", ")
                     ),
                     json!({
@@ -1041,9 +1074,9 @@ impl Tools {
             let desc = if !has_music {
                 ""
             } else if only_youtube {
-                "Управлять тем, что сейчас играет с YouTube: пауза, продолжить, перемотка вперёд/назад, с начала, следующее видео, похожее (радио), повтор (на репит), поставь лайк, убери лайк, выключить, что играет, что в очереди. ВАЖНО: в русском языке «перемотай на N секунд/минут» без слова «назад»/«отмотай» ВСЕГДА означает перемотку ВПЕРЁД — передавай «перемотай вперёд на N секунд/минут»; передавай «назад на ...» только если явно сказали «назад», «обратно» или «отмотай»."
+                "Управлять тем, что сейчас играет с YouTube: пауза, продолжить, перемотка вперёд/назад, с начала, следующее видео, похожее (радио), повтор (на репит), поставь лайк, убери лайк, не рекомендуй этот трек, не рекомендуй этого исполнителя, не рекомендуй исполнителя <имя>, верни в рекомендации исполнителя <имя>, выключить, что играет, что в очереди, «включи перемешивание» и «выключи перемешивание» со следующего трека. Передавай слово «перемешивание» целиком, эти команды меняют порядок очереди. «Выключи музыку» останавливает воспроизведение. ВАЖНО: в русском языке «перемотай на N секунд/минут» без слова «назад»/«отмотай» ВСЕГДА означает перемотку ВПЕРЁД — передавай «перемотай вперёд на N секунд/минут»; передавай «назад на ...» только если явно сказали «назад», «обратно» или «отмотай»."
             } else {
-                "Управлять тем, что сейчас играет в музыкальном плеере (YouTube или музыкальные плагины): пауза, продолжить, перемотка вперёд/назад, с начала, следующее, похожее (радио), повтор (на репит), поставь лайк, убери лайк, выключить, что играет, что в очереди. ВАЖНО: в русском языке «перемотай на N секунд/минут» без слова «назад»/«отмотай» ВСЕГДА означает перемотку ВПЕРЁД — передавай «перемотай вперёд на N секунд/минут»; передавай «назад на ...» только если явно сказали «назад», «обратно» или «отмотай»."
+                "Управлять тем, что сейчас играет в музыкальном плеере (YouTube или музыкальные плагины): пауза, продолжить, перемотка вперёд/назад, с начала, следующее, похожее (радио), повтор (на репит), поставь лайк, убери лайк, не рекомендуй этот трек, не рекомендуй этого исполнителя, не рекомендуй исполнителя <имя>, верни в рекомендации исполнителя <имя>, выключить, что играет, что в очереди, «включи перемешивание» и «выключи перемешивание» со следующего трека. Передавай слово «перемешивание» целиком, эти команды меняют порядок очереди. «Выключи музыку» останавливает воспроизведение. ВАЖНО: в русском языке «перемотай на N секунд/минут» без слова «назад»/«отмотай» ВСЕГДА означает перемотку ВПЕРЁД — передавай «перемотай вперёд на N секунд/минут»; передавай «назад на ...» только если явно сказали «назад», «обратно» или «отмотай»."
             };
             let desc = if phone_controls {
                 format!("Управлять плеером телефона по Bluetooth: «пауза», «продолжи», «дальше» (следующий трек), «предыдущий». {desc}")
@@ -1051,7 +1084,7 @@ impl Tools {
             defs.push(json!({"type": "function", "name": "music_control",
                 "description": desc,
                 "parameters": {"type": "object", "properties": {
-                    "command": {"type": "string", "description": "команда по-русски, например «пауза», «продолжи», «перемотай вперёд на 10 секунд», «перемотай вперёд на 2 минуты», «назад на 30 секунд» (ТОЛЬКО если сказали «назад»/«отмотай»/«обратно»), «сначала», «следующее», «включи похожее», «включи повтор», «выключи повтор», «поставь лайк», «убери лайк», «выключи музыку», «что играет», «что в очереди»"}},
+                    "command": {"type": "string", "description": "команда по-русски, например «пауза», «продолжи», «перемотай вперёд на 10 секунд», «перемотай вперёд на 2 минуты», «назад на 30 секунд» (ТОЛЬКО если сказали «назад»/«отмотай»/«обратно»), «сначала», «следующее», «включи похожее», «включи повтор», «выключи повтор», «поставь лайк», «убери лайк», «не рекомендуй этот трек», «не рекомендуй этого исполнителя», «не рекомендуй исполнителя <имя>», «верни в рекомендации исполнителя <имя>», «включи перемешивание», «выключи перемешивание», «выключи музыку», «что играет», «что в очереди»"}},
                     "required": ["command"]}}));
         }
         let local_timers = self.timers.is_some() && self.store.with(|s| s.native_timers || s.standalone_no_alice);
@@ -1124,6 +1157,7 @@ impl Tools {
         } else {
             defs.extend(self.host.tools_except(skip_plugin));
         }
+        defs.extend(self.mcp.iter().flat_map(|mcp| mcp.definitions()));
         if self.has_token() && self.use_ch("yandex") && self.has_catalog().await {
             defs.push(def("smart_home"));
         }
@@ -1226,6 +1260,9 @@ impl Tools {
             }
         }
         let a: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+        if let Some(mcp) = &self.mcp && let Some(reply) = mcp.call(name, &a).await {
+            return reply;
+        }
         if name == "get_battery_status" && crate::hardware::has_battery() {
             return tokio::task::spawn_blocking(crate::hardware::battery_status).await
                 .unwrap_or_else(|_| "Не удалось узнать заряд аккумулятора.".into());
@@ -1413,6 +1450,11 @@ impl Tools {
                 .unwrap()
                 .as_ref()
                 .map(|ctx| (ctx.user_turn)().text));
+            if let Some(text) = user_text.as_ref().filter(|t| crate::music::command(t).is_some_and(|(op, _, _)| matches!(op, "shuffle" | "dont_recommend" | "allow_recommend")))
+                && let Some(control) = &self.music_ctl
+            {
+                return control(text.clone()).await;
+            }
             let normalized = normalize_play_music_query(&q, user_text.as_deref());
             if self.prompt_access.is_none() && normalized != q
                 && let Some(u) = user_text.as_deref()
@@ -1439,7 +1481,11 @@ impl Tools {
                 if self.prompt_access.is_none() {
                     log::info!("play_music: попросили просто музыку, а модель передала «{normalized}» — включаю основной источник");
                 }
-                normalized = "музыка".into();
+                normalized = if crate::music::split_shuffle_suffix(&normalized).1 {
+                    "музыка вперемешку".into()
+                } else {
+                    "музыка".into()
+                };
                 if drop_source {
                     source = None;
                 }
@@ -1478,12 +1524,43 @@ impl Tools {
             if c.is_empty() {
                 return "Не понял команду для музыки.".into();
             }
-            let user_text = self
-                .session_ctx
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|ctx| (ctx.user_turn)().text);
+            let mut user_text = ASKED.try_with(String::clone).ok();
+            let requested_stop = crate::music::command(&c).is_some_and(|(op, _, _)| op == "stop");
+            if user_text.is_none() {
+                let ctx = self.session_ctx.lock().unwrap().clone();
+                if let Some(ctx) = ctx {
+                    let mut turn = (ctx.user_turn)();
+                    if requested_stop && crate::music::unfinished_stop(&turn.text) {
+                        // GPT Live может отправить инструмент после первого слова и до конца расшифровки.
+                        let first = turn.turn_id;
+                        for _ in 0..32 {
+                            if turn.user_finalized
+                                || (!turn.text.is_empty() && !crate::music::unfinished_stop(&turn.text))
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            turn = (ctx.user_turn)();
+                            if first != 0 && turn.turn_id != first {
+                                return "Реплика уже сменилась.".into();
+                            }
+                        }
+                        if !turn.user_finalized && crate::music::unfinished_stop(&turn.text) {
+                            return "Дождись полной расшифровки команды плеера.".into();
+                        }
+                    }
+                    user_text = Some(turn.text);
+                }
+            }
+            if let Some(text) = user_text.as_ref().filter(|t| crate::music::command(t).is_some_and(|(op, _, _)| matches!(op, "shuffle" | "dont_recommend" | "allow_recommend"))) {
+                return m(text.clone()).await;
+            }
+            if requested_stop && let Some(text) = user_text.as_deref()
+                && !crate::music::command(text).is_some_and(|(op, _, _)| matches!(op, "stop" | "pause"))
+                && fastcmd::norm_text(text).split_whitespace().any(|w| matches!(w, "шафл") || w.starts_with("перемешиван"))
+            {
+                return "Уточни, как изменить порядок треков, оставив музыку играть.".into();
+            }
             let normalized = normalize_music_control_command(&c, user_text.as_deref());
             if self.prompt_access.is_none() && normalized != c
                 && let Some(u) = user_text.as_deref()
@@ -2036,7 +2113,7 @@ tokio::task_local! {
 /// источник модели догадка.
 fn guessed_music(providers: &[crate::plugins::MusicProvider], query: &str, user: &str) -> Option<bool> {
     let plain = crate::music::plain_music_query(user);
-    let wave = crate::music::wave_query(query);
+    let wave = crate::music::wave_query(crate::music::split_shuffle_suffix(query).0);
     let liked = matches!(crate::music::parse_query_intent(query), Some(crate::music::PlayIntent::Liked { .. }));
     if plain && (wave || liked || crate::music::plain_music_query(query)) {
         return Some(crate::music::match_source_hint(providers, user).is_none());
@@ -2055,6 +2132,17 @@ fn alice_plays_by_default(providers: &[crate::plugins::MusicProvider], query: &s
 
 /// Не даёт модели потерять признак плейлиста или раздела любимых треков при передаче `query` в `play_music`.
 pub(crate) fn normalize_play_music_query(query: &str, user_text: Option<&str>) -> String {
+    let mut query = normalize_play_music_target(query, user_text);
+    if !query.is_empty()
+        && user_text.is_some_and(crate::music::requests_playback_shuffle)
+        && !crate::music::split_shuffle_suffix(&query).1
+    {
+        query.push_str(" вперемешку");
+    }
+    query
+}
+
+fn normalize_play_music_target(query: &str, user_text: Option<&str>) -> String {
     let trimmed = query.trim();
     if trimmed.is_empty() || crate::music::parse_query_intent(trimmed).is_some() {
         return trimmed.to_string();
@@ -2227,6 +2315,54 @@ mod tests {
             wake,
             speaker: None,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_model_stop_waits_for_the_rest_of_the_shuffle_request() {
+        let dir = std::env::temp_dir().join(format!("jarvis-music-stop-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let mut tools = Tools::new(host, store);
+        tools.music_ctl = Some(Arc::new(|text| Box::pin(async move { text })));
+        let began = tokio::time::Instant::now();
+        let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+        ctx.user_turn = Arc::new(move || {
+            let finalized = began.elapsed() >= Duration::from_millis(150);
+            crate::session::UserTurnSnapshot {
+                turn_id: 1,
+                text: if finalized { "Выключи, отключи перемешивание" } else { "Выключи" }.into(),
+                user_turns: 1,
+                recent: Vec::new(),
+                turn_complete: false,
+                user_finalized: finalized,
+                since_last_user_chunk: Duration::ZERO,
+                has_recent_input: true,
+            }
+        });
+        let _guard = tools.enter_voice_session(ctx);
+        assert_eq!(tools.call("music_control", r#"{"command":"выключи музыку"}"#).await, "Выключи, отключи перемешивание");
+        assert_eq!(ASKED.scope("выключи музыку".into(),
+            tools.call("music_control", r#"{"command":"выключи музыку"}"#)).await, "выключи музыку");
+        for text in ["", "выключи музыку"] {
+            let mut immediate_ctx = test_voice_ctx(Arc::new(|| {}), None);
+            let text_owned = text.to_string();
+            immediate_ctx.user_turn = Arc::new(move || crate::session::UserTurnSnapshot {
+                turn_id: 2,
+                text: text_owned.clone(),
+                user_turns: 1,
+                recent: Vec::new(),
+                turn_complete: false,
+                user_finalized: false,
+                since_last_user_chunk: Duration::ZERO,
+                has_recent_input: true,
+            });
+            let _guard = tools.enter_voice_session(immediate_ctx);
+            let t0 = tokio::time::Instant::now();
+            assert_eq!(tools.call("music_control", r#"{"command":"выключи музыку"}"#).await, "выключи музыку");
+            assert!(t0.elapsed() < Duration::from_millis(50), "text={text:?} unexpectedly waited {:?}", t0.elapsed());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -2810,6 +2946,18 @@ mod tests {
     }
 
     #[test]
+    fn preserves_shuffle_when_the_model_drops_it() {
+        for (query, text) in [
+            ("музыка", "включи музыку с перемешиванием"),
+            ("музыка", "включи музыку с перемешиванием через Dotify"),
+            ("мои лайки", "поставь мои лайки с перемешиванием"),
+            ("плейлист Кино", "поставь плейлист Кино с перемешиванием"),
+        ] {
+            assert_eq!(normalize_play_music_query(query, Some(text)), format!("{query} вперемешку"));
+        }
+    }
+
+    #[test]
     fn normalize_music_control_turns_implied_rewind_into_forward() {
         assert_eq!(
             normalize_music_control_command("назад на 10 секунд", Some("Джарвис, перемотай на 10 секунд")),
@@ -2937,6 +3085,7 @@ mod tests {
             confident: true,
             memory: true,
             auto_assistant: false,
+            character: String::new(),
         }));
         let _guard = tools.enter_voice_session(VoiceSessionContext {
             close_after_reply: Arc::new(|| {}),
@@ -3027,7 +3176,7 @@ mod tests {
         store.set_dialog_voice_active(true);
         let speaker = crate::bio::SpeakerMatch {
             id: "a".into(), name: "А".into(), profile_id: "main".into(), score: 0.95,
-            confident: true, memory: true, auto_assistant: false,
+            confident: true, memory: true, auto_assistant: false, character: String::new(),
         };
         for (who, expected) in [
             (None, None),
@@ -3126,4 +3275,14 @@ pub(crate) fn normalize_schedule_args(args: &mut Value, user_text: Option<&str>)
         return true;
     }
     false
+}
+
+#[test]
+fn live_home_only_delegates_definite_misses() {
+    let reply = |v| live_home_reply("Home Assistant", v);
+    assert!(reply(Ok(json!({"handled":false}))).is_none());
+    assert!(reply(Ok(json!({"handled":true,"ok":true,"answer":"Готово."}))).unwrap().ok);
+    for result in [Err("timeout".into()), Ok(Value::Null), Ok(json!({"handled":true,"ok":false,"answer":"Недоступно"}))] {
+        assert!(!reply(result).unwrap().ok);
+    }
 }

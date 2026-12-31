@@ -440,11 +440,64 @@ pub fn set_volume_percent_from_sync(pct: i64) -> Result<i64, String> {
     apply_volume_percent(pct)
 }
 
+/// Пульт плагина должен знать дискретность шкалы перед регистрацией плеера.
+#[cfg(feature = "lua")]
+pub(crate) fn player_volume() -> Option<(i64, i64)> {
+    let _write = VOLUME_WRITE.try_lock().ok()?;
+    if is_alarm_vol_active() {
+        return None;
+    }
+    let percent = speaker_percent()?;
+    Some((percent, if is_alice_available() { 10 } else { 20 }))
+}
+
+#[cfg(feature = "lua")]
+fn checked_player_volume(
+    pct: i64,
+    expected: i64,
+    current: Option<i64>,
+    whole_steps: bool,
+    night_limited: bool,
+    write: impl FnOnce(i64) -> Result<i64, String>,
+) -> Result<Option<i64>, String> {
+    let Some(current) = current else { return Ok(None) };
+    if !(0..=100).contains(&pct) || !(0..=100).contains(&expected) {
+        return Ok(None);
+    }
+    let step = if whole_steps { 10 } else { 5 };
+    let target = (pct + step / 2) / step * step;
+    if current != expected || target == current || (night_limited && target > current) {
+        return Ok(Some(current));
+    }
+    write(target).map(Some)
+}
+
+/// Сравнение и запись под одной блокировкой с кнопками и будильником.
+/// При занятом микшере пульт перечитает уровень вместо отложенной записи.
+#[cfg(feature = "lua")]
+pub(crate) fn sync_player_volume(pct: i64, expected: i64) -> Result<Option<i64>, String> {
+    // Порядок блокировок как в night_cap_checked.
+    let night = NIGHT_ACTIVE.get().is_some_and(|night| night());
+    let limited = night && !NIGHT_VOLUME.lock().unwrap().dismissed;
+    let Ok(_write) = VOLUME_WRITE.try_lock() else { return Ok(None) };
+    if is_alarm_vol_active() {
+        return Ok(None);
+    }
+    let whole_steps = is_alice_available();
+    checked_player_volume(pct, expected, speaker_percent(), whole_steps, limited, |target| {
+        apply_volume_percent_locked(target, whole_steps)
+    })
+}
+
 fn apply_volume_percent(pct: i64) -> Result<i64, String> {
-    let pct = normalize_volume_percent(pct);
-    let level = pct as f64 / 10.0;
     let _write = VOLUME_WRITE.lock().unwrap();
-    if is_alarm_vol_active() || is_alice_available() {
+    apply_volume_percent_locked(normalize_volume_percent(pct), is_alarm_vol_active() || is_alice_available())
+}
+
+/// Вызывающий держит VOLUME_WRITE и уже округлил процент.
+fn apply_volume_percent_locked(pct: i64, whole_steps: bool) -> Result<i64, String> {
+    let level = pct as f64 / 10.0;
+    if whole_steps {
         let lvl = level.round() as i64;
         apply_volume_level(lvl)?;
         return Ok(lvl * 10);
@@ -2710,6 +2763,23 @@ pcm.dmix_spk {
         assert_eq!(state.restore, None);
         assert!(state.dismissed);
         assert!(!state.dismiss());
+    }
+
+    #[cfg(feature = "lua")]
+    #[test]
+    fn player_sync_preserves_local_changes_and_night_limit() {
+        let never = |_| -> Result<i64, String> { panic!("unexpected mixer write") };
+        for (requested, expected) in [(-1, 30), (101, 30), (30, -1), (30, 101)] {
+            assert_eq!(checked_player_volume(requested, expected, Some(30), false, false, never), Ok(None));
+        }
+        assert_eq!(checked_player_volume(25, 30, None, false, false, never), Ok(None));
+        assert_eq!(checked_player_volume(25, 30, Some(40), false, false, never), Ok(Some(40)));
+        assert_eq!(checked_player_volume(31, 30, Some(30), false, false, never), Ok(Some(30)));
+        assert_eq!(checked_player_volume(35, 30, Some(30), true, true, never), Ok(Some(30)));
+        assert_eq!(checked_player_volume(0, 30, Some(30), false, true, Ok), Ok(Some(0)));
+        assert_eq!(checked_player_volume(23, 30, Some(30), false, false, Ok), Ok(Some(25)));
+        assert_eq!(checked_player_volume(23, 30, Some(30), true, false, Ok), Ok(Some(20)));
+        assert!(checked_player_volume(35, 30, Some(30), false, false, |_| Err("mixer".into())).is_err());
     }
 
     #[test]

@@ -180,7 +180,12 @@ pub fn parse_simple_desc(d: &[u8], ep: u8) -> Option<Endpoint> {
                 j += 1 + 2 * n as usize;
                 lists.push(v);
             }
-            if lists.len() == 2 && j == d.len() {
+            // Telink на Миди: у GIRIER JR-ZPM03 длина включает два байта
+            // после пустого списка выходных кластеров. Не добавляем их в список.
+            let girier_tail = i == 7 && be && d[3] == 0 && d[..2] == d[4..6]
+                && d[6] as usize == d.len() - i && profile == 0x0104 && device == 0x0051
+                && j + 2 == d.len() && lists.get(1).is_some_and(Vec::is_empty);
+            if lists.len() == 2 && (j == d.len() || girier_tail) {
                 return Some(Endpoint { id: ep, profile, device, inputs: lists[0].clone(), outputs: lists[1].clone() });
             }
         }
@@ -1194,6 +1199,25 @@ mod tests {
         let lamp = [ep(1, vec![0x0000, 0x0006]), ep(2, vec![0x0000, 0x0003, 0x0006])];
         assert_eq!(identify_ep(&lamp), Some(2));
         assert_eq!(identify_ep(&[ep(1, vec![0x0000, 0x0006, 0xEF00])]), None);
+    }
+
+    #[test]
+    fn girier_midi_descriptors() {
+        for raw in [
+            "1234090012341a0101040051010800000006000300040005e0010b0407020051ff",
+            "23450a0023451a0101040051010800000006000300040005e0010b04070200794f",
+            "34560b0034561a0101040051010800000006000300040005e0010b04070200dfa0",
+        ] {
+            let mut d = hex(raw);
+            let e = parse_simple_desc(&d, 1).unwrap();
+            assert_eq!((e.id, e.profile, e.device), (1, 0x0104, 0x0051));
+            assert_eq!(e.inputs, vec![0, 6, 3, 4, 5, 0xe001, 0x0b04, 0x0702]);
+            assert!(e.outputs.is_empty());
+            assert!(parse_simple_desc(&d, 2).is_none());
+            assert!(parse_simple_desc(&d[..d.len() - 1], 1).is_none());
+            d[6] -= 1;
+            assert!(parse_simple_desc(&d, 1).is_none());
+        }
     }
 
     #[test]

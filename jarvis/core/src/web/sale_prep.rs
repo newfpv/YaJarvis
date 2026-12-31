@@ -93,6 +93,8 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "settings.json",
     "secrets.key",
     "settings.json.tmp",
+    super::auth::SESSIONS_FILE,
+    "panel-sessions.write",
     "speaker-group.json",
     "speaker-home.json",
     "speaker-sync",
@@ -698,6 +700,8 @@ mod tests {
         for secret in [
             "settings.json",
             "secrets.key",
+            super::super::auth::SESSIONS_FILE,
+            "panel-sessions.write",
             "seed.json",
             "chatgpt-chat.json",
             "timers.json",
@@ -759,6 +763,8 @@ mod tests {
         }
         for gone in [
             "settings.json",
+            super::super::auth::SESSIONS_FILE,
+            "panel-sessions.write",
             "seed.json",
             "chatgpt-chat.json",
             "timers.json",

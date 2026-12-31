@@ -1,6 +1,7 @@
 <script>
   import { onMount } from "svelte";
   import { api, toast } from "#helpers/core.js";
+  import { refreshOutputs } from "#components/OutputPicker.svelte";
 
   let bt = $state.raw(null);
   let busy = $state(false);
@@ -78,6 +79,7 @@
         bt = reply.status;
         failed = false;
       }
+      void refreshOutputs(true);
       toast(reply.message || "Готово");
     } catch (error) {
       toast(error.message, true);

@@ -1088,7 +1088,7 @@ mod tests {
             person.add("Личное", planet);
             store.set_dialog_speaker(Some(crate::bio::SpeakerMatch {
                 id: id.into(), name: id.into(), profile_id: "main".into(), score: 0.95,
-                confident: true, memory: true, auto_assistant: false,
+                confident: true, memory: true, auto_assistant: false, character: String::new(),
             }));
             let (memory, thread) = voice_memory(&tools, &s, "main");
             assert_eq!(thread, person.thread());

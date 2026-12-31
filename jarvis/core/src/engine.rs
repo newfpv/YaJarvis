@@ -593,6 +593,20 @@ fn wake_word_tail(preroll: &[i16]) -> usize {
     FALLBACK.min(preroll.len())
 }
 
+// GPT-Live принимает накопленный звук почти в реальном времени. Убираем только
+// тихое начало, сохраняя 200 мс до первого сигнала и последнюю секунду целиком.
+fn live_quiet_prefix(pcm: &[i16]) -> usize {
+    const FRAME: usize = RATE / 50;
+    if pcm.len() <= RATE || !pcm[pcm.len() - RATE..].iter().any(|v| v.unsigned_abs() >= 600) {
+        return 0;
+    }
+    let threshold = crate::session::quiet_threshold(0);
+    let quiet = pcm[..pcm.len() - RATE].chunks_exact(FRAME)
+        .take_while(|frame| frame.iter().all(|v| v.unsigned_abs() <= threshold))
+        .count();
+    quiet.saturating_sub(10) * FRAME
+}
+
 /// Звук для быстрых фраз: имя целиком и всё, что сказано за ним. От обрывка «…вис» перед «включи»
 /// распознаватель слышал «выключи» с полной уверенностью.
 fn phrase_audio(clip: &[i16]) -> &[i16] {
@@ -643,6 +657,9 @@ fn handoff_initial_audio(
         &[]
     } else {
         let before = match engine {
+            "openai" if st.in_phrase.is_none() && !st.whispered && st.first_whisper.is_none() => {
+                live_quiet_prefix(preroll)
+            }
             // Без начала фразы упоминание («смотрели кино, там Джарвис…») звучит для модели как обращение.
             "gemini" => preroll.len().saturating_sub(st.in_phrase.unwrap_or_else(|| wake_word_tail(preroll))),
             // после имени пауза: модель ждёт саму фразу, имя целиком она приняла бы за вопрос
@@ -9403,6 +9420,20 @@ mod tests {
     }
 
     /// «Джарвис, включи свет» слитно: хвост «…вис» вместе с «включи» звучит как «выключи».
+    #[test]
+    fn live_prefix_preserves_voice_and_ambiguous_audio() {
+        let rate = super::RATE;
+        let mut pcm = vec![20i16; rate * 2];
+        pcm.extend(vec![900; rate]);
+        assert_eq!(super::live_quiet_prefix(&pcm), rate * 9 / 5);
+        pcm[rate / 2] = 90;
+        assert_eq!(super::live_quiet_prefix(&pcm), rate * 3 / 10);
+        assert_eq!(super::live_quiet_prefix(&pcm[..rate]), 0);
+        for level in [0, 70, 800] {
+            assert_eq!(super::live_quiet_prefix(&vec![level; rate * 3]), 0);
+        }
+    }
+
     #[test]
     fn joined_command_reaches_every_engine_with_the_whole_name() {
         let now = std::time::Instant::now();

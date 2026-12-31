@@ -1081,7 +1081,7 @@ pub fn loud(pcm: &[i16]) -> bool {
     pcm.iter().any(|&v| !(-600..=600).contains(&v))
 }
 
-const PLAYBACK_TAIL_GRACE: Duration = Duration::from_millis(250);
+pub(crate) const PLAYBACK_TAIL_GRACE: Duration = Duration::from_millis(250);
 
 /// Открыть плеер под новую реплику. Если посреди разговора сменили колонку, реплика идёт уже на неё:
 /// в отключённую ушло бы начало ответа.
@@ -2366,6 +2366,8 @@ impl Engine {
                         let reply_ready = reply_settled(st.playback_started_at, st.playback_ends_at, now);
                         (st.live.clone(), st.busy, playback, holding, before_wake, reply_ready)
                     };
+                    let native = live.as_ref().map(|x| x.dialog().native.snapshot()).unwrap_or_default();
+                    let muted_input = muted_input || native.protected(Instant::now());
                     let boost_db = e.store.mic_boost_db();
                     let input_locked = live.as_ref().is_some_and(|session| session.dialog().followups_blocked());
                     let mut playing_voice = false;
@@ -2513,7 +2515,7 @@ impl Engine {
                             || e.timers.is_ringing()
                             || e.timers.stopwatch.active()
                             || e.saying.load(Ordering::Relaxed)
-                            || e.player.playing()
+                            || native.active() || e.player.playing()
                         {
                             let in_dialog = (live.is_some() || holding) && !mic_muted;
                             let quiet_music = !busy && live.is_none() && e.music_playing();
@@ -2567,7 +2569,7 @@ impl Engine {
                     use crate::wake::WakeCondition;
                     let condition = (training_enabled && ready && enabled && (!busy || live.is_some()))
                         .then(|| {
-                            if e.player.playing() || e.saying.load(Ordering::Relaxed) {
+                            if native.active() || e.player.playing() || e.saying.load(Ordering::Relaxed) {
                                 WakeCondition::Reply
                             } else if e.music_playing() {
                                 WakeCondition::Music
@@ -2581,7 +2583,7 @@ impl Engine {
                             sensitivity,
                             // В диалоге низкий порог не должен запускать паузу
                             // детектора до того, как слово сможет перебить ответ.
-                            min_prob: if live.is_some() && e.player.playing() && e.st.lock().unwrap().playback_started_at.is_some() { WAKE_INTERRUPT_MIN_PROB } else { 0.0 },
+                            min_prob: if live.is_some() && (native.active() || e.player.playing()) && e.st.lock().unwrap().playback_started_at.is_some() { WAKE_INTERRUPT_MIN_PROB } else { 0.0 },
                         });
                     let hit = if ready && enabled && !mic_muted { det.feed_in(&raw, tuning) } else { None };
                     if !reported_input && ready && enabled && !mic_muted
@@ -2697,7 +2699,7 @@ impl Engine {
                         if collect || background {
                             let limit = e.store.train_limit_mb();
                             let discard = busy || live.is_some() || e.saying.load(Ordering::Relaxed)
-                                || e.player.playing() || !ready || !enabled || mic_muted
+                                || native.active() || e.player.playing() || !ready || !enabled || mic_muted
                                 || (hit.is_some() && selected_hit.is_none());
                             if let Some(frame) = batch.push(
                                 &raw, selected_hit.is_some(), wake_id.as_ref().map(|w| w.id.as_str()),
@@ -2940,7 +2942,7 @@ impl Engine {
                                 });
                             } else if should_wake_interrupt(
                                 e.store.wake_interrupt(),
-                                e.player.playing(),
+                                native.active() || e.player.playing(),
                                 recent,
                                 playback_started_at,
                                 wake_prob,
@@ -2948,7 +2950,7 @@ impl Engine {
                             ) {
                                 det.reset();
                                 e.interrupt(&live, wake_prob);
-                            } else if !e.player.playing() && !recent && wake_prob >= WAKE_INTERRUPT_MIN_PROB {
+                            } else if !(e.player.playing() || native.active()) && !recent && wake_prob >= WAKE_INTERRUPT_MIN_PROB {
                                 det.reset();
                                 let ring = e.st.lock().unwrap().ring.make_contiguous().to_vec();
                                 e.repeat_wake_identify(&live, "слово".into(), h.phrase.clone(), wake_prob, target_id.clone(), ring);
@@ -3098,14 +3100,14 @@ impl Engine {
                 );
             } else if should_wake_interrupt(
                 self.store.wake_interrupt(),
-                self.player.playing(),
+                self.player.playing() || live.dialog().native.snapshot().active(),
                 recent,
                 playback_started_at,
                 wake_prob,
                 Instant::now(),
             ) {
                 self.interrupt(&live, wake_prob);
-            } else if !self.player.playing() && !recent {
+            } else if !self.player.playing() && !live.dialog().native.snapshot().active() && !recent {
                 let ring = self.st.lock().unwrap().ring.make_contiguous().to_vec();
                 self.repeat_wake_identify(&live, source.into(), phrase.into(), wake_prob, resolved_target.clone(), ring);
             }
@@ -3841,7 +3843,7 @@ impl Engine {
         };
         let Some(live) = live else { return false };
         log::info!("плагин {plugin}: закончить разговор{}", if now { " сразу" } else { " после ответа" });
-        live.dialog().close_by_plugin(now, sounding);
+        live.dialog().close_by_plugin(now, sounding || live.dialog().native.snapshot().active());
         true
     }
 
@@ -4436,7 +4438,7 @@ impl Engine {
             !st.aborted && st.live.as_ref().is_some_and(|s| std::ptr::eq(s.dialog(), d))
                 && playback_drained(st.playback_ends_at, Instant::now())
         };
-        current && d.deferred.active() && !d.muted() && !d.stop_requested()
+        current && !d.native.snapshot().protected(Instant::now()) && d.deferred.active() && !d.muted() && !d.stop_requested()
             && !d.close_requested() && !d.close_after_reply_requested()
             && !d.heard_input_since(Instant::now() - Duration::from_millis(600))
             && !self.mic.is_muted() && !crate::speakervol::is_muted()
@@ -5619,6 +5621,7 @@ impl Engine {
         let mut sess: Option<Arc<dyn Session>> = None;
         let mut out = None;
         let mut speaking = false;
+        let mut seen_native = crate::alice::Playback::default();
         let mut was_working = false;
         let mut answered = false;
         let mut user_spoke = !by_word && opening.is_none();
@@ -5818,7 +5821,7 @@ impl Engine {
             match candidate() {
                 Err(reason) => cue_trace(reason, Duration::ZERO),
                 Ok(None) => {
-                    native_cue = crate::alice::ShortCue::start(&s.alice_wake_phrases, "wake");
+                    native_cue = crate::alice::ShortCue::start(&s.alice_wake_phrases, "wake", x.dialog().native.clone());
                     reply_played = native_cue.is_some();
                     cue_trace(if reply_played { "scheduled" } else { "native_unavailable" }, Duration::ZERO);
                 }
@@ -5976,6 +5979,37 @@ impl Engine {
                 }
                 None => out.recv_timeout(Duration::from_millis(20)),
             };
+            // Native Quasar speech bypasses the PCM queue, including its drain clock.
+            let native = x.dialog().native.snapshot();
+            if native.start != seen_native.start {
+                x.dialog().heard_voice();
+                if !answered { self.pauses.answered(&p.id); }
+                answered = true;
+                {
+                    let mut st = self.st.lock().unwrap();
+                    st.keep_replay = false;
+                    st.replay = None;
+                    st.playback_started_at = native.start;
+                    st.playback_ends_at = None;
+                }
+                if p.single_reply {
+                    x.dialog().block_followups();
+                    aloud.voice();
+                }
+                last_voice = native.start;
+                if !speaking {
+                    speaking = true;
+                    self.leds.set(Mode::Speaking);
+                    x.playback("active_est");
+                    events.speaking_start();
+                }
+            }
+            if native.end.is_some() && native.end != seen_native.end {
+                last_voice = native.end;
+                self.st.lock().unwrap().playback_ends_at = native.end;
+                log::info!("Тайминг Алиса: tts_end duration_ms={}", native.end.unwrap().saturating_duration_since(native.start.unwrap()).as_millis());
+            }
+            seen_native = native;
             // Придержанный ответ дослушиваем и после того, как движок закрылся.
             if (name.pending() || closed && speaking) && matches!(received, Err(RecvTimeoutError::Disconnected)) {
                 closed = true;
@@ -6006,7 +6040,7 @@ impl Engine {
                     native_cue = None;
                     if !self.music_playing() {
                         cue_since = Instant::now();
-                        native_cue = crate::alice::ShortCue::start(&s.wait_reply_phrases, "wait");
+                        native_cue = crate::alice::ShortCue::start(&s.wait_reply_phrases, "wait", dialog.native.clone());
                         log::info!("Тайминг: ожидание scheduled={} wait_ms={}", native_cue.is_some(), delay.as_millis());
                     }
                 }
@@ -6029,7 +6063,7 @@ impl Engine {
             }
             let interrupt = |speaking: &mut bool, events: &mut DialogEvents| {
                 if *speaking {
-                    let muted = self.st.lock().unwrap().echo.muted(Instant::now());
+                    let muted = native.protected(Instant::now()) || self.st.lock().unwrap().echo.muted(Instant::now());
                     log::info!(
                         "разговор: перебивание, сброс очереди ответа (защита от эха {})",
                         if muted { "активна" } else { "неактивна" }
@@ -6301,7 +6335,7 @@ impl Engine {
                 if done_speaking
                     || turn_done_silent
                     || (!speaking && armed.elapsed() >= Duration::from_secs(8))
-                    || armed.elapsed() >= Duration::from_secs(20)
+                    || (!native.active() && armed.elapsed() >= Duration::from_secs(20))
                 {
                     log::info!("разговор: завершён после подтверждения инструмента");
                     self.player.finish(Duration::from_secs(3));
@@ -8459,9 +8493,7 @@ impl Engine {
             let _ = self.dismiss_timer(reason);
             self.leds.set(Mode::Off);
         }
-        if self.error_speaking.load(Ordering::Relaxed) {
-            std::thread::spawn(alice::cancel_vocalize);
-        }
+        // The IPC owner observes speech_epoch and cancels before releasing VOICE_OWNER.
         let (sess, cancel_cue) = {
             let mut st = self.st.lock().unwrap();
             let cue = allow_cue && st.claim_cancel();

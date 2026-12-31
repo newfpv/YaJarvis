@@ -322,7 +322,8 @@ impl Classic {
                 },
                 _=actor.onset.notified()=>{
                     // Детектор перебивания в engine.rs (AEC3+NS double-talk) подтвердил голос человека поверх ответа.
-                    if barge && (actor.sounding.load(Ordering::SeqCst) || (answered > 0 && tasks.is_empty())) {
+                    let by_name = actor.dialog.muted() && context.profile.effective_tts_engine() == "alice";
+                    if by_name || barge && (actor.sounding.load(Ordering::SeqCst) || (answered > 0 && tasks.is_empty())) {
                         tasks.abort_all();
                         actor.generation.fetch_add(1,Ordering::SeqCst);
                         actor.interrupted.store(true,Ordering::SeqCst);
@@ -375,7 +376,7 @@ impl Classic {
                 },
                 result=tasks.join_next(),if !tasks.is_empty()=>{
                     actor.dialog.working(-1);
-                    if single_reply && matches!(result, Some(Ok(_))) {
+                    if (single_reply || actor.dialog.close_after_reply_requested()) && matches!(result, Some(Ok(Ok(_)))) {
                         actor.dialog.provider_turn_complete();
                     }
                     if let Some(Ok(Err(error)))=result {
@@ -430,6 +431,14 @@ impl Classic {
                     }
                     if actor.prompt_revoked() { break; }
                     if single_reply && actor.dialog.followups_blocked() {
+                        continue;
+                    }
+                    // Quasar has no PCM reference. Discard partial VAD and queued
+                    // audio in both recognition modes, including the acoustic tail.
+                    if !barge && actor.dialog.native.snapshot().protected(std::time::Instant::now()) {
+                        stream.take();
+                        frames.clear();
+                        vad.reset_stream();
                         continue;
                     }
                     if actor.streaming_stt {
@@ -1281,22 +1290,23 @@ impl Classic {
         self.check_prompt_access()?;
         if self.silenced(generation) || text.trim().is_empty() { return Ok(()); }
         if context.settings.standalone_no_alice || !crate::alice::present() {
-            return Err("Штатная Алиса недоступна".into());
+            return Err(self.record_failure(context, "alice", crate::voice_error::Stage::Connect, "Штатная Алиса недоступна"));
         }
         let _sounding = Sounding::new(&self.sounding);
         crate::lat::mark("Тайминг Алиса: передача ответа");
         let phrase = text.to_owned();
         // При отмене задачи закрывается приёмник, и поток останавливает свою озвучку.
         let (stop, guard) = tokio::sync::oneshot::channel::<()>();
+        let native = self.dialog.native.clone();
         let mut speech = tokio::task::spawn_blocking(move || {
-            crate::alice::vocalize(&phrase, Duration::from_secs(90), || stop.is_closed())
+            crate::alice::vocalize_tracked(&phrase, Duration::from_secs(90), || stop.is_closed(), Some(&native))
         });
         loop {
             tokio::select! {
                 result = &mut speech => {
-                    result.map_err(|_| "Сбой озвучки Алисы")??;
-                    if !self.silenced(generation) { self.dialog.heard_voice(); }
-                    return Ok(());
+                    if self.silenced(generation) { return Ok(()); }
+                    return result.unwrap_or_else(|_| Err("Сбой озвучки Алисы".into()))
+                        .map_err(|e| self.record_failure(context, "alice", crate::voice_error::Stage::Stream, &e));
                 }
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {
                     if self.silenced(generation) {
@@ -1710,6 +1720,10 @@ impl Session for Classic {
     }
     fn dialog(&self)->&Dialog{&self.dialog}
     fn speech_onset(&self){if !self.closed.load(Ordering::SeqCst){self.onset.notify_one();}}
+    fn wake_interrupt(&self) {
+        self.dialog.mute();
+        if self.dialog.native.snapshot().active() { self.onset.notify_one(); }
+    }
     fn interrupted(&self)->bool{self.interrupted.swap(false,Ordering::SeqCst)}
     fn last_failure(&self)->Option<crate::voice_error::VoiceFailure>{self.last_failure.lock().unwrap().clone()}
 }

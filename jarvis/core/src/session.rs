@@ -167,6 +167,7 @@ pub struct Dialog {
     stop_requested: AtomicBool,
     stop_all_requested: AtomicBool,
     /// Запись отправленного в облако звука (0 — ещё ничего не отправляли).
+    pub(crate) native: std::sync::Arc<crate::alice::Native>,
     tape: std::sync::atomic::AtomicU64,
 }
 
@@ -204,6 +205,7 @@ impl Dialog {
             followups_blocked: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
             stop_all_requested: AtomicBool::new(false),
+            native: Default::default(),
             tape: std::sync::atomic::AtomicU64::new(0),
         }
     }

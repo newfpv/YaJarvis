@@ -222,14 +222,53 @@ fn text_on(addr: SocketAddr, text: &str, silent: bool) -> Result<(), String> {
     Ok(())
 }
 
+// Only the IPC owner writes this state. A complete short reply between engine
+// polls must still be observable. Wait cues suppress echo but never count as answers.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Playback {
+    pub start: Option<Instant>,
+    pub end: Option<Instant>,
+    wait: bool,
+    wait_end: Option<Instant>,
+}
+impl Playback {
+    pub fn active(self) -> bool { self.start.is_some() && self.end.is_none() }
+    pub fn protected(self, now: Instant) -> bool {
+        self.active() || self.wait || [self.end, self.wait_end].into_iter().flatten()
+            .any(|t| now.saturating_duration_since(t) < crate::engine::PLAYBACK_TAIL_GRACE)
+    }
+}
+#[derive(Default)]
+pub(crate) struct Native(std::sync::Mutex<Playback>);
+impl Native {
+    pub fn snapshot(&self) -> Playback { *self.0.lock().unwrap() }
+    fn begin(&self, wait: bool) -> Playing<'_> {
+        let mut p = self.0.lock().unwrap();
+        if wait { p.wait = true; } else { p.start = Some(Instant::now()); p.end = None; }
+        Playing(self, wait)
+    }
+}
+struct Playing<'a>(&'a Native, bool);
+impl Drop for Playing<'_> {
+    fn drop(&mut self) {
+        let mut p = self.0.0.lock().unwrap();
+        if self.1 { p.wait = false; p.wait_end = Some(Instant::now()); }
+        else { p.end = Some(Instant::now()); }
+    }
+}
+
 /// Дословно озвучить фразу штатным голосом Алисы через `AliceCapability.START_VOCALIZE`.
 /// Не трактует текст как команду и не зависит от ключей AI / VPN.
 pub fn vocalize(text: &str, timeout: Duration, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    vocalize_tracked(text, timeout, cancelled, None)
+}
+
+pub(crate) fn vocalize_tracked(text: &str, timeout: Duration, cancelled: impl Fn() -> bool, native: Option<&Native>) -> Result<(), String> {
     // A late CANCEL from a filler must never clear the actual reply.
     VOICE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let _owner = VOICE_OWNER.lock().unwrap_or_else(|e| e.into_inner());
     let addr: SocketAddr = "127.0.0.1:9875".parse().unwrap();
-    vocalize_on(addr, text, timeout, cancelled)
+    vocalize_on(addr, text, timeout, cancelled, native.map(|n| (n, false)))
 }
 
 static VOICE_OWNER: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -244,7 +283,7 @@ impl Drop for ShortCue {
 }
 
 impl ShortCue {
-    pub fn start(lines: &str, kind: &'static str) -> Option<Self> {
+    pub fn start(lines: &str, kind: &'static str, native: std::sync::Arc<Native>) -> Option<Self> {
         use std::sync::atomic::Ordering;
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let choices: Vec<_> = lines.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
@@ -261,18 +300,13 @@ impl ShortCue {
             let start = Instant::now();
             let cancelled = || token.load(Ordering::Acquire) || VOICE_EPOCH.load(Ordering::SeqCst) != epoch;
             let result = vocalize_on("127.0.0.1:9875".parse().unwrap(), &text, Duration::from_secs(5),
-                || cancelled() || start.elapsed() >= Duration::from_secs(4));
+                || cancelled() || start.elapsed() >= Duration::from_secs(4), (kind == "wait").then_some((&*native, true)));
             let status = if cancelled() { "cancelled" } else if result.is_err() { "error" }
                 else if start.elapsed() >= Duration::from_secs(4) { "timeout" } else { "finished" };
             log::info!("Тайминг: отклик Алисы kind={kind} status={status} elapsed_ms={}", start.elapsed().as_millis());
         }).ok()?;
         Some(Self(stop))
     }
-}
-
-/// Отменить текущую озвучку Алисы (например, по «Стоп» или новой активации).
-pub fn cancel_vocalize() {
-    send_frame(&cancel_frame());
 }
 
 /// Закрыть разговор Алисы, когда позвали Джарвиса. Её музыку не трогает.
@@ -294,7 +328,9 @@ fn vocalize_on(
     text: &str,
     timeout: Duration,
     cancelled: impl Fn() -> bool,
+    observer: Option<(&Native, bool)>,
 ) -> Result<(), String> {
+    let mut _playing = None;
     let text = text.trim();
     if text.is_empty() {
         return Ok(());
@@ -329,7 +365,7 @@ fn vocalize_on(
         match stream.read(&mut len_buf[len_got..]) {
             Ok(0) => {
                 return if tts_started {
-                    Ok(())
+                    Err("Алиса закрыла соединение до конца озвучки".into())
                 } else {
                     Err("Алиса закрыла соединение до начала озвучки".into())
                 };
@@ -376,6 +412,7 @@ fn vocalize_on(
                     match code {
                         6 => {
                             if !tts_started {
+                                _playing = observer.map(|(n, wait)| n.begin(wait));
                                 crate::lat::mark("Тайминг Алиса: начало озвучки");
                                 log::info!("Тайминг Алиса: tts_start_ms={} chars={}", started_at.elapsed().as_millis(), text.chars().count());
                             }
@@ -394,13 +431,13 @@ fn vocalize_on(
                 ) =>
             {
                 if !tts_started && started_at.elapsed() >= no_event_grace {
-                    return Ok(());
+                    return Err("Алиса не подтвердила начало озвучки".into());
                 }
             }
             Err(e) => return Err(format!("ошибка канала Алисы: {e}")),
         }
     }
-    Ok(())
+    Err("Истекло время ожидания озвучки Алисы".into())
 }
 
 /// Что Алиса показывает на дисплее: Some(true) — свой таймер (отсчёт или звонок), Some(false) — ничего важного.
@@ -998,6 +1035,42 @@ mod tests {
     }
 
     #[test]
+    fn native_echo_window_distinguishes_wait_and_reply() {
+        let n = super::Native::default();
+        let now = std::time::Instant::now;
+        assert!(!n.snapshot().protected(now()));
+        let cue = n.begin(true);
+        assert!(n.snapshot().protected(now()) && !n.snapshot().active());
+        drop(cue);
+        assert!(n.snapshot().start.is_none() && n.snapshot().protected(now()));
+        let reply = n.begin(false);
+        assert!(n.snapshot().active() && n.snapshot().protected(now()));
+        drop(reply);
+        let p = n.snapshot();
+        let end = p.end.unwrap();
+        assert!(p.protected(end) && !p.active());
+        assert!(!p.protected(end + crate::engine::PLAYBACK_TAIL_GRACE));
+        let _second = n.begin(false);
+        assert!(n.snapshot().active() && n.snapshot().end.is_none());
+    }
+
+    #[test]
+    fn native_disconnect_after_start_is_a_failure_and_releases_mic() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf);
+            sock.write_all(&make_event_frame(3, 6)).unwrap();
+        });
+        let n = super::Native::default();
+        assert!(vocalize_on(addr, "Тест", Duration::from_secs(3), || false, Some((&n, false))).is_err());
+        server.join().unwrap();
+        assert!(n.snapshot().end.is_some() && !n.snapshot().active());
+    }
+
+    #[test]
     fn vocalize_handles_completion_error_and_cancel() {
         // 1. Успешный цикл TTS_STARTED(6) -> TTS_COMPLETED(1).
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1009,7 +1082,10 @@ mod tests {
             sock.write_all(&make_event_frame(3, 6)).unwrap();
             sock.write_all(&make_event_frame(210, 1)).unwrap();
         });
-        vocalize_on(addr, "Привет", Duration::from_secs(3), || false).unwrap();
+        let native = super::Native::default();
+        vocalize_on(addr, "Привет", Duration::from_secs(3), || false, Some((&native, false))).unwrap();
+        let p = native.snapshot();
+        assert!(p.start.is_some() && p.end >= p.start && !p.active());
         server.join().unwrap();
 
         // 2. ON_ALICE_ERROR(4) возвращает Err для локального earcon-фоллбека.
@@ -1021,7 +1097,7 @@ mod tests {
             let _ = sock.read(&mut buf);
             sock.write_all(&make_event_frame(210, 4)).unwrap();
         });
-        assert!(vocalize_on(addr, "Ошибка", Duration::from_secs(3), || false).is_err());
+        assert!(vocalize_on(addr, "Ошибка", Duration::from_secs(3), || false, None).is_err());
         server.join().unwrap();
 
         // 3. Отмена во время озвучки отправляет CANCEL_DIALOG_AND_CLEAR_QUEUE(6).
@@ -1047,7 +1123,7 @@ mod tests {
                 gc_srv.store(true, Ordering::SeqCst);
             }
         });
-        vocalize_on(addr, "Длинная фраза", Duration::from_secs(3), || cancelled.load(Ordering::SeqCst)).unwrap();
+        vocalize_on(addr, "Длинная фраза", Duration::from_secs(3), || cancelled.load(Ordering::SeqCst), None).unwrap();
         server.join().unwrap();
         assert!(got_cancel.load(Ordering::SeqCst));
     }

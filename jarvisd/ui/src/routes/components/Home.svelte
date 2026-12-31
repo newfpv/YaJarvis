@@ -184,6 +184,7 @@
       notesRef?.refresh();
     });
     return () => {
+      cancelMobHold();
       mq.removeEventListener("change", syncMq);
       stopPoll();
     };
@@ -216,6 +217,7 @@
 
   async function cancelEdit() {
     if (layoutChanged() && !await askLeave()) return;
+    cancelMobHold();
     editing = false;
     pointerOp = null;
     ghost = null;
@@ -419,7 +421,8 @@
   function onEditKeydown(e) {
     if (e.key !== "Escape" || !editing || savingLayout) return;
     e.preventDefault();
-    if (pointerOp || mobDrag || mobResize) {
+    if (mobHold || pointerOp || mobDrag || mobResize) {
+      cancelMobHold();
       pointerOp = null;
       ghost = null;
       mobDrag = null;

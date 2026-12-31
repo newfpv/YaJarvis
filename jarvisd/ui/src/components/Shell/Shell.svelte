@@ -172,9 +172,13 @@
     let scrollIdle;
     const onWinScroll = () => {
       const doc = document.documentElement;
-      doc.classList.add("scrolling");
-      clearTimeout(scrollIdle);
-      scrollIdle = setTimeout(() => doc.classList.remove("scrolling"), 150);
+      if (!desktop) {
+        doc.classList.add("scrolling");
+        clearTimeout(scrollIdle);
+        scrollIdle = setTimeout(() => doc.classList.remove("scrolling"), 150);
+      } else {
+        doc.classList.remove("scrolling");
+      }
       handleScroll(window, scrollY, doc.scrollHeight - innerHeight);
     };
     const onAnyScroll = (event) => {

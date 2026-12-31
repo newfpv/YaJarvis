@@ -13,12 +13,15 @@ use std::{
 
 /// Открытый голосовой разговор с моделью. Микрофон — в feed, голос модели — из канала take_audio.
 pub trait Session: Send + Sync {
+    fn capturing_phrase(&self) -> bool { false }
+    fn classic_mic(&self) -> crate::settings::ClassicMic { Default::default() }
     fn handles_commands(&self)->bool{false}
     /// External callbacks may race the local home command. True means the local
     /// command won and this session is retiring, including during readback.
     fn local_home(&self) -> Option<&tokio::sync::Mutex<bool>> { None }
     fn retry_silent_say(&self) -> bool { true }
     /// Кадр микрофона, 16 кГц.
+    fn submit_native(&self, _text: String) -> bool { false }
     fn feed(&self, pcm: &[i16]);
     /// В ближайших `samples` отсчётах может звучать наш отклик или хвост слова активации:
     /// сами по себе они не начинают фразу. Важно только движкам со своим поиском речи.
@@ -156,6 +159,7 @@ pub struct UserTurnSnapshot {
 
 /// Учёт хода разговора; есть в сессии каждого движка.
 pub struct Dialog {
+    pub(crate) flow: crate::flow::Flow,
     pub(crate) deferred: crate::deferred::Inbox,
     journal: Arc<Journal>,
     route: String,
@@ -195,6 +199,7 @@ pub fn last_sentence(s: &str) -> &str {
 impl Dialog {
     pub fn new(journal: Arc<Journal>, route: &str, model: &str) -> Dialog {
         Dialog {
+            flow: Default::default(),
             deferred: Default::default(),
             journal,
             route: route.into(),
@@ -417,6 +422,7 @@ impl Dialog {
 
     /// Отметить, что живая модель уже вызвала инструмент в текущем ходе.
     pub fn note_tool_call(&self) {
+        self.flow.hit(crate::flow::Event::Tool);
         let mut st = self.st.lock().unwrap();
         if st.turn == 0 || (st.turn_complete && !st.dictation) {
             self.next_turn(&mut st);
@@ -494,6 +500,7 @@ impl Dialog {
 
     /// Очередной кусочек расшифровки речи человека.
     pub fn on_user(&self, d: &str) {
+        if !d.is_empty() { self.flow.hit(crate::flow::Event::LiveInput); }
         let mut st = self.st.lock().unwrap();
         if st.reading_saved_answer && self.followups_blocked() {
             return;
@@ -570,6 +577,7 @@ impl Dialog {
     }
 
     pub fn provider_turn_complete(&self) {
+        self.flow.hit(crate::flow::Event::LiveDone);
         // Keep the text visible to the command handler until the next input arrives.
         let mut st = self.st.lock().unwrap();
         st.turn_complete = true;
@@ -589,6 +597,7 @@ impl Dialog {
 
     /// Очередной кусочек текста ответа модели.
     pub fn on_bot(&self, d: &str) {
+        if !d.is_empty() { self.flow.hit(crate::flow::Event::LiveText); }
         let mut st = self.st.lock().unwrap();
         if self.plugin_opening && st.last_mic.is_none() { return; }
         st.last_activity = Some(Instant::now());
@@ -796,6 +805,7 @@ impl Dialog {
 
     /// Закрыть текущую реплику; err — что пошло не так (покажется в переписке).
     pub fn finish_turn(&self, err: &str) {
+        if !err.is_empty() { self.flow.hit(crate::flow::Event::Error); }
         let mut st = self.st.lock().unwrap();
         if !err.is_empty() {
             if st.turn == 0 {

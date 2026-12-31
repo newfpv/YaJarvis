@@ -974,7 +974,8 @@ pub struct Settings {
     /// Перебивать ответ голосом: пока Джарвис говорит, в облако идёт настоящий микрофон, а не тишина.
     #[serde(default = "default_true")]
     pub voice_barge_in: bool,
-    pub log_stt_text: bool,
+    #[serde(default = "default_true")]
+    pub classic_native_vad: bool,
     /// Молчать, когда имя прозвучало в чужом разговоре: говорят об ассистенте, а не с ним.
     #[serde(default = "default_true")]
     pub ignore_mentions: bool,

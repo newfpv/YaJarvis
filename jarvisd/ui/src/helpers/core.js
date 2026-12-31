@@ -238,7 +238,11 @@ function trackToast(element) {
   };
   const observer = new ResizeObserver(move);
   observer.observe(element);
-  window.addEventListener("scroll", move, {capture:true, passive:true, signal});
+  // Место ищем, когда прокрутка остановилась: поиск обходит все кнопки страницы, на каждом кадре это рывки.
+  let idle;
+  const settle = () => { clearTimeout(idle); idle = setTimeout(move, 150); };
+  window.addEventListener("scroll", settle, {capture:true, passive:true, signal});
+  signal.addEventListener("abort", () => clearTimeout(idle), {once:true});
   window.addEventListener("resize", move, {signal});
   window.visualViewport?.addEventListener("resize", move, {signal});
   window.visualViewport?.addEventListener("scroll", move, {signal});

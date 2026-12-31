@@ -167,8 +167,14 @@
       else if (travel >= 48 && pos > 72) dockHidden = true;
       else if (travel <= -20) dockHidden = false;
     };
+    // Пока страница едет, нижняя панель телефона не размывает то, что под ней: на слабом телефоне
+    // это главная нагрузка каждого кадра. Через 150 мс после остановки размытие возвращается.
+    let scrollIdle;
     const onWinScroll = () => {
       const doc = document.documentElement;
+      doc.classList.add("scrolling");
+      clearTimeout(scrollIdle);
+      scrollIdle = setTimeout(() => doc.classList.remove("scrolling"), 150);
       handleScroll(window, scrollY, doc.scrollHeight - innerHeight);
     };
     const onAnyScroll = (event) => {
@@ -182,10 +188,11 @@
       if (el !== panel && (el.clientHeight < innerHeight * 0.4 || max < 120)) return;
       handleScroll(el, el.scrollTop, max);
     };
-    addEventListener("scroll", onWinScroll, { passive: true });
+    // Прокрутку окна этот же слушатель ловит на document: второй, на window, считал всё дважды.
     document.addEventListener("scroll", onAnyScroll, { passive: true, capture: true });
     return () => {
-      removeEventListener("scroll", onWinScroll);
+      clearTimeout(scrollIdle);
+      document.documentElement.classList.remove("scrolling");
       document.removeEventListener("scroll", onAnyScroll, { capture: true });
     };
   });
@@ -375,6 +382,8 @@
   @media(max-width:860px) {
     .phone-dock {position:fixed;z-index:45;bottom:max(10px,env(safe-area-inset-bottom));left:max(10px,env(safe-area-inset-left));right:max(10px,env(safe-area-inset-right));max-width:510px;margin:auto;border-radius:21px;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);background:color-mix(in srgb,var(--card) 82%,transparent);-webkit-backdrop-filter:blur(22px) saturate(165%);backdrop-filter:blur(22px) saturate(165%);border:1px solid var(--soft-line);box-shadow:0 8px 26px #0003;padding:4px;transition:transform .22s ease,opacity .2s ease}
     .phone-dock.dock-hidden {transform:translateY(calc(100% + 28px));opacity:0;pointer-events:none}
+    :global(html.scrolling) .phone-dock,.phone-dock.dock-hidden {-webkit-backdrop-filter:none;backdrop-filter:none}
+    :global(html.scrolling) .phone-dock {background:color-mix(in srgb,var(--card) 94%,transparent)}
     .phone-dock a,.phone-dock button {min-width:0;display:flex;flex-direction:column;gap:4px;justify-content:center;align-items:center;border-radius:16px;min-height:54px;background:transparent;border:none;text-decoration:none;color:var(--fg2);font:650 clamp(9px,2.7vw,12px)/1.3 var(--sans);padding:0}
     .phone-dock :global(.ic) {width:22px;height:22px}
     .phone-dock a {position:relative}

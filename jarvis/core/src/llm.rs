@@ -607,7 +607,12 @@ async fn ask_plugin_inner(
             parsed.push(Call { id: id.into(), name: name.into(), arguments: arguments.into() });
         }
         let tool_calls: Vec<_> = parsed.iter().map(|call| json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":call.arguments}})).collect();
-        messages.push(json!({"role":"assistant","content":answer,"tool_calls":tool_calls}));
+        let mut step = json!({"role":"assistant","content":answer,"tool_calls":tool_calls});
+        // Only this in-memory tool loop needs the provider's reasoning context.
+        if let Some(context) = response["reasoning_content"].as_str() {
+            step["reasoning_content"] = json!(context);
+        }
+        messages.push(step);
         for call in parsed {
             let output = run_tool(tools, defs, &call, access).await?;
             check_prompt_access(access)?;

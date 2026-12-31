@@ -516,10 +516,9 @@ fn current_dhcp_state(
     uservers: Vec<String>,
     resolv_domains: Vec<String>,
 ) -> DhcpState {
-    if dhcp_lease_ended(reason) {
-        return DhcpState::default();
-    }
-    let mut state = env;
+    // 21-unbound.conf уже удалил завершённую аренду и собрал $uservers
+    // и resolv.conf из оставшихся. Игнорируем только данные события.
+    let mut state = if dhcp_lease_ended(reason) { DhcpState::default() } else { env };
     if !uservers.is_empty() {
         state.servers = uservers;
     }
@@ -1107,13 +1106,11 @@ fn patch_hook_text(stock: &str, exe: &str, data_dir: &str) -> Result<String, Str
     let ind: String = lines[pos].chars().take_while(|c| *c == ' ' || *c == '\t').collect();
     let qexe = shell_quote(exe);
     let qdata = shell_quote(data_dir);
-    let settings = format!("{}/settings.json", data_dir.trim_end_matches('/'));
-    let qsettings = shell_quote(&settings);
     let gated = gated_hook_anchor();
     let snippet = format!(
         "{ind}{HOOK_MARKER}\n\
          {ind}_jarvis_dns_failed=\n\
-         {ind}if [ -x {qexe} ] && {qexe} core-info 2>/dev/null | grep -q '\"dns_filter\":true' && [ -f {qsettings} ]; then\n\
+         {ind}if [ -x {qexe} ] && {qexe} core-info 2>/dev/null | grep -q '\"dns_filter\":true'; then\n\
          {ind}{ind}{qexe} dns-filter {qdata} \"$ucf\" \"$uservers\" >/dev/null 2>&1 || _jarvis_dns_failed=1\n\
          {ind}fi\n"
     );
@@ -1959,7 +1956,7 @@ forward-zone:
         let patched = patch_hook_text(stock, "/opt/jarvis", "/data/opt/jarvisd").unwrap();
         assert!(patched.contains(HOOK_MARKER));
         assert!(patched.find(HOOK_MARKER).unwrap() < patched.find("change_file /etc/unbound/unbound.conf").unwrap());
-        let expected = "\t# jarvis-dns-filter\n\t_jarvis_dns_failed=\n\tif [ -x '/opt/jarvis' ] && '/opt/jarvis' core-info 2>/dev/null | grep -q '\"dns_filter\":true' && [ -f '/data/opt/jarvisd/settings.json' ]; then\n\t\t'/opt/jarvis' dns-filter '/data/opt/jarvisd' \"$ucf\" \"$uservers\" >/dev/null 2>&1 || _jarvis_dns_failed=1\n\tfi\n\tif [ -z \"${_jarvis_dns_failed:-}\" ] && change_file";
+        let expected = "\t# jarvis-dns-filter\n\t_jarvis_dns_failed=\n\tif [ -x '/opt/jarvis' ] && '/opt/jarvis' core-info 2>/dev/null | grep -q '\"dns_filter\":true'; then\n\t\t'/opt/jarvis' dns-filter '/data/opt/jarvisd' \"$ucf\" \"$uservers\" >/dev/null 2>&1 || _jarvis_dns_failed=1\n\tfi\n\tif [ -z \"${_jarvis_dns_failed:-}\" ] && change_file";
         assert!(patched.contains(expected), "{patched}");
         assert!(!patched.lines().any(|l| l.trim_start().starts_with("exit")));
         assert_eq!(patch_hook_text(&patched, "/other/jarvis", "/other").unwrap(), patched);
@@ -1997,13 +1994,26 @@ forward-zone:
     }
 
     #[test]
+    fn lease_end_keeps_servers_and_search_domains_of_the_other_protocol() {
+        for (reason, expired, remaining) in [
+            ("EXPIRE", "192.0.2.3", "2001:db8::3"),
+            ("EXPIRE6", "2001:db8::3", "192.0.2.3"),
+        ] {
+            let env = DhcpState { servers: vec![expired.into()], domains: vec!["expired.lan".into()] };
+            let state = current_dhcp_state(reason, env, vec![remaining.into()], vec!["active.lan".into()]);
+            assert_eq!(state.servers, [remaining], "{reason}");
+            assert_eq!(state.domains, ["active.lan"], "{reason}");
+        }
+    }
+
+    #[test]
     fn resets_lease_on_expire_and_uses_only_current_event_data() {
         let old = DhcpState { servers: vec!["192.168.1.1".into()], domains: vec!["lan".into()] };
         for reason in ["EXPIRE", "EXPIRE6", "RELEASE", "RELEASE6", "NAK", "NAK6", "TIMEOUT", "STOP", "DEPARTED"] {
             let state = current_dhcp_state(
                 reason,
                 old.clone(),
-                vec!["192.168.1.9".into()],
+                vec![],
                 vec!["stale.lan".into()],
             );
             assert_eq!(state, DhcpState::default(), "{reason}");

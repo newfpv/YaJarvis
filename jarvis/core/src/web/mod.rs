@@ -17,6 +17,7 @@ mod console;
 pub(crate) mod diagnostics;
 pub(crate) mod firmware_info;
 mod device;
+mod wake_check;
 mod wake_profiles;
 mod yandex_login;
 mod training;
@@ -33,6 +34,7 @@ mod fonts;
 mod icon_packs;
 mod panel;
 mod theme_catalog;
+mod theme_style;
 mod plugins;
 mod remote_access;
 mod standalone;
@@ -191,6 +193,7 @@ pub fn router(app: App) -> Router {
         .route("/api/train/model/restore", post(device::restore))
         .route_layer(middleware::from_fn_with_state(app.clone(), wake_profiles::require_plugin));
     let api = Router::new().merge(training)
+        .merge(wake_check::routes())
         .route("/api/state", get(state::state))
         .route("/api/hw/battery", post(device::battery))
         .route("/api/sounds", get(system_sounds::list))
@@ -208,6 +211,7 @@ pub fn router(app: App) -> Router {
         .route("/api/update/install", post(update::install))
         .route("/api/update/upload", put(update::upload).layer(DefaultBodyLimit::max(jarvis_station::MAX_BINARY as usize)))
         .route("/api/stats", get(diagnostics::stats))
+        .route("/api/health", get(diagnostics::health))
         .route("/api/logs", get(diagnostics::logs))
         .route("/api/logs/hardware", get(diagnostics::hardware))
         .route("/api/logs/report", get(diagnostics::report))
@@ -292,6 +296,8 @@ pub fn router(app: App) -> Router {
         .route("/api/plugins/{id}/page", post(plugins::page).layer(DefaultBodyLimit::max(crate::plugins::page::REQUEST_MAX)))
         .route("/api/plugins/{id}/dialog-start-access", post(plugins::dialog_start_access))
         .route("/api/plugins/{id}/dialog-prompt-access", post(plugins::dialog_prompt_access))
+        .route("/api/plugins/{id}/dialog-memory-access", post(plugins::dialog_memory_access))
+        .route("/api/plugins/{id}/dialog-tools-access", post(plugins::dialog_tools_access))
         .route("/api/plugins/{id}/enable", post(plugins::enable))
         .route("/api/plugins/{id}/actions/{action}", post(plugins::card_action).layer(DefaultBodyLimit::max(8192)))
         .route("/api/plugins/{id}/settings", post(plugins::settings))
@@ -349,6 +355,7 @@ pub fn router(app: App) -> Router {
         .route("/api/panel/themes/catalog", get(theme_catalog::catalog_get))
         .route("/api/panel/themes/install", post(theme_catalog::catalog_install))
         .route("/api/panel/themes/active", put(panel::theme_activate))
+        .route("/api/panel/themes/preview", post(panel::theme_preview))
         .route("/api/panel/themes/import", post(panel::theme_import).layer(DefaultBodyLimit::max(panel::THEME_ZIP_MAX + 1)))
         .route("/api/panel/themes/{id}/export", get(panel::theme_export))
         .route(
@@ -357,6 +364,7 @@ pub fn router(app: App) -> Router {
                 .delete(panel::theme_wallpaper_delete)
                 .layer(DefaultBodyLimit::max(panel::THEME_BG_MAX + 1)),
         )
+        .route("/api/panel/themes/{id}/css", delete(panel::theme_css_off))
         .route("/api/panel/themes/{id}", delete(panel::theme_delete))
         .route("/api/panel/themes/{id}/delete", post(panel::theme_delete))
         .route(

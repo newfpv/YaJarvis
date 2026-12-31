@@ -238,6 +238,14 @@ async fn with_gemini_key<T,F:Future<Output=Result<T,String>>>(context:&GeminiVoi
     }
     Err(last_err.unwrap_or_else(||"Все ключи Gemini в лимите".into()))
 }
+fn allows_llm_to_tts_stream(tts_engine: &str, gemini_allowed: bool, gemini_enabled: bool) -> bool {
+    match tts_engine {
+        "none" => false,
+        "gemini" => gemini_allowed && gemini_enabled,
+        _ => true,
+    }
+}
+
 fn tts_voice(context:&Context)->&str{
     let provider=context.profile.effective_tts_engine();
     if !context.profile.tts_voice.is_empty(){context.profile.tts_voice.as_str()}else if provider=="gemini"{crate::settings::GEMINI_TTS_DEFAULT_VOICE}else if !context.profile.voice.is_empty(){context.profile.voice.as_str()}else if provider=="openai"{"alloy"}else{""}
@@ -264,8 +272,7 @@ impl Classic {
     }
     /// Плагин задаёт инструкции на один разговор. История остаётся в этой сессии.
     #[allow(clippy::too_many_arguments)]
-    pub fn open_with_prompt(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32,opening:&str,plugin:&str)->Arc<Self>{
-        let access=crate::plugins::dialog_access::PromptAccess::new(&host,plugin);
+    pub fn open_with_prompt(rt:&tokio::runtime::Handle,host:Arc<Host>,tools:Arc<Tools>,settings:Settings,profile:Profile,instructions:String,phrase:String,gemini_pool:Option<Arc<crate::gemini_pool::GeminiPool>>,proxy:Option<Arc<crate::vpn::Proxy>>,initial_background:f32,opening:&str,access:crate::plugins::dialog_access::PromptAccess)->Arc<Self>{
         Self::open_inner(rt,host,tools,Arc::new(Journal::default()),settings,profile,instructions,phrase,gemini_pool,proxy,initial_background,None,Some(opening),Some(access))
     }
     #[allow(clippy::too_many_arguments)]
@@ -616,10 +623,12 @@ impl Classic {
             else { crate::fastcmd::command_for_phrase(text, &context.phrase) };
         let command = command.as_str();
         if let Some(answer)=crate::multiroom::house::command_with_transcript(command, text).await{
-            self.dialog.annotate("колонки",&answer);
-            self.speak(context,&answer,generation).await?;
+            // Пустой ответ: просьба ушла Алисе, она ответит сама.
+            self.dialog.annotate("колонки",if answer.is_empty(){crate::multiroom::house::ASKED_ALICE}else{&answer});
+            if !answer.is_empty(){self.speak(context,&answer,generation).await?;}
             self.dialog.finish_turn("");
-            if self.dialog.user_turns()==1 && !answer.ends_with('?') { self.dialog.request_close(); }
+            // Отвечает Алиса: слушать её как человека нельзя.
+            if answer.is_empty() || self.dialog.user_turns()==1 && !answer.ends_with('?') { self.dialog.request_close(); }
             return Ok(())
         }
         if let Some(answer) = crate::delayed::handle(command, &context.settings.now()) {
@@ -637,7 +646,7 @@ impl Classic {
                 self.dialog.request_close();
                 return Ok(());
             }
-            if crate::fastcmd::is_stop_all(command) {
+            if crate::fastcmd::stop_pauses_music(command, context.settings.stop_pauses_music) {
                 self.dialog.request_stop_all();
             }
             self.dialog.annotate("стоп", "");
@@ -665,7 +674,7 @@ impl Classic {
             self.dialog.finish_turn("");
             return Ok(());
         }
-        if let Some((owner,answer))=context.host.voice_prefix_command(command).await {
+        if let Some((owner,answer))=context.host.voice_prefix_command(command, &context.profile.id).await {
             self.dialog.annotate(&owner,&answer);
             self.speak(context,&answer,generation).await?;
             self.dialog.finish_turn("");
@@ -729,6 +738,8 @@ impl Classic {
                     self.speak(context, &answer, generation).await?;
                 }
                 self.dialog.finish_turn("");
+                // «Останови музыку» первой же фразой — это вся просьба, слушать дальше незачем.
+                if self.dialog.user_turns()==1 && matches!(answer.as_str(), "Пауза." | "Выключил.") { self.dialog.request_close(); }
                 return Ok(());
             }
         }
@@ -747,13 +758,15 @@ impl Classic {
                     "Локальный режим: команда не распознана.".to_string()
                 } else {
                     let history=context.history.lock().unwrap().clone();
+                    // Имя по просьбе человека звучит только в первом ответе разговора.
+                    let first_turn=!history.iter().any(|t| t.role=="user");
                     let (extra,defs)=context.tools.prepare().await;
                     let llm_provider = {
                         let e = context.profile.effective_llm_engine();
                         if e.is_empty() { "classic" } else { e }
                     };
                     crate::lat::mark("LLM: старт");
-                    let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}{}\n{}\n{extra}",context.instructions,crate::bio::speaker_note(context.speaker.clone()).await,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
+                    let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}{}\n{}\n{extra}",context.instructions,crate::bio::speaker_note(context.speaker.clone(), first_turn).await,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
                         Ok(r) => r,
                         Err(e) => return Err(self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e)),
                     };
@@ -836,15 +849,21 @@ impl Classic {
                     "Локальный режим: команда не распознана.".to_string()
                 } else {
                     let history=context.history.lock().unwrap().clone();
+                    let first_turn=!history.iter().any(|t| t.role=="user");
                     let (extra,defs)=context.tools.prepare().await;
                     let llm_provider = {
                         let e = context.profile.effective_llm_engine();
                         if e.is_empty() { "classic" } else { e }
                     };
-                    let instructions = format!("{}{}\n{}\n{extra}",context.instructions,crate::bio::speaker_note(context.speaker.clone()).await,crate::rules::BACKEND_RULES);
+                    let instructions = format!("{}{}\n{}\n{extra}",context.instructions,crate::bio::speaker_note(context.speaker.clone(), first_turn).await,crate::rules::BACKEND_RULES);
                     // У Gemini лимит TTS считается по запросам (на бесплатном ключе небольшой),
-                    // поэтому при озвучке через Gemini не дробим поток LLM на несколько TTS-вызовов.
-                    let stream_llm_to_tts = !matches!(context.profile.effective_tts_engine(), "none" | "gemini");
+                    // поэтому потоковый LLM→TTS включается только двумя флагами: разрешением
+                    // в настройках ключа Gemini и переключателем в профиле ассистента.
+                    let stream_llm_to_tts = allows_llm_to_tts_stream(
+                        context.profile.effective_tts_engine(),
+                        context.settings.gemini_tts_stream_allowed,
+                        context.profile.gemini_tts_stream,
+                    );
                     let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<String>();
                     let llm_tx = stream_llm_to_tts.then_some(delta_tx);
 
@@ -994,6 +1013,7 @@ impl Classic {
     /// В разговоре с промптом распознанная речь идёт только текстовой модели.
     async fn answer_prompt(&self,context:&Context,text:&str,generation:u64)->Result<(),String>{
         self.check_prompt_access()?;
+        if text.trim().is_empty() { return Ok(()); }
         let command=crate::fastcmd::command_for_phrase(text,&context.phrase);
         if crate::fastcmd::is_stop(&command) || crate::fastcmd::norm_text(&command)=="пауза" {
             self.dialog.request_stop();
@@ -1003,9 +1023,20 @@ impl Classic {
         }
         let history=context.history.lock().unwrap().clone();
         let access=self.prompt_access.as_ref().ok_or("Нет разрешения на разговор")?;
-        let reply=crate::llm::ask_text_only_with_history_detail_pool(
-            &context.host,&context.settings,&context.profile,&context.instructions,&history,text,context.gemini_pool.as_deref(),
-            access,
+        // Инструменты доступны только после распознанного ответа человека.
+        let (extra, defs) = if access.options().tools {
+            context.tools.prepare().await
+        } else {
+            (String::new(), Vec::new())
+        };
+        self.check_prompt_access()?;
+        if self.generation.load(Ordering::SeqCst)!=generation || self.closed.load(Ordering::SeqCst) { return Ok(()); }
+        let instructions = if extra.is_empty() { context.instructions.clone() } else {
+            format!("{}\n\n{}", context.instructions, extra)
+        };
+        let reply=crate::llm::ask_with_prompt_history_detail_pool(
+            &context.host,&context.settings,&context.profile,&instructions,&history,text,
+            access.options().tools.then_some(context.tools.as_ref()),defs,context.gemini_pool.as_deref(),access,
         ).await?;
         self.check_prompt_access()?;
         if self.generation.load(Ordering::SeqCst)!=generation || self.closed.load(Ordering::SeqCst) { return Ok(()); }
@@ -1187,7 +1218,8 @@ impl Classic {
                     }
                 }
                 *self.last_failure.lock().unwrap() = None;
-                log::warn!("озвучка: конец ответа не прозвучал ({err})");
+                log::warn!("озвучка: конец ответа не прозвучал ({})",
+                    crate::llm::prompt_error(err, self.prompt_access.is_some()));
                 Ok(false)
             }
         }
@@ -1373,13 +1405,20 @@ impl Classic {
 
     /// Gemini: один запрос на весь ответ (лимит там по запросам), звук идёт потоком.
     /// Модель без потока отвечает целиком.
-    async fn speak_gemini(&self, context: &Context, text: &str, generation: u64) -> Result<(), String> {
+    async fn speak_gemini<'a>(
+        &'a self,
+        context: &Context,
+        text: &str,
+        generation: u64,
+        sounding: &mut Option<Sounding<'a>>,
+        frames_sent: &mut usize,
+    ) -> Result<(), String> {
         self.check_prompt_access()?;
         let model = tts_model(context);
         let fail = |why: &str| self.record_failure(context, "gemini", crate::voice_error::Stage::Connect, why);
         let mut refused = None;
         if streams(model) {
-            match self.speak_stream(context, model, text, generation).await {
+            match self.speak_stream(context, model, text, generation, sounding, frames_sent).await {
                 Ok(()) => return Ok(()),
                 // Минуту уже промолчали: вторую на обычный запрос не тратим.
                 Err(why) if why.contains("вовремя") => return Err(fail(&why)),
@@ -1397,31 +1436,77 @@ impl Classic {
             stream_refused(model, &why);
         }
         crate::lat::mark("TTS: синтез готов, отдаю в плеер");
-        let _sounding = Sounding::new(&self.sounding);
-        self.play_samples(samples, generation).await.map(|_| ())
+        for chunk in samples.chunks(1200) {
+            if !self.send_pcm_frame(chunk.to_vec(), generation, sounding, frames_sent).await? {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     /// Озвучить ответ потоком Gemini. Ошибка — не прозвучало ничего, и ответ можно попросить целиком.
-    async fn speak_stream(&self,context:&Context,model:&str,text:&str,generation:u64)->Result<(),String>{
-        let (sound,mut pieces)=mpsc::unbounded_channel();
-        let gemini=context.gemini();
-        let body=gemini_stream_body(model,text,tts_voice(context),None);
-        self.play_stream(async move{gemini_stream(&gemini,model,body,Duration::from_secs(60),&sound).await},&mut pieces,generation).await
+    async fn speak_stream<'a>(
+        &'a self,
+        context: &Context,
+        model: &str,
+        text: &str,
+        generation: u64,
+        sounding: &mut Option<Sounding<'a>>,
+        frames_sent: &mut usize,
+    ) -> Result<(), String> {
+        let (sound, mut pieces) = mpsc::unbounded_channel();
+        let gemini = context.gemini();
+        let body = gemini_stream_body(model, text, tts_voice(context), None);
+        self.play_stream_into(
+            async move { gemini_stream(&gemini, model, body, Duration::from_secs(60), &sound).await },
+            &mut pieces,
+            generation,
+            sounding,
+            frames_sent,
+        )
+        .await
     }
+
+    #[cfg(test)]
+    async fn play_stream(
+        &self,
+        make: impl Future<Output = Result<Result<(), String>, String>>,
+        pieces: &mut mpsc::UnboundedReceiver<Vec<i16>>,
+        generation: u64,
+    ) -> Result<(), String> {
+        let mut sounding = None;
+        let mut frames_sent = 0usize;
+        self.play_stream_into(make, pieces, generation, &mut sounding, &mut frames_sent).await
+    }
+
     /// Отдавать в плеер куски, пока запрос `make` их присылает. Ответ перебили — запрос отменяется.
-    async fn play_stream(&self,make:impl Future<Output=Result<Result<(),String>,String>>,pieces:&mut mpsc::UnboundedReceiver<Vec<i16>>,generation:u64)->Result<(),String>{
-        let play=async{
-            let mut sounding=None;
-            while let Some(pcm)=pieces.recv().await{
-                sounding.get_or_insert_with(||{crate::lat::mark("TTS: первый звук, отдаю в плеер");Sounding::new(&self.sounding)});
-                if !matches!(self.play_samples(pcm,generation).await,Ok(Some(_))){return Err(None);}
+    async fn play_stream_into<'a>(
+        &'a self,
+        make: impl Future<Output = Result<Result<(), String>, String>>,
+        pieces: &mut mpsc::UnboundedReceiver<Vec<i16>>,
+        generation: u64,
+        sounding: &mut Option<Sounding<'a>>,
+        frames_sent: &mut usize,
+    ) -> Result<(), String> {
+        let play = async {
+            while let Some(pcm) = pieces.recv().await {
+                for chunk in pcm.chunks(1200) {
+                    match self.send_pcm_frame(chunk.to_vec(), generation, sounding, frames_sent).await {
+                        Ok(true) => {}
+                        Ok(false) => return Err(None),
+                        Err(e) => return Err(Some(e)),
+                    }
+                }
             }
             Ok(())
         };
-        match tokio::try_join!(async{make.await.map_err(Some)},play){
-            Ok((Err(why),()))=>{log::warn!("озвучка: конец ответа не прозвучал ({why})");Ok(())}
-            Ok(_)|Err(None)=>Ok(()),
-            Err(Some(why))=>Err(why),
+        match tokio::try_join!(async { make.await.map_err(Some) }, play) {
+            Ok((Err(why), ())) => {
+                log::warn!("озвучка: конец ответа не прозвучал ({})", crate::llm::prompt_error(why, self.prompt_access.is_some()));
+                Ok(())
+            }
+            Ok(_) | Err(None) => Ok(()),
+            Err(Some(why)) => Err(why),
         }
     }
 
@@ -1454,7 +1539,7 @@ impl Classic {
                 .await;
         }
         if provider == "gemini" {
-            return self.speak_gemini(context, text, generation).await;
+            return self.speak_gemini(context, text, generation, sounding, frames_sent).await;
         }
         self.check_prompt_access()?;
         let voice = tts_voice(context);
@@ -1570,7 +1655,10 @@ impl Session for Classic {
     fn submit_result(&self,delivery:crate::deferred::Delivery)->Result<(),String>{
         self.say.try_send(Speech::Result(delivery)).map_err(|e|e.to_string())
     }
-    fn close(&self){self.closed.store(true,Ordering::SeqCst);self.stop.notify_one();}
+    fn close(&self){
+        if let Some(access) = &self.prompt_access { access.close(); }
+        self.closed.store(true,Ordering::SeqCst);self.stop.notify_one();
+    }
     fn dialog(&self)->&Dialog{&self.dialog}
     fn speech_onset(&self){if !self.closed.load(Ordering::SeqCst){self.onset.notify_one();}}
     fn interrupted(&self)->bool{self.interrupted.swap(false,Ordering::SeqCst)}
@@ -2305,7 +2393,8 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
             llm_engine:"my-llm".into(),tts_engine:"my-tts".into(),web_search:true,
             gemini_agent_id:"unused".into(),..Default::default() };
         let sess=Classic::open_with_prompt(&tokio::runtime::Handle::current(),host.clone(),tools,
-            Settings::default(),profile,"роль".into(),"Джарвис".into(),None,None,24.0,"Как дела?","talker");
+            Settings::default(),profile,"роль".into(),"Джарвис".into(),None,None,24.0,"Как дела?",
+            crate::plugins::dialog_access::PromptAccess::new(&host,"talker",Default::default()));
         assert!(!crate::llm::prompt_error("private-marker".into(),true).contains("private-marker"));
         assert!(sess.say("команда").is_err());
         assert_eq!(crate::llm::prompt_error("ordinary error".into(),false),"ordinary error");
@@ -2319,6 +2408,71 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         assert!(sess.check_prompt_access().is_err());
         phrase(&sess).await;
         assert!(!heard_answer(&rx,Duration::from_millis(300)).await);
+        sess.close();host.stop_all().await;
+        let _=std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature="lua")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn prompt_conversation_can_use_a_scoped_tool_after_recognition() {
+        let dir=std::env::temp_dir().join(format!("jarvis-classic-tools-{}",crate::settings::rand_hex(6)));
+        for (id, provides, src) in [
+            ("talker", "tools", r#"return {tools={{name="talker_echo",description="Проверка",parameters={type="object",properties={}},handler=function() error("Не вызывать") end}}}"#),
+            ("helper", "tools", r#"return {tools={{name="helper_echo",description="Проверка",parameters={type="object",properties={}},handler=function() return "проверено" end}}}"#),
+            ("my-stt", "stt", "return {transcribe=function() return {text='проверь'} end}"),
+            ("my-llm", "llm", r#"return {chat=function(req)
+                local found = {}
+                for _, t in ipairs(req.tools) do found[t["function"].name] = true end
+                assert(found.helper_echo and not found.talker_echo)
+                assert(not found.recall_conversation and not found.edit_memory)
+                assert(req.messages[2].content == "Как дела?")
+                if req.messages[#req.messages].role == "user" then
+                    assert(req.messages[#req.messages].content == "проверь")
+                    return {text="",tool_calls={{id="c1",name="helper_echo",arguments="{}"}}}
+                end
+                assert(req.messages[#req.messages].role == "tool")
+                assert(req.messages[#req.messages].content:find("проверено",1,true))
+                return "Готово"
+            end}"#),
+            ("my-tts", "tts", "return {speak=function() return {audio='AQE=',rate=24000} end}"),
+        ] {
+            let pdir=dir.join("plugins").join(id);
+            std::fs::create_dir_all(&pdir).unwrap();
+            let permissions=if id=="talker" {
+                json!(["tools","dialog.start","dialog.prompt","dialog.tools"])
+            } else if id=="helper" { json!(["tools"]) } else { json!([]) };
+            let manifest=json!({"id":id,"name":id,"version":"1","kind":"lua","category":"assistant",
+                "main":"main.lua","provides":[provides],"permissions":permissions});
+            std::fs::write(pdir.join("plugin.json"),manifest.to_string()).unwrap();
+            std::fs::write(pdir.join("main.lua"),src).unwrap();
+        }
+        let host=Host::new(dir.clone(),crate::plugins::Hooks::default());
+        host.load().await;
+        host.set_dialog_start_allowed("talker",true).unwrap();
+        host.set_dialog_prompt_allowed("talker",true).unwrap();
+        host.set_dialog_tools_allowed("talker",true).unwrap();
+        let access=crate::plugins::dialog_access::PromptAccess::new(&host,"talker",
+            crate::plugins::dialog_access::PromptOptions{memory:false,tools:true});
+        let store=crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let ordinary=Tools::new(host.clone(),store.clone());
+        let tools=ordinary.for_prompt(access.clone());
+        let profile=Profile{mode:"classic".into(),engine:"classic".into(),stt_engine:"my-stt".into(),
+            llm_engine:"my-llm".into(),tts_engine:"my-tts".into(),..Default::default()};
+        assert!(crate::llm::ask_with_prompt_history_detail_pool(
+            &host,&Settings::default(),&profile,"роль",&[],"проверь",Some(&ordinary),vec![],None,&access
+        ).await.is_err(), "обычные инструменты нельзя передать вместо ограниченных");
+        assert!(crate::llm::ask_with_prompt_history_detail_pool(
+            &host,&Settings::default(),&profile,"роль",&[],"   ",Some(&tools),vec![],None,&access
+        ).await.is_err(), "без ответа человека модель не запускается");
+        let sess=Classic::open_with_prompt(&tokio::runtime::Handle::current(),host.clone(),tools,
+            Settings::default(),profile,"роль".into(),"Джарвис".into(),None,None,24.0,"Как дела?",access);
+        let rx=sess.take_audio().unwrap();
+        phrase(&sess).await;
+        assert!(heard_answer(&rx,Duration::from_secs(5)).await,"первая реплика не озвучена");
+        phrase(&sess).await;
+        assert!(heard_answer(&rx,Duration::from_secs(5)).await,"инструмент не вызван");
+        host.set_dialog_tools_allowed("talker",false).unwrap();
+        assert!(sess.check_prompt_access().is_err());
         sess.close();host.stop_all().await;
         let _=std::fs::remove_dir_all(dir);
     }
@@ -2708,5 +2862,16 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         sess.close();
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn gemini_tts_stream_requires_both_global_and_profile_flags() {
+        assert!(!super::allows_llm_to_tts_stream("none", true, true));
+        assert!(super::allows_llm_to_tts_stream("openai", false, false));
+        assert!(super::allows_llm_to_tts_stream("elevenlabs", false, false));
+        assert!(!super::allows_llm_to_tts_stream("gemini", false, false));
+        assert!(!super::allows_llm_to_tts_stream("gemini", false, true));
+        assert!(!super::allows_llm_to_tts_stream("gemini", true, false));
+        assert!(super::allows_llm_to_tts_stream("gemini", true, true));
     }
 }

@@ -87,6 +87,16 @@ curl -H 'Authorization: Bearer ТОКЕН' -H 'Content-Type: application/json' \
   -d '{"action":"music","op":"play","query":"Кино"}' http://192.168.1.50:8080/api/ha/action
 ```
 
+### Колонка в Home Assistant
+
+Готовый пакет YAML выдаёт панель: «Умный дом» → «Мост» → «Пакет для Home Assistant» (кнопка видна, когда токен создан). Адрес и комната колонки в нём уже подставлены. Пример: [`examples/home-assistant/yajarvis_zal.yaml`](examples/home-assistant/yajarvis_zal.yaml).
+
+После перезапуска Home Assistant появятся датчик состояния (опрос `/api/ha/status` раз в 15 секунд), датчики «говорит», «играет музыка», «звенит таймер», «ночной режим», «трек», «ассистент», ползунок громкости, переключатели микрофона и слова активации, кнопки «стоп», «пауза», «продолжить», «дальше», «выключить таймер», «начать разговор», скрипт «сказать» и `rest_command` для `announce`, `ask` и `action`.
+
+Токена в пакете нет. В `secrets.yaml` нужна строка `yajarvis_<комната>_auth: "Bearer <токен>"`. Этот токен открывает весь мост, в том числе `/api/ha/ask`, а ассистент по нему выполняет команды умного дома. Храните его только в `secrets.yaml` и не открывайте порт колонки в интернет. Синтаксис пакета рассчитан на Home Assistant 2025 года и новее (шаблонные сущности в разделе `template:`, вызовы через `action:`). Если поменять комнату колонки, поменяются и id сущностей.
+
+Если колонок несколько, у каждой должна быть своя комната: имена `rest_command`, скрипта, `unique_id` и строки в `secrets.yaml` берутся из комнаты, и пакеты двух колонок с одной комнатой совпадут, а Home Assistant откажется их загрузить. У колонки без комнаты к id добавляется хвост из адреса: последнее число IP (`yajarvis_kolonka_50`) или первое слово имени хоста. Если сменить адрес такой колонки, сменятся и id.
+
 ## Методы с паролем
 
 ### Состояние
@@ -118,6 +128,8 @@ curl -H 'Authorization: Bearer ТОКЕН' -H 'Content-Type: application/json' \
 curl -b jarvis.cookie -X PUT -H 'X-Jarvis: 1' -H 'Content-Type: application/json' \
   -d '{"music_source":"youtube"}' http://192.168.1.50:8080/api/settings
 ```
+
+Ночник по расписанию (`0.11.10+`): `{"lamp_schedule": {"enabled": true, "lamp": "night", "from": "22:00", "to": "07:00"}}`. `lamp` — `night`, `lava` или `candle` (какие есть на колонке, видно в `GET /api/leds/lamp`). Как и у `night`, меняются только переданные поля. Лампа загорается в `from` и гаснет в `to`; если её выключить или сменить посреди окна, расписание до следующей границы её не трогает. После перезапуска ядра внутри окна лампа загорится снова.
 
 `POST /api/speaker/volume` ставит громкость: `{"percent": 40}`.
 
@@ -153,6 +165,7 @@ curl -b jarvis.cookie -X PUT -H 'X-Jarvis: 1' -H 'Content-Type: application/json
 | `POST /api/plugins/{id}/auto-update` | `{"on": true}`: обновлять этот плагин сообщества ночью |
 | `POST /api/plugins/{id}/enable` | `{"on": true}` |
 | `POST /api/plugins/{id}/settings` | Поля настроек плагина |
+| `POST /api/plugins/{id}/page` | `{"values": {...}, "changed": "ключ"}`: живая страница плагина. Ответ `{"fields": {...}}`, с `0.11.10` ещё `refresh_s`, если плагин просит обновлять её сам |
 | `DELETE /api/plugins/{id}` | Удалить |
 
 ## Что может измениться

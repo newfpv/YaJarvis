@@ -1869,6 +1869,28 @@ impl Memory {
         profile_lines(&self.st.lock().unwrap().d.profile)
     }
 
+    /// Только досье для голосовой модели. До ответа на вопрос плагина голос
+    /// ещё не узнан, поэтому при памяти по людям общей подстановки нет.
+    pub(crate) fn dialog_facts(self: &Arc<Self>, s: &crate::settings::Settings, profile_id: &str) -> String {
+        if !s.context.include_profile || s.memory.off || s.memory.people || !self.enabled()
+            || (s.memory.separate && profile_id.is_empty())
+        {
+            return String::new();
+        }
+        let m = self.scoped(s.memory.separate.then_some(profile_id));
+        let limit = if s.context.memory_chars == 0 { KEEP_CHARS } else { s.context.memory_chars as usize };
+        let mut out = String::new();
+        let mut left = limit;
+        for fact in m.facts().lines().filter(|line| !looks_like_secret(line)) {
+            let n = fact.chars().count() + usize::from(!out.is_empty());
+            if n > left { break; }
+            if !out.is_empty() { out.push('\n'); }
+            out.push_str(fact);
+            left -= n;
+        }
+        out
+    }
+
     /// Editing a stale copy would silently undo a change received from another speaker.
     pub(crate) fn set_profile_if_current(&self, expected: Option<&str>, text: &str) -> Result<(), String> {
         if adds_secret(&self.st.lock().unwrap().d.profile, text) {
@@ -2100,6 +2122,38 @@ mod tests {
     fn mem(dir: &std::path::Path) -> Arc<Memory> {
         let tz = jiff::tz::TimeZone::get("Europe/Moscow").unwrap();
         Memory::load(dir.join("chatgpt-chat.json"), Box::new(|| true), Box::new(move || Timestamp::now().to_zoned(tz.clone())))
+    }
+
+    #[test]
+    fn dialog_facts_respect_profile_and_never_include_chat_or_summary() {
+        let dir = std::env::temp_dir().join(format!("jmem-dialog-{}", crate::chatgpt::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let m = mem(&dir);
+        m.set_profile("Любит чай\nЕздит на велосипеде").unwrap();
+        m.set_summary("Обсуждали отпуск").unwrap();
+        m.add("Открой окно", "Готово");
+        m.scoped(Some("a")).set_profile("Любит кофе").unwrap();
+        let mut s = crate::settings::Settings::default();
+        s.context.include_profile = true;
+        s.memory.off = false;
+        s.memory.people = false;
+        s.memory.separate = false;
+        assert_eq!(m.dialog_facts(&s, "a"), "- Любит чай\n- Ездит на велосипеде");
+        s.context.memory_chars = "- Любит чай".chars().count() as u32;
+        assert_eq!(m.dialog_facts(&s, "a"), "- Любит чай");
+        s.context.memory_chars = 0;
+        s.memory.separate = true;
+        assert_eq!(m.dialog_facts(&s, "a"), "- Любит кофе");
+        assert!(m.dialog_facts(&s, "b").is_empty() && m.dialog_facts(&s, "").is_empty());
+        s.memory.people = true;
+        assert!(m.dialog_facts(&s, "a").is_empty());
+        s.memory.people = false;
+        s.memory.off = true;
+        assert!(m.dialog_facts(&s, "a").is_empty());
+        s.memory.off = false;
+        s.context.include_profile = false;
+        assert!(m.dialog_facts(&s, "a").is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

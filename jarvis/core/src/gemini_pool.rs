@@ -517,6 +517,9 @@ impl GeminiPool {
             kq.models.insert(model.to_string(), cooldown);
         }
         self.save_locked(&data);
+        if matches!(event.kind, LimitKind::Minute | LimitKind::Daily | LimitKind::Suspected | LimitKind::QuotaZero) {
+            crate::health::limit_hit();
+        }
         Some(event)
     }
 

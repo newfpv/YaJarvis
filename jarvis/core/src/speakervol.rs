@@ -377,7 +377,7 @@ pub fn step_volume_fine(dir: i64) -> f64 {
     *FINE.lock().unwrap() = Some((next, applied.unwrap_or(pct)));
     log::info!("громкость колонки: {:.0}%", next * 10.0);
     drop(_write);
-    crate::multiroom::house::on_local_volume_changed((next * 10.0).round() as i64);
+    volume_changed((next * 10.0).round() as i64);
     next
 }
 
@@ -397,7 +397,14 @@ pub fn speaker_percent() -> Option<i64> {
 /// по её шкале 0..10. Возвращает выставленный процент.
 pub fn set_volume_percent(pct: i64) -> Result<i64, String> {
     let applied = apply_volume_percent(pct)?;
-    crate::multiroom::house::on_local_volume_changed(applied);
+    volume_changed(applied);
+    Ok(applied)
+}
+
+/// То же для «умной громкости»: громкость меняет колонка, а не человек, плагины о ней не узнают.
+pub(crate) fn set_volume_percent_quiet(pct: i64) -> Result<i64, String> {
+    let applied = apply_volume_percent(pct)?;
+    service_volume_changed(applied);
     Ok(applied)
 }
 
@@ -484,7 +491,7 @@ pub fn set_volume_level_fine(level: f64) -> Result<f64, String> {
     }
     drop(last);
     drop(_write);
-    crate::multiroom::house::on_local_volume_changed(pct);
+    volume_changed(pct);
     Ok(level)
 }
 
@@ -511,7 +518,7 @@ pub fn step_volume(dir: i64) -> i64 {
     }
     log::info!("громкость колонки: {next}");
     drop(_write);
-    crate::multiroom::house::on_local_volume_changed(next * 10);
+    volume_changed(next * 10);
     next
 }
 
@@ -523,8 +530,111 @@ pub fn update_live_volume(level_0_10: f64) {
         let pct = ((clamped * 2.0).round() * 5.0) as i64;
         let prev = LAST_LIVE_PCT.lock().unwrap().replace(pct);
         if prev.is_some_and(|old| old != pct) && !VOL.lock().unwrap().busy {
-            crate::multiroom::house::on_local_volume_changed(pct);
+            // Одна служебная запись — одно сообщение Алисы: дальше громкость меняет уже человек.
+            let service = SERVICE_VOLUME.lock().unwrap().take()
+                .is_some_and(|(own, at)| own == pct && at.elapsed() < Duration::from_secs(10));
+            if service {
+                crate::multiroom::house::on_local_volume_changed(pct);
+            } else {
+                volume_changed(pct);
+            }
         }
+    }
+}
+
+/// Событие `speaker.volume` для плагинов (ставит main.rs): сам speakervol о плагинах не знает.
+static VOLUME_EVENT: OnceLock<Box<dyn Fn(i64) + Send + Sync>> = OnceLock::new();
+static VOLUME_EVENTS: Mutex<VolumeEvents> =
+    Mutex::new(VolumeEvents { sent: None, at: None, pending: None, waiting: false });
+/// Поворот колёсика даёт десятки изменений: плагину хватит одного события в секунду и итога.
+const VOLUME_EVENT_GAP: Duration = Duration::from_secs(1);
+
+pub fn set_volume_event(f: impl Fn(i64) + Send + Sync + 'static) {
+    let _ = VOLUME_EVENT.set(Box::new(f));
+}
+
+struct VolumeEvents {
+    sent: Option<i64>,
+    at: Option<Instant>,
+    pending: Option<i64>,
+    waiting: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum VolumeStep {
+    Send(i64),
+    /// Отправить итог позже, когда пройдёт пауза.
+    Wait(Duration),
+    Skip,
+}
+
+impl VolumeEvents {
+    fn change(&mut self, pct: i64, now: Instant) -> VolumeStep {
+        if self.waiting {
+            self.pending = Some(pct);
+            return VolumeStep::Skip;
+        }
+        if self.sent == Some(pct) {
+            return VolumeStep::Skip;
+        }
+        match self.at.map(|at| now.saturating_duration_since(at)) {
+            Some(gone) if gone < VOLUME_EVENT_GAP => {
+                self.pending = Some(pct);
+                self.waiting = true;
+                VolumeStep::Wait(VOLUME_EVENT_GAP - gone)
+            }
+            _ => {
+                self.sent = Some(pct);
+                self.at = Some(now);
+                VolumeStep::Send(pct)
+            }
+        }
+    }
+    fn flush(&mut self, now: Instant) -> Option<i64> {
+        self.waiting = false;
+        let pct = self.pending.take().filter(|&p| self.sent != Some(p))?;
+        self.sent = Some(pct);
+        self.at = Some(now);
+        Some(pct)
+    }
+}
+
+/// Громкость, которую колонка поставила сама. Алиса сообщит о ней чуть позже, и это тоже не человек.
+static SERVICE_VOLUME: Mutex<Option<(i64, Instant)>> = Mutex::new(None);
+
+/// Служебная запись: объявление со своей громкостью, возврат после него, «умная громкость».
+fn service_volume_changed(pct: i64) {
+    *SERVICE_VOLUME.lock().unwrap() = Some((pct, Instant::now()));
+    crate::multiroom::house::on_local_volume_changed(pct);
+}
+
+/// Громкость поменял человек: синхронизация дома и событие плагинам. Приглушение под разговор
+/// сюда не приходит, а подъём будильника пропускаем.
+fn volume_changed(pct: i64) {
+    crate::multiroom::house::on_local_volume_changed(pct);
+    let Some(emit) = VOLUME_EVENT.get() else { return };
+    if is_alarm_vol_active() {
+        return;
+    }
+    let step = VOLUME_EVENTS.lock().unwrap().change(pct.clamp(0, 100), Instant::now());
+    match step {
+        VolumeStep::Send(pct) => emit(pct),
+        VolumeStep::Wait(after) => {
+            std::thread::spawn(move || {
+                std::thread::sleep(after);
+                let pct = {
+                    let mut events = VOLUME_EVENTS.lock().unwrap();
+                    if is_alarm_vol_active() {
+                        events.pending = None;
+                    }
+                    events.flush(Instant::now())
+                };
+                if let Some(pct) = pct {
+                    emit(pct);
+                }
+            });
+        }
+        VolumeStep::Skip => {}
     }
 }
 
@@ -1109,6 +1219,14 @@ fn amixer_set(args: &[&str]) -> Result<(), String> {
 static SAVED_VOLUME: OnceLock<PathBuf> = OnceLock::new();
 /// Последний уровень, который мы сами поставили прямо в микшер (без Алисы), с округлением до целого.
 static DIRECT_LEVEL: Mutex<Option<i64>> = Mutex::new(None);
+const BOOT_ALICE_WAIT_SECS: f64 = 90.0;
+static BOOT_RESTORE_PENDING: AtomicBool = AtomicBool::new(false);
+
+fn boot_uptime_secs() -> Option<f64> {
+    std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+}
 
 /// Наш уровень, если Master всё ещё стоит там, куда мы его поставили.
 /// Кнопки ставят и половинки, а запоминается целое, поэтому проверяем и соседние.
@@ -1129,10 +1247,7 @@ fn own_direct_level(saved: Option<i64>, pct: Option<i64>) -> Option<f64> {
 pub fn restore_saved_volume(data: &Path, alice_expected: bool) {
     let path = data.join("speaker-volume");
     let _ = SAVED_VOLUME.set(path.clone());
-    let uptime = std::fs::read_to_string("/proc/uptime")
-        .ok()
-        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
-        .unwrap_or(f64::MAX);
+    let uptime = boot_uptime_secs().unwrap_or(f64::MAX);
     let Some(level) = std::fs::read_to_string(&path)
         .ok()
         .and_then(|s| s.trim().parse::<i64>().ok())
@@ -1156,7 +1271,15 @@ pub fn restore_saved_volume(data: &Path, alice_expected: bool) {
     if uptime > 600.0 {
         return;
     }
+    BOOT_RESTORE_PENDING.store(true, Ordering::Release);
     std::thread::spawn(move || {
+        struct PendingGuard;
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                BOOT_RESTORE_PENDING.store(false, Ordering::Release);
+            }
+        }
+        let _pending = PendingGuard;
         // Ядро стартует раньше Алисы. Раньше в этот момент ставили свой уровень прямо в микшер,
         // а через ~20 с поднималась Алиса со своим уровнем (на Миди это была 2), и громкость
         // «сама падала». С Алисой громкость — её: ждём её и ничего не трогаем.
@@ -1626,26 +1749,25 @@ pub fn parse_volume_command(text: &str) -> Option<VolumeAction> {
 /// и без ответа голосом. Шаг засчитываем по свежей строке журнала или по сдвигу Master.
 pub fn set_alice_volume(lvl: i64) -> Result<(), String> {
     note_user_volume_change();
-    set_volume_internal(lvl, false, true)
+    set_volume_internal(lvl, false)?;
+    volume_changed(lvl.clamp(0, 10) * 10);
+    Ok(())
 }
 
 /// Служебная запись громкости (анонс HA, возврат после него): ночной режим не отменяет.
 pub(crate) fn set_alice_volume_quiet(lvl: i64) -> Result<(), String> {
-    set_volume_internal(lvl, false, true)
+    set_volume_internal(lvl, false)?;
+    service_volume_changed(lvl.clamp(0, 10) * 10);
+    Ok(())
 }
 
-fn set_volume_internal(lvl: i64, refuse_alarm: bool, sync: bool) -> Result<(), String> {
+fn set_volume_internal(lvl: i64, refuse_alarm: bool) -> Result<(), String> {
     let clamped = lvl.clamp(0, 10);
     let _write = VOLUME_WRITE.lock().unwrap();
     if refuse_alarm && is_alarm_vol_active() {
         return Err("громкость сейчас у будильника".into());
     }
-    apply_volume_level(clamped)?;
-    drop(_write);
-    if sync {
-        crate::multiroom::house::on_local_volume_changed(clamped * 10);
-    }
-    Ok(())
+    apply_volume_level(clamped)
 }
 
 fn mini1_direct_active() -> bool {
@@ -1676,7 +1798,7 @@ pub fn set_volume_verified(lvl: i64) -> Result<i64, String> {
             set_direct_volume(clamped)?;
         }
         drop(_write);
-        crate::multiroom::house::on_local_volume_changed(clamped * 10);
+        volume_changed(clamped * 10);
         return Ok(clamped);
     }
     let rx = {
@@ -1697,7 +1819,7 @@ pub fn set_volume_verified(lvl: i64) -> Result<i64, String> {
     let applied = rx
         .recv_timeout(Duration::from_secs(7))
         .map_err(|_| "Алиса не подтвердила смену громкости".to_string())??;
-    crate::multiroom::house::on_local_volume_changed(applied * 10);
+    volume_changed(applied * 10);
     Ok(applied)
 }
 
@@ -2016,18 +2138,48 @@ pub fn note_user_volume_change() {
     }
 }
 
-/// Ночью громкость колонки (Алиса, музыка) не выше заданной; после ночи — возврат
-/// запомненного до первого ограничения уровня. Cap и возврат локальные, без синхронизации.
-pub fn night_cap(store: &Store) {
-    let (night, cap) = store.with(|s| (s.is_night(), s.night.speaker));
+fn night_volume_ready(
+    clock_set: bool,
+    boot_restore_pending: bool,
+    alice_expected: bool,
+    alice_available: bool,
+    uptime_secs: Option<f64>,
+) -> bool {
+    if !clock_set || boot_restore_pending {
+        return false;
+    }
+    if alice_expected && !alice_available && uptime_secs.is_some_and(|u| u < BOOT_ALICE_WAIT_SECS) {
+        return false;
+    }
+    true
+}
+
+fn night_cap_checked(store: &Store) -> bool {
+    let (night, cap, alice_expected) = store.with(|s| (s.is_night(), s.night.speaker, !s.standalone_no_alice));
+    if !night_volume_ready(
+        crate::clock_sync::is_set(),
+        BOOT_RESTORE_PENDING.load(Ordering::Acquire),
+        alice_expected,
+        is_alice_available(),
+        boot_uptime_secs(),
+    ) {
+        return false;
+    }
     let mut state = NIGHT_VOLUME.lock().unwrap();
     let _ = state.sync(
         night,
         cap,
         is_alarm_vol_active(),
         || speaker_volume(),
-        |lvl| set_volume_internal(lvl, true, false),
+        |lvl| set_volume_internal(lvl, true),
     );
+    true
+}
+
+/// Ночью громкость колонки (Алиса, музыка) не выше заданной; после ночи — возврат
+/// запомненного до первого ограничения уровня. Cap и возврат локальные, без синхронизации.
+pub fn night_cap(store: &Store) {
+    let _ = night_cap_checked(store);
 }
 
 /// Следить за ночью раз в минуту; на переходе день↔ночь перенастроить кольцо.
@@ -2037,6 +2189,7 @@ pub fn watch_night(store: Store, leds: std::sync::Arc<Leds>) {
     let _ = NIGHT_ACTIVE.set(Box::new(move || night_store.is_night()));
     tokio::spawn(async move {
         let mut was = false;
+        let mut lamp = LampWatch::default();
         loop {
             let night = store.is_night();
             if night != was {
@@ -2047,16 +2200,94 @@ pub fn watch_night(store: Store, leds: std::sync::Arc<Leds>) {
                     log::info!("ночной режим: начался ({from}–{to})");
                 }
             }
+            let now = store.now();
+            let (wanted, inside) = store.with(|s| (crate::led_scene::Lamp::parse(&s.lamp_schedule.lamp), s.lamp_schedule.inside(&now)));
+            // Лампы из расписания на этой колонке может не быть (настройки с другой модели): берём свою.
+            let wanted = wanted.filter(|lamp| leds.lamps().contains(lamp)).or_else(|| leds.lamps().first().copied());
+            // Сразу после включения часы без сети стоят на прошлом времени.
+            if let Some(wanted) = wanted && uptime_s() > 300.0 {
+                lamp.step(inside, wanted, leds.lamp(), |lamp| leds.set_lamp(lamp));
+            }
             let s = store.clone();
-            let _ = tokio::task::spawn_blocking(move || night_cap(&s)).await;
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            let ready = tokio::task::spawn_blocking(move || night_cap_checked(&s)).await.unwrap_or(true);
+            tokio::time::sleep(if ready { Duration::from_secs(60) } else { Duration::from_secs(10) }).await;
         }
     });
+}
+
+fn uptime_s() -> f64 {
+    std::fs::read_to_string("/proc/uptime").ok()
+        .and_then(|raw| raw.split_whitespace().next()?.parse().ok()).unwrap_or(f64::MAX)
+}
+
+use crate::led_scene::Lamp;
+
+/// Ночник по расписанию. Действует только на границах окна: лампу, которую человек погасил или
+/// сменил посреди ночи, до утра не трогает. После перезапуска внутри окна включает снова.
+#[derive(Default)]
+struct LampWatch {
+    /// Где были в прошлый раз; None — только запустились или расписание выключено.
+    inside: Option<bool>,
+    /// Лампа, которую зажгло расписание.
+    lit: Option<Lamp>,
+}
+
+impl LampWatch {
+    /// `set` вернёт false, если такой лампы на колонке нет: попробуем через минуту.
+    fn step(&mut self, inside: Option<bool>, wanted: Lamp, current: Option<Lamp>, mut set: impl FnMut(Option<Lamp>) -> bool) {
+        let ours = self.lit.is_some() && current == self.lit;
+        let done = match (self.inside == Some(true), inside) {
+            // Уже горит та же лампа — утром гасим и её, другую не трогаем.
+            (false, Some(true)) => {
+                self.lit = (current.is_none() || current == Some(wanted)).then_some(wanted);
+                current.is_some() || set(Some(wanted))
+            }
+            // В расписании выбрали другую лампу.
+            (true, Some(true)) if ours && current != Some(wanted) => {
+                self.lit = Some(wanted);
+                set(Some(wanted))
+            }
+            // Утром гасим только свою лампу: другую включили руками.
+            (true, Some(false)) => !ours || set(None),
+            _ => true,
+        };
+        if done { self.inside = inside; }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lamp_schedule_acts_only_at_the_edges() {
+        use Lamp::{Lava, Night};
+        // Прогоняем минуту за минутой: что горело, что хочет расписание, что стало.
+        fn run(watch: &mut LampWatch, inside: Option<bool>, wanted: Lamp, current: Option<Lamp>) -> Option<Lamp> {
+            let mut now = current;
+            watch.step(inside, wanted, current, |lamp| { now = lamp; true });
+            now
+        }
+        let mut w = LampWatch::default();
+        assert_eq!(run(&mut w, Some(false), Night, Some(Night)), Some(Night), "днём лампу включили руками");
+        assert_eq!(run(&mut w, Some(true), Night, None), Some(Night), "вечер");
+        assert_eq!(run(&mut w, Some(true), Night, None), None, "погасили руками — до утра не трогаем");
+        assert_eq!(run(&mut w, Some(true), Night, Some(Lava)), Some(Lava));
+        assert_eq!(run(&mut w, Some(false), Night, Some(Lava)), Some(Lava), "чужую лампу утром не гасим");
+        assert_eq!(run(&mut w, Some(true), Night, None), Some(Night));
+        assert_eq!(run(&mut w, Some(true), Lava, Some(Night)), Some(Lava), "в расписании выбрали другую");
+        assert_eq!(run(&mut w, Some(false), Lava, Some(Lava)), None, "утро");
+        assert_eq!(run(&mut w, Some(true), Night, Some(Night)), Some(Night), "ночник уже горит");
+        assert_eq!(run(&mut w, Some(false), Night, Some(Night)), None, "утром гаснет и он");
+        // Вечером уже горела другая лампа: не подменяем и утром не гасим.
+        assert_eq!(run(&mut w, Some(true), Night, Some(Lava)), Some(Lava));
+        assert_eq!(run(&mut w, Some(false), Night, Some(Lava)), Some(Lava));
+        // Лампу показать пока нельзя — пробуем снова; расписание выключили — ничего не трогаем.
+        w.step(Some(true), Night, None, |_| false);
+        assert_eq!(run(&mut w, Some(true), Night, None), Some(Night));
+        assert_eq!(run(&mut w, None, Night, Some(Night)), Some(Night));
+        assert_eq!(run(&mut w, Some(false), Night, Some(Night)), Some(Night));
+    }
 
     #[test]
     fn music_rises_smoothly_after_a_dialogue() {
@@ -2066,6 +2297,28 @@ mod tests {
         for ms in (0..1400).step_by(80) {
             assert!(((at(ms + 80) - at(ms)) as f64) * 0.6 <= 1.5, "{ms} мс");
         }
+    }
+
+    #[test]
+    fn volume_event_once_per_value_and_last_value_after_a_turn() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut ev = VolumeEvents { sent: None, at: None, pending: None, waiting: false };
+        assert_eq!(ev.change(50, t0), VolumeStep::Send(50));
+        assert_eq!(ev.change(50, ms(2000)), VolumeStep::Skip);
+        // Поворот колёсика: первое сразу, дальше одно ожидание, итог — последнее значение.
+        assert_eq!(ev.change(55, ms(3000)), VolumeStep::Send(55));
+        assert_eq!(ev.change(60, ms(3100)), VolumeStep::Wait(Duration::from_millis(900)));
+        assert_eq!(ev.change(70, ms(3200)), VolumeStep::Skip);
+        assert_eq!(ev.change(100, ms(3300)), VolumeStep::Skip);
+        assert_eq!(ev.flush(ms(4000)), Some(100));
+        assert_eq!(ev.change(100, ms(6000)), VolumeStep::Skip);
+        // Вернули как было за время ожидания — события нет.
+        assert_eq!(ev.change(90, ms(6100)), VolumeStep::Send(90));
+        assert!(matches!(ev.change(80, ms(6200)), VolumeStep::Wait(_)));
+        assert_eq!(ev.change(90, ms(6300)), VolumeStep::Skip);
+        assert_eq!(ev.flush(ms(7100)), None);
+        assert_eq!(ev.change(80, ms(7200)), VolumeStep::Send(80));
     }
 
     // /etc/asound.conf Станции Миди
@@ -2575,6 +2828,17 @@ pcm.dmix_spk {
         assert_eq!(action, NightVolumeAction::Cap { from: 6, to: 3 });
         assert_eq!(state.restore, Some(6));
         assert_eq!(applied, vec![3, 3]);
+    }
+
+    #[test]
+    fn night_volume_waits_for_clock_and_boot_volume() {
+        assert!(!night_volume_ready(false, false, false, false, Some(200.0)));
+        assert!(!night_volume_ready(true, true, false, false, Some(11.0)));
+        assert!(!night_volume_ready(true, false, true, false, Some(11.0)));
+        assert!(night_volume_ready(true, false, true, true, Some(11.0)));
+        assert!(night_volume_ready(true, false, true, false, Some(95.0)));
+        assert!(night_volume_ready(true, false, false, false, Some(11.0)));
+        assert!(night_volume_ready(true, false, true, false, None));
     }
 }
 

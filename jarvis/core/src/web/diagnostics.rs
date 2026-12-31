@@ -21,6 +21,13 @@ pub async fn stats(State(app): State<App>, Query(query): Query<HashMap<String, S
     )
 }
 
+/// «Как дела у колонки за сутки»: счётчики и советы. `uptime_s` — для честной подписи после перезапуска.
+pub async fn health(State(app): State<App>) -> Response {
+    let summary = crate::health::summary();
+    let tips = crate::health::advice(&summary);
+    reply(StatusCode::OK, json!({"summary": summary, "tips": tips, "uptime_s": app.started.elapsed().as_secs()}))
+}
+
 pub(crate) fn log_path(data_dir: &Path, source: &str) -> PathBuf {
     match source {
         "alice" => Path::new("/data/quasar/daemons_logs/maind.log").to_path_buf(),
@@ -114,6 +121,7 @@ pub async fn hardware(State(app): State<App>) -> Response {
             "lights":{"brightness":s.led.brightness, "auto":s.led.auto_brightness,
                       "clock":s.modes.clock, "clock_brightness":s.modes.brightness,
                       "music_mode":s.led.music_mode, "music_display":s.led.music_display, "music_brightness":s.led.music_brightness,
+                      "music_sensitivity":s.led.music_sensitivity, "music_smoothness":s.led.music_smoothness,
                       "night":s.is_night(),"quiet":s.dnd(), "hardware":eng.leds.hardware_status(),
                       "sysfs_leds":sysfs_led_names(), "framebuffers":sysfs_framebuffers()},
             "volume":crate::speakervol::hardware_status()
@@ -1345,6 +1353,7 @@ pub async fn report(State(app): State<App>) -> Response {
     };
     sections.push(("voice_id (узнавание по голосу)".to_string(), voices));
     sections.push(("journal (последние реплики, без текста)".to_string(), journal_section(&app, &tz)));
+    sections.push(("health".to_string(), crate::health::report(&crate::health::summary(), app.started.elapsed().as_secs())));
 
     let data_dir = app.data_dir.clone();
     let (speaker_volume, free_data_mb, mic_seen, mic_diag, jarvis_log, alice_log, media_log, station_ids, fw) =
@@ -1728,7 +1737,10 @@ mod tests {
             jarvis_log: Ok(vec!["line1 bad key sk-my-open-key-123456".into()]),
             alice_log: Err("(журнала нет)".into()),
             media_log: Ok(vec![]),
-            sections: vec![("keys".into(), "openai: sk-my-open-key-123456".into())],
+            sections: vec![
+                ("keys".into(), "openai: sk-my-open-key-123456".into()),
+                ("health".into(), crate::health::report(&Default::default(), 42)),
+            ],
             private_words: vec!["Тестоград".into()],
         };
         let report_text = render_report(&payload, &extras);
@@ -1748,6 +1760,7 @@ mod tests {
         assert!(report_text.contains("line1 bad key [REDACTED]"));
         assert!(report_text.contains("[keys]
 openai: [REDACTED]"));
+        assert!(report_text.contains("[health]\nwindow: с момента запуска (0 мин)\nwakes: 0,"), "{report_text}");
     }
 
     #[test]

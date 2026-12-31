@@ -23,6 +23,9 @@ fn color(s: &str) -> bool {
 }
 fn led(l: &mut crate::settings::LedSettings) -> Result<(), std::io::Error> {
     l.brightness = l.brightness.clamp(5, 100);
+    l.music_brightness = l.music_brightness.clamp(5, 100);
+    l.music_sensitivity = l.music_sensitivity.clamp(10, 100);
+    l.music_smoothness = l.music_smoothness.clamp(0, 100);
     if [&l.listening, &l.thinking, &l.speaking]
         .iter()
         .any(|c| !color(c))
@@ -77,6 +80,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "music_volume",
         "alice_duck",
         "alice_duck_db",
+        "stop_pauses_music",
         "lan_only",
         "home_via",
         "home_use",
@@ -93,6 +97,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "train_voice_review",
         "train_limit_mb",
         "night",
+        "lamp_schedule",
         "modes",
         "radio",
         "standalone_no_alice",
@@ -109,6 +114,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "bio_thresholds",
         "counteractivation_enabled",
         "gemini_voice_likes",
+        "gemini_tts_stream_allowed",
         "bt_name",
         "bt_mode",
         "bt_codec_quality",
@@ -197,6 +203,18 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
             for (name, value) in v.as_object().into_iter().flatten() {
                 out[k][name] = value.clone();
             }
+        } else if k == "lamp_schedule" {
+            // Меняем только присланное, как у ночного режима.
+            let obj = v.as_object().ok_or_else(|| invalid("Ожидался объект расписания ночника"))?;
+            for (name, value) in obj {
+                let value = match name.as_str() {
+                    "enabled" => value.as_bool().map(Value::from),
+                    "lamp" => value.as_str().and_then(crate::led_scene::Lamp::parse).map(|l| l.id().into()),
+                    "from" | "to" => value.as_str().filter(|t| crate::settings::hhmm(t).is_some()).map(|t| t.trim().into()),
+                    _ => return Err(invalid(format!("Неизвестное поле расписания ночника: {name}"))),
+                };
+                out[k][name] = value.ok_or_else(|| invalid(format!("lamp_schedule.{name}: enabled — true/false, lamp — night, lava или candle, время — ЧЧ:ММ")))?;
+            }
         } else if k == "led" {
             let obj = v.as_object().ok_or_else(|| invalid("Ожидался объект led"))?;
             let mut updated = false;
@@ -243,6 +261,18 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
                 let value = value.as_i64().filter(|v| (5..=100).contains(v))
                     .ok_or_else(|| invalid("Яркость подсветки музыки — от 5 до 100"))?;
                 out[k]["music_brightness"] = value.into();
+                updated = true;
+            }
+            if let Some(value) = obj.get("music_sensitivity") {
+                let value = value.as_i64().filter(|v| (10..=100).contains(v))
+                    .ok_or_else(|| invalid("Чувствительность подсветки музыки — от 10 до 100"))?;
+                out[k]["music_sensitivity"] = value.into();
+                updated = true;
+            }
+            if let Some(value) = obj.get("music_smoothness") {
+                let value = value.as_i64().filter(|v| (0..=100).contains(v))
+                    .ok_or_else(|| invalid("Плавность подсветки музыки — от 0 до 100"))?;
+                out[k]["music_smoothness"] = value.into();
                 updated = true;
             }
             if let Some(value) = obj.get("alice_preset") {
@@ -356,6 +386,10 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         return Err(invalid("Проверьте время, яркость и точку будильника."));
     }
     next.night.fill();
+    let lamp = &next.lamp_schedule;
+    if lamp.enabled && crate::settings::hhmm(&lamp.from) == crate::settings::hhmm(&lamp.to) {
+        return Err(invalid("Ночник: время включения и выключения совпадает"));
+    }
     *s = next;
     Ok(())
 }
@@ -515,6 +549,13 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
         p.stt_model = "scribe_v2".into(); // старая страница панели прислала realtime-модель (#60)
     }
     p.llm_model = p.llm_model.trim().into();
+    p.gemini_thinking_level = p.gemini_thinking_level.trim().to_ascii_lowercase();
+    if !matches!(
+        p.gemini_thinking_level.as_str(),
+        "" | "auto" | "minimal" | "low" | "medium" | "high" | "xhigh"
+    ) {
+        return bad("Неверный уровень размышлений Gemini");
+    }
     p.tts_model = p.tts_model.trim().into();
     p.drop_foreign_text_model();
     for (id, msg) in [
@@ -832,6 +873,19 @@ mod tests {
     }
 
     #[test]
+    fn lamp_schedule_patches_only_sent_fields() {
+        let mut s = Settings::default();
+        assert!(!s.lamp_schedule.enabled);
+        patch_settings(&mut s, &json!({"lamp_schedule": {"enabled": true, "lamp": "Лава-лампа", "from": "21:30"}})).unwrap();
+        assert_eq!((s.lamp_schedule.enabled, s.lamp_schedule.lamp.as_str(), s.lamp_schedule.from.as_str(), s.lamp_schedule.to.as_str()),
+            (true, "lava", "21:30", "07:00"));
+        for bad in [json!({"lamp": "torch"}), json!({"to": "25:00"}), json!({"enabled": "да"}), json!({"color": "red"}), json!({"to": "21:30"})] {
+            assert!(patch_settings(&mut s, &json!({"lamp_schedule": bad.clone()})).is_err(), "{bad}");
+        }
+        assert_eq!(s.lamp_schedule.to, "07:00");
+    }
+
+    #[test]
     fn orion_tuning_rejects_foreign_style() {
         let mut s = Settings::default();
         for model in ["midi", "mini3pro", "station2", "unknown"] {
@@ -852,6 +906,27 @@ mod tests {
         }
         assert!(patch_settings(&mut s, &json!({"led":{"music_display":"orion_unknown"}})).is_err());
         assert_eq!(json!(s.led.music_display), "off");
+    }
+
+    #[test]
+    fn music_sensitivity_and_smoothness_are_validated_and_saved() {
+        let mut s = Settings::default();
+        assert_eq!((s.led.music_sensitivity, s.led.music_smoothness), (100, 0));
+        patch_settings(&mut s, &json!({"led":{"music_sensitivity":45,"music_smoothness":70}})).unwrap();
+        assert_eq!((s.led.music_sensitivity, s.led.music_smoothness), (45, 70));
+        let saved = serde_json::to_value(&s).unwrap();
+        let back: Settings = serde_json::from_value(saved).unwrap();
+        assert_eq!((back.led.music_sensitivity, back.led.music_smoothness), (45, 70));
+        for bad in [json!(5), json!(101), json!("50"), json!(null)] {
+            assert!(patch_settings(&mut s, &json!({"led":{"music_sensitivity":bad}})).is_err(), "{bad}");
+        }
+        for bad in [json!(-1), json!(101), json!("50"), json!(null)] {
+            assert!(patch_settings(&mut s, &json!({"led":{"music_smoothness":bad}})).is_err(), "{bad}");
+        }
+        assert_eq!((s.led.music_sensitivity, s.led.music_smoothness), (45, 70));
+        // Старые настройки без новых полей получают прежнее поведение.
+        let old: Settings = serde_json::from_value(json!({"led":{"music":true,"music_mode":"cover_two","music_color":"#8d5cff","music_brightness":100,"music_display":"bars"}})).unwrap();
+        assert_eq!((old.led.music_sensitivity, old.led.music_smoothness), (100, 0));
     }
 
     #[test]

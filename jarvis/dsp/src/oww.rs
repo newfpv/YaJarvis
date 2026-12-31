@@ -244,6 +244,11 @@ impl OwwHead {
         self.seq
     }
 
+    /// Пороги уверенности для чувствительности 1–10, только для чтения.
+    pub fn thresholds(&self) -> [f32; 10] {
+        self.thresholds
+    }
+
     pub fn eval(&mut self, ring: &[Vec<f32>], sensitivity: i64) -> bool {
         self.eval_with_minimum(ring, sensitivity, 0.0)
     }
@@ -722,6 +727,11 @@ impl MultiOww {
     pub fn head_near_wake(&self, idx: usize) -> Option<crate::NearWake> {
         self.heads.get(idx)?.near_wake
     }
+
+    /// Пороги одной фразы для чувствительности 1–10.
+    pub fn head_thresholds(&self, idx: usize) -> Option<[f32; 10]> {
+        self.heads.get(idx).map(OwwHead::thresholds)
+    }
 }
 
 #[cfg(test)]
@@ -873,5 +883,19 @@ mod tests {
         assert!(multi.feed_with_tuning(&frame, Some((1, tuning))).is_none());
         assert_eq!(multi.feed_with_tuning(&frame, Some((1, tuning))).unwrap().0, 1);
         assert!(multi.head_near_wake(1).is_none());
+    }
+
+    #[test]
+    fn thresholds_are_the_ones_detection_uses() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let feat = std::fs::read(root.join("models/oww.bin")).unwrap();
+        let head = std::fs::read(root.join("models/wake_oww.bin")).unwrap();
+        let mut multi = MultiOww::load(&feat, &[&head], Box::new(|| 5)).unwrap();
+        let read = multi.head_thresholds(0).unwrap();
+        assert_eq!(read, multi.heads[0].thresholds);
+        assert!(read.iter().all(|t| (0.0..=1.0).contains(t)));
+        assert!(multi.head_thresholds(1).is_none());
+        multi.heads[0].thresholds[6] = 0.42;
+        assert_eq!(multi.head_thresholds(0).unwrap()[6], 0.42);
     }
 }

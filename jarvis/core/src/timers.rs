@@ -745,7 +745,30 @@ impl Timers {
         })
     }
 
+    /// Ответ о заданной длительности, а не о текущем остатке. Не изменяет таймеры.
+    fn configured_duration(&self, id: Option<&str>, query: &str) -> String {
+        let mut items: Vec<_> = self.list().into_iter()
+            .filter(|i| i.kind == Kind::Timer && (i.active() || i.paused_s.is_some()))
+            .filter(|i| id.is_none_or(|id| i.id == id)).collect();
+        if id.is_none() {
+            let q = format!(" {} ", norm(query));
+            let named: Vec<_> = items.iter().filter(|i| !i.label.is_empty()
+                && q.contains(&format!(" {} ", norm(&i.label)))).cloned().collect();
+            if !named.is_empty() { items = named; }
+        }
+        if items.is_empty() { return "Подходящих таймеров нет.".into(); }
+        items.iter().enumerate().map(|(pos, i)| {
+            let name = if i.label.is_empty() && items.len() > 1 {
+                format!("Таймер {}", pos + 1)
+            } else if i.label.is_empty() { "Таймер".into() }
+            else { format!("Таймер «{}»", i.label) };
+            format!("{name} поставлен на {}.{}", format_duration_spoken_ru(i.duration_s),
+                if i.paused_s.is_some() { " На паузе." } else { "" })
+        }).collect::<Vec<_>>().join(" ")
+    }
+
     fn control(&self, action: &str, query: &str, now: i64) -> String {
+        if action == "duration" { return self.configured_duration(None, query); }
         let items = self.list();
         // «Сбрось таймер» относится к секундомеру только при отсутствии обычных таймеров.
         if action == "cancel" && !items.iter().any(|i| i.kind == Kind::Timer) && !self.is_ringing() {
@@ -803,6 +826,24 @@ impl Timers {
                 format!("До будильника осталось {}.", format_duration_spoken_ru(i.remaining(now)))
             })
             .unwrap_or_else(|| "Активных будильников нет.".into())
+    }
+
+    /// «Сколько до напоминания»: ближайшее из активных, а при id или названии — подходящее.
+    fn until_reminder(&self, id: Option<&str>, label: &str, now: i64) -> String {
+        let items: Vec<Item> = self.list().into_iter()
+            .filter(|i| i.kind == Kind::Reminder && i.active()).collect();
+        let wanted = format!(" {} ", norm(label));
+        let found = items.iter()
+            .filter(|i| id.is_none_or(|v| v == i.id)
+                && (label.is_empty() || format!(" {} ", norm(&i.label)).contains(&wanted)))
+            .min_by_key(|i| i.deadline());
+        let Some(item) = found.or_else(|| items.iter().min_by_key(|i| i.deadline())) else {
+            return "Напоминаний нет.".into();
+        };
+        self.show_item(item);
+        let reply = format!("До напоминания «{}» осталось {}.",
+            item.label, format_duration_spoken_ru(item.remaining(now)));
+        if found.is_some() { reply } else { format!("Такого напоминания нет. Ближайшее: {reply}") }
     }
 
     pub fn start<F>(self: &Arc<Self>, tz_fn: impl Fn() -> jiff::Zoned + Send + 'static, on_fire: F)
@@ -1062,7 +1103,10 @@ impl Timers {
                 self.control(act,&label,now_u)
             }
             "remaining" if args["kind"] == "alarm" => self.until_alarm(now_u),
+            "remaining" if args["kind"] == "reminder" =>
+                self.until_reminder(args["id"].as_str().filter(|v| !v.is_empty()), &label, now_u),
             "remaining" => self.control(act,&label,now_u),
+            "duration" => self.configured_duration(args["id"].as_str().filter(|id| !id.is_empty()), &label),
             "snooze" => {
                 if self.ringing_dismiss_mode().is_some_and(|m| !m.allows_voice()) { return ALARM_BUTTON_ONLY_REPLY.into(); }
                 self.snooze(now_u, args["minutes"].as_i64().unwrap_or(10).saturating_mul(60))
@@ -1095,6 +1139,7 @@ impl Timers {
                             .ok();
                         json!({
                             "id": i.id, "kind": i.kind, "label": i.label,
+                            "duration_s": (i.kind == Kind::Timer).then_some(i.duration_s),
                             "remaining_s": i.remaining(now_u), "paused": i.paused_s.is_some(),
                             "at": z.map(|z| format!("{:02}:{:02}", z.hour(), z.minute()))
                         })
@@ -1698,10 +1743,19 @@ fn parse_clock_slice(words: &[&str]) -> Option<(u8, u8, usize)> {
     ((0..24).contains(&h) && (0..60).contains(&m)).then_some((h as u8, m as u8, used))
 }
 
+/// Просят разбудить: «разбуди», «можешь разбудить», но не «чтобы никого не разбудить» (#598).
+fn asks_to_wake(words: &[&str]) -> bool {
+    words.iter().enumerate().any(|(i, w)| w.starts_with("разбуд") && !i.checked_sub(1).is_some_and(|i| words[i] == "не"))
+}
+
 /// Возвращает `true`, если во фразе просят именно разбудить / поставить будильник, а не таймер.
 pub fn wants_alarm_not_timer(text: &str) -> bool {
     let n = norm(text);
-    let asks_wake = n.contains("разбуд") || n.contains("будильник");
+    let words: Vec<&str> = n.split_whitespace().collect();
+    // «Не надо будильник», «без будильника».
+    let alarm = words.iter().enumerate().any(|(i, w)| w.contains("будильник")
+        && !words[i.saturating_sub(2)..i].iter().any(|w| matches!(*w, "не" | "без")));
+    let asks_wake = asks_to_wake(&words) || alarm;
     let asks_timer = n.contains("таймер") || n.contains("засек");
     asks_wake && !asks_timer
 }
@@ -1796,6 +1850,27 @@ fn voice_reminder_repeat(words: &[&str], now: &jiff::Zoned) -> Option<TimerCmd> 
         });
     }
     None
+}
+
+/// Только вопросы о заданной длительности, без запросов на изменение таймера.
+/// «Сколько осталось» имеет прежний смысл, даже если во фразе есть «на сколько».
+pub(crate) fn asks_timer_duration(text: &str) -> bool {
+    let clean = norm(text);
+    let words: Vec<_> = clean.split_whitespace().collect();
+    if !words.iter().any(|w| w.starts_with("таймер"))
+        || words.iter().any(|w| w.starts_with("остал") || w.starts_with("остат"))
+        || words.iter().any(|w| matches!(*w, "не" | "поставь" | "поставить" | "создай" | "добавь"
+            | "установи" | "заведи" | "запусти" | "включи" | "сделай" | "отмени" | "удали"
+            | "убери" | "останови" | "выключи" | "отключи" | "продли" | "перенеси"
+            | "возобнови" | "перезапусти" | "ставить" | "ставь" | "ставят" | "продлить" | "перенести")) {
+        return false;
+    }
+    words.windows(2).any(|w| w == ["на", "сколько"])
+        || (words.iter().any(|w| w.starts_with("длительност") || w.starts_with("продолжительност"))
+            && !words.iter().any(|w| matches!(*w, "измени" | "увеличь" | "уменьши")))
+        || (words.iter().any(|w| *w == "сколько")
+            && words.iter().any(|w| w.starts_with("поставлен") || w.starts_with("установлен")
+                || matches!(*w, "поставил" | "поставила" | "поставили")))
 }
 
 pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
@@ -1913,6 +1988,7 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     // «Поставь таймер на 9 минут и скажи, сколько будет 12 на 12»: здесь две просьбы, и «сколько»
     // не про остаток. Такую фразу целиком разбирает модель, она умеет и поставить таймер, и ответить.
     if sets_timer_and_asks(&words) { return None; }
+    if asks_timer_duration(&clean) { return Some(TimerCmd::Control("duration",clean)); }
     if clean.contains("таймер") || clean == "сколько осталось" || clean == "сколько времени осталось" {
         let action = if clean.contains("сколько") || clean.contains("остаток") { Some("remaining") }
             else if clean.contains("на пауз") || clean.starts_with("пауза таймер") || clean.contains("приостанови") { Some("pause") }
@@ -1987,7 +2063,7 @@ pub fn parse_voice_command(text: &str, now: &jiff::Zoned) -> Option<TimerCmd> {
     }
 
     // Будильник: "разбуди ...", "поставь будильник на ..."
-    if object.first() == Some(&"будильник") || words.iter().any(|w| matches!(*w, "разбуди" | "разбудить")) {
+    if object.first() == Some(&"будильник") || words.iter().any(|w| matches!(*w, "разбуди" | "разбудить")) && asks_to_wake(&words) {
         let repeat_days = if clean.contains("по будням") || clean.contains("в будни") {
             vec![0, 1, 2, 3, 4]
         } else if clean.contains("по выходным") || clean.contains("в выходные") {
@@ -2387,6 +2463,38 @@ mod tests {
         let _ = std::fs::remove_file(p);
     }
 
+    /// #484: remaining с kind=reminder отвечал «Подходящих таймеров нет.», и модель ставила дубль.
+    #[test]
+    fn schedule_remaining_reports_the_nearest_reminder() {
+        let p = std::env::temp_dir().join(format!("remaining-{}.json", rand_hex(6)));
+        let z = test_now();
+        let t = Timers::open(&p);
+        let ask = |args: Value| t.handle_tool(&args, &z);
+        assert_eq!(ask(json!({"action":"remaining", "kind":"reminder"})), "Напоминаний нет.");
+
+        ask(json!({"action":"set_timer", "minutes":1}));
+        assert_eq!(ask(json!({"action":"remaining", "kind":"reminder"})), "Напоминаний нет.");
+
+        ask(json!({"action":"set_reminder", "seconds":900, "label":"Позвонить маме"}));
+        ask(json!({"action":"set_reminder", "seconds":330, "label":"Проверить рис"}));
+        let nearest = "До напоминания «Проверить рис» осталось 5 минут 30 секунд.";
+        assert_eq!(ask(json!({"action":"remaining", "kind":"reminder"})), nearest);
+
+        // Модель может назвать напоминание не слово в слово или прислать id.
+        let mum = "До напоминания «Позвонить маме» осталось 15 минут.";
+        assert_eq!(ask(json!({"action":"remaining", "kind":"reminder", "label":"маме"})), mum);
+        let id = t.list().into_iter().find(|i| i.label == "Позвонить маме").unwrap().id;
+        assert_eq!(ask(json!({"action":"remaining", "kind":"reminder", "id":id})), mum);
+
+        // Чужое название не выдаём за найденное, но и не прячем то, что стоит.
+        assert_eq!(ask(json!({"action":"remaining", "kind":"reminder", "label":"полить цветы"})),
+            format!("Такого напоминания нет. Ближайшее: {nearest}"));
+
+        // Вопрос про таймер по-прежнему отвечает про таймер.
+        assert_eq!(ask(json!({"action":"remaining", "kind":"timer"})), "Таймер — осталось 1 минута.");
+        let _ = std::fs::remove_file(p);
+    }
+
     #[test]
     fn schedule_cancel_reminder_never_removes_or_dismisses_timer() {
         let p = std::env::temp_dir().join(format!("cancel-{}.json", rand_hex(6)));
@@ -2648,6 +2756,43 @@ mod tests {
     }
 
     #[test]
+    fn configured_timer_duration_is_not_remaining() {
+        let path = std::env::temp_dir().join(format!("timers-duration-{}.json", rand_hex(6)));
+        let t = Timers::open(&path);
+        let now = test_now();
+        let u = now.timestamp().as_second();
+        let tea = t.add(Kind::Timer, u+120, 300, "чай".into(), vec![]);
+        let rice = t.add(Kind::Timer, u+60, 600, "рис".into(), vec![]);
+        t.timer_action(&rice.id, "pause", u).unwrap();
+        let before = t.list();
+        for phrase in ["на сколько поставлены таймеры", "Джарвис, скажи на сколько были поставлены таймеры",
+            "какая исходная длительность таймеров", "сколько минут поставил таймер чай"] {
+            assert!(matches!(parse_voice_command(phrase, &now), Some(TimerCmd::Control("duration", _))), "{phrase}");
+        }
+        for phrase in ["сколько осталось на таймере", "на сколько еще осталось таймеру", "сколько таймеров"] {
+            assert!(!asks_timer_duration(phrase), "{phrase}");
+        }
+        assert!(!asks_timer_duration("поставь таймер на пять минут"));
+        assert!(!asks_timer_duration("на сколько ставить таймер для яиц"));
+        assert!(!asks_timer_duration("на сколько продлить таймер"));
+        assert!(!asks_timer_duration("отмени таймер на сколько он поставлен"));
+        let all = t.handle_voice("на сколько поставлены таймеры", &now).unwrap();
+        assert!(all.contains("5 минут") && all.contains("10 минут") && all.contains("На паузе"), "{all}");
+        assert!(!all.contains("осталось"));
+        let named = t.handle_voice("на сколько поставлен таймер чай", &now).unwrap();
+        assert!(named.contains("5 минут") && !named.contains("10 минут"), "{named}");
+        assert!(t.handle_voice("сколько осталось на таймере чай", &now).unwrap().contains("2 минуты"));
+        let by_id = t.handle_tool(&json!({"action":"duration", "kind":"timer", "id":tea.id}), &now);
+        assert!(by_id.contains("5 минут") && !by_id.contains("10 минут"));
+        let values: Value = serde_json::from_str(&t.handle_tool(&json!({"action":"list", "kind":"timer"}), &now)).unwrap();
+        let first = values.as_array().unwrap().iter().find(|v| v["label"] == "чай").unwrap();
+        assert_eq!(first["duration_s"], 300);
+        assert_eq!(first["remaining_s"], 120);
+        assert_eq!(t.list(), before);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn paused_timer_and_snooze_survive_restart() {
         let p = std::env::temp_dir().join(format!("timers-{}.json", rand_hex(6)));
         let t = Timers::open(&p);
@@ -2883,6 +3028,11 @@ mod tests {
 
         assert!(wants_alarm_not_timer("Jarvis, разбуди меня через 10 часов."));
         assert!(!wants_alarm_not_timer("поставь таймер на 10 часов"));
+        // #598: «не разбудить» — не просьба разбудить.
+        let quiet = "Включи песню так, чтобы не разбудить человека, который спит. Важно его не разбудить.";
+        assert!(!wants_alarm_not_timer(quiet) && parse_voice_command(quiet, &now_1300).is_none());
+        assert!(!wants_alarm_not_timer("не надо будильник ставить, включи музыку"));
+        assert!(wants_alarm_not_timer("разбуди меня в 7 утра") && wants_alarm_not_timer("не забудь поставить будильник на 7"));
 
         let p = std::env::temp_dir().join(format!("jarvis-timers-relalarm-{}.json", rand_hex(6)));
         let t = Timers::open(&p);

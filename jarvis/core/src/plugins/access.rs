@@ -71,15 +71,22 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "ask" | "dialog.rephrase" => ("ask", Warn, "Ваша нейросеть", "Может сам задавать ей вопросы: это расходует ваш лимит или деньги на счёте"),
         "transcribe" => ("transcribe", Info, "Распознавание речи", "Может превращать в текст свои аудиофайлы. Микрофон не слышит"),
         "plugins" => ("plugins", Danger, "Другие плагины", "Может вызывать их функции: например, включать свет или музыку"),
+        "profiles.read" => ("profiles.read", Warn, "Список ассистентов",
+            "Видит только идентификаторы и имена настроенных ассистентов. Ключи, модели и тексты характеров не передаются"),
         "spectrum" => ("spectrum", Info, "Ритм музыки", "Видит громкость и частоты того, что играет"),
+        "speaker.volume" => ("speaker.volume", Info, "Громкость колонки", "Узнаёт, когда вы меняете громкость"),
         "led.rgb" => ("led.rgb", Info, "Подсветка колонки", "Может зажигать кольцо своим цветом"),
+        "display" => ("display", Info, "Часы колонки", "Может ненадолго показать на часах свой текст"),
         "station_diagnostics" => ("station_diagnostics", Warn, "Журналы колонки", "Видит состояние и часть настроек. Ключей и паролей там нет"),
         "dialog" => ("dialog", Info, "Окончание разговора", "Может закончить ваш разговор с ассистентом"),
         "dialog.start" | "dialog.listen" => ("microphone", Danger, "Начать разговор самому",
             "Может задать вопрос и включить микрофон для ответа. Заработает, только когда вы разрешите это на странице плагина"),
         "dialog.prompt" => ("dialog.prompt", Warn, "Характер разговора", "Может задать ассистенту роль на один разговор. Включается на странице плагина"),
+        "dialog.memory" => ("dialog.memory", Danger, "Память ассистента", "Может использовать сохранённые факты в разговоре со своим стилем. Включается отдельно на странице плагина"),
+        "dialog.tools" => ("dialog.tools", Danger, "Инструменты ассистента", "Может использовать инструменты ассистента в разговоре со своим стилем, включая действия сторонних плагинов. Включается отдельно"),
         "dialog.context" => ("dialog.context", Danger, "Ваши слова", "Получает текст ваших фраз и знает, узнала ли колонка ваш голос"),
         "dialog.complete" => ("dialog.complete", Info, "Ответ с задержкой", "Может вернуться с результатом позже"),
+        "journal.write" => ("journal.write", Warn, "Записи в ленту чата", "Может добавлять в чат веб-панели заметки со своим именем. Они не попадают в историю и память ассистента"),
         "music.pcm" => ("music.pcm", Info, "Звук колонки", "Играет через колонку"),
         _ => return None,
     })
@@ -239,11 +246,14 @@ fn needed(first: &str, second: Option<&str>) -> Option<&'static str> {
         ("transcribe", _) => "transcribe",
         ("udp", _) => "udp",
         ("plugins", _) => "plugins",
+        ("profiles", _) => "profiles.read",
         ("led", _) => "led.rgb",
+        ("display", _) => "display",
         ("station_diagnostics", _) => "station_diagnostics",
         ("music", Some("spectrum")) => "spectrum",
         ("dialog", Some("start")) => "dialog.start",
         ("dialog", Some("close" | "active")) => "dialog",
+        ("journal", Some("append")) => "journal.write",
         _ => return None,
     })
 }
@@ -308,8 +318,9 @@ const TRACES: &[(&str, Level, &str, &str, &[&str])] = &[
 
 /// Вызовы ядра, по которым видно необъявленное право.
 const CALLS: &[(&str, &str)] = &[
-    ("plugins.call", "plugins"), ("dialog.start", "dialog.start"), ("dialog.listen", "dialog.listen"),
+    ("plugins.call", "plugins"), ("profiles.list", "profiles.read"), ("dialog.start", "dialog.start"), ("dialog.listen", "dialog.listen"),
     ("dialog.announce", "say"), ("dialog.rephrase", "dialog.rephrase"), ("led.rgb.set", "led.rgb"),
+    ("journal.append", "journal.write"),
 ];
 
 /// Адреса из библиотек и документации, к работе плагина отношения не имеют.
@@ -569,5 +580,17 @@ mod tests {
         let mut m = manifest("lua", &["tools", "network"]);
         m.network_allow = vec!["a.com".into()];
         assert_eq!(scan(&m, &[]).keys(), ["network", "network:a.com"]);
+    }
+
+    #[test]
+    fn profiles_read_is_new_access_and_detected_when_undeclared() {
+        let old = manifest("lua", &["tools"]);
+        let mut new = old.clone();
+        new.permissions.push("profiles.read".into());
+        let extra = wider(&scan(&old, &[]), &scan(&new, &[]));
+        assert_eq!(ids(&extra.access), ["profiles.read"]);
+        assert_eq!(extra.access[0].level, Warn);
+        let undeclared = scan(&old, &[("main.lua", b"local p = jarvis.profiles.list()")]);
+        assert_eq!(ids(&undeclared.found), ["undeclared.profiles.read"]);
     }
 }

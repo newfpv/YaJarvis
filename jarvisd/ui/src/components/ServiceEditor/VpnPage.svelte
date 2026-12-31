@@ -94,7 +94,7 @@
       <label for="vpn-mode">Способ подключения</label>
       <span class="ctl">
         <span id="vpn-mode" class="seg vpn-choices" role="group" aria-label="Способ подключения">
-          {#each [["link", "Ссылка"], ["wg", "WireGuard"], ["subscriptions", "Подписки"]] as [kind, label] (kind)}
+          {#each [["link", "Ссылка"], ["wg", "WireGuard / AmneziaWG"], ["subscriptions", "Подписки"]] as [kind, label] (kind)}
             <button type="button" class:on={selected === kind} aria-pressed={selected === kind} disabled={saving}
               onclick={() => choose(kind)}>{label}</button>
           {/each}
@@ -103,7 +103,7 @@
     </div>
     {#if selected === "wg"}
       <div class="f">
-        <label for="wg-file">Файл WireGuard</label>
+        <label for="wg-file">Файл WireGuard / AmneziaWG</label>
         <span class="ctl">
           <label class="btn" class:disabled={saving} for="wg-file">{wgFile ? "Другой файл" : "Выбрать .conf"}</label>
           <button type="button" class="btn primary" disabled={!wgFile || saving} onclick={importProfile}>{vpn.set ? "Заменить" : "Подключить"}</button>
@@ -113,7 +113,7 @@
         {#if wgError}
           <small class="err" role="alert">{wgError}</small>
         {:else}
-          <small>{wgFile ? `Выбран ${wgFile.name}. ` : ""}Один Peer, адрес DNS внутри туннеля, до 32 КиБ. В файле есть закрытый ключ — не пересылайте его.</small>
+          <small>{wgFile ? `Выбран ${wgFile.name}. ` : ""}Файлы .conf для WireGuard и AmneziaWG распознаются автоматически. Один Peer, адрес DNS внутри туннеля, до 32 КиБ. В файле есть закрытый ключ — не пересылайте его.</small>
         {/if}
       </div>
     {:else if selected === "link"}

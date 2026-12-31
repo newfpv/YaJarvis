@@ -1,4 +1,6 @@
 use super::*;
+#[path = "lua_ws.rs"]
+pub(super) mod ws;
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use std::{collections::BTreeMap, io::Read};
 pub struct Timer {
@@ -140,6 +142,7 @@ fn resolve_http_client(
     is_service: bool,
     tls_roots: &[String],
     cached_client: &Mutex<Option<(Value, reqwest::Client)>>,
+    http1_only: bool,
 ) -> mlua::Result<reqwest::Client> {
     let host_arc = host.upgrade().ok_or_else(|| fail("хост завершился"))?;
     let route = if is_service {
@@ -189,6 +192,9 @@ fn resolve_http_client(
         );
     } else if is_service && (route.get("socks").is_some() || route.get("user").is_some() || route.get("pass").is_some()) {
         return Err(fail("неверный SOCKS VPN"));
+    }
+    if http1_only {
+        builder = builder.http1_only();
     }
     let client = builder.build().map_err(fail)?;
     *g = Some((route, client.clone()));
@@ -291,8 +297,9 @@ impl Fetcher {
         let mut content_type = None;
         let body = if let Some(b) = given("body") {
             let s = b.as_str().ok_or_else(|| fail("HTTP body должен быть строкой"))?;
-            if s.len() > 1024 * 1024 {
-                return Err(fail("HTTP body больше 1 МБ"));
+            // Как у body_base64: плагин распознавания кладёт фразу в JSON, а 45 с речи — это 1,9 МБ.
+            if s.len() > 3 * 1024 * 1024 {
+                return Err(fail("HTTP body больше 3 МБ"));
             }
             s.as_bytes().to_vec()
         } else if let Some(b) = given("body_base64") {
@@ -320,7 +327,7 @@ impl Fetcher {
         if headers.keys().any(|k| k.eq_ignore_ascii_case("content-type")) {
             content_type = None;
         }
-        let client = resolve_http_client(&self.host, &self.runtime, &self.plugin_id, self.is_service, &self.tls_roots, &self.client)?;
+        let client = resolve_http_client(&self.host, &self.runtime, &self.plugin_id, self.is_service, &self.tls_roots, &self.client, false)?;
         Ok(FetchRequest { client, url, method, timeout, headers, content_type, body, base64 })
     }
 
@@ -413,6 +420,7 @@ pub fn install(
     wall: Arc<Mutex<Instant>>,
     mailbox: mpsc::WeakSender<super::Request>,
     callbacks: Callbacks,
+    sockets: &ws::Sockets,
     ring: Arc<super::super::ring::Session>,
 ) -> mlua::Result<(Timers, Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>)> {
     api.set(
@@ -546,7 +554,7 @@ pub fn install(
             api.set(
                 "network_check",
                 lua.create_function(move |_, ()| {
-                    resolve_http_client(&host, &runtime, &plugin_id, true, &tls_roots, &cached_client)?;
+                    resolve_http_client(&host, &runtime, &plugin_id, true, &tls_roots, &cached_client, false)?;
                     Ok(true)
                 })?,
             )?;
@@ -561,6 +569,7 @@ pub fn install(
             tls_roots,
             client: cached_client,
         });
+        ws::install(lua, api, &fetcher, sockets, mailbox.clone())?;
         let (f, fetch_cpu, fetch_wall) = (fetcher.clone(), cpu.clone(), wall.clone());
         api.set("fetch", lua.create_function(move |lua, (url, options): (String, Option<Table>)| {
             let started = Instant::now();
@@ -761,6 +770,31 @@ pub fn install(
         })?)?;
         api.set("led", table)?;
     }
+    if m.permissions.iter().any(|p| p == "display") {
+        let table = lua.create_table()?;
+        table.set("capabilities", lua.create_function(|lua, ()| {
+            let kind = crate::led::clock_kind();
+            // Без часов поля `kind` нет вовсе: null в Lua — истина.
+            lua.to_value(&match kind {
+                Some(kind) => json!({"supported": true, "kind": kind, "digits": 4}),
+                None => json!({"supported": false, "digits": 0}),
+            })
+        })?)?;
+        // Не чаще двух раз в секунду и не дольше 15 с за раз: часы не должны стать экраном плагина.
+        let last: Arc<Mutex<Option<Instant>>> = Arc::default();
+        table.set("show", lua.create_function(move |_, (text, ms): (String, Option<f64>)| {
+            let now = Instant::now();
+            let mut last = last.lock().unwrap();
+            if last.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(500)) {
+                return Ok(false);
+            }
+            *last = Some(now);
+            let ms = ms.filter(|ms| ms.is_finite()).unwrap_or(5000.0).clamp(1000.0, 15000.0);
+            let text: String = text.chars().take(64).collect();
+            Ok(crate::led::show_on_clock(&text, Duration::from_millis(ms as u64)))
+        })?)?;
+        api.set("display", table)?;
+    }
     if m.permissions.iter().any(|p| p == "spectrum") {
         let table = lua.create_table()?;
         table.set(
@@ -810,7 +844,7 @@ pub fn install(
             let (h, id) = (host.clone(), m.id.clone());
             table.set(
                 "start",
-                lua.create_function(move |lua, (text, prompt): (mlua::Value, mlua::Value)| {
+                lua.create_function(move |lua, (text, prompt, options): (mlua::Value, mlua::Value, mlua::Value)| {
                     let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
                     let text = match &text {
                         mlua::Value::String(s) => s.to_str().ok(),
@@ -824,7 +858,25 @@ pub fn install(
                         },
                         _ => return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_prompt"})),
                     };
-                    lua.to_value(&host.dialog_start(&id, text.as_deref(), prompt.as_deref()))
+                    let options = match options {
+                        mlua::Value::Nil => None,
+                        mlua::Value::Table(table) => {
+                            let mut fields = serde_json::Map::new();
+                            for pair in table.pairs::<mlua::Value, mlua::Value>() {
+                                let (key, value) = pair?;
+                                let (mlua::Value::String(key), mlua::Value::Boolean(value)) = (key, value) else {
+                                    return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_options"}));
+                                };
+                                let Ok(key) = key.to_str() else {
+                                    return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_options"}));
+                                };
+                                fields.insert(key.to_string(), serde_json::Value::Bool(value));
+                            }
+                            Some(serde_json::Value::Object(fields))
+                        }
+                        _ => return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_options"})),
+                    };
+                    lua.to_value(&host.dialog_start(&id, text.as_deref(), prompt.as_deref(), options.as_ref()))
                 })?,
             )?;
         }
@@ -847,6 +899,37 @@ pub fn install(
     }
     if m.permissions.iter().any(|p| p == "plugins") {
         install_plugins(lua, api, m, &host, &stopped, &runtime, &cpu, &wall, mailbox, callbacks)?;
+    }
+    if m.permissions.iter().any(|p| p == "profiles.read") {
+        let table = lua.create_table()?;
+        let h = host.clone();
+        table.set(
+            "list",
+            lua.create_function(move |lua, ()| {
+                let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                lua.to_value(&host.profile_directory())
+            })?,
+        )?;
+        api.set("profiles", table)?;
+    }
+    if m.permissions.iter().any(|p| p == "journal.write") {
+        let table = lua.create_table()?;
+        let (h, stop, manifest) = (host.clone(), stopped.clone(), m.clone());
+        table.set(
+            "append",
+            lua.create_function(move |lua, (text, label): (String, Option<String>)| {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(fail("плагин остановлен"));
+                }
+                let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                let id = host.append_journal(&manifest, &text, label.as_deref()).map_err(fail)?;
+                let out = lua.create_table()?;
+                out.set("ok", true)?;
+                out.set("id", id)?;
+                Ok(out)
+            })?,
+        )?;
+        api.set("journal", table)?;
     }
     let audio = if m.provides("music") && m.permissions.iter().any(|p| p == "network") {
         let host_arc = host.upgrade().ok_or_else(|| fail("хост завершился"))?;

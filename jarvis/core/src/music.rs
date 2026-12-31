@@ -17,6 +17,20 @@ use std::{
     time::{Duration, Instant},
 };
 
+tokio::task_local! {
+    // Сервис выбирает сам плеер, в том числе по текущему треку и настройкам.
+    // Ограничение действует только в вызове инструмента, не во всём плеере.
+    pub(crate) static PROMPT_ACCESS: crate::plugins::dialog_access::PromptAccess;
+}
+
+fn check_prompt_access(provider: Option<&str>) -> Result<(), String> {
+    PROMPT_ACCESS.try_with(|access| {
+        if access.revoked() { return Err("Разрешение на разговор отозвано.".into()); }
+        if provider == Some(access.plugin()) { return Err("Музыкальный сервис инициатора недоступен в этом разговоре.".into()); }
+        Ok(())
+    }).unwrap_or(Ok(()))
+}
+
 /// Режим экрана часов во время воспроизведения (глобальный или запрошенный плагином).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -248,6 +262,25 @@ fn default_query(provider: &str) -> &'static str {
         "yandex-music" => "Моя волна",
         "youtube" => "Популярные музыкальные хиты",
         _ => "Музыка",
+    }
+}
+
+/// Сколько ждать музыку Алисы после просьбы голосом: она сначала отвечает, потом включает.
+pub(crate) const ALICE_START_WAIT: Duration = Duration::from_secs(12);
+/// О том, что музыка играет, мы знаем только из журналов Алисы, поэтому не утверждаем, что её нет.
+pub(crate) const ALICE_NOT_PLAYING: &str = "Попросил Алису, но музыки пока не слышно.";
+
+/// true, как только playing() сработал; false, если за window так и не сработал.
+pub(crate) async fn wait_until(window: Duration, playing: impl Fn() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + window;
+    loop {
+        if playing() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
@@ -589,6 +622,12 @@ impl Music {
         self.alice.lock().unwrap().playing()
     }
 
+    /// Ждёт, пока заиграет Алиса, не дольше window. Ждём асинхронно и без
+    /// start_lock: кнопки и другие команды в это время работают.
+    pub(crate) async fn wait_alice_start(&self, window: Duration) -> bool {
+        wait_until(window, || self.alice_playing()).await
+    }
+
     pub(crate) fn local_playing(&self) -> bool {
         self.state.lock().unwrap().playing || self.alice.lock().unwrap().playing()
     }
@@ -927,12 +966,19 @@ impl Music {
 
     /// Play при пустом плеере. Обычный play с текстом остаётся совместимым со
     /// старыми плагинами, новые могут выбрать собственную подборку по autoplay.
+    /// Кнопка панели: Алиса получает просьбу молча.
     pub async fn start_default(&self, host: &Host) -> Result<(), String> {
+        self.start_default_as(host, false).await.map(|_| ())
+    }
+
+    /// aloud — просьба голосом: Алиса отвечает вслух, как на «Алиса, включи музыку».
+    /// Ok(true) — просьба ушла Алисе, а заиграло ли, ещё неизвестно (см. wait_alice_start).
+    pub async fn start_default_as(&self, host: &Host, aloud: bool) -> Result<bool, String> {
         let _guard = self.start_lock.try_lock().map_err(|_| "Музыка уже запускается")?;
         crate::multiroom::house::local_start("start", false).await?;
         // Между отрисовкой кнопки и нажатием состояние могло измениться.
         if self.local_playing() {
-            return Ok(());
+            return Ok(false);
         }
         let preferred = self.preferred.get().map(|f| f()).unwrap_or_default();
         // На паузе не основной источник: просят музыку, а не продолжение старого трека.
@@ -941,13 +987,14 @@ impl Music {
         if (self.state().paused && !other_paused) || self.use_alice() {
             // Основной источник продолжаем, даже если Алису остановили позже него.
             let main = self.active_provider_id().filter(|id| *id == preferred && self.state().paused);
-            return self.transport_with_source(host, main.as_deref(), "resume", Value::Null).await;
+            return self.transport_with_source(host, main.as_deref(), "resume", Value::Null).await.map(|_| false);
         }
         if preferred == "alice" {
-            tokio::task::spawn_blocking(|| crate::alice::text("включи музыку", true))
+            log::info!("музыка: прошу Алису включить музыку (silent={})", !aloud);
+            tokio::task::spawn_blocking(move || crate::alice::text("включи музыку", !aloud))
                 .await
                 .map_err(|e| format!("Алиса недоступна: {e}"))??;
-            return Ok(());
+            return Ok(true);
         }
         let mut providers = host.music_providers();
         providers.sort_by_key(|provider| {
@@ -966,7 +1013,7 @@ impl Music {
         for provider in providers {
             let args = json!({"query":default_query(&provider.id),"autoplay":true});
             match self.call_resolved(host, provider, "play", args, true).await {
-                Ok(_) => return Ok(()),
+                Ok(_) => return Ok(false),
                 Err(error) => {
                     // Stop отменяет весь запуск, в том числе переход к другому сервису.
                     if cancel.has_changed().unwrap_or(true) || self.state().active || self.playing() {
@@ -1416,6 +1463,12 @@ impl Music {
         switch_active: bool,
         bump_seq: bool,
     ) -> Result<Value, String> {
+        // Проверяем выбранный сервис. Если убрать его из списка до выбора,
+        // команда «пауза» может достаться другому плееру.
+        check_prompt_access(Some(&target.id))?;
+        if switch_active && PROMPT_ACCESS.try_with(|_| ()).is_ok() {
+            check_prompt_access(self.active_provider_id().as_deref())?;
+        }
         if bump_seq {
             self.bump_transport_seq();
         }
@@ -1455,6 +1508,7 @@ impl Music {
             if let Some(prev_id) = prev_id
                 && prev_id != target.id
             {
+                check_prompt_access(Some(&prev_id))?;
                 if let Some(prev) = host.music_provider(&prev_id) {
                     self.leave(&prev_id);
                     let _ = tokio::time::timeout(
@@ -1476,6 +1530,7 @@ impl Music {
         if swipe { crate::led::transport_event(op); }
         let mut cancel = self.cancel.subscribe();
         let (timeout, cancellable) = call_timeout_secs(op);
+        check_prompt_access(Some(&target.id))?;
         let request = target.runtime.request(
             "music",
             json!({"op": op, "args": args}),
@@ -2486,6 +2541,58 @@ fn onto_source(t: &str) -> bool {
         .is_some_and(|to| !to.starts_with("следующ") && !to.starts_with("друг") && !to.ends_with('е'))
 }
 
+/// Команда паузы без перехвата вопросов и составных слов вроде «стоп-кран…»,
+/// «пауза в музыке…» или «приостановка…».
+fn is_pause_command(raw: &str, t: &str) -> bool {
+    if raw.trim_end().ends_with('?') {
+        return false;
+    }
+    if matches!(t, "пауза" | "стоп" | "stop" | "приостанови" | "приостановить") {
+        return true;
+    }
+    let normalized = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.starts_with("на паузу")
+        || normalized.starts_with("поставь на паузу")
+        || normalized.starts_with("останови музыку")
+    {
+        return true;
+    }
+    let mut words = normalized.split_whitespace();
+    let (Some(first), Some(second)) = (words.next(), words.next()) else {
+        return false;
+    };
+    let third = words.next().unwrap_or("");
+    let deferred_time = matches!(second, "через" | "спустя")
+        || (second == "после"
+            && ["песн", "трек", "сери", "видео", "ролик", "этой", "этого"]
+                .iter()
+                .any(|p| third.starts_with(p)))
+        || (second == "в"
+            && (third.starts_with(|c: char| c.is_ascii_digit())
+                || ["секунд", "минут", "полчаса", "полтора", "час", "полночь", "полдень", "утра", "вечера", "ночи"]
+                    .iter()
+                    .any(|p| third.starts_with(p))));
+    matches!(first, "стоп" | "пауза" | "приостанови" | "приостановить")
+        && (deferred_time
+            || [
+                "музык",
+                "трек",
+                "песн",
+                "видео",
+                "ролик",
+                "подкаст",
+                "плеер",
+                "радио",
+                "воспроизвед",
+                "книг",
+                "аудиокниг",
+                "ютуб",
+                "youtube",
+            ]
+            .iter()
+            .any(|p| second.starts_with(p)))
+}
+
 pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
     let lowered = text
         .to_lowercase()
@@ -2572,15 +2679,7 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
     {
         return simple("resume", "Продолжаю.");
     }
-    if starts(&[
-        "пауза",
-        "на паузу",
-        "поставь на паузу",
-        "останови музыку",
-        "приостанов",
-        "стоп",
-    ]) || t == "stop"
-    {
+    if is_pause_command(text, &t) {
         return simple("pause", "Пауза.");
     }
     if starts(&["выключи музыку", "выключи песню", "выруби музыку"])
@@ -3110,6 +3209,7 @@ impl Music {
     /// Возвращает ссылку и название текущего (или недавно поставленного на паузу) трека для будильника.
     pub async fn current_alarm_stream(&self, host: &Host) -> Result<(String, String), String> {
         let mut provider_id = self.active_provider_id();
+        check_prompt_access(provider_id.as_deref())?;
         let mut st = self.state();
         let active_or_recent = st.playing || st.paused || st.active || self.paused_recently();
         if active_or_recent
@@ -3162,6 +3262,8 @@ pub async fn set_current_track_as_default_alarm(
         Ok(v) => v,
         Err(msg) => return msg,
     };
+    // За время запроса состояния плеера владелец мог отозвать разрешение.
+    if let Err(reason) = check_prompt_access(None) { return reason; }
     if let Err(e) = store.update(|s| -> std::io::Result<()> {
         s.alarm_stream_url = canonical_url.clone();
         Ok(())
@@ -3708,6 +3810,26 @@ fn merge_histories(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn alice_start_wait_ends_when_music_starts_or_after_the_window() {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // #159: ждём музыку Алисы не дольше окна и выходим сразу, как она заиграла.
+        let playing = Arc::new(AtomicBool::new(false));
+        let flag = playing.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        assert!(wait_until(Duration::from_secs(5), || playing.load(Ordering::SeqCst)).await);
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        let t0 = Instant::now();
+        assert!(!wait_until(Duration::from_millis(400), || false).await);
+        assert!(t0.elapsed() >= Duration::from_millis(400));
+        assert!(!Music::default().wait_alice_start(Duration::from_millis(100)).await);
+    }
+
     #[tokio::test]
     async fn now_playing_names_the_artist_and_album() {
         use super::*;
@@ -4717,8 +4839,34 @@ mod tests {
             "следующий вопрос",
             "сначала включи свет",
             "продолжи рассказ",
+            "Стоп-кран в машине какого цвета?",
+            "Стоп-кран в самолёте какого цвета",
+            "Стоп, кран в машине какого цвета?",
+            "Стоп-сигнал не работает",
+            "Пауза в музыке называется фермата?",
+            "Приостановка работы сервиса",
         ] {
             assert!(command(non_music).is_none(), "must NOT treat as music control: {non_music}");
+        }
+
+        for pause_phrase in [
+            "пауза",
+            "Стоп.",
+            "Джарвис, стоп",
+            "Стоп, музыка",
+            "стоп трек",
+            "на паузу",
+            "поставь на паузу",
+            "останови музыку",
+            "приостанови",
+            "приостанови музыку",
+            "приостановить воспроизведение",
+            "пауза через 2 минуты",
+            "стоп через 10 минут",
+            "пауза в 23:00",
+            "пауза после этой песни",
+        ] {
+            assert_eq!(command(pause_phrase).map(|(op, _, _)| op), Some("pause"), "{pause_phrase}");
         }
     }
 
@@ -4893,7 +5041,7 @@ mod tests {
         let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
         let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
         let music = Music::default();
-        std::fs::write(dir.join("alarm_custom.wav"), b"RIFF").unwrap();
+        std::fs::write(dir.join("alarm-sound.bin"), b"RIFF").unwrap();
         music.event_from(
             "youtube",
             "music.state",
@@ -4903,6 +5051,11 @@ mod tests {
                 "cur": {"ID": "dQw4w9WgXcQ", "Title": "Never Gonna Give You Up", "Author": "Rick Astley"}
             }),
         );
+
+        let access = crate::plugins::dialog_access::PromptAccess::new(&host, "removed", Default::default());
+        let refused = PROMPT_ACCESS.scope(access, set_current_track_as_default_alarm(&music, &host, &store, &dir)).await;
+        assert!(refused.contains("отозвано"), "{refused}");
+        assert!(store.get().alarm_stream_url.is_empty() && crate::sounds::has_custom_alarm_sound(&dir));
 
         let reply = set_current_track_as_default_alarm(&music, &host, &store, &dir).await;
         assert_eq!(reply, "Поставил «Rick Astley — Never Gonna Give You Up» на будильник по умолчанию.");

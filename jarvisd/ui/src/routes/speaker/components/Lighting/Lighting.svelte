@@ -62,16 +62,22 @@
   let available = $derived(($speaker?.speaker || S.speaker).leds);
   let station2 = $derived(($speaker?.speaker || S.speaker).model_id === "station2");
   let brightnessLabel = $derived(station2 ? "Яркость панели" : "Яркость кольца");
+  let musicLabel = $derived(station2 ? "Подсветка панели при воспроизведении" : "Кольцо в такт музыке");
+  let availableMusicModes = $derived(station2 ? musicModes.filter(([id]) => id !== "alice") : musicModes);
   const controller = new AbortController();
   const { signal } = controller;
   const led = S.settings.led || {};
   let enabled = $state(!!led.enabled);
   let style = $state(led.style === "native" ? "native" : "builtin");
   let musicLighting = $state(led.music !== false);
-  let musicMode = $state(led.music_mode || "cover_two");
+  let savedMusicMode = $state(led.music_mode || "cover_two");
+  let musicMode = $derived(station2 && savedMusicMode === "alice" ? "custom" : savedMusicMode);
   let usesCover = $derived(["cover_one", "cover_two", "cover_three", "gradient"].includes(musicMode));
+  let musicColorLabel = $derived(usesCover ? "Цвет без обложки" : station2 ? "Цвет панели" : "Цвет капель");
   let musicColor = $state(led.music_color || "#8d5cff");
   let musicBrightness = $state(led.music_brightness || 100);
+  let musicSensitivity = $state(led.music_sensitivity ?? 100);
+  let musicSmoothness = $state(led.music_smoothness ?? 0);
   let ringBrightness = $state(led.brightness || 45);
   let clockOptions = $derived(S.speaker.model_id === "station3"
     ? [clockDisplayStyles[0], ...orionStyles, ...clockDisplayStyles.slice(1)] : clockDisplayStyles);
@@ -85,6 +91,8 @@
   let aliceAnimations = $state(led.alice_animations !== false);
   let withAlice = $derived(!S.settings.standalone_no_alice);
   let lamp = $state(null);
+  const plan = S.settings.lamp_schedule || {};
+  let lampPlan = $state({ enabled: !!plan.enabled, lamp: plan.lamp || "night", from: plan.from || "22:00", to: plan.to || "07:00" });
   let ownLamps = $state([]);
   let lampsKnown = false;
   let lightSensor = $state(null);
@@ -154,6 +162,35 @@
     }
   }
 
+  /** Расписание ночника: шлём только изменённое, остальное ядро оставит как было. */
+  async function changePlan(patch) {
+    if (saving) return;
+    saving = "lamp_schedule";
+    try {
+      await api("PUT", "/api/settings", { lamp_schedule: patch }, { signal });
+      if (signal.aborted) return;
+      lampPlan = { ...lampPlan, ...patch };
+      await reload();
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      saving = "";
+    }
+  }
+
+  function enablePlan(enabled) {
+    // На Мини есть только лава-лампа: ночника по умолчанию там нет.
+    const own = ownLamps.some(([id]) => id === lampPlan.lamp);
+    void changePlan(enabled && !own ? { enabled, lamp: ownLamps[0][0] } : { enabled });
+  }
+
+  function changePlanTime(event, key) {
+    const input = event.currentTarget;
+    const value = input.value;
+    input.value = lampPlan[key];
+    if (value) void changePlan({ [key]: value });
+  }
+
   async function preview(mode) {
     if (saving) return;
     saving = "preview";
@@ -192,6 +229,32 @@
       <SettingSelect id="led-lamp" label="Ночник и лампы" value={lamp || ""} options={[["", "Выключен"], ...ownLamps]}
         disabled={!!saving} onchange={(id) => setLamp(id || null)} />
     </div>
+  {/if}
+  {#if ownLamps.length}
+    <div class="f">
+      <label for="led-lamp-plan">Лампа по расписанию</label>
+      <SettingSelect id="led-lamp-plan" label="Лампа по расписанию" value={lampPlan.enabled} disabled={!!saving} onchange={enablePlan} />
+      <small>Загорается вечером и гаснет утром, в течение минуты после заданного времени. Если ночью выключить лампу или сменить её, до утра расписание её не трогает. Но после перезапуска Джарвиса она загорится снова.</small>
+    </div>
+    {#if lampPlan.enabled}
+      {#if ownLamps.length > 1}
+        <div class="f">
+          <label for="led-lamp-plan-lamp">Какую лампу</label>
+          <SettingSelect id="led-lamp-plan-lamp" label="Лампа по расписанию" options={ownLamps} value={lampPlan.lamp}
+            disabled={!!saving} onchange={(id) => changePlan({ lamp: id })} />
+        </div>
+      {/if}
+      <div class="f">
+        <label for="led-lamp-plan-from">Время</label>
+        <span class="ctl">
+          <input type="time" id="led-lamp-plan-from" aria-label="Включать в" value={lampPlan.from} disabled={!!saving}
+            onchange={(event) => changePlanTime(event, "from")}>
+          <span>–</span>
+          <input type="time" aria-label="Выключать в" value={lampPlan.to} disabled={!!saving}
+            onchange={(event) => changePlanTime(event, "to")}>
+        </span>
+      </div>
+    {/if}
   {/if}
 {/snippet}
 
@@ -298,17 +361,23 @@
         <div class="sec-h"><h2>Музыка</h2></div>
         <div class="sec-b">
           <div class="f">
-            <label for="led-music">Кольцо в такт музыке</label>
-            <SettingSelect id="led-music" label="Кольцо в такт музыке" value={musicLighting} disabled={!!saving}
+            <label for="led-music">{musicLabel}</label>
+            <SettingSelect id="led-music" label={musicLabel} value={musicLighting} disabled={!!saving}
               onchange={(next) => toggle(next, "music", (v) => musicLighting = v)} />
           </div>
           {#if musicLighting}
             <div class="f">
               <label for="led-music-mode">Цвет и режим</label>
-              <SettingSelect id="led-music-mode" label="Цвет и режим" options={musicModes} value={musicMode} disabled={!!saving}
-                onchange={(id) => change("music_mode", { music_mode: id }, () => musicMode = id)} />
+              <SettingSelect id="led-music-mode" label="Цвет и режим" options={availableMusicModes} value={musicMode} disabled={!!saving}
+                onchange={(id) => change("music_mode", { music_mode: id }, () => savedMusicMode = id)} />
               <small>
-                {#if musicMode === "alice"}Анимации спектра из прошивки Алисы: её палитра и движения.
+                {#if station2}
+                  {#if musicMode === "rgb"}По панели движется разноцветная волна.
+                  {:else if musicMode === "custom"}Панель и логотип пульсируют выбранным цветом.
+                  {:else if musicMode === "gradient"}Волна переливается оттенками главного цвета обложки.
+                  {:else}Волна использует цвета обложки трека.{/if}
+                  {#if usesCover}Если обложки нет, используется цвет ниже.{/if}
+                {:else if musicMode === "alice"}Анимации спектра из прошивки Алисы: её палитра и движения.
                 {:else if musicMode === "rgb"}Бас загорается красным и оранжевым, середина — зелёным, высокие частоты — синим и фиолетовым. На ударах волна ускоряется.
                 {:else if musicMode === "custom"}Все капли одного выбранного цвета.
                 {:else if musicMode === "gradient"}Главный цвет обложки переливается близкими оттенками. На сильных ударах баса вспыхивают белые огоньки.
@@ -317,7 +386,7 @@
                 {:else if musicMode === "cover_two"}Первый цвет отвечает за бас, второй за середину и верха.
                 {:else}Три цвета обложки для баса, середины и высоких частот.{/if}
                 Если оттенков меньше, используются только те, что есть.{/if}
-                {#if usesCover} Пока обложки нет, кольцо пульсирует выбранным ниже цветом.{/if}
+                {#if !station2 && usesCover} Пока обложки нет, кольцо пульсирует выбранным ниже цветом.{/if}
               </small>
             </div>
             {#if musicMode === "alice"}
@@ -329,9 +398,9 @@
             {/if}
             {#if musicMode === "custom" || usesCover}
               <div class="f">
-                <label for="led-music-color">{usesCover ? "Цвет без обложки" : "Цвет капель"}</label>
+                <label for="led-music-color">{musicColorLabel}</label>
                 <label class={styles.colorPick}>
-                  <input id="led-music-color" type="color" value={musicColor} disabled={!!saving} aria-label={usesCover ? "Цвет без обложки" : "Цвет капель"}
+                  <input id="led-music-color" type="color" value={musicColor} disabled={!!saving} aria-label={musicColorLabel}
                     onchange={(event) => {
                       const next = event.currentTarget.value;
                       if (next !== musicColor) void change("music_color", { music_color: next }, () => musicColor = next);
@@ -342,8 +411,20 @@
             {/if}
             <div class="f">
               <label for="led-music-brightness">Яркость</label>
-              <SettingRange id="led-music-brightness" label="Яркость капель" min={5} max={100} step={5} value={musicBrightness} format={percent}
+              <SettingRange id="led-music-brightness" label={station2 ? "Яркость панели при воспроизведении" : "Яркость капель"} min={5} max={100} step={5} value={musicBrightness} format={percent}
                 onchange={(value) => change("music_brightness", { music_brightness: value }, () => musicBrightness = value)} />
+            </div>
+            <div class="f">
+              <label for="led-music-sensitivity">Чувствительность</label>
+              <SettingRange id="led-music-sensitivity" label="Чувствительность" min={10} max={100} step={5} value={musicSensitivity} format={percent}
+                onchange={(value) => change("music_sensitivity", { music_sensitivity: value }, () => musicSensitivity = value)} />
+              <small>Чем ниже, тем спокойнее кольцо: вспыхивает только на сильных ударах и меньше дёргается от каждого звука.</small>
+            </div>
+            <div class="f">
+              <label for="led-music-smoothness">Плавность</label>
+              <SettingRange id="led-music-smoothness" label="Плавность" min={0} max={100} step={5} value={musicSmoothness} format={percent}
+                onchange={(value) => change("music_smoothness", { music_smoothness: value }, () => musicSmoothness = value)} />
+              <small>Чем выше, тем мягче нарастание и дольше затухание: свет разгорается и гаснет плавно, без резких вспышек.</small>
             </div>
           {/if}
           {#if supportsDisplay}

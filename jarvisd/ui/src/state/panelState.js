@@ -54,6 +54,8 @@ export async function readJournal(signal) {
     speaker.set({ ...S });
   }
   S.sys = data.sys || {};
+  // Тему сменили голосом или в другой вкладке: показываем её сразу.
+  if (S.panel?.theme && data.theme_revision >= 0 && data.theme_revision !== S.panel.theme.revision) void reload().catch(() => {});
   if (data.active && S.active !== data.active) {
     S.active = data.active;
     speaker.set({ ...S });

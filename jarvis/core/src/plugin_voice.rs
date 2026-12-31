@@ -66,6 +66,7 @@ pub struct PluginVoice {
     rt: tokio::runtime::Handle,
     tools: Option<Arc<Tools>>,
     prompt_access: Option<PromptAccess>,
+    prompt_tools: std::sync::OnceLock<Vec<String>>,
     pending: Mutex<Vec<i16>>,
     output: Mutex<scope::Output>,
     out_rx: Mutex<Option<Receiver<Vec<i16>>>>,
@@ -115,6 +116,7 @@ impl PluginVoice {
             rt: rt.clone(),
             tools: o.tools.clone(),
             prompt_access: o.prompt_access.take(),
+            prompt_tools: Default::default(),
             pending: Mutex::default(),
             output: Mutex::new(scope::Output::new(tx)),
             out_rx: Mutex::new(Some(rx)),
@@ -135,6 +137,7 @@ impl PluginVoice {
     }
 
     fn cancel(&self) {
+        if let Some(access) = &self.prompt_access { access.close(); }
         self.cancelled.store(true, Ordering::SeqCst);
         self.wake.notify_one();
     }
@@ -175,12 +178,15 @@ impl PluginVoice {
                 None => (String::new(), Vec::new()),
             };
             let mut instructions = if context.is_empty() { o.instructions } else { format!("{}\n{context}", o.instructions) };
-            instructions.push_str(&crate::bio::speaker_note(o.speaker).await);
+            instructions.push_str(&crate::bio::speaker_note(o.speaker, true).await);
             (instructions, tools)
         };
         if revoked() || self.cancelled.load(Ordering::SeqCst) {
             let _ = started.send(Err("разговор отменён".into()));
             return self.finish();
+        }
+        if self.prompt_access.is_some() {
+            let _ = self.prompt_tools.set(tools.iter().filter_map(|d| d["name"].as_str().map(str::to_owned)).collect());
         }
         SESSIONS.lock().unwrap().insert(self.id.clone(), Arc::downgrade(&self));
         let mut params = json!({
@@ -247,6 +253,7 @@ impl PluginVoice {
                 break;
             }
         }
+        if let Some(access) = &self.prompt_access { access.close(); }
         self.output.lock().unwrap().tx.take();
         SESSIONS.lock().unwrap().remove(&self.id);
         let mut closing = json!({"id": self.id});
@@ -368,6 +375,11 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
     let s = session(plugin, &p).ok_or("Разговор уже закрыт")?;
     let tools = s.tools.as_ref().ok_or("Инструменты недоступны в этом разговоре")?;
     let name = p["name"].as_str().filter(|n| !n.is_empty()).ok_or("Нужно имя инструмента")?.to_string();
+    if let Some(access) = &s.prompt_access
+        && (!access.options().tools || access.revoked() || !s.prompt_tools.get().is_some_and(|names| names.contains(&name)))
+    {
+        return Err("Инструмент недоступен в этом разговоре".into());
+    }
     let arguments = match &p["arguments"] {
         Value::String(raw) => raw.clone(),
         Value::Null => "{}".into(),
@@ -384,7 +396,7 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
     if !s.dialog.can_delegate() && !s.dialog.wait_for_plugin_reply(s.dialog.user_turn_snapshot().has_recent_input).await {
         return Ok(json!({"result": "Человек ещё не ответил. Ничего не выполняй до его ответа."}));
     }
-    if s.cancelled.load(Ordering::SeqCst) {
+    if s.cancelled.load(Ordering::SeqCst) || s.prompt_access.as_ref().is_some_and(PromptAccess::revoked) {
         return Err("Разговор уже закрыт".into());
     }
     if matches!(name.as_str(), "home_assistant" | "smart_home" | "smart_life" | "xiaomi_home") {
@@ -404,7 +416,7 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
     let _working = Working(&s.dialog);
     let result = match tools.taken_by_speaker(&name, &arguments).await {
         Some(reply) => reply,
-        None => match s.dialog.deferred.native(tokio::time::timeout(Duration::from_secs(limit), tools.call(&name, &arguments))).await {
+        None => match s.dialog.deferred.native(tokio::time::timeout(Duration::from_secs(limit), tools.call_except(&name, &arguments, Some(plugin)))).await {
             Ok(result) => result,
             Err(_) => {
                 if name == "play_music" {
@@ -414,7 +426,7 @@ pub async fn on_tool(plugin: &str, p: Value) -> Result<Value, String> {
             }
         },
     };
-    if s.cancelled.load(Ordering::Acquire) || s.dialog.stop_requested() {
+    if s.cancelled.load(Ordering::Acquire) || s.dialog.stop_requested() || s.prompt_access.as_ref().is_some_and(PromptAccess::revoked) {
         return Err("Разговор закрыт".into());
     }
     log::info!("{plugin}: вызов инструмента завершён");
@@ -530,7 +542,7 @@ async fn revoked_prompt_does_not_open_a_realtime_provider() {
     let dir = std::env::temp_dir().join(format!("jarvis-realtime-{}", new_id()));
     let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
     let s = PluginVoice::open(&tokio::runtime::Handle::current(), Open {
-        prompt_access: Some(PromptAccess::new(&host, "talker")),
+        prompt_access: Some(PromptAccess::new(&host, "talker", Default::default())),
         host, plugin: "voice".into(), tools: None, plugin_started: true,
         journal: Arc::new(Journal::default()), instructions: "Отвечай кратко".into(),
         voice: String::new(), model: String::new(), language: "ru".into(), options: Ok(None), web_search: false, speaker: None,

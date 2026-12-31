@@ -36,6 +36,8 @@ pub fn mode_clock(mode: Mode) -> Option<Arc<ClockAnim>> {
 pub enum Picture {
     Anim(Arc<ClockAnim>),
     Still(Frame),
+    /// Короткий показ текста: до 4 знаков стоит, длиннее бежит строкой.
+    Text(crate::led_midi::TrackTitle),
 }
 
 /// Разовый показ поверх часов и кольца.
@@ -60,6 +62,18 @@ impl Show {
         Self::new(clock(name), crate::led_scene::system_pattern(&format!("oknix/{name}.led")))
     }
 
+    /// Короткий показ текста на часах (плагин, погода). Строка бежит с начала показа.
+    pub fn text(mut text: crate::led_midi::TrackTitle, lasts: Duration) -> Self {
+        let start = Instant::now();
+        text.restart(start);
+        Self { clock: Some(Picture::Text(text)), ring: None, over_alice: false, start, lasts }
+    }
+
+    /// Показ текста: он уступает часы таймеру, разговору и выключенному микрофону.
+    pub fn note(&self) -> bool {
+        matches!(self.clock, Some(Picture::Text(_)))
+    }
+
     pub fn temperature(t: i32) -> Self {
         Self { clock: Some(Picture::Still(temperature_frame(t))), ring: None, over_alice: false, start: Instant::now(), lasts: TEMPERATURE }
     }
@@ -73,6 +87,7 @@ impl Show {
         Some(match self.clock.as_ref()? {
             Picture::Anim(anim) => anim.frame_at(at.as_secs_f64()),
             Picture::Still(frame) => *frame,
+            Picture::Text(text) => text.frame(self.start + at, 100),
         })
     }
 }

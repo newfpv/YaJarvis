@@ -21,6 +21,14 @@
   }
 
   const effortLabels = { none: "не думать", low: "немного", medium: "средне", high: "долго", xhigh: "очень долго", max: "максимум" };
+  const geminiThinkingOptions = [
+    ["minimal", "Минимум (по умолчанию, быстрее)"],
+    ["low", "Немного"],
+    ["medium", "Средне"],
+    ["high", "Долго"],
+    ["xhigh", "Очень долго (Gemini 4 Neon/Hydrogen)"],
+    ["auto", "По умолчанию модели"],
+  ];
   const llmPlaceholders = { gemini: "gemini-3.8-flash", grok: "grok-4-1-fast-non-reasoning" };
   const defaultAgentPresets = [
     { id: "gemini-3.8-flash", name: "Gemini 3.8 Flash (Interactions)", description: "Агент с серверной памятью (работает на бесплатных ключах; при лимите поиска отвечает без поиска)" },
@@ -389,6 +397,16 @@
       {/if}
     {/if}
 
+    {#if engineReady && usesGemini && !agentEnabled && !(profile.engine === "gemini" && profile.llm_plugin)}
+      <div class="f">
+        <label for="p-gemini-thinking">Сколько думать (Gemini) {@html tip("Управляет глубиной размышлений текстовой модели Gemini. «Минимум» даёт самый быстрый отклик на Gemini 3.6 / 3.5 Flash и Flash-Lite; на моделях без minimal (например Gemini 3.8 Flash) автоматически используется «Немного».")}</label>
+        <SettingSelect id="p-gemini-thinking" label="Сколько думать (Gemini)"
+          value={profile.gemini_thinking_level || "minimal"}
+          options={geminiThinkingOptions}
+          onchange={(next) => onedit({ gemini_thinking_level: next })} />
+      </div>
+    {/if}
+
     {#if engineReady && usesGemini}
       <div class="f">
         <label for="p-gemini-agent">Gemini Agent {@html tip("Подключить готового или своего агента Gemini (Interactions API, включая Deep Research). В живом разговоре становится инструментом ask_gemini_agent, а в переписке и классическом режиме отвечает напрямую.")}</label>
@@ -449,6 +467,15 @@
       </div>
       {#if profile.tts_engine !== "none"}
         {@render stageModel("tts", "Модель озвучки", ttsKind, models.tts[ttsKind])}
+      {/if}
+      {#if profile.tts_engine === "gemini" && S.settings?.gemini_tts_stream_allowed}
+        <div class="f">
+          <label for="p-gemini-tts-stream">Использовать потоковый TTS</label>
+          <SettingSelect id="p-gemini-tts-stream" label="Использовать потоковый TTS"
+            value={Boolean(profile.gemini_tts_stream)}
+            onchange={(next) => onedit({ gemini_tts_stream: next })} />
+          <small>Озвучивает ответ по предложениям по мере генерации. Увеличивает число обращений к Gemini TTS.</small>
+        </div>
       {/if}
     {/if}
     {#if engineReady && ttsProvider === "elevenlabs"}

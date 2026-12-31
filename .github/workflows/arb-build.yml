@@ -1,0 +1,35 @@
+name: Arb build (aarch64)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  station:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run build:panel
+      - run: rustup update stable
+      - run: rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf armv7-unknown-linux-gnueabihf
+      - run: sudo apt-get install -y libclang-dev
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.15.2
+      - run: cargo test --locked --workspace --all-features --exclude jarvis-setup
+        working-directory: jarvis
+      - run: sh build.sh
+        env:
+          VERSION: v0.11.9-arb2
+          REPO: ${{ github.repository }}
+          JARVIS_UI: ${{ github.workspace }}/build/ui/panel
+          STATION_ARCHES: arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: station-arm64-arb
+          path: build/release/
+          if-no-files-found: error

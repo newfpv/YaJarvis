@@ -88,6 +88,11 @@ impl Engine {
             if crate::bluetooth::asks_status(command) {
                 return Ok(crate::bluetooth::status_reply().await);
             }
+            let ambilight_command = crate::engine::ambilight_command(text, &phrase);
+            if let Some(answer) = crate::ambilight::voice(ambilight_command) {
+                *iot_sound.lock().unwrap() = Some(command.to_string());
+                return Ok(answer);
+            }
             // Вслух — как голосом: Алиса ответит сама, пустой ответ это и значит.
             let answer = if speak { crate::multiroom::house::command_with_transcript(command, text).await }
                 else { crate::multiroom::house::typed_command(command, text).await };

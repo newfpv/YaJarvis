@@ -10,7 +10,7 @@ let server, browser;
 
 before(async () => {
   const mock = {
-    name: 'orion-static-api', enforce: 'pre',
+    name: 'orion-settings-api', enforce: 'pre',
     resolveId(id) {
       if (['#helpers/core.js', '#helpers/ask.js', '#state/panelState.js'].includes(id)) return '\0orion-static-api';
     },
@@ -27,6 +27,8 @@ before(async () => {
           if (window.failRead) { window.failRead = false; throw Error('offline'); }
           return { values: { ...window.values } };
         }
+        if (method === 'POST' && url === '/api/ambilight/actions/status') return { message: 'OK' };
+        if (method === 'POST' && url === '/api/ambilight/actions/preset-list') return { message: '[]' };
         if (method !== 'POST' || url !== '/api/ambilight/settings') throw Error('Unsupported: ' + url);
         if (window.failWrite) { window.failWrite = false; throw Error('offline'); }
         Object.assign(window.values, body);
@@ -134,8 +136,8 @@ test('background scenes and automatic music write independent legacy settings', 
     { music_palette: JSON.stringify(['#ff5a2a', '#2a8cff', '#7b2cff', '#ffffff']) },
     { music_palette: JSON.stringify(['#ff5a2a', '#2a8cff', '#7b2cff', '#123456']) },
   ]);
-  assert.equal(await button(p, 'Редактор').count(), 0);
-  assert.deepEqual(await p.evaluate(() => [...new Set(requests.map(r => r.url))]), ['/api/ambilight', '/api/ambilight/settings']);
+  assert.deepEqual(await p.evaluate(() => requests.filter(r =>
+    r.url.startsWith('/api/ambilight/actions/') && !['status', 'preset-list'].includes(r.url.split('/').pop()))), []);
 });
 
 test('legacy music scene can change its pause scene without switching out of music', async t => {

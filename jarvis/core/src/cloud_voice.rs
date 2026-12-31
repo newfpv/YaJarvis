@@ -966,7 +966,7 @@ impl Voice {
                     }
                     music_turn.observe_tool(&name, &args, &outcome);
                     if tasks.is_empty() && self.dialog.user_turns()==1
-                        && matches!(name.as_str(),"set_lamp" | "set_speaker_volume" | "get_speaker_volume" | "bluetooth" | "schedule" | "delayed_action" | "smart_home" | "alice_command")
+                        && (crate::tools::waits_for_local_command(&name) || matches!(name.as_str(), "set_speaker_volume" | "get_speaker_volume" | "bluetooth" | "smart_home" | "alice_command"))
                         && !outcome.starts_with("Команду обрабатывает") && !outcome.ends_with('?')
                         && !crate::music::wants_keep_talking(&self.dialog.utterance().1)
                     {
@@ -1345,7 +1345,7 @@ impl Voice {
                         let turn_id = turn.turn_id;
                         let arguments = call["arguments"].as_str().map(str::to_string).unwrap_or_else(|| call["args"].to_string());
                         let volume = declared && crate::tools::volume_tool(call["name"].as_str().unwrap_or_default(), &arguments);
-                        let mark_call = declared && !volume && !matches!(call["name"].as_str(),Some("schedule" | "set_lamp" | "delayed_action"));
+                        let mark_call = declared && !volume && !call["name"].as_str().is_some_and(crate::tools::waits_for_local_command);
                         if mark_call && can_delegate {
                             self.dialog.note_tool_call();
                         }
@@ -1383,7 +1383,7 @@ impl Voice {
                                 if reply.is_none() { dialog.note_tool_call(); }
                                 reply
                             } else { None };
-                            let local = if declared && (vacuum || matches!(name.as_str(), "schedule" | "set_lamp" | "delayed_action")) {
+                            let local = if declared && (vacuum || crate::tools::waits_for_local_command(&name)) {
                                 let mut turn = dialog.user_turn_snapshot();
                                 for _ in 0..32 {
                                     if !turn.text.is_empty() && (turn.user_finalized || turn.turn_complete

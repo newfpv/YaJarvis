@@ -25,7 +25,7 @@ export function renderPixels(s, t, a) {
     const motion = s.music_motion;
     // Gentle continuous motion; flash is a smooth pulse, never an on/off step.
     let motionGain = 1;
-    if (motion === 'wave') motionGain = .82 + .18*Math.sin(phase*2 - xz*6.28);
+    if (motion === 'wave') motionGain = .82 + .18*Math.sin(phase*2 - xz*2*Math.PI);
     else if (motion === 'breathe') motionGain = .82 + .18*Math.sin(phase*2);
     else if (motion === 'flash') motionGain = .82 + .18*(.5 - .5*Math.cos(phase*4));
     const shifted = motion === 'flow' ? mod(pos + phase*.1)

@@ -493,7 +493,7 @@ pub struct Profile {
     pub stt_model: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stt_mode: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stt_vocabulary: String,
     pub volume: i64,
     #[serde(skip_serializing_if = "Option::is_none")]

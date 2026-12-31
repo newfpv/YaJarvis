@@ -13,9 +13,9 @@ use tokio::sync::Semaphore;
 
 /// 5353 занят mDNS (mdns.rs).
 pub const PORT: u16 = 5053;
-const DOH_TIMEOUT: Duration = Duration::from_secs(2);
+const DOH_TIMEOUT: Duration = Duration::from_millis(2500);
 /// Через сколько после начала DoH-запроса параллельно спрашиваем DNS из DHCP.
-const SPARE_DELAY: Duration = Duration::from_secs(1);
+const SPARE_DELAY: Duration = Duration::from_millis(1800);
 const SPARE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Сколько секунд не трогать DoH-сервер после ошибки: запросы сразу идут запасным путём.
 const DOWN_SECS: u64 = 30;
@@ -44,6 +44,7 @@ fn spec(e: &Entry) -> Option<Spec> {
 
 struct Up {
     url: String,
+    client: reqwest::Client,
     /// Монотонные секунды (now_secs), до которых сервер считается недоступным.
     down_until: AtomicU64,
 }
@@ -69,18 +70,20 @@ impl Spare {
 pub struct Cfg {
     specs: Vec<Spec>,
     ups: Vec<Up>,
-    client: reqwest::Client,
     spare: Spare,
 }
 
 impl Cfg {
     fn new(specs: Vec<Spec>, spare: Spare) -> Result<Cfg, String> {
-        let client = build_client(&specs)?;
-        let ups = specs
-            .iter()
-            .map(|s| Up { url: s.url.clone(), down_until: AtomicU64::new(0) })
-            .collect();
-        Ok(Cfg { specs, ups, client, spare })
+        let mut ups = Vec::with_capacity(specs.len());
+        for s in &specs {
+            ups.push(Up {
+                url: s.url.clone(),
+                client: build_client(s)?,
+                down_until: AtomicU64::new(0),
+            });
+        }
+        Ok(Cfg { specs, ups, spare })
     }
 }
 
@@ -114,8 +117,8 @@ fn now_secs() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_secs() + 1
 }
 
-/// Клиент без прокси и VPN, без редиректов, имена DoH-серверов сопоставлены с IP из записи.
-fn build_client(specs: &[Spec]) -> Result<reqwest::Client, String> {
+/// Клиент без прокси и VPN, без редиректов, имя DoH-сервера сопоставлено с IP этой записи.
+fn build_client(spec: &Spec) -> Result<reqwest::Client, String> {
     let mut builder = reqwest::Client::builder()
         .user_agent(crate::net::user_agent())
         .no_proxy()
@@ -124,19 +127,9 @@ fn build_client(specs: &[Spec]) -> Result<reqwest::Client, String> {
         .timeout(Duration::from_secs(3))
         .pool_max_idle_per_host(1)
         .pool_idle_timeout(Duration::from_secs(90));
-    let mut domains: Vec<(String, Vec<SocketAddr>)> = Vec::new();
-    for s in specs {
-        let Some(domain) = &s.domain else { continue };
+    if let Some(domain) = &spec.domain {
         // Порт берётся из URL, здесь он не важен.
-        let addr = SocketAddr::new(s.ip, 443);
-        match domains.iter_mut().find(|d| d.0 == *domain) {
-            Some(d) if !d.1.contains(&addr) => d.1.push(addr),
-            Some(_) => {}
-            None => domains.push((domain.clone(), vec![addr])),
-        }
-    }
-    for (domain, addrs) in &domains {
-        builder = builder.resolve_to_addrs(domain, addrs);
+        builder = builder.resolve_to_addrs(domain, &[SocketAddr::new(spec.ip, 443)]);
     }
     builder.build().map_err(|e| format!("не удалось создать HTTPS-клиент: {e}"))
 }
@@ -267,7 +260,7 @@ pub fn probe_blocking(entry: &Entry) -> Result<(), String> {
 }
 
 async fn probe(spec: Spec) -> Result<(), String> {
-    let client = build_client(std::slice::from_ref(&spec))?;
+    let client = build_client(&spec)?;
     let id = dns::random_id();
     let query = dns::dns_query(id, "ya.ru");
     let reply = tokio::time::timeout(PROBE_TIMEOUT, post(&client, &spec.url, &query))
@@ -441,47 +434,45 @@ fn answer(q: &[u8], res: Result<Result<Vec<u8>, String>, tokio::time::error::Ela
 async fn resolve(fwd: &Forwarder, q: &[u8]) -> Vec<u8> {
     let Some(cfg) = fwd.current() else { return servfail(q) };
     let now = now_secs();
-    let reply = match cfg.ups.iter().find(|u| u.down_until.load(Ordering::Relaxed) <= now) {
-        Some(up) => race(&cfg, up, q).await,
+    let healthy: Vec<&Up> = cfg.ups.iter().filter(|u| u.down_until.load(Ordering::Relaxed) <= now).collect();
+    let reply = if healthy.is_empty() {
         // Все DoH-серверы недавно не ответили: сразу запасной путь, без ожидания.
-        None => spare(&cfg, q).await,
+        spare(&cfg, q).await
+    } else {
+        race_ups(&cfg, &healthy, q).await
     };
     reply.unwrap_or_else(|| servfail(q))
 }
 
-/// DoH с таймаутом 2 с; через 1 с параллельно запасной запрос. Берём первый годный ответ.
-async fn race(cfg: &Cfg, up: &Up, q: &[u8]) -> Option<Vec<u8>> {
-    let mark_down = || up.down_until.store(now_secs() + DOWN_SECS, Ordering::Relaxed);
-    let doh = tokio::time::timeout(DOH_TIMEOUT, post(&cfg.client, &up.url, q));
+/// DoH с перебором рабочих серверов; через SPARE_DELAY параллельно запасной запрос. Берём первый годный ответ.
+async fn race_ups(cfg: &Cfg, ups: &[&Up], q: &[u8]) -> Option<Vec<u8>> {
+    let doh = async {
+        for up in ups {
+            let res = tokio::time::timeout(DOH_TIMEOUT, post(&up.client, &up.url, q)).await;
+            if let Some(r) = answer(q, res) {
+                return Some(r);
+            }
+            up.down_until.store(now_secs() + DOWN_SECS, Ordering::Relaxed);
+        }
+        None
+    };
     tokio::pin!(doh);
     if let Ok(res) = tokio::time::timeout(SPARE_DELAY, &mut doh).await {
-        return match answer(q, res) {
+        return match res {
             Some(r) => Some(r),
-            None => {
-                mark_down();
-                spare(cfg, q).await
-            }
+            None => spare(cfg, q).await,
         };
     }
     let backup = spare(cfg, q);
     tokio::pin!(backup);
     tokio::select! {
-        res = &mut doh => match answer(q, res) {
+        res = &mut doh => match res {
             Some(r) => Some(r),
-            None => {
-                mark_down();
-                backup.await
-            }
+            None => backup.await,
         },
         r = &mut backup => match r {
             Some(r) => Some(r),
-            None => {
-                let r = answer(q, doh.await);
-                if r.is_none() {
-                    mark_down();
-                }
-                r
-            }
+            None => doh.await,
         },
     }
 }
@@ -829,5 +820,48 @@ mod tests {
         assert!(got > 0);
         assert!(got <= MAX_INFLIGHT, "{got}");
         assert!(peak.load(Ordering::SeqCst) <= MAX_INFLIGHT);
+    }
+
+    #[tokio::test]
+    async fn fails_over_to_second_doh_before_spare() {
+        // На Windows отказ соединения на закрытый loopback-порт занимает ~2 с (позже SPARE_DELAY),
+        // поэтому первый сервер сразу отвечает HTTP 503, проверяя именно быстрый перебор DoH.
+        let bad_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_addr = bad_listener.local_addr().unwrap();
+        let _bad_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = bad_listener.accept().await else { return };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                        .await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        let (doh2, _task) = fake_doh(3, Duration::ZERO, Arc::new(AtomicUsize::new(0))).await;
+        let spare = fake_spare(2).await;
+        let fwd = Arc::new(Forwarder::new());
+        let specs = vec![
+            Spec {
+                url: format!("http://{bad_addr}/dns-query"),
+                ip: Ipv4Addr::LOCALHOST.into(),
+                domain: None,
+            },
+            Spec {
+                url: format!("http://{doh2}/dns-query"),
+                ip: Ipv4Addr::LOCALHOST.into(),
+                domain: None,
+            },
+        ];
+        fwd.set(Some(Arc::new(Cfg::new(specs, Spare::Fixed(vec![spare])).unwrap())));
+        let (udp, _) = start(fwd);
+        let r = ask_udp(udp, 41).await;
+        assert_eq!(r[..2], 41u16.to_be_bytes());
+        assert_eq!(r[7], 3, "ответил второй DoH, а не запасной DNS");
+        let r = ask_udp(udp, 42).await;
+        assert_eq!(r[7], 3);
     }
 }

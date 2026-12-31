@@ -1895,23 +1895,35 @@ fn sync_unbound(data_dir: &std::path::Path, mode: Mode, entries: &[Entry], verif
     let dhcp = resolve_dhcp_state(&current_conf, &head, read_dhcp_state(data_dir), &resolv);
     let target = render_conf(&head, mode, entries, &dhcp, ca)?;
     validate_unbound(&target, data_dir)?;
+    let hook_was_patched = hook_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .is_some_and(|text| text.contains(HOOK_MARKER));
     let exe = std::env::current_exe().map_err(|e| format!("не удалось определить путь jarvis: {e}"))?;
     if mode == Mode::Auto {
         restore_stock_hook(data_dir)?;
     } else {
         install_patched_hook(data_dir, &exe)?;
     }
+    let rollback_hook = || {
+        if mode != Mode::Auto && !hook_was_patched {
+            let _ = restore_stock_hook(data_dir);
+        } else if mode == Mode::Auto && hook_was_patched {
+            let _ = install_patched_hook(data_dir, &exe);
+        }
+    };
     let mut answered = false;
     if target != current_conf {
         let write_res = write_system_file(conf_path, target.as_bytes(), 0o644);
         let installed = write_res.is_ok()
             || std::fs::read_to_string(conf_path).is_ok_and(|conf| conf == target);
         if !installed {
+            rollback_hook();
             return write_res;
         }
         if let Err(e) = reload_unbound() {
             let _ = write_system_file(conf_path, current_conf.as_bytes(), 0o644);
             let _ = reload_unbound();
+            rollback_hook();
             return Err(e);
         }
         // Свои серверы включаем, только если имена действительно находятся; иначе прежний конфиг.
@@ -1919,6 +1931,7 @@ fn sync_unbound(data_dir: &std::path::Path, mode: Mode, entries: &[Entry], verif
         if verify && mode == Mode::Custom && !answered {
             let _ = write_system_file(conf_path, current_conf.as_bytes(), 0o644);
             let _ = reload_unbound();
+            rollback_hook();
             return Err(match entries.first().map(Entry::kind) {
                 Some(Kind::Doh) => "После включения DoH колонка не находит адреса сайтов. Прежний DNS возвращён.",
                 Some(Kind::Tls) => {
@@ -1935,9 +1948,12 @@ fn sync_unbound(data_dir: &std::path::Path, mode: Mode, entries: &[Entry], verif
     }
     let res = sync_resolver(data_dir, mode, &resolv, &dhcp, verify, answered);
     // Систему перевести не удалось: возвращаем и прежний конфиг Unbound, иначе «настройка не изменилась» было бы неправдой.
-    if res.is_err() && target != current_conf {
-        let _ = write_system_file(conf_path, current_conf.as_bytes(), 0o644);
-        let _ = reload_unbound();
+    if res.is_err() {
+        if target != current_conf {
+            let _ = write_system_file(conf_path, current_conf.as_bytes(), 0o644);
+            let _ = reload_unbound();
+        }
+        rollback_hook();
     }
     res
 }

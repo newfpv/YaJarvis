@@ -426,6 +426,8 @@ async fn apply_dns(app: &App, v: &Value) -> Result<(), String> {
         })();
         if res.is_err() && doh {
             crate::doh::restore(prev);
+        } else if res.is_ok() && !doh {
+            crate::doh::restore(None);
         }
         res
     })

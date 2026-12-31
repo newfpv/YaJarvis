@@ -26,6 +26,7 @@ pub async fn get(State(app): State<App>) -> Response {
             let mut v = with_zigbee_flags(h.snapshot(), enabled, h.zigbee_enabled_at_start());
             v["templates"] = home::scenarios::templates();
             v["command_plugins"] = json!(app.plugins.scenario_targets());
+            v["double_tap_used"] = json!(home::scenarios::has_double_tap(&h.scenarios()));
             reply(StatusCode::OK, v)
         }
         Err(r) => r,

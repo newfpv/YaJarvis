@@ -21,6 +21,14 @@
   }
 
   const effortLabels = { none: "не думать", low: "немного", medium: "средне", high: "долго", xhigh: "очень долго", max: "максимум" };
+  const geminiThinkingOptions = [
+    ["minimal", "Минимум (по умолчанию, быстрее)"],
+    ["low", "Немного"],
+    ["medium", "Средне"],
+    ["high", "Долго"],
+    ["xhigh", "Очень долго (Gemini 4 Neon/Hydrogen)"],
+    ["auto", "По умолчанию модели"],
+  ];
   const llmPlaceholders = { gemini: "gemini-3.8-flash", grok: "grok-4-1-fast-non-reasoning" };
   const defaultAgentPresets = [
     { id: "gemini-3.8-flash", name: "Gemini 3.8 Flash (Interactions)", description: "Агент с серверной памятью (работает на бесплатных ключах; при лимите поиска отвечает без поиска)" },
@@ -297,6 +305,14 @@
       {:else}
         {@render stageModel("stt", "Модель STT", sttKind, models.stt[sttKind])}
       {/if}
+      <div class="f wide">
+        <label for="p-stt-vocab">Словарь STT (необязательно) {@html tip("Редкие слова, имена, ники артистов и термины, которые распознаватель часто путает. Через запятую, точку с запятой или с новой строки; строки с # — комментарии. Работает с ElevenLabs Scribe (v2+, включая потоковый), Google Gemini (обычный и потоковый) и OpenAI.")}</label>
+        <textarea id="p-stt-vocab" rows="3" maxlength="8192"
+          value={profile.stt_vocabulary || ""}
+          placeholder="Например: Теппо, My Mix, WLED"
+          oninput={(e) => onedit({ stt_vocabulary: e.currentTarget.value })}></textarea>
+        <small class="meta">Через запятую, «;» или с новой строки (строки с # игнорируются). До 100 терминов.</small>
+      </div>
       <div class="f">
         <label for="p-llm-engine">2. Текстовая модель (LLM)</label>
         <select id="p-llm-engine" value={profile.llm_engine} onchange={(e) => onedit({ llm_engine: e.currentTarget.value })}>
@@ -389,6 +405,16 @@
       {/if}
     {/if}
 
+    {#if engineReady && usesGemini && !agentEnabled && !(profile.engine === "gemini" && profile.llm_plugin)}
+      <div class="f">
+        <label for="p-gemini-thinking">Сколько думать (Gemini) {@html tip("Управляет глубиной размышлений текстовой модели Gemini. «Минимум» даёт самый быстрый отклик на Gemini 3.6 / 3.5 Flash и Flash-Lite; на моделях без minimal (например Gemini 3.8 Flash) автоматически используется «Немного».")}</label>
+        <SettingSelect id="p-gemini-thinking" label="Сколько думать (Gemini)"
+          value={profile.gemini_thinking_level || "minimal"}
+          options={geminiThinkingOptions}
+          onchange={(next) => onedit({ gemini_thinking_level: next })} />
+      </div>
+    {/if}
+
     {#if engineReady && usesGemini}
       <div class="f">
         <label for="p-gemini-agent">Gemini Agent {@html tip("Подключить готового или своего агента Gemini (Interactions API, включая Deep Research). В живом разговоре становится инструментом ask_gemini_agent, а в переписке и классическом режиме отвечает напрямую.")}</label>
@@ -447,8 +473,19 @@
           {@render options(providers.tts)}
         </select>
       </div>
-      {#if profile.tts_engine !== "none"}
+      {#if profile.tts_engine === "alice"}
+        <small>Ответы передаются штатной Алисе для озвучки. На колонке должна быть включена Алиса.</small>
+      {:else if profile.tts_engine !== "none"}
         {@render stageModel("tts", "Модель озвучки", ttsKind, models.tts[ttsKind])}
+      {/if}
+      {#if profile.tts_engine === "gemini" && S.settings?.gemini_tts_stream_allowed}
+        <div class="f">
+          <label for="p-gemini-tts-stream">Использовать потоковый TTS</label>
+          <SettingSelect id="p-gemini-tts-stream" label="Использовать потоковый TTS"
+            value={Boolean(profile.gemini_tts_stream)}
+            onchange={(next) => onedit({ gemini_tts_stream: next })} />
+          <small>Озвучивает ответ по предложениям по мере генерации. Увеличивает число обращений к Gemini TTS.</small>
+        </div>
       {/if}
     {/if}
     {#if engineReady && ttsProvider === "elevenlabs"}

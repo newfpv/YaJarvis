@@ -1,0 +1,249 @@
+# YaJarvis: колонка «Зал» в Home Assistant.
+# 1. Сохраните этот текст в config/packages/yajarvis_zal.yaml.
+#    В configuration.yaml должны быть подключены пакеты:
+#      homeassistant:
+#        packages: !include_dir_named packages
+# 2. В secrets.yaml добавьте строку с токеном моста из панели колонки
+#    (Умный дом → Мост). Слово Bearer и пробел обязательны:
+#      yajarvis_zal_auth: "Bearer ВАШ_ТОКЕН"
+# 3. Перезапустите Home Assistant.
+# Токен даёт доступ ко всему мосту, в том числе к вопросам ассистенту. Не публикуйте его.
+# Если поменять комнату колонки, поменяются и id сущностей.
+
+rest:
+  - resource: http://192.168.1.50:8080/api/ha/status
+    scan_interval: 15
+    timeout: 10
+    headers:
+      Authorization: !secret yajarvis_zal_auth
+    sensor:
+      - name: "YaJarvis zal"
+        unique_id: yajarvis_zal_status
+        icon: mdi:speaker
+        value_template: "{{ value_json.phase }}"
+        json_attributes:
+          - version
+          - model
+          - speaker_room
+          - talking
+          - mic_online
+          - muted
+          - volume
+          - voice_volume
+          - night_mode
+          - wake_enabled
+          - active_profile_name
+          - music
+          - timers_count
+          - timers_ringing
+
+rest_command:
+  yajarvis_zal_announce:
+    url: http://192.168.1.50:8080/api/ha/announce
+    method: post
+    content_type: application/json
+    timeout: 30
+    headers:
+      Authorization: !secret yajarvis_zal_auth
+    payload: "{{ {'text': message} | to_json }}"
+  yajarvis_zal_ask:
+    url: http://192.168.1.50:8080/api/ha/ask
+    method: post
+    content_type: application/json
+    timeout: 90
+    headers:
+      Authorization: !secret yajarvis_zal_auth
+    payload: "{{ {'text': text, 'speak': speak | default(false) | bool} | to_json }}"
+  yajarvis_zal_action:
+    url: http://192.168.1.50:8080/api/ha/action
+    method: post
+    content_type: application/json
+    timeout: 30
+    headers:
+      Authorization: !secret yajarvis_zal_auth
+    payload: "{{ payload | to_json }}"
+
+script:
+  yajarvis_zal_say:
+    alias: "YaJarvis Зал: сказать"
+    icon: mdi:bullhorn
+    fields:
+      message:
+        name: Текст
+        required: true
+        selector:
+          text: {}
+    sequence:
+      - action: rest_command.yajarvis_zal_announce
+        data:
+          message: "{{ message }}"
+
+template:
+  - binary_sensor:
+      - name: "YaJarvis Зал: говорит"
+        unique_id: yajarvis_zal_talking
+        icon: mdi:account-voice
+        availability: "{{ has_value('sensor.yajarvis_zal') }}"
+        state: "{{ state_attr('sensor.yajarvis_zal', 'talking') == true }}"
+      - name: "YaJarvis Зал: играет музыка"
+        unique_id: yajarvis_zal_music_playing
+        icon: mdi:music
+        availability: "{{ has_value('sensor.yajarvis_zal') }}"
+        state: "{{ (state_attr('sensor.yajarvis_zal', 'music') or {}).playing | default(false) == true }}"
+      - name: "YaJarvis Зал: звенит таймер"
+        unique_id: yajarvis_zal_timer_ringing
+        icon: mdi:timer-alert
+        availability: "{{ has_value('sensor.yajarvis_zal') }}"
+        state: "{{ state_attr('sensor.yajarvis_zal', 'timers_ringing') == true }}"
+      - name: "YaJarvis Зал: ночной режим"
+        unique_id: yajarvis_zal_night
+        icon: mdi:weather-night
+        availability: "{{ has_value('sensor.yajarvis_zal') }}"
+        state: "{{ state_attr('sensor.yajarvis_zal', 'night_mode') == true }}"
+  - sensor:
+      - name: "YaJarvis Зал: трек"
+        unique_id: yajarvis_zal_track
+        icon: mdi:music-note
+        availability: "{{ has_value('sensor.yajarvis_zal') }}"
+        state: "{% set m = (state_attr('sensor.yajarvis_zal', 'music') or {}) %}{{ ([m.author | default(''), m.title | default('')] | select | join(' — '))[:250] }}"
+      - name: "YaJarvis Зал: ассистент"
+        unique_id: yajarvis_zal_assistant
+        icon: mdi:robot
+        availability: "{{ has_value('sensor.yajarvis_zal') }}"
+        state: "{{ state_attr('sensor.yajarvis_zal', 'active_profile_name') }}"
+  - number:
+      - name: "YaJarvis Зал: громкость"
+        unique_id: yajarvis_zal_volume
+        icon: mdi:volume-high
+        min: 0
+        max: 10
+        step: 1
+        availability: "{{ state_attr('sensor.yajarvis_zal', 'volume') | int(-1) >= 0 }}"
+        state: "{{ state_attr('sensor.yajarvis_zal', 'volume') | int(0) }}"
+        set_value:
+          - action: rest_command.yajarvis_zal_action
+            data:
+              payload:
+                action: volume
+                level: "{{ value | int }}"
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.yajarvis_zal
+  - switch:
+      - name: "YaJarvis Зал: микрофон выключен"
+        unique_id: yajarvis_zal_mute
+        icon: mdi:microphone-off
+        availability: "{{ has_value('sensor.yajarvis_zal') }}"
+        state: "{{ state_attr('sensor.yajarvis_zal', 'muted') == true }}"
+        turn_on:
+          - action: rest_command.yajarvis_zal_action
+            data:
+              payload:
+                action: mute
+                muted: true
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.yajarvis_zal
+        turn_off:
+          - action: rest_command.yajarvis_zal_action
+            data:
+              payload:
+                action: mute
+                muted: false
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.yajarvis_zal
+      - name: "YaJarvis Зал: слово активации"
+        unique_id: yajarvis_zal_wake
+        icon: mdi:account-voice
+        availability: "{{ has_value('sensor.yajarvis_zal') }}"
+        state: "{{ state_attr('sensor.yajarvis_zal', 'wake_enabled') == true }}"
+        turn_on:
+          - action: rest_command.yajarvis_zal_action
+            data:
+              payload:
+                action: wake
+                enabled: true
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.yajarvis_zal
+        turn_off:
+          - action: rest_command.yajarvis_zal_action
+            data:
+              payload:
+                action: wake
+                enabled: false
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.yajarvis_zal
+  - button:
+      - name: "YaJarvis Зал: начать разговор"
+        unique_id: yajarvis_zal_talk
+        icon: mdi:microphone
+        press:
+          - action: rest_command.yajarvis_zal_action
+            data:
+              payload:
+                action: talk
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.yajarvis_zal
+      - name: "YaJarvis Зал: стоп"
+        unique_id: yajarvis_zal_stop
+        icon: mdi:stop
+        press:
+          - action: rest_command.yajarvis_zal_action
+            data:
+              payload:
+                action: stop
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.yajarvis_zal
+      - name: "YaJarvis Зал: пауза"
+        unique_id: yajarvis_zal_pause
+        icon: mdi:pause
+        press:
+          - action: rest_command.yajarvis_zal_action
+            data:
+              payload:
+                action: music
+                op: pause
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.yajarvis_zal
+      - name: "YaJarvis Зал: продолжить"
+        unique_id: yajarvis_zal_resume
+        icon: mdi:play
+        press:
+          - action: rest_command.yajarvis_zal_action
+            data:
+              payload:
+                action: music
+                op: resume
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.yajarvis_zal
+      - name: "YaJarvis Зал: дальше"
+        unique_id: yajarvis_zal_next
+        icon: mdi:skip-next
+        press:
+          - action: rest_command.yajarvis_zal_action
+            data:
+              payload:
+                action: music
+                op: next
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.yajarvis_zal
+      - name: "YaJarvis Зал: выключить таймер"
+        unique_id: yajarvis_zal_timer_dismiss
+        icon: mdi:timer-off
+        press:
+          - action: rest_command.yajarvis_zal_action
+            data:
+              payload:
+                action: timer
+                op: dismiss
+          - action: homeassistant.update_entity
+            target:
+              entity_id: sensor.yajarvis_zal

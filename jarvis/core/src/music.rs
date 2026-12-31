@@ -17,6 +17,23 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod recommendations;
+use recommendations::{Exclusions, parse_dont_recommend_command};
+
+tokio::task_local! {
+    // Сервис выбирает сам плеер, в том числе по текущему треку и настройкам.
+    // Ограничение действует только в вызове инструмента, не во всём плеере.
+    pub(crate) static PROMPT_ACCESS: crate::plugins::dialog_access::PromptAccess;
+}
+
+fn check_prompt_access(provider: Option<&str>) -> Result<(), String> {
+    PROMPT_ACCESS.try_with(|access| {
+        if access.revoked() { return Err("Разрешение на разговор отозвано.".into()); }
+        if provider == Some(access.plugin()) { return Err("Музыкальный сервис инициатора недоступен в этом разговоре.".into()); }
+        Ok(())
+    }).unwrap_or(Ok(()))
+}
+
 /// Режим экрана часов во время воспроизведения (глобальный или запрошенный плагином).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -164,7 +181,6 @@ const PROGRESS_STALE: f64 = 20.0;
 const RECENT_HISTORY_FILE: &str = "music-history.json";
 const RECENT_HISTORY_MAX: usize = 60;
 const UNIFIED_HISTORY_MAX: usize = 50;
-
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 struct RecentEntry {
     source: String,
@@ -193,6 +209,7 @@ pub struct Music {
     data_dir: OnceLock<PathBuf>,
     provider_names: Mutex<HashMap<String, String>>,
     recent: Mutex<RecentLedger>,
+    exclusions: Arc<Mutex<Exclusions>>,
     pub alice: Mutex<AliceMusic>,
     button: Mutex<Button>,
     cancel: tokio::sync::watch::Sender<u64>,
@@ -221,6 +238,7 @@ impl Default for Music {
             data_dir: OnceLock::new(),
             provider_names: Mutex::default(),
             recent: Mutex::default(),
+            exclusions: Arc::default(),
             alice: Mutex::default(),
             button: Mutex::default(),
             cancel: tokio::sync::watch::channel(0).0,
@@ -251,6 +269,25 @@ fn default_query(provider: &str) -> &'static str {
     }
 }
 
+/// Сколько ждать музыку Алисы после просьбы голосом: она сначала отвечает, потом включает.
+pub(crate) const ALICE_START_WAIT: Duration = Duration::from_secs(12);
+/// О том, что музыка играет, мы знаем только из журналов Алисы, поэтому не утверждаем, что её нет.
+pub(crate) const ALICE_NOT_PLAYING: &str = "Попросил Алису, но музыки пока не слышно.";
+
+/// true, как только playing() сработал; false, если за window так и не сработал.
+pub(crate) async fn wait_until(window: Duration, playing: impl Fn() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + window;
+    loop {
+        if playing() {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// «Моя волна» без уточнений: это подборка Яндекс Музыки, в других сервисах такого запроса нет.
 pub(crate) fn wave_query(query: &str) -> bool {
     matches!(fastcmd::strip_lead(&fastcmd::norm_text(query)).as_str(),
@@ -260,7 +297,7 @@ pub(crate) fn wave_query(query: &str) -> bool {
 /// Просят просто музыку, без названия, исполнителя и сервиса. Начало фразы не важно:
 /// распознаватель часто искажает слово активации.
 pub(crate) fn plain_music_query(text: &str) -> bool {
-    let norm = fastcmd::norm_text(text);
+    let norm = fastcmd::norm_text(split_shuffle_suffix(text).0);
     let words: Vec<&str> = norm.split_whitespace().collect();
     let tail = words.iter()
         .rposition(|w| matches!(*w, "включи" | "включай" | "включите" | "поставь" | "запусти" | "вруби" | "сыграй"))
@@ -435,6 +472,26 @@ fn parse_music_response_state(out: &Value) -> Result<Option<Remote>, String> {
         .map_err(|e| format!("состояние музыки: {e}"))
 }
 
+fn confirms_playback(out: &Value, state: Option<&Remote>) -> bool {
+    if let Some(state) = state {
+        return !state.paused && (state.playing || state.active);
+    }
+    // Старые плееры возвращают запущенный трек без конверта state.
+    // Пустой ответ не подтверждает воспроизведение, но допускаем либо ID, либо Title.
+    let value = out.get("value").unwrap_or(&Value::Null);
+    let track = value.get("track").unwrap_or(value);
+    !track_id(track).is_empty() || !track_title(track).is_empty()
+}
+
+fn unconfirmed_start_error(out: &Value) -> String {
+    out.get("value")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Плеер не подтвердил запуск".into())
+}
+
 fn voice_pause_ack(reply: &Value, track: &str) -> Option<Remote> {
     let state = reply.get("state").filter(|v| v.is_object()).unwrap_or(reply);
     if state["pcm_released"] == false || reply["pcm_released"] == false || reply["value"]["pcm_released"] == false {
@@ -517,7 +574,7 @@ pub(crate) fn call_timeout_secs(op: &str) -> (u64, bool) {
         5
     } else if matches!(
         op,
-        "cookies_set" | "account_begin" | "library" | "playlist_items" | "search" | "like" | "dislike"
+        "cookies_set" | "account_begin" | "library" | "playlist_items" | "search" | "like" | "dislike" | "dont_recommend" | "allow_recommend"
     ) {
         30
     } else {
@@ -530,6 +587,7 @@ impl Music {
     fn set_remote(&self, next: Remote) {
         let playing = next.playing;
         let active = next.active;
+        if !active && !playing { self.exclusions.lock().unwrap().stopped(); }
         let paused = next.paused && !next.playing;
         {
             let mut st = self.state.lock().unwrap();
@@ -587,6 +645,12 @@ impl Music {
 
     pub(crate) fn alice_playing(&self) -> bool {
         self.alice.lock().unwrap().playing()
+    }
+
+    /// Ждёт, пока заиграет Алиса, не дольше window. Ждём асинхронно и без
+    /// start_lock: кнопки и другие команды в это время работают.
+    pub(crate) async fn wait_alice_start(&self, window: Duration) -> bool {
+        wait_until(window, || self.alice_playing()).await
     }
 
     pub(crate) fn local_playing(&self) -> bool {
@@ -927,12 +991,19 @@ impl Music {
 
     /// Play при пустом плеере. Обычный play с текстом остаётся совместимым со
     /// старыми плагинами, новые могут выбрать собственную подборку по autoplay.
+    /// Кнопка панели: Алиса получает просьбу молча.
     pub async fn start_default(&self, host: &Host) -> Result<(), String> {
+        self.start_default_as(host, false).await.map(|_| ())
+    }
+
+    /// aloud — просьба голосом: Алиса отвечает вслух, как на «Алиса, включи музыку».
+    /// Ok(true) — просьба ушла Алисе, а заиграло ли, ещё неизвестно (см. wait_alice_start).
+    pub async fn start_default_as(&self, host: &Host, aloud: bool) -> Result<bool, String> {
         let _guard = self.start_lock.try_lock().map_err(|_| "Музыка уже запускается")?;
         crate::multiroom::house::local_start("start", false).await?;
         // Между отрисовкой кнопки и нажатием состояние могло измениться.
         if self.local_playing() {
-            return Ok(());
+            return Ok(false);
         }
         let preferred = self.preferred.get().map(|f| f()).unwrap_or_default();
         // На паузе не основной источник: просят музыку, а не продолжение старого трека.
@@ -941,13 +1012,14 @@ impl Music {
         if (self.state().paused && !other_paused) || self.use_alice() {
             // Основной источник продолжаем, даже если Алису остановили позже него.
             let main = self.active_provider_id().filter(|id| *id == preferred && self.state().paused);
-            return self.transport_with_source(host, main.as_deref(), "resume", Value::Null).await;
+            return self.transport_with_source(host, main.as_deref(), "resume", Value::Null).await.map(|_| false);
         }
         if preferred == "alice" {
-            tokio::task::spawn_blocking(|| crate::alice::text("включи музыку", true))
+            log::info!("музыка: прошу Алису включить музыку (silent={})", !aloud);
+            tokio::task::spawn_blocking(move || crate::alice::text("включи музыку", !aloud))
                 .await
                 .map_err(|e| format!("Алиса недоступна: {e}"))??;
-            return Ok(());
+            return Ok(true);
         }
         let mut providers = host.music_providers();
         providers.sort_by_key(|provider| {
@@ -966,7 +1038,7 @@ impl Music {
         for provider in providers {
             let args = json!({"query":default_query(&provider.id),"autoplay":true});
             match self.call_resolved(host, provider, "play", args, true).await {
-                Ok(_) => return Ok(()),
+                Ok(_) => return Ok(false),
                 Err(error) => {
                     // Stop отменяет весь запуск, в том числе переход к другому сервису.
                     if cancel.has_changed().unwrap_or(true) || self.state().active || self.playing() {
@@ -990,7 +1062,7 @@ impl Music {
         if self.phone.selected() {
             match op {
                 "status" => return Some(Ok(if self.phone.playing() { "Играет по Bluetooth." } else { "Bluetooth на паузе." })),
-                "like" | "dislike" | "repeat" | "seek" | "upcoming" => return Some(Err("Эта команда недоступна по Bluetooth.".into())),
+                "like" | "dislike" | "dont_recommend" | "allow_recommend" | "repeat" | "seek" | "upcoming" | "shuffle" => return Some(Err("Эта команда недоступна по Bluetooth.".into())),
                 _ => {}
             }
         }
@@ -1007,6 +1079,9 @@ impl Music {
         op: &str,
         args: Value,
     ) -> Result<(), String> {
+        if matches!(op, "dont_recommend" | "allow_recommend") {
+            return self.recommendation(host, source, op, args).await.map(|_| ());
+        }
         let removed_like = op == "like" && args["liked"] == false;
         if source.is_none()
             && self.use_alice()
@@ -1195,11 +1270,14 @@ impl Music {
                 }
             }
         }
-        let mut ledger = self.recent.lock().unwrap();
-        if !ledger.loaded {
-            ledger.entries = load_recent_entries(&data_dir.join(RECENT_HISTORY_FILE));
-            ledger.loaded = true;
+        {
+            let mut ledger = self.recent.lock().unwrap();
+            if !ledger.loaded {
+                ledger.entries = load_recent_entries(&data_dir.join(RECENT_HISTORY_FILE));
+                ledger.loaded = true;
+            }
         }
+        self.load_exclusions(data_dir);
     }
 
     fn resolve_source_name(&self, provider_id: &str) -> String {
@@ -1416,6 +1494,12 @@ impl Music {
         switch_active: bool,
         bump_seq: bool,
     ) -> Result<Value, String> {
+        // Проверяем выбранный сервис. Если убрать его из списка до выбора,
+        // команда «пауза» может достаться другому плееру.
+        check_prompt_access(Some(&target.id))?;
+        if switch_active && PROMPT_ACCESS.try_with(|_| ()).is_ok() {
+            check_prompt_access(self.active_provider_id().as_deref())?;
+        }
         if bump_seq {
             self.bump_transport_seq();
         }
@@ -1455,6 +1539,7 @@ impl Music {
             if let Some(prev_id) = prev_id
                 && prev_id != target.id
             {
+                check_prompt_access(Some(&prev_id))?;
                 if let Some(prev) = host.music_provider(&prev_id) {
                     self.leave(&prev_id);
                     let _ = tokio::time::timeout(
@@ -1476,6 +1561,7 @@ impl Music {
         if swipe { crate::led::transport_event(op); }
         let mut cancel = self.cancel.subscribe();
         let (timeout, cancellable) = call_timeout_secs(op);
+        check_prompt_access(Some(&target.id))?;
         let request = target.runtime.request(
             "music",
             json!({"op": op, "args": args}),
@@ -1491,7 +1577,15 @@ impl Music {
             .and_then(Value::as_str)
             .filter(|e| !e.is_empty())
             .map(str::to_owned);
-        if let Some(st) = parse_music_response_state(&out)? {
+        let state = parse_music_response_state(&out)?;
+        let require_start_ack = switch_active
+            && !enqueue
+            && matches!(
+                op,
+                "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "account_wave" | "queue_play"
+            );
+        let confirmed = confirms_playback(&out, state.as_ref());
+        if let Some(st) = state {
             let mut active = self.active_provider.lock().unwrap();
             // Ответ неактивного источника на library/search: его покой не затирает играющий плагин (#65).
             if !self.idle_report(active.as_deref(), &target.id, &st) {
@@ -1525,22 +1619,41 @@ impl Music {
                 op,
                 "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "resume_saved"
             ) {
-                let val = out.get("value").unwrap_or(&out);
-                let track = val.get("track").unwrap_or(val);
-                let synthesized = Remote {
-                    playing: true,
-                    active: true,
-                    paused: false,
-                    cur: track.clone(),
-                    status: format!("Играет «{}»", title(track)),
-                    ..Default::default()
-                };
-                *self.active_provider.lock().unwrap() = Some(target.id.clone());
-                self.set_remote(synthesized);
+                if !require_start_ack || confirmed {
+                    let val = out.get("value").unwrap_or(&out);
+                    let track = val.get("track").unwrap_or(val);
+                    let synthesized = Remote {
+                        playing: true,
+                        active: true,
+                        paused: false,
+                        cur: track.clone(),
+                        status: format!("Играет «{}»", title(track)),
+                        ..Default::default()
+                    };
+                    *self.active_provider.lock().unwrap() = Some(target.id.clone());
+                    self.set_remote(synthesized);
+                } else {
+                    let mut active = self.active_provider.lock().unwrap();
+                    if active.as_deref() == Some(target.id.as_str()) {
+                        *active = None;
+                        drop(active);
+                        self.set_remote(Remote::default());
+                    }
+                }
+            } else if require_start_ack && !confirmed {
+                let mut active = self.active_provider.lock().unwrap();
+                if active.as_deref() == Some(target.id.as_str()) {
+                    *active = None;
+                    drop(active);
+                    self.set_remote(Remote::default());
+                }
             }
         }
         if let Some(err) = err {
             return Err(err);
+        }
+        if require_start_ack && !confirmed {
+            return Err(unconfirmed_start_error(&out));
         }
         if !swipe && !removed_like { crate::led::transport_event(op); }
         let val = out.get("value").cloned().unwrap_or(Value::Null);
@@ -1549,6 +1662,10 @@ impl Music {
         if should_record {
             let state_track = out.get("state").and_then(|s| s.get("cur"));
             let val_track = val.get("track").unwrap_or(&val);
+            let started_id = state_track
+                .map(track_id)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| track_id(val_track));
             if let Some(st_tr) = state_track
                 && !track_id(st_tr).is_empty()
                 && !track_title(st_tr).is_empty()
@@ -1556,6 +1673,9 @@ impl Music {
                 self.record_recent(&target.id, Some(&target.name), st_tr);
             } else {
                 self.record_recent(&target.id, Some(&target.name), val_track);
+            }
+            if switch_active && !enqueue && matches!(op, "play" | "play_id" | "play_album" | "play_playlist" | "play_liked" | "queue_play") {
+                self.exclusions.lock().unwrap().note_play(&target.id, op, &args, started_id);
             }
         }
         Ok(val)
@@ -1755,8 +1875,9 @@ impl Music {
             alice["history"] = Value::Array(merged_history);
             alice["sources"] = Value::Array(sources);
             alice["preferred"] = Value::String(preferred);
-            return alice;
+            music = alice;
         }
+        self.add_exclusions(&mut music);
         music
     }
 
@@ -1828,6 +1949,7 @@ impl Music {
         } else {
             None
         };
+        let (query, requested_shuffle) = split_shuffle_suffix(query);
         let wave = wave_query(query);
         let effective_source = opts.source.or(inferred_source.as_deref())
             .or_else(|| (wave && providers.iter().any(|p| p.id == "yandex-music")).then_some("yandex-music"));
@@ -1845,11 +1967,11 @@ impl Music {
         if let Some(intent) = intent {
             return match intent {
                 PlayIntent::Liked { shuffle } => {
-                    self.play_liked_with_options(host, effective_opts, shuffle, queue)
+                    self.play_liked_with_options(host, effective_opts, shuffle || requested_shuffle, queue)
                         .await
                 }
                 PlayIntent::Playlist { query, shuffle } => {
-                    self.play_playlist_with_options(host, effective_opts, &query, shuffle, queue)
+                    self.play_playlist_with_options(host, effective_opts, &query, shuffle || requested_shuffle, queue)
                         .await
                 }
             };
@@ -1858,7 +1980,9 @@ impl Music {
             Ok(p) => p,
             Err(e) => return format!("Не получилось: {e}"),
         };
-        let autoplay = !queue && (plain_music_query(query) || (wave && provider.id == "youtube"));
+        let autoplay = !queue && (plain_music_query(query)
+            || (requested_shuffle && plain_music_query(&clean_play_tokens(&stripped).0))
+            || (wave && provider.id == "youtube"));
         let query = if autoplay { default_query(&provider.id) } else { query };
         let propose = recommendation(query);
         let mut used_propose = propose && !queue;
@@ -1870,6 +1994,9 @@ impl Music {
             "play"
         };
         let mut args = json!({"query": query});
+        if requested_shuffle && !queue {
+            args["shuffle"] = true.into();
+        }
         if autoplay {
             args["autoplay"] = true.into();
         }
@@ -2078,21 +2205,29 @@ impl Music {
                 None => "Нет активного плеера телефона по Bluetooth.".into(),
             });
         }
-        if let Some((op, _, _)) = &command
+        if let Some((op, args, _)) = &command
             && match_source_hint(&host.music_providers(), text).is_none()
+            && !(matches!(*op, "dont_recommend" | "allow_recommend")
+                && args.get("name").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()))
             && let Some(result) = self.phone_command(op).await {
             return Some(result.map(str::to_owned).unwrap_or_else(|e| e));
+        }
+        if let Some((op @ ("dont_recommend" | "allow_recommend"), args, _)) = command {
+            let source_hint = match_source_hint(&host.music_providers(), text);
+            let res = self.recommendation(host, source_hint.as_deref(), op, args).await;
+            return Some(res.unwrap_or_else(|e| e));
         }
         if self.use_alice() && let Some((op, args, answer)) = &command {
             if *op == "status" { return Some(self.alice.lock().unwrap().description()); }
             if *op == "upcoming" { return Some("Очередь Алисы мне не видна.".into()); }
+            if *op == "shuffle" { return Some("Я не управляю порядком треков Алисы.".into()); }
             return Some(match self.alice_control(op, args).await {
                 Ok(()) if *op == "related" => "Переключаю трек.".into(),
                 Ok(()) => (*answer).into(),
                 Err(e) => format!("Не получилось: {e}"),
             });
         }
-        if self.state().proposal {
+        if self.state().proposal && !matches!(&command, Some(("shuffle", _, _))) {
             match self.call(host, "respond", json!({"text":text})).await {
                 Ok(v) if v["ok"].as_bool() == Some(true) => {
                     return Some(v["answer"].as_str().unwrap_or("").into());
@@ -2101,10 +2236,10 @@ impl Music {
                 _ => {}
             }
         }
-        if !self.state().active {
-            return None;
-        }
         let (op, args, answer) = command?;
+        if !self.state().active {
+            return (op == "shuffle").then(|| "Сейчас нет активной очереди.".into());
+        }
         if op == "status" {
             return Some(now_playing(&self.state()));
         }
@@ -2118,6 +2253,8 @@ impl Music {
                     Err(err) => format!("Не получилось: {err}"),
                 }
             }
+            Err(e) if op == "shuffle" && is_unsupported_op(&e) =>
+                "Этот источник не умеет перемешивать текущую очередь.".into(),
             Err(e) => format!("Не получилось: {e}"),
             Ok(v) if op == "related" => format_related_reply(v, false, answer),
             Ok(_) => answer.into(),
@@ -2167,6 +2304,8 @@ const PLAY_VERBS: &[&str] = &[
 ];
 
 const SHUFFLE_PHRASES: &[&str] = &[
+    "с перемешиванием",
+    "с перемешиваньем",
     "в случайном порядке",
     "случайном порядке",
     "вперемешку",
@@ -2176,6 +2315,32 @@ const SHUFFLE_PHRASES: &[&str] = &[
     "рандомно",
     "рандом",
 ];
+
+pub(crate) fn requests_playback_shuffle(text: &str) -> bool {
+    if split_shuffle_suffix(text).1 {
+        return true;
+    }
+    let normalized = format!(" {} ", fastcmd::norm_text(text));
+    normalized.contains(" с перемешиванием ") || normalized.contains(" с перемешиваньем ")
+        || matches!(parse_play_intent_any_source(text),
+            Some(PlayIntent::Liked { shuffle: true } | PlayIntent::Playlist { shuffle: true, .. }))
+}
+
+// Сохраняем регистр названия и ссылки, убирая только отдельный модификатор из запроса.
+pub(crate) fn split_shuffle_suffix(query: &str) -> (&str, bool) {
+    let original = query;
+    let query = query.trim().trim_end_matches([',', '.', '!', '?']).trim_end();
+    let lower = query.to_lowercase();
+    for phrase in SHUFFLE_PHRASES {
+        if let Some(prefix) = lower.strip_suffix(phrase)
+            && prefix.ends_with(|c: char| c.is_whitespace() || c == ',')
+            && let Some(prefix) = query.get(..query.len() - phrase.len())
+        {
+            return (prefix.trim_end_matches(|c: char| c.is_whitespace() || c == ','), true);
+        }
+    }
+    (original, false)
+}
 
 const YOUTUBE_PHRASES: &[&str] = &[
     "youtube music",
@@ -2455,6 +2620,17 @@ const STOP_WORDS: &[&str] = &[
     "отключить", "хватит", "off", "выключи все", "выключи это", "выруби это",
 ];
 
+/// У короткого «выключи» ещё может появиться объект команды.
+pub(crate) fn unfinished_stop(text: &str) -> bool {
+    let normalized = fastcmd::strip_lead(&fastcmd::norm_text(text));
+    let mut words = normalized.split_whitespace();
+    words.next().is_some_and(is_music_off_verb) && words.all(is_music_off_verb)
+}
+
+fn is_music_off_verb(word: &str) -> bool {
+    matches!(word, "выключи" | "выключить" | "отключи" | "отключить" | "выруби" | "вырубить" | "останови" | "остановить")
+}
+
 /// Время разбирает delayed.rs. Что он не понял («после этой песни»), нельзя выполнять сразу.
 pub const DEFERRED_STOP_REPLY: &str = "Так по времени выключить не смогу. Скажите, через сколько минут или во сколько.";
 
@@ -2486,6 +2662,58 @@ fn onto_source(t: &str) -> bool {
         .is_some_and(|to| !to.starts_with("следующ") && !to.starts_with("друг") && !to.ends_with('е'))
 }
 
+/// Команда паузы без перехвата вопросов и составных слов вроде «стоп-кран…»,
+/// «пауза в музыке…» или «приостановка…».
+fn is_pause_command(raw: &str, t: &str) -> bool {
+    if raw.trim_end().ends_with('?') {
+        return false;
+    }
+    if matches!(t, "пауза" | "стоп" | "stop" | "приостанови" | "приостановить") {
+        return true;
+    }
+    let normalized = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.starts_with("на паузу")
+        || normalized.starts_with("поставь на паузу")
+        || normalized.starts_with("останови музыку")
+    {
+        return true;
+    }
+    let mut words = normalized.split_whitespace();
+    let (Some(first), Some(second)) = (words.next(), words.next()) else {
+        return false;
+    };
+    let third = words.next().unwrap_or("");
+    let deferred_time = matches!(second, "через" | "спустя")
+        || (second == "после"
+            && ["песн", "трек", "сери", "видео", "ролик", "этой", "этого"]
+                .iter()
+                .any(|p| third.starts_with(p)))
+        || (second == "в"
+            && (third.starts_with(|c: char| c.is_ascii_digit())
+                || ["секунд", "минут", "полчаса", "полтора", "час", "полночь", "полдень", "утра", "вечера", "ночи"]
+                    .iter()
+                    .any(|p| third.starts_with(p))));
+    matches!(first, "стоп" | "пауза" | "приостанови" | "приостановить")
+        && (deferred_time
+            || [
+                "музык",
+                "трек",
+                "песн",
+                "видео",
+                "ролик",
+                "подкаст",
+                "плеер",
+                "радио",
+                "воспроизвед",
+                "книг",
+                "аудиокниг",
+                "ютуб",
+                "youtube",
+            ]
+            .iter()
+            .any(|p| second.starts_with(p)))
+}
+
 pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
     let lowered = text
         .to_lowercase()
@@ -2499,6 +2727,24 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
         .to_string();
     let starts = |s: &[&str]| s.iter().any(|p| t.starts_with(p));
     let simple = |op, answer| Some((op, Value::Null, answer));
+    let shuffle = fastcmd::norm_text(&t);
+    if matches!(shuffle.as_str(),
+        "включи перемешивание" | "включить перемешивание" | "включи перемешивание треков"
+        | "включи перемешивание музыки" | "перемешай очередь" | "перемешай треки"
+        | "перемешай музыку" | "перемешай песни" | "включи шафл" | "шафл")
+    {
+        return Some(("shuffle", json!({"on": true}), "Перемешал очередь со следующего трека."));
+    }
+    let mut words = shuffle.split_whitespace().filter(|w| *w != "пожалуйста");
+    let off = words.next().is_some_and(is_music_off_verb)
+        && matches!(words.skip_while(|w| is_music_off_verb(w)).collect::<Vec<_>>().as_slice(),
+            ["перемешивание"] | ["перемешивание", "треков" | "музыки"] | ["шафл"]);
+    if off || matches!(shuffle.as_str(),
+        "верни исходный порядок" | "верни исходный порядок треков" | "верни оригинальный порядок"
+        | "верни порядок треков" | "играй по порядку" | "продолжай по порядку")
+    {
+        return Some(("shuffle", json!({"on": false}), "Вернул исходный порядок оставшихся треков."));
+    }
     if matches!(t.as_str(), "очередь" | "какая очередь" | "покажи очередь" | "что у тебя в очереди"
         | "что играет дальше" | "что дальше играет" | "что будет играть дальше" | "что дальше по очереди"
         | "какие треки дальше" | "какие песни дальше" | "какой следующий трек" | "какая следующая песня")
@@ -2572,15 +2818,7 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
     {
         return simple("resume", "Продолжаю.");
     }
-    if starts(&[
-        "пауза",
-        "на паузу",
-        "поставь на паузу",
-        "останови музыку",
-        "приостанов",
-        "стоп",
-    ]) || t == "stop"
-    {
+    if is_pause_command(text, &t) {
         return simple("pause", "Пауза.");
     }
     if starts(&["выключи музыку", "выключи песню", "выруби музыку"])
@@ -2700,6 +2938,9 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
     ]) || t == "дизлайк"
     {
         return Some(("dislike", Value::Null, "Поставил дизлайк."));
+    }
+    if let Some(cmd) = parse_dont_recommend_command(text, &t) {
+        return Some(cmd);
     }
     None
 }
@@ -3110,6 +3351,7 @@ impl Music {
     /// Возвращает ссылку и название текущего (или недавно поставленного на паузу) трека для будильника.
     pub async fn current_alarm_stream(&self, host: &Host) -> Result<(String, String), String> {
         let mut provider_id = self.active_provider_id();
+        check_prompt_access(provider_id.as_deref())?;
         let mut st = self.state();
         let active_or_recent = st.playing || st.paused || st.active || self.paused_recently();
         if active_or_recent
@@ -3162,6 +3404,8 @@ pub async fn set_current_track_as_default_alarm(
         Ok(v) => v,
         Err(msg) => return msg,
     };
+    // За время запроса состояния плеера владелец мог отозвать разрешение.
+    if let Err(reason) = check_prompt_access(None) { return reason; }
     if let Err(e) = store.update(|s| -> std::io::Result<()> {
         s.alarm_stream_url = canonical_url.clone();
         Ok(())
@@ -3202,6 +3446,18 @@ pub fn volume_loop(
                 .and_then(|id| host.music_provider(id))
                 .or_else(|| host.music_providers().into_iter().next());
             if *playing_rx.borrow() {
+                if let Some(ref p) = provider
+                    && active_id.is_some()
+                    && let Some(tid) = music.skip_target(&p.id)
+                {
+                    let (music, host, pid) = (music.clone(), host.clone(), p.id.clone());
+                    tokio::spawn(async move {
+                        let st = music.state();
+                        if st.playing && track_id(&st.cur) == tid && music.active_provider_id().as_ref() == Some(&pid) {
+                            let _ = music.call_provider(&host, &pid, "next", Value::Null).await;
+                        }
+                    });
+                }
                 let v = music_gain(music_volume(), duck()) * gain_scale().clamp(0.0, 1.0);
                 if let Some(ref p) = provider
                     && !duck_unsupported.contains(&p.id)
@@ -3708,6 +3964,26 @@ fn merge_histories(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn alice_start_wait_ends_when_music_starts_or_after_the_window() {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // #159: ждём музыку Алисы не дольше окна и выходим сразу, как она заиграла.
+        let playing = Arc::new(AtomicBool::new(false));
+        let flag = playing.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        let t0 = Instant::now();
+        assert!(wait_until(Duration::from_secs(5), || playing.load(Ordering::SeqCst)).await);
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        let t0 = Instant::now();
+        assert!(!wait_until(Duration::from_millis(400), || false).await);
+        assert!(t0.elapsed() >= Duration::from_millis(400));
+        assert!(!Music::default().wait_alice_start(Duration::from_millis(100)).await);
+    }
+
     #[tokio::test]
     async fn now_playing_names_the_artist_and_album() {
         use super::*;
@@ -4496,6 +4772,32 @@ mod tests {
     }
 
     #[test]
+    fn distinguishes_shuffled_playback_from_shuffling_the_current_queue() {
+        let start = "Джарвис, включи музыку с перемешиванием";
+        assert!(plain_music_query(start));
+        assert!(command(start).is_none());
+        assert_eq!(parse_play_intent("поставь плейлист Джаз с перемешиванием"),
+            Some(PlayIntent::Playlist { query: "джаз".into(), shuffle: true }));
+        assert_eq!(parse_play_intent("включи мои лайки с перемешиванием"),
+            Some(PlayIntent::Liked { shuffle: true }));
+        assert_eq!(split_shuffle_suffix("https://www.youtube.com/playlist?list=PLxY с перемешиванием."),
+            ("https://www.youtube.com/playlist?list=PLxY", true));
+        assert_eq!(command("Джарвис, включи перемешивание").unwrap().0, "shuffle");
+    }
+
+    #[test]
+    fn waits_for_the_object_of_a_voice_stop_verb() {
+        assert!(unfinished_stop("Джарвис, выключи"));
+        assert!(unfinished_stop("Выключи, отключи"));
+        assert!(!unfinished_stop("Стоп"));
+        assert!(!unfinished_stop("Выключи музыку"));
+        let text = "Выключи, отключи перемешивание";
+        assert!(!unfinished_stop(text));
+        let (op, args, _) = command(text).unwrap();
+        assert_eq!((op, args), ("shuffle", json!({"on": false})));
+    }
+
+    #[test]
     fn plain_music_and_wave_queries() {
         for text in ["музыка", "включи музыку", "занимаюсь. Включи музыку.", "Джарвис, включи мне какую-нибудь музыку, пожалуйста"] {
             assert!(plain_music_query(text), "{text}");
@@ -4717,8 +5019,34 @@ mod tests {
             "следующий вопрос",
             "сначала включи свет",
             "продолжи рассказ",
+            "Стоп-кран в машине какого цвета?",
+            "Стоп-кран в самолёте какого цвета",
+            "Стоп, кран в машине какого цвета?",
+            "Стоп-сигнал не работает",
+            "Пауза в музыке называется фермата?",
+            "Приостановка работы сервиса",
         ] {
             assert!(command(non_music).is_none(), "must NOT treat as music control: {non_music}");
+        }
+
+        for pause_phrase in [
+            "пауза",
+            "Стоп.",
+            "Джарвис, стоп",
+            "Стоп, музыка",
+            "стоп трек",
+            "на паузу",
+            "поставь на паузу",
+            "останови музыку",
+            "приостанови",
+            "приостанови музыку",
+            "приостановить воспроизведение",
+            "пауза через 2 минуты",
+            "стоп через 10 минут",
+            "пауза в 23:00",
+            "пауза после этой песни",
+        ] {
+            assert_eq!(command(pause_phrase).map(|(op, _, _)| op), Some("pause"), "{pause_phrase}");
         }
     }
 
@@ -4893,7 +5221,7 @@ mod tests {
         let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
         let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
         let music = Music::default();
-        std::fs::write(dir.join("alarm_custom.wav"), b"RIFF").unwrap();
+        std::fs::write(dir.join("alarm-sound.bin"), b"RIFF").unwrap();
         music.event_from(
             "youtube",
             "music.state",
@@ -4903,6 +5231,11 @@ mod tests {
                 "cur": {"ID": "dQw4w9WgXcQ", "Title": "Never Gonna Give You Up", "Author": "Rick Astley"}
             }),
         );
+
+        let access = crate::plugins::dialog_access::PromptAccess::new(&host, "removed", Default::default());
+        let refused = PROMPT_ACCESS.scope(access, set_current_track_as_default_alarm(&music, &host, &store, &dir)).await;
+        assert!(refused.contains("отозвано"), "{refused}");
+        assert!(store.get().alarm_stream_url.is_empty() && crate::sounds::has_custom_alarm_sound(&dir));
 
         let reply = set_current_track_as_default_alarm(&music, &host, &store, &dir).await;
         assert_eq!(reply, "Поставил «Rick Astley — Never Gonna Give You Up» на будильник по умолчанию.");
@@ -5079,5 +5412,80 @@ mod tests {
         assert_eq!(b.style_override, Some(PluginDisplayMode::TotalRemaining));
         assert_eq!(b.show_chapter, Some(false));
         assert_eq!(m.playing_display().and_then(|d| d.mode), Some(PluginDisplayMode::TotalRemaining));
+    }
+
+    #[test]
+    fn strict_playback_ack_allows_buffering_and_rejects_empty_or_paused() {
+        let confirmed = |out: Value| confirms_playback(&out, parse_music_response_state(&out).unwrap().as_ref());
+        // Активный или буферизующийся плеер подтверждает старт.
+        assert!(confirmed(json!({"state":{"playing":true}})));
+        assert!(confirmed(json!({"state":{"active":true,"playing":false,"paused":false}})));
+        // Старые плееры без state: достаточно непустого ID или Title.
+        assert!(confirmed(json!({"value":{"track":{"ID":"fixture-1","Title":"Fixture track"}}})));
+        assert!(confirmed(json!({"value":{"title":"Only title"}})));
+        assert!(confirmed(json!({"value":{"id":"only-id"}})));
+        // Неподтверждённый запуск: пауза, пустой ответ или неактивный state.
+        assert!(!confirmed(json!({"value":null})));
+        assert!(!confirmed(json!({"value":{}})));
+        assert!(!confirmed(json!({"state":{"active":false,"playing":false}})));
+        assert!(!confirmed(json!({"state":{"playing":false,"paused":true},"value":{"id":"fixture-2","title":"Track"}})));
+        assert!(!confirmed(json!({"state":{"playing":true,"paused":true}})));
+        assert_eq!(
+            unconfirmed_start_error(&json!({"value":"Ничего не найдено.","state":{"active":false,"playing":false}})),
+            "Ничего не найдено."
+        );
+        assert_eq!(unconfirmed_start_error(&json!({"value":null})), "Плеер не подтвердил запуск");
+    }
+
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn unconfirmed_start_clears_active_provider_instead_of_leaking_it() {
+        let dir = std::env::temp_dir().join(format!("jarvis-unconf-{}", crate::settings::rand_hex(6)));
+        let p1 = dir.join("plugins").join("prev");
+        let p2 = dir.join("plugins").join("next");
+        std::fs::create_dir_all(&p1).unwrap();
+        std::fs::create_dir_all(&p2).unwrap();
+        for (pdir, id, body) in [
+            (
+                &p1,
+                "prev",
+                "return { music = function(req) if req.op == 'stop' then return {state={active=false,playing=false}} end return {state={active=true,playing=true,cur={ID='1',Title='One'}}} end }",
+            ),
+            (
+                &p2,
+                "next",
+                "return { music = function(req) if req.op == 'account_wave' then return {value=nil} end return {state={active=false,playing=false}} end }",
+            ),
+        ] {
+            std::fs::write(
+                pdir.join("plugin.json"),
+                format!(r#"{{"id":"{id}","name":"{id}","version":"0.1.0","kind":"lua","category":"media","main":"main.lua","provides":["music"]}}"#),
+            ).unwrap();
+            std::fs::write(pdir.join("main.lua"), body).unwrap();
+        }
+        std::fs::write(dir.join("plugins.json"), r#"{"prev":{"enabled":true},"next":{"enabled":true}}"#).unwrap();
+
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        let music = Music::default();
+
+        // Случай 1: переход на второй плагин, который вернул неактивное state без playing.
+        music.call_provider(&host, "prev", "play", Value::Null).await.unwrap();
+        assert_eq!(music.active_provider_id().as_deref(), Some("prev"));
+        let err = music.call_provider(&host, "next", "play", Value::Null).await.unwrap_err();
+        assert_eq!(err, "Плеер не подтвердил запуск");
+        assert_eq!(music.active_provider_id(), None);
+        assert!(!music.playing());
+
+        // Случай 2: переход на account_wave без конверта state и без метаданных трека.
+        music.call_provider(&host, "prev", "play", Value::Null).await.unwrap();
+        assert_eq!(music.active_provider_id().as_deref(), Some("prev"));
+        let err = music.call_provider(&host, "next", "account_wave", Value::Null).await.unwrap_err();
+        assert_eq!(err, "Плеер не подтвердил запуск");
+        assert_eq!(music.active_provider_id(), None);
+        assert!(!music.playing());
+
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

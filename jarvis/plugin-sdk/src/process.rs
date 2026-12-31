@@ -6,6 +6,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const API: u64 = 1;
 const MAX_FRAME: usize = 4 << 20;
+/// Большой ответ — ошибка этого вызова, а не конец плагина (#610).
+pub const TOO_LARGE: &str = "Ответ слишком большой: больше 4 МБ";
 
 pub async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Value> {
     let bytes = reader.read_u32_le().await? as usize;
@@ -86,7 +88,12 @@ pub async fn serve(start: impl FnOnce(Init) -> Result<Box<dyn Plugin>, String>) 
                 Ok(value) => json!({"result": value}),
                 Err(error) => json!({"error": error}),
             };
-            write_frame(&mut output, &reply).await?;
+            match write_frame(&mut output, &reply).await {
+                Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                    write_frame(&mut output, &json!({"error": TOO_LARGE})).await?;
+                }
+                sent => sent?,
+            }
         }
     }
     .await;
@@ -132,6 +139,12 @@ impl HostLink {
     pub async fn led_release(&self) -> Result<bool, String> {
         self.call("led.rgb.release", Value::Null, std::time::Duration::from_secs(2)).await
             .and_then(|v| v.as_bool().ok_or_else(|| "invalid response for led.rgb.release".into()))
+    }
+    /// Следующий кусок озвучиваемого текста из llm.chat. Дождитесь подтверждения
+    /// перед отправкой следующего фрагмента. При отмене запроса вернётся stream_closed.
+    pub async fn llm_delta(&self, stream_id: &str, text: &str) -> Result<(), String> {
+        self.call("llm.delta", json!({"stream_id":stream_id,"text":text}), std::time::Duration::from_secs(3))
+            .await.map(|_| ())
     }
     /// Маршрутизация сети для «Плагины» (право `network`): `{}` напрямую, `{socks,user,pass}` через VPN, `{error}`.
     pub async fn network(&self) -> Result<Value, String> {

@@ -18,6 +18,10 @@ const KEY_MUTE: u16 = 113;
 const KEY_VOLUME_DOWN: u16 = 114;
 const KEY_VOLUME_UP: u16 = 115;
 const KEY_PLAYPAUSE: u16 = 164;
+const KEY_NEXTSONG: u16 = 163;
+const KEY_PREVIOUSSONG: u16 = 165;
+const KEY_PLAYCD: u16 = 200;
+const KEY_PAUSECD: u16 = 201;
 const KEY_MICMUTE: u16 = 248;
 const KEY_ACTION: u16 = 582;
 /// Кнопка «подсветка» Станции 3 (Orion): канал 9 сенсорной панели.
@@ -333,6 +337,20 @@ impl ButtonResolver {
                         }
                     }
                     KEY_PLAYPAUSE => {
+                        self.mute_taps.clear();
+                        out.push(ButtonAction::PlayPause);
+                    }
+                    // Кнопки Bluetooth-наушников и колонок (AVRCP): bluez отдаёт их
+                    // отдельными кодами, и колонка-пульт шлёт PLAY/PAUSE парой нажатие.
+                    KEY_NEXTSONG => {
+                        self.mute_taps.clear();
+                        out.push(ButtonAction::NextTrack);
+                    }
+                    KEY_PREVIOUSSONG => {
+                        self.mute_taps.clear();
+                        out.push(ButtonAction::PrevTrack);
+                    }
+                    KEY_PLAYCD | KEY_PAUSECD => {
                         self.mute_taps.clear();
                         out.push(ButtonAction::PlayPause);
                     }
@@ -798,9 +816,7 @@ pub fn watch_actions(on_action: impl Fn(ButtonAction) + Send + 'static) {
     let devs: Vec<_> = std::fs::read_dir("/dev/input")
         .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event"))).collect())
         .unwrap_or_default();
-    if devs.is_empty() {
-        return;
-    }
+    // Пусто не выходим: Bluetooth-пульт появляется узлом позже, поток должен дождаться его.
     watch_inner(devs, Box::new(on_action));
 }
 
@@ -836,6 +852,8 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
     let mut fds: Vec<OwnedFd> = Vec::new();
     let mut latches = Vec::new();
     let mut media=Vec::new();
+    // Пути открытых узлов: пульт колонки появляется после подключения, сверяемся по ним.
+    let mut opened: Vec<std::path::PathBuf> = Vec::new();
     let req = eviocgbit_key(96);
     for d in devs {
         let Ok(cpath) = CString::new(d.as_os_str().as_bytes()) else { continue };
@@ -859,6 +877,9 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
             || has_bit(&bits, KEY_MUTE)
             || has_bit(&bits, KEY_MICMUTE)
             || has_bit(&bits, KEY_PLAYPAUSE)
+            || has_bit(&bits, KEY_NEXTSONG)
+            || has_bit(&bits, KEY_PREVIOUSSONG)
+            || has_bit(&bits, KEY_PAUSECD)
             || has_bit(&bits, KEY_ACTION)
             || has_bit(&bits, KEY_SCREENSAVER)
         {
@@ -868,11 +889,9 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                 media.push(fd);
             }
             latches.push(switch);
+            opened.push(d);
             fds.push(owned);
         }
-    }
-    if fds.is_empty() {
-        return;
     }
     std::thread::Builder::new()
         .name("buttons".into())
@@ -895,7 +914,54 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
             let mut exclusive=false;
             let mut grabbed=Vec::new();
             let mut last_call_tap=None::<Instant>;
-            while !pfds.is_empty() {
+            let mut next_scan = Instant::now();
+            loop {
+                if pfds.is_empty() {
+                    // Нет ни одной панели (например, колонка отключилась): спать и ждать пульта.
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                if Instant::now() >= next_scan {
+                    next_scan = Instant::now() + Duration::from_secs(3);
+                    if let Ok(rd) = std::fs::read_dir("/dev/input") {
+                        for ent in rd.flatten() {
+                            let p = ent.path();
+                            if !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("event")) {
+                                continue;
+                            }
+                            if opened.iter().any(|k| *k == p) {
+                                continue;
+                            }
+                            let Ok(cpath) = CString::new(p.as_os_str().as_bytes()) else { continue };
+                            let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+                            if fd < 0 {
+                                continue;
+                            }
+                            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+                            let mut bits = [0u8; 96];
+                            let rc = unsafe { libc::ioctl(owned.as_raw_fd(), req as _, bits.as_mut_ptr()) };
+                            // Только пульты: следующий/предыдущий, playpause или play/pause-CD.
+                            let remote = rc >= 0 && (has_bit(&bits, KEY_NEXTSONG)
+                                || has_bit(&bits, KEY_PREVIOUSSONG)
+                                || has_bit(&bits, KEY_PLAYPAUSE)
+                                || has_bit(&bits, KEY_PLAYCD)
+                                || has_bit(&bits, KEY_PAUSECD));
+                            if !remote {
+                                continue;
+                            }
+                            if !has_bit(&bits, KEY_MUTE) && !has_bit(&bits, KEY_MICMUTE)
+                                && (has_bit(&bits, KEY_ACTION) || has_bit(&bits, KEY_PLAYPAUSE)
+                                    || has_bit(&bits, KEY_PLAYCD) || has_bit(&bits, KEY_PAUSECD))
+                            {
+                                media.push(fd);
+                            }
+                            log::info!("кнопки: добавлен пульт {:?}", p.file_name().unwrap_or_default());
+                            latches.push(None);
+                            opened.push(p);
+                            fds.push(owned);
+                            pfds.push(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+                        }
+                    }
+                }
                 let in_call=crate::multiroom::house::in_call();
                 let want_grab=in_call || crate::multiroom::follower_active();
                 if exclusive!=want_grab {
@@ -983,10 +1049,10 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                                 }
                             } else if typ == 1
                                 && matches!(val, 0 | 1 | 2)
-                                && matches!(code, KEY_MUTE | KEY_VOLUME_DOWN | KEY_VOLUME_UP | KEY_PLAYPAUSE | KEY_MICMUTE | KEY_ACTION | KEY_SCREENSAVER)
+                                && matches!(code, KEY_MUTE | KEY_VOLUME_DOWN | KEY_VOLUME_UP | KEY_PLAYPAUSE | KEY_NEXTSONG | KEY_PREVIOUSSONG | KEY_PLAYCD | KEY_PAUSECD | KEY_MICMUTE | KEY_ACTION | KEY_SCREENSAVER)
                             {
                                 let call_now = crate::multiroom::house::in_call();
-                                if matches!(code,KEY_PLAYPAUSE|KEY_ACTION)
+                                if matches!(code,KEY_PLAYPAUSE|KEY_ACTION|KEY_PLAYCD|KEY_PAUSECD)
                                     && (call_now || last_call_tap.is_some_and(|at|at.elapsed()<Duration::from_millis(650))) {
                                     if val==1 && call_now && last_call_tap.is_none_or(|at|at.elapsed()>Duration::from_millis(400)){
                                         last_call_tap=Some(Instant::now());
@@ -1007,6 +1073,7 @@ fn watch_inner(devs: Vec<std::path::PathBuf>, on_action: Box<dyn Fn(ButtonAction
                     media.retain(|fd|*fd!=pfds[i].fd);
                     pfds.remove(i);
                     latches.remove(i);
+                    opened.remove(i);
                     fds.remove(i);
                 }
             }

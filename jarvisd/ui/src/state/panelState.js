@@ -46,6 +46,7 @@ export async function readJournal(signal) {
   if (typeof data.muted === "boolean") S.speaker.muted = data.muted;
   S.speaker.mic_why = data.mic_why || "";
   S.speaker.talking = data.talking;
+  S.speaker.chat = !!data.chat;
   S.speaker.phase = data.phase || "";
   if (data.volume >= 0) S.speaker.volume = data.volume;
   if (data.volume_pct >= 0) S.speaker.volume_pct = data.volume_pct;
@@ -54,6 +55,8 @@ export async function readJournal(signal) {
     speaker.set({ ...S });
   }
   S.sys = data.sys || {};
+  // Тему сменили голосом или в другой вкладке: показываем её сразу.
+  if (S.panel?.theme && data.theme_revision >= 0 && data.theme_revision !== S.panel.theme.revision) void reload().catch(() => {});
   if (data.active && S.active !== data.active) {
     S.active = data.active;
     speaker.set({ ...S });
@@ -89,6 +92,7 @@ export function wakeWordPhrase(wakeWord, state = S) {
 export function speakerState() {
   const sp = S.speaker, word = S.settings.wake_word || "Джарвис";
   if (sp.muted) return { ring: "mute", title: "Микрофон выключен", text: "Чтобы снова говорить, включите микрофон на колонке" };
+  if (sp.talking && sp.chat) return { ring: "talk", title: "Режим общения", text: "Говорите сколько угодно, имя не нужно. Закончить — «стоп» или «пока»" };
   if (sp.talking) return { ring: "talk", title: "Идёт разговор", text: "Говорите — пока разговор открыт, звать по имени не нужно" };
   if (!sp.mic) return { ring: "off", title: "Микрофон не подключён", text: sp.mic_why ? `Колонка не присылает звук: ${sp.mic_why}. Подробности — в «Журнале».` : "Колонка не присылает звук. Проверьте, что она включена и установка завершилась." };
   const phrases = [];
@@ -194,5 +198,14 @@ export function readSidebar(state) {
       detail: parts.join(" · "), active: p.id === state.active,
     };
   });
-  return { profiles, version: state.version, training: Boolean(state.settings.wake_training), updateAvailable: Boolean(state.update_available), menu: state.panel?.menu };
+  return { profiles, version: state.version, training: Boolean(state.settings.wake_training), updateAvailable: Boolean(state.update_available), menu: state.panel?.menu,
+    onboarded: Boolean(state.settings.onboarded),
+    // Что есть на этой колонке: по этому поиск и точки «новое» пропускают настройки, которых на ней нет.
+    has: {
+      dns: Boolean(state.dns?.backend) && state.dns.backend !== "none",
+      dnsCrypt: Boolean(state.dns?.dot || state.dns?.doh),
+      lamps: Boolean(state.speaker?.lamps),
+      display: Boolean(state.speaker?.display_animation),
+      clock: Boolean(state.speaker?.clock_display),
+    } };
 }

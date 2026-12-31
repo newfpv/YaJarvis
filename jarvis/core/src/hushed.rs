@@ -15,6 +15,8 @@ enum Piece {
 
 /// Дольше начала шёпота не ждём: человек решит, что его не услышали.
 const FIRST: Duration = Duration::from_secs(7);
+/// А если замолчал посреди ответа — и того меньше: договорит сам голос модели.
+const NEXT: Duration = Duration::from_secs(6);
 /// Столько текст не растёт — эта часть реплики закончена, даже если модель молчит об этом.
 const SETTLED: Duration = Duration::from_millis(700);
 const SILENT: Duration = Duration::from_millis(2500);
@@ -116,6 +118,8 @@ pub struct Reply {
     ends: VecDeque<usize>,
     voiced: usize,
     started: Instant,
+    /// Когда синтез последний раз что-то прислал или получил новую работу.
+    moved: Instant,
     /// Признак «договорила» остался от прошлой части реплики (до инструмента): верим ему, только
     /// когда текст перестал расти.
     stale: bool,
@@ -171,7 +175,7 @@ impl Reply {
         Self {
             turn, given, texts, sounds, even: Even::default(), waiting: 0, queue: VecDeque::new(), original: vec![],
             base: given, ends: VecDeque::new(), voiced: given,
-            started: Instant::now(), stale, seen: given, grown: Instant::now(), asked: false, pieces: 0, played: false, quiet, loud, task,
+            started: Instant::now(), moved: Instant::now(), stale, seen: given, grown: Instant::now(), asked: false, pieces: 0, played: false, quiet, loud, task,
         }
     }
 
@@ -208,6 +212,9 @@ impl Reply {
             if !self.asked {
                 log::info!("шёпот: первые слова ({}) через {:.2} с", piece.trim().chars().count(), self.started.elapsed().as_secs_f64());
             }
+            if self.waiting == 0 {
+                self.moved = Instant::now();
+            }
             self.waiting += 1;
             self.ends.push_back(self.given);
             self.pieces += 1;
@@ -231,6 +238,7 @@ impl Reply {
             if self.quiet {
                 continue;
             }
+            self.moved = Instant::now();
             let (sound, end) = match piece {
                 Piece::Sound(pcm) => (self.even.feed(pcm, LEVEL * self.loud), None),
                 Piece::End(count, result) => (self.even.flush(), Some((count, result))),
@@ -254,8 +262,9 @@ impl Reply {
                 }
             }
         }
-        if self.waiting > 0 && !self.played && !self.quiet && self.started.elapsed() >= FIRST {
-            log::warn!("шёпот: синтез молчит дольше {} с — отвечаю тихим голосом", FIRST.as_secs());
+        let silent = if self.played { self.moved.elapsed() >= NEXT } else { self.started.elapsed() >= FIRST };
+        if self.waiting > 0 && !self.quiet && silent {
+            log::warn!("шёпот: синтез молчит — {} тихим голосом", if self.played { "договариваю" } else { "отвечаю" });
             self.fall_back();
         }
         self.queue.pop_front()
@@ -419,6 +428,27 @@ mod tests {
             reply.keep([10_000i16, -10_000].repeat(240));
             assert_eq!(drain(&mut reply).await.len(), 480, "остаток ответа звучит так же");
         }
+    }
+
+    /// Мини 2, 28.12: первое предложение прошептали, а на втором синтез завис, и ответ оборвался тишиной.
+    #[tokio::test]
+    async fn stalled_synthesis_is_finished_by_the_model() {
+        let synth: Synth = Arc::new(|text, sound| Box::pin(async move {
+            if !text.contains("Первое") { std::future::pending::<()>().await; }
+            let _ = sound.send([3000i16, -3000].repeat(6000));
+            Ok(())
+        }));
+        let mut reply = Reply::new(&tokio::runtime::Handle::current(), Some(synth), 1, 0, false, 1.0);
+        reply.keep([10_000i16, -10_000].repeat(12_000));
+        reply.text("Первое предложение. ", false);
+        assert!(!drain(&mut reply).await.is_empty());
+        reply.text("Первое предложение. Второе предложение, оно подлиннее.", true);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(reply.next().is_none() && reply.busy(), "ждём синтез");
+        reply.moved = Instant::now().checked_sub(NEXT).unwrap();
+        assert!(reply.next().is_some(), "договаривает сам голос модели");
+        while reply.next().is_some() {}
+        assert!(!reply.busy());
     }
 
     #[tokio::test]

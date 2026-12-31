@@ -4,6 +4,7 @@ use futures_util::stream::{self, StreamExt};
 use super::{Host, valid_category, valid_id};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     future::Future,
     time::{Duration, Instant},
 };
@@ -392,29 +393,13 @@ async fn release_metadata(web_base: &str, repo: &str, tag: &str) -> Option<(Stri
     .ok()?
 }
 
-async fn fetch_community_from(
-    api_base: &str,
-    web_base: &str,
-    arch: &str,
-) -> Result<Vec<Value>, String> {
-    // GitHub Search отдаёт не более 1000 результатов по одному запросу.
-    const PER_PAGE: u64 = 100;
-    let mut seen = std::collections::HashSet::new();
-    let mut candidates = Vec::new();
-    for page in 1..=1000 / PER_PAGE {
-        let query = format!(
-            "{}/search/repositories?per_page={PER_PAGE}&page={page}&sort=stars&q=topic%3A{TOPIC}+fork%3Atrue",
-            api_base.trim_end_matches('/')
-        );
-        // При сбое любой страницы Source оставит предыдущий снимок целиком.
-        let response = crate::net::get_json(&query).await?;
-        if response["incomplete_results"] == true {
-            return Err("GitHub вернул неполные результаты поиска плагинов".into());
-        }
-        let repos = response["items"]
-            .as_array()
-            .ok_or("GitHub не вернул список репозиториев")?;
-        candidates.extend(repos.iter().filter_map(|repo| {
+fn community_page(
+    repos: &[Value],
+    seen: &mut HashSet<String>,
+) -> impl Iterator<Item = (String, Value)> {
+    repos
+        .iter()
+        .filter_map(|repo| {
             let full = repo["full_name"].as_str()?;
             if repo["archived"].as_bool() == Some(true)
                 || full.eq_ignore_ascii_case(crate::PLUGINS_REPO)
@@ -423,10 +408,6 @@ async fn fetch_community_from(
                 return None;
             }
             let name = repo["name"].as_str()?;
-            // Пока загружаются страницы, порядок по звёздам может измениться.
-            if !seen.insert(full.to_ascii_lowercase()) {
-                return None;
-            }
             let id = community_id(name);
             let category =
                 topic_category(repo["topics"].as_array().map(Vec::as_slice).unwrap_or(&[]));
@@ -445,10 +426,37 @@ async fn fetch_community_from(
                     "official": false
                 }),
             ))
-        }));
-        if repos.len() < PER_PAGE as usize
-            || response["total_count"].as_u64().is_some_and(|n| page * PER_PAGE >= n)
-        {
+        })
+        .filter(move |(full, _)| seen.insert(full.to_ascii_lowercase()))
+}
+
+async fn fetch_community_from(
+    api_base: &str,
+    web_base: &str,
+    arch: &str,
+) -> Result<Vec<Value>, String> {
+    // GitHub Search отдаёт не больше 1000 результатов; ограничиваем 5 страницами (500 репозиториев),
+    // чтобы не перегружать канал колонки лишними запросами.
+    const PER_PAGE: u64 = 100;
+    const MAX_PAGES: u64 = 5;
+    let mut candidates = Vec::new();
+    let mut seen = HashSet::new();
+    for page in 1..=MAX_PAGES {
+        let query = format!(
+            "{}/search/repositories?per_page={PER_PAGE}&sort=stars&q=topic%3A{TOPIC}+fork%3Atrue&page={page}",
+            api_base.trim_end_matches('/')
+        );
+        let response = crate::net::get_json(&query).await?;
+        if response["incomplete_results"] == true {
+            return Err("GitHub вернул неполные результаты поиска".into());
+        }
+        let repos = response["items"]
+            .as_array()
+            .ok_or("GitHub не вернул список репозиториев")?;
+        candidates.extend(community_page(repos, &mut seen));
+        // Считаем исходные записи, а не оставшиеся после фильтрации и удаления дублей.
+        let total = response["total_count"].as_u64();
+        if repos.len() < PER_PAGE as usize || total.is_some_and(|n| page * PER_PAGE >= n) {
             break;
         }
     }
@@ -641,13 +649,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn community_catalog_reads_past_filtered_repos_and_deduplicates_pages() {
+        use axum::extract::{Path, Query};
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        use std::collections::HashMap;
+
+        async fn search(
+            Path(case): Path<String>,
+            Query(q): Query<HashMap<String, String>>,
+        ) -> Result<Json<Value>, StatusCode> {
+            let page = q.get("page").map_or("1", String::as_str);
+            let mut items = vec![json!({"full_name":"one/demo", "name":"demo"})];
+            match (case.as_str(), page) {
+                (_, "1") => items.resize(
+                    100,
+                    json!({"full_name":"old/repo", "name":"repo", "archived":true}),
+                ),
+                ("ok", "2") => {
+                    items[0]["full_name"] = json!("ONE/demo");
+                    items.push(json!({"full_name":"two/demo", "name":"demo"}));
+                }
+                ("partial", "2") => return Ok(Json(json!({"incomplete_results":true,"items":[]}))),
+                _ => return Err(StatusCode::SERVICE_UNAVAILABLE),
+            }
+            let total = if case == "exact" { 100 } else { 102 };
+            Ok(Json(json!({"total_count":total, "items":items})))
+        }
+        // Временный сбой проверки релиза не скрывает репозиторий из поиска.
+        let app = Router::new()
+            .route("/{case}/search/repositories", get(search))
+            .fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let exact = fetch_community_from(&format!("{base}/exact"), &base, "armv7").await;
+        assert_eq!(exact.unwrap().len(), 1);
+
+        let source = Source::default();
+        let api = format!("{base}/ok");
+        let (items, error) = source
+            .get(true, fetch_community_from(&api, &base, "armv7"))
+            .await;
+        assert!(error.is_empty(), "{error}");
+        let repos: Vec<_> = items
+            .iter()
+            .filter_map(|item| item["repo"].as_str())
+            .collect();
+        assert_eq!(repos, ["one/demo", "two/demo"]);
+
+        for case in ["offline", "partial"] {
+            let api = format!("{base}/{case}");
+            let (cached, error) = source
+                .get(true, fetch_community_from(&api, &base, "armv7"))
+                .await;
+            assert!(!error.is_empty());
+            assert_eq!(cached, items);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn community_catalog_filters_unreleased_and_incompatible_repos() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let base = format!("http://{addr}");
-        let search = json!({
+        let search_body = json!({
             "items": [
                 {
                     "full_name": "alice/yajarvis-plugin-arm64only",
@@ -705,25 +773,13 @@ mod tests {
                     "archived": false
                 }
             ]
-        });
-        // Первая страница почти целиком отфильтрована, вторая содержит дубль.
-        // Совместимый Lua-плагин доступен только на третьей странице.
-        let items = search["items"].as_array().unwrap();
-        let mut first = vec![json!({"archived": true, "full_name": "old/repo"}); 100];
-        first[0] = items[0].clone();
-        let mut second = first.clone();
-        second[0]["full_name"] = json!("ALICE/yajarvis-plugin-arm64only");
-        let total = 200 + items.len() - 1;
-        let pages = [
-            json!({"total_count": total, "items": first}).to_string(),
-            json!({"total_count": total, "items": second}).to_string(),
-            json!({"total_count": total, "items": &items[1..]}).to_string(),
-        ];
+        })
+        .to_string();
 
         let server = tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else { break };
-                let pages = pages.clone();
+                let body = search_body.clone();
                 let base_url = format!("http://{addr}");
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
@@ -735,9 +791,6 @@ mod tests {
                     let path = parts.next().unwrap_or("/");
 
                     let reply = if path.starts_with("/search/repositories") {
-                        let page = path.split('&').find_map(|p| p.strip_prefix("page="))
-                            .unwrap().parse::<usize>().unwrap();
-                        let body = &pages[page - 1];
                         format!(
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                             body.len(),

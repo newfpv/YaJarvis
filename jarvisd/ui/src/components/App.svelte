@@ -129,13 +129,22 @@
   }
 
   async function login(setup, password) {
-    await api("POST", setup ? "/api/setup" : "/api/login", { password }, { signal: lifetime.signal });
+    const result = await api("POST", setup ? "/api/setup" : "/api/login", { password }, { signal: lifetime.signal });
+    if (result.login_required) {
+      showGate(result.setup);
+      toast(result.message);
+      return;
+    }
     await start();
   }
 
   async function logout() {
-    await api("POST", "/api/logout", undefined, { signal: lifetime.signal }).catch(() => {});
-    if (!lifetime.signal.aborted) showGate(false);
+    try {
+      await api("POST", "/api/logout", undefined, { signal: lifetime.signal });
+      if (!lifetime.signal.aborted) showGate(false);
+    } catch (error) {
+      if (!lifetime.signal.aborted) toast(error.message, true);
+    }
   }
 
   function stopPolling() {

@@ -17,6 +17,7 @@ pub trait Session: Send + Sync {
     /// External callbacks may race the local home command. True means the local
     /// command won and this session is retiring, including during readback.
     fn local_home(&self) -> Option<&tokio::sync::Mutex<bool>> { None }
+    fn live_home(&self) -> Option<&crate::chatgpt::home::LiveHome> { None }
     fn retry_silent_say(&self) -> bool { true }
     /// Кадр микрофона, 16 кГц.
     fn feed(&self, pcm: &[i16]);
@@ -86,6 +87,11 @@ pub trait Session: Send + Sync {
     fn input_state(&self, _active: bool, _muted: bool, _gated: bool) {}
     fn playback(&self, _event: &'static str) {}
     fn wants_playback(&self) -> bool { false }
+    /// Озвучка генерируется быстрее реального времени: движок притормаживает чтение,
+    /// когда очередь плеера близка к лимиту, вместо отбрасывания кадров.
+    fn backpressure_audio(&self) -> bool { false }
+    /// Актуальный запас аудио в очереди плеера (для троттлинга следующих сегментов TTS).
+    fn set_player_lag(&self, _lag: Duration) {}
     /// Последний типизированный сбой голосовой сессии (если разговор прервался из-за ошибки).
     fn last_failure(&self) -> Option<crate::voice_error::VoiceFailure> {
         None
@@ -309,6 +315,12 @@ impl Dialog {
     }
 
     /// Отметить, что разговор завершается голосовой командой «стоп».
+    pub(crate) fn requested_end(&self, external_stop: bool) -> Option<&'static str> {
+        if external_stop || self.stop_requested() { Some("stop") }
+        else if self.close_requested() { Some("command") }
+        else { None }
+    }
+
     pub fn request_stop(&self) {
         self.stop_requested.store(true, Ordering::SeqCst);
     }
@@ -892,6 +904,17 @@ fn turn_answer(st: &DState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_stop_is_a_clean_end_even_before_first_audio() {
+        let d = Dialog::new(Arc::new(Journal::default()), "test", "test");
+        assert_eq!(d.requested_end(false), None);
+        assert_eq!(d.requested_end(true), Some("stop"));
+        d.request_stop();
+        assert_eq!(d.requested_end(false), Some("stop"));
+        d.request_close();
+        assert_eq!(d.requested_end(false), Some("stop"));
+    }
 
     #[test]
     fn unsolicited_greeting_does_not_answer_a_plugin_question() {

@@ -35,6 +35,8 @@ pub async fn list(State(app): State<App>) -> axum::Json<Value> {
     }
     let assistants: Vec<Value> = s.profiles.iter().map(|p| json!({"id": p.id, "name": p.name})).collect();
     view["assistants"] = json!(assistants);
+    // Только названия: текст характера на странице человека не нужен.
+    view["characters"] = json!(s.prompts.iter().map(|p| json!({"id": p.id, "name": p.name})).collect::<Vec<_>>());
     view["active"] = json!(s.active_profile().id);
     view["people_mode"] = json!(s.memory.people);
     view["memory_off"] = json!(s.memory.off);
@@ -94,6 +96,10 @@ pub async fn settings(State(app): State<App>, Path(id): Path<String>, b: Bytes) 
         recognize: Option<bool>,
         #[serde(default)]
         auto_assistant: Option<bool>,
+        #[serde(default)]
+        character: Option<String>,
+        #[serde(default)]
+        say_name: Option<bool>,
     }
     let Some(req) = body::<Req>(&b) else { return bad("пустой запрос") };
     if let Some(enabled) = req.memory {
@@ -113,6 +119,22 @@ pub async fn settings(State(app): State<App>, Path(id): Path<String>, b: Bytes) 
             return bad(e);
         }
         log::info!("люди: выбор ассистента по голосу для человека {} в панели", if enabled { "включён" } else { "выключен" });
+    }
+    if let Some(character) = req.character {
+        let character = character.trim();
+        if !character.is_empty() && !app.store.with(|s| s.prompts.iter().any(|p| p.id == character)) {
+            return bad("Такого характера нет, обновите страницу");
+        }
+        if let Err(e) = app.bio.set_character(&id, character) {
+            return bad(e);
+        }
+        log::info!("люди: характер для человека {} в панели", if character.is_empty() { "сброшен" } else { "выбран" });
+    }
+    if let Some(enabled) = req.say_name {
+        if let Err(e) = app.bio.set_say_name(&id, enabled) {
+            return bad(e);
+        }
+        log::info!("люди: обращение по имени для человека {} в панели", if enabled { "включено" } else { "выключено" });
     }
     reply(StatusCode::OK, json!({"ok": true}))
 }

@@ -173,7 +173,6 @@ fn generate_content_models(primary: &str) -> Vec<String> {
         primary.trim(),
         crate::llm::GEMINI_TEXT_MODEL,
         crate::llm::GEMINI_TEXT_FALLBACK,
-        "gemini-2.5-flash",
     ] {
         if !candidate.is_empty() && !out.iter().any(|m| m == candidate) {
             out.push(candidate.to_string());
@@ -307,12 +306,10 @@ async fn ask_via_generate_content(
     text: &str,
     skip_models: &HashSet<String>,
 ) -> Result<String, String> {
-    let history = FALLBACK_HISTORY
-        .lock()
-        .unwrap()
-        .get(&p.id)
-        .cloned()
-        .unwrap_or_default();
+    // Без идентификатора профиля этот вызов не продолжает и не сохраняет диалог.
+    let history = if p.id.is_empty() { Vec::new() } else {
+        FALLBACK_HISTORY.lock().unwrap().get(&p.id).cloned().unwrap_or_default()
+    };
     let mut contents = history;
     contents.push(json!({"role": "user", "parts": [{"text": text}]}));
 
@@ -383,6 +380,7 @@ async fn ask_via_generate_content(
                     if answer.trim().is_empty() {
                         return Err("Агент Gemini ничего не ответил".into());
                     }
+                    if p.id.is_empty() { return Ok(answer); }
                     let mut hist = FALLBACK_HISTORY.lock().unwrap();
                     let entry = hist.entry(p.id.clone()).or_default();
                     entry.push(json!({"role": "user", "parts": [{"text": text}]}));
@@ -906,7 +904,6 @@ mod tests {
             vec![
                 "gemini-3.8-flash".to_string(),
                 "gemini-3.5-flash-lite".to_string(),
-                "gemini-2.5-flash".to_string(),
             ]
         );
         assert_eq!(
@@ -915,7 +912,6 @@ mod tests {
                 "gemini-custom".to_string(),
                 "gemini-3.8-flash".to_string(),
                 "gemini-3.5-flash-lite".to_string(),
-                "gemini-2.5-flash".to_string(),
             ]
         );
     }

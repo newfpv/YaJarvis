@@ -16,12 +16,42 @@ RAW_SOCK=$RUN/raw_mic.sock
 CTL_SOCK=$RUN/vqe.ctl
 EMPTY_LAUNCH=$RUN/empty-launch.json
 LOG=$RUN/jarvisd.log
+PREV_LOG=$D/jarvisd.prev.log
+SUPERVISOR_LOG=$RUN/supervisor.log
+BOOT_LOG=$D/boot.log
 INIT=/etc/init.d/S98jarvisd
 CLOCK_DAT=/data/quasar/data/clock_display_settings.dat
 CLOCK_BAK=$D/clock_display_settings.dat.bak
 
 mounted() { grep -q " $1 " /proc/mounts; }
+
+# Строка о запуске на /data: /tmp пропадает при перезагрузке, а по ней видно, сработал ли
+# автозапуск (#369). Файл не растёт больше 8 КБ.
+boot_note() {
+    printf '%s uptime=%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$(cut -d' ' -f1 /proc/uptime 2>/dev/null)" "$*" \
+        2>/dev/null >>"$BOOT_LOG" || return 0
+    [ "$(wc -c <"$BOOT_LOG")" -gt 8192 ] || return 0
+    tail -c 6144 "$BOOT_LOG" | sed 1d >"$BOOT_LOG.tmp" 2>/dev/null
+    # Хранилище заполнено: лучше длинный журнал, чем пустой.
+    if [ -s "$BOOT_LOG.tmp" ]; then mv -f "$BOOT_LOG.tmp" "$BOOT_LOG"; else rm -f "$BOOT_LOG.tmp"; fi
+}
 running() { [ -f "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
+
+private_log() (
+    umask 077
+    : >>"$1" 2>/dev/null || true
+    chmod 600 "$1" 2>/dev/null || true
+)
+
+prepare_runtime_logs() {
+    mkdir -p "$RUN" || return 1
+    private_log "$LOG"
+    for existing_log in "$LOG.1" "$SUPERVISOR_LOG" "$PREV_LOG"; do
+        if [ -e "$existing_log" ]; then
+            chmod 600 "$existing_log" 2>/dev/null || true
+        fi
+    done
+}
 
 no_alice_on() {
     echo 1 > /proc/sys/vm/overcommit_memory 2>/dev/null || true
@@ -33,21 +63,37 @@ no_alice_on() {
     start_vqe
 }
 
-start_vqe() {
+start_vqe() (
     [ -x "$D/jarvis-vqe" ] || return 1
     running "$VQE_PID" && return 0
+    adopt_vqe && return 0
     rm -f "$VQE_PID" "$CTL_SOCK" "$RUN/mic.sock.seen"
+    # VQE может открыть файл заново одновременно с ротацией в супервизоре.
+    umask 077
     LD_LIBRARY_PATH="/system/vendor/quasar/libs:/system/vendor/quasar/lib:/system/vendor/lib:/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
     start-stop-daemon -S -b -m -p "$VQE_PID" -x "$D/jarvis-vqe" -- \
         --mic-sock "$RUN/mic.sock" --raw-sock "$RAW_SOCK" --ctl-sock "$CTL_SOCK" --log "$LOG" "$@" \
         >>"$LOG" 2>&1
-}
+)
 
 # Не посылаем сигнал по одному только pid-файлу: PID мог достаться другой программе.
 vqe_owned() {
     case "$1" in ''|*[!0-9]*|0|1) return 1 ;; esac
     vqe_exe=$(readlink "/proc/$1/exe" 2>/dev/null) || return 1
     [ "$vqe_exe" = "$vqe_path" ] || [ "$vqe_exe" = "$vqe_path (deleted)" ]
+}
+
+# jarvis-vqe жив, а pid-файла нет: записываем его pid. Иначе запустилась бы вторая копия, а живую
+# было бы не остановить, и её сокет пропал бы (#308).
+adopt_vqe() {
+    vqe_path=$(readlink -f "$D/jarvis-vqe") || return 1
+    for vqe_pid in $(pidof jarvis-vqe 2>/dev/null); do
+        if vqe_owned "$vqe_pid"; then
+            echo "$vqe_pid" >"$VQE_PID"
+            return 0
+        fi
+    done
+    return 1
 }
 
 vqe_allowed() {
@@ -59,6 +105,7 @@ ensure_vqe() {
     vqe_allowed || return 0
     vqe_path=$(readlink -f "$D/jarvis-vqe") || return 1
     vqe_pid=$(cat "$VQE_PID" 2>/dev/null)
+    vqe_owned "$vqe_pid" || adopt_vqe
     if vqe_owned "$vqe_pid"; then
         case "$1" in
             refresh) [ "$vqe_exe" != "$vqe_path" ] || return 0 ;;
@@ -191,6 +238,7 @@ apply_update() {
 legacy_loop() {
     while [ ! -f "$D/disabled" ]; do
         [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 1048576 ] && mv -f "$LOG" "$LOG.1"
+        private_log "$LOG"
         apply_update
         "$D/jarvisd" -data "$D" -mic "$RUN/mic.sock" >>"$LOG" 2>&1 &
         echo $! > "$PID"
@@ -201,19 +249,23 @@ legacy_loop() {
 
 loop() {
     if [ -x "$D/jarvis-supervisor" ]; then
-        exec "$D/jarvis-supervisor" "$D" "$RUN" >>"$RUN/supervisor.log" 2>&1
+        private_log "$SUPERVISOR_LOG"
+        exec "$D/jarvis-supervisor" "$D" "$RUN" >>"$SUPERVISOR_LOG" 2>&1
     fi
     echo "$(date) запуск без jarvis-supervisor (старая установка)" >>"$LOG"
     legacy_loop
 }
 
 start() {
-    mkdir -p "$RUN"
+    prepare_runtime_logs || return 1
     [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && ! pidof maind >/dev/null 2>&1 && no_alice_on
     running "$LOOP" && return 0
-    [ -x "$D/jarvis-supervisor" ] || [ -x "$D/jarvisd" ] || return 1
+    [ -x "$D/jarvis-supervisor" ] || [ -x "$D/jarvisd" ] || { boot_note "start: нет jarvisd"; return 1; }
     # отдельный сеанс: не умирает вместе с adb/ssh, из которых запущен
     start-stop-daemon -S -b -m -p "$LOOP" -x /bin/sh -- "$D/jarvisd.sh" loop
+    rc=$?
+    boot_note "start: код $rc"
+    return "$rc"
 }
 
 stop() {
@@ -293,8 +345,14 @@ mic_state() {
 
 case "$1" in
 boot)
-    [ -f "$D/disabled" ] && exit 0
-    mkdir -p "$RUN"
+    if [ -f "$D/disabled" ]; then
+        boot_note "boot: автозапуск выключен"
+        exit 0
+    fi
+    prepare_runtime_logs || exit 1
+    boot_note "boot: init=$(tr '\0' ' ' 2>/dev/null <"/proc/$PPID/cmdline")" \
+        "maind=$(pidof maind >/dev/null 2>&1 && echo да || echo нет)" \
+        "no-alice=$([ -f "$NO_ALICE" ] && echo да || echo нет)"
     # Автозапуск Джарвиса оказался позже Алисы: выключаем её сейчас, иначе флаг не действует.
     if [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && pidof maind >/dev/null 2>&1; then
         echo "$(date) no-alice: Алиса запустилась раньше Джарвиса — перезапускаю её без профиля" >>"$LOG"
@@ -306,11 +364,11 @@ boot)
     start
     ;;
 start) start ;;
-loop) loop ;;
+loop) prepare_runtime_logs && loop ;;
 stop)
     stop
     # /tmp живёт в памяти: при перезагрузке (rcK зовёт S98jarvisd stop) журнал иначе пропадает.
-    [ -s "$LOG" ] && tail -c 524288 "$LOG" > "$D/jarvisd.prev.log" 2>/dev/null && sync
+    [ -s "$LOG" ] && private_log "$PREV_LOG" && tail -c 524288 "$LOG" > "$PREV_LOG" 2>/dev/null && sync
     ;;
 restart) stop; start ;;
 reboot)
@@ -336,7 +394,7 @@ no-alice)
         [ -f "$NO_ALICE" ] && echo "on" || echo "off"
         ;;
     apply)
-        mkdir -p "$RUN"
+        prepare_runtime_logs || exit 1
         apply_mode
         ;;
     *)
@@ -353,7 +411,7 @@ status)
     echo "автозапуск: $([ -f "$D/disabled" ] && echo выключен || echo включён)"
     ;;
 ensure-vqe)
-    mkdir -p "$RUN"
+    prepare_runtime_logs || exit 1
     ensure_vqe "$2"
     ;;
 uninstall)

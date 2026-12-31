@@ -2,6 +2,7 @@ use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const UUID: &str = "00112233-4455-6677-8899-aabbccddeeff";
 mod peer;
+mod pinning;
 mod proxy;
 mod vision;
 mod udp;
@@ -339,7 +340,13 @@ async fn vless_response_rejects_truncation_and_wrong_version() {
 }
 
 fn test_tls() -> tokio_rustls::TlsAcceptor {
+    test_tls_with_cert().0
+}
+
+// Самоподписанный сертификат на vpn.example.org и его DER, чтобы тест мог его закрепить.
+fn test_tls_with_cert() -> (tokio_rustls::TlsAcceptor, rustls::pki_types::CertificateDer<'static>) {
     let certificate = rcgen::generate_simple_self_signed(vec!["vpn.example.org".into()]).unwrap();
+    let der = certificate.cert.der().clone();
     let key = rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der());
     let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -347,10 +354,10 @@ fn test_tls() -> tokio_rustls::TlsAcceptor {
     .with_safe_default_protocol_versions()
     .unwrap()
     .with_no_client_auth()
-    .with_single_cert(vec![certificate.cert.der().clone()], key.into())
+    .with_single_cert(vec![der.clone()], key.into())
     .unwrap();
     server.cert_compressors.clear();
-    tokio_rustls::TlsAcceptor::from(Arc::new(server))
+    (tokio_rustls::TlsAcceptor::from(Arc::new(server)), der)
 }
 
 #[tokio::test]

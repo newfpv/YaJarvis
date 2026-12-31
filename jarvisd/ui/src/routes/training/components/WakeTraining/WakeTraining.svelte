@@ -24,6 +24,7 @@
   import { api, toast, upload } from "#helpers/core.js";
   import { profileWakeWords, reload, S } from "#state/panelState.js";
   import { PROFILES, loadWakeProfiles, modelLabel, recordWakeSample, selectWakeProfile, wakeSampleUrl } from "#helpers/wake-training.js";
+  import { validateWakePhrase } from "#helpers/wake-phrase.js";
   import styles from "./WakeTraining.module.css";
 
   const controller = new AbortController();
@@ -34,6 +35,7 @@
   let loadError = $state("");
   let busy = $state("");
   let phrase = $state(defaultPhrase);
+  let phraseError = $state("");
   let phraseInput = $state();
   let samples = $state.raw([]);
   let reviewed = $state(0);
@@ -150,13 +152,21 @@
     if (samples[index]) previewUrl = wakeSampleUrl(samples[index]);
   }
 
-  function record(index) {
-    const word = phrase.trim();
-    if (!word) {
-      toast("Введите слово или фразу", true);
-      phraseInput.focus();
-      return;
+  function requireValidPhrase() {
+    const check = validateWakePhrase(phrase);
+    if (!check.ok) {
+      phraseError = check.error;
+      toast(check.error, true);
+      phraseInput?.focus();
+      return null;
     }
+    phraseError = "";
+    return check.value;
+  }
+
+  function record(index) {
+    const word = requireValidPhrase();
+    if (!word) return;
     void run("record", async () => {
       clearPreview();
       prompt = "Приготовьтесь…";
@@ -178,16 +188,24 @@
     });
   }
 
+  function pickModelFile() {
+    if (!requireValidPhrase()) return;
+    modelPicker.click();
+  }
+
   function uploadModel(event) {
     const input = event.currentTarget;
     const file = input.files[0];
     input.value = "";
     if (!file) return;
-    const modelUrl = PROFILES + "?phrase=" + encodeURIComponent(phrase.trim());
+    const word = requireValidPhrase();
+    if (!word) return;
+    const modelUrl = PROFILES + "?phrase=" + encodeURIComponent(word);
     void run("upload", async () => {
       await upload("PUT", modelUrl, file);
       if (signal.aborted) return;
       phrase = defaultPhrase;
+      phraseError = "";
       await refresh();
       toast(savedMessage);
     });
@@ -195,7 +213,9 @@
 
   function train() {
     if (!complete) return;
-    const trainUrl = "/api/train/wake/train?phrase=" + encodeURIComponent(phrase.trim());
+    const word = requireValidPhrase();
+    if (!word) return;
+    const trainUrl = "/api/train/wake/train?phrase=" + encodeURIComponent(word);
     void run("train", async () => {
       audio?.pause();
       await upload("POST", trainUrl, new Blob(samples));
@@ -205,6 +225,7 @@
       badSample = null;
       reviewed = 0;
       phrase = defaultPhrase;
+      phraseError = "";
       await refresh();
       toast(savedMessage);
     });
@@ -256,7 +277,12 @@
       <div class="f">
         <label for="wake-phrase">Слово или фраза</label>
         <input id="wake-phrase" type="text" maxlength="48" autocomplete="off" bind:this={phraseInput} bind:value={phrase}
-          readonly={!!busy || samples.length > 0}>
+          readonly={!!busy} oninput={() => { if (phraseError) phraseError = ""; }}>
+        {#if phraseError}
+          <small class="err" role="alert">{phraseError}</small>
+        {:else if samples.length > 0}
+          <small>Название можно поправить без потери записей — оно должно соответствовать произнесённой фразе.</small>
+        {/if}
       </div>
       {#if data.training}
         <div class="f">
@@ -287,7 +313,7 @@
       {/if}
       <div class="f">
         <label for="wake-model">Готовая модель</label>
-        <button class="btn" type="button" disabled={!!busy || samples.length > 0} onclick={() => modelPicker.click()}>Загрузить .bin</button>
+        <button class="btn" type="button" disabled={!!busy || samples.length > 0} onclick={pickModelFile}>Загрузить .bin</button>
         <input id="wake-model" bind:this={modelPicker} type="file" accept=".bin,application/octet-stream" hidden
           disabled={!!busy || samples.length > 0} onchange={uploadModel}>
       </div>

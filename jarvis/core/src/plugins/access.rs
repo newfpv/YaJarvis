@@ -63,6 +63,7 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "commands" => ("commands", Warn, "Ваши команды", "Видит текст каждой фразы, сказанной Джарвису, и может выполнить её сам"),
         "events" => ("events", Warn, "Ход разговора", "Узнаёт, когда вы говорите с ассистентом, и может получить текст ваших фраз"),
         "say" => ("say", Warn, "Голос колонки", "Может говорить вслух и включать свои звуки"),
+        "notify" => ("notify", Info, "Отложенные уведомления", "Может оставлять записи до вопроса «что нового». Сама колонка вслух не заговорит"),
         "network" if rust => ("network", Warn, "Интернет", "Обменивается данными с сайтами. Адреса колонка не ограничивает"),
         "network" => ("network", Warn, "Интернет", "Обменивается данными только с этими адресами"),
         "udp" => ("udp", Warn, "Устройства в домашней сети", "Отправляет им сообщения напрямую"),
@@ -71,15 +72,26 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "ask" | "dialog.rephrase" => ("ask", Warn, "Ваша нейросеть", "Может сам задавать ей вопросы: это расходует ваш лимит или деньги на счёте"),
         "transcribe" => ("transcribe", Info, "Распознавание речи", "Может превращать в текст свои аудиофайлы. Микрофон не слышит"),
         "plugins" => ("plugins", Danger, "Другие плагины", "Может вызывать их функции: например, включать свет или музыку"),
+        "profiles.read" => ("profiles.read", Warn, "Список ассистентов",
+            "Видит только идентификаторы и имена настроенных ассистентов. Ключи, модели и тексты характеров не передаются"),
         "spectrum" => ("spectrum", Info, "Ритм музыки", "Видит громкость и частоты того, что играет"),
+        "speaker.volume.sync" => ("speaker.volume.sync", Warn, "Управление громкостью колонки",
+            "Может читать и менять общую громкость колонки, включая голос ассистента, с внешнего пульта"),
+        "speaker.volume" => ("speaker.volume", Info, "Громкость колонки", "Узнаёт, когда вы меняете громкость"),
         "led.rgb" => ("led.rgb", Info, "Подсветка колонки", "Может зажигать кольцо своим цветом"),
+        "display" => ("display", Info, "Часы колонки", "Может ненадолго показать на часах свой текст"),
         "station_diagnostics" => ("station_diagnostics", Warn, "Журналы колонки", "Видит состояние и часть настроек. Ключей и паролей там нет"),
         "dialog" => ("dialog", Info, "Окончание разговора", "Может закончить ваш разговор с ассистентом"),
         "dialog.start" | "dialog.listen" => ("microphone", Danger, "Начать разговор самому",
             "Может задать вопрос и включить микрофон для ответа. Заработает, только когда вы разрешите это на странице плагина"),
         "dialog.prompt" => ("dialog.prompt", Warn, "Характер разговора", "Может задать ассистенту роль на один разговор. Включается на странице плагина"),
+        "dialog.memory" => ("dialog.memory", Danger, "Память ассистента", "Может использовать сохранённые факты в разговоре со своим стилем. Включается отдельно на странице плагина"),
+        "dialog.tools" => ("dialog.tools", Danger, "Инструменты ассистента", "Может использовать инструменты ассистента в разговоре со своим стилем, включая действия сторонних плагинов. Включается отдельно"),
+        "dialog.persona" => ("dialog.persona", Danger, "Характер ассистента",
+            "Может попросить модель отвечать в характере выбранного профиля. Модель получит описание характера и может повторить его в ответе плагину"),
         "dialog.context" => ("dialog.context", Danger, "Ваши слова", "Получает текст ваших фраз и знает, узнала ли колонка ваш голос"),
         "dialog.complete" => ("dialog.complete", Info, "Ответ с задержкой", "Может вернуться с результатом позже"),
+        "journal.write" => ("journal.write", Warn, "Записи в ленту чата", "Может добавлять в чат веб-панели заметки со своим именем. Они не попадают в историю и память ассистента"),
         "music.pcm" => ("music.pcm", Info, "Звук колонки", "Играет через колонку"),
         _ => return None,
     })
@@ -233,17 +245,22 @@ fn needed(first: &str, second: Option<&str>) -> Option<&'static str> {
     Some(match (first, second) {
         ("fetch" | "fetch_async" | "online", _) => "network",
         ("say" | "sound", _) => "say",
+        ("notify" | "notify_cancel", _) => "notify",
         ("store", _) => "storage",
         ("timers", _) => "timers",
         ("ask", _) => "ask",
         ("transcribe", _) => "transcribe",
         ("udp", _) => "udp",
         ("plugins", _) => "plugins",
+        ("profiles", _) => "profiles.read",
         ("led", _) => "led.rgb",
+        ("display", _) => "display",
         ("station_diagnostics", _) => "station_diagnostics",
+        ("audio", Some("speaker_volume" | "sync_volume")) => "speaker.volume.sync",
         ("music", Some("spectrum")) => "spectrum",
         ("dialog", Some("start")) => "dialog.start",
         ("dialog", Some("close" | "active")) => "dialog",
+        ("journal", Some("append")) => "journal.write",
         _ => return None,
     })
 }
@@ -308,8 +325,10 @@ const TRACES: &[(&str, Level, &str, &str, &[&str])] = &[
 
 /// Вызовы ядра, по которым видно необъявленное право.
 const CALLS: &[(&str, &str)] = &[
-    ("plugins.call", "plugins"), ("dialog.start", "dialog.start"), ("dialog.listen", "dialog.listen"),
+    ("plugins.call", "plugins"), ("profiles.list", "profiles.read"), ("dialog.start", "dialog.start"), ("dialog.listen", "dialog.listen"),
     ("dialog.announce", "say"), ("dialog.rephrase", "dialog.rephrase"), ("led.rgb.set", "led.rgb"),
+    ("journal.append", "journal.write"),
+    ("notify.add", "notify"), ("notify.cancel", "notify"),
 ];
 
 /// Адреса из библиотек и документации, к работе плагина отношения не имеют.
@@ -504,6 +523,21 @@ mod tests {
     }
 
     #[test]
+    fn notes_need_the_notify_permission() {
+        let lua = manifest("lua", &[]);
+        let code = "jarvis.notify('Вышла глава', {id = 'ch'})";
+        assert_eq!(ids(&scan(&lua, &[("main.lua", code.as_bytes())]).found), ["undeclared.notify"]);
+        assert_eq!(ids(&scan(&manifest("lua", &["say"]), &[("main.lua", code.as_bytes())]).found), ["undeclared.notify"]);
+        assert!(scan(&manifest("lua", &["notify"]), &[("main.lua", code.as_bytes())]).found.is_empty());
+        let rust = manifest("rust", &[]);
+        assert_eq!(ids(&scan(&rust, &[("demo", b"\0notify.cancel\0".as_slice())]).found), ["undeclared.notify"]);
+        assert_eq!(ids(&scan(&manifest("rust", &["say"]), &[("demo", b"\0notify.cancel\0".as_slice())]).found), ["undeclared.notify"]);
+        assert!(scan(&manifest("rust", &["notify"]), &[("demo", b"\0notify.cancel\0".as_slice())]).found.is_empty());
+        // Обычное слово notify в программе ни о чём не говорит.
+        assert!(scan(&rust, &[("demo", b"\0notify_one\0notify\0".as_slice())]).found.is_empty());
+    }
+
+    #[test]
     fn comments_and_strings_are_not_calls() {
         let m = manifest("lua", &[]);
         let code = "-- jarvis.fetch(x)\n--[[ jarvis.udp.send() ]] --[==[ ]] jarvis.ask() ]==]\nlocal s = 'jarvis.say(1)' .. \"jarvis.store\" .. [[jarvis.timers]]\nif jarvis then jarvis.log('ok') end";
@@ -557,6 +591,13 @@ mod tests {
     }
 
     #[test]
+    fn persona_is_new_access_for_an_existing_rephrase_plugin() {
+        let old = scan(&manifest("rust", &["dialog.rephrase"]), &[]);
+        let new = scan(&manifest("rust", &["dialog.rephrase", "dialog.persona"]), &[]);
+        assert_eq!(ids(&wider(&old, &new).access), ["dialog.persona"]);
+    }
+
+    #[test]
     fn declared_later_is_not_new() {
         // Код уже вызывал функцию, а автор лишь дописал разрешение: это расширение, раньше вызов не работал.
         let code: &[(&str, &[u8])] = &[("main.lua", b"jarvis.plugins.list()")];
@@ -569,5 +610,32 @@ mod tests {
         let mut m = manifest("lua", &["tools", "network"]);
         m.network_allow = vec!["a.com".into()];
         assert_eq!(scan(&m, &[]).keys(), ["network", "network:a.com"]);
+    }
+
+    #[test]
+    fn volume_control_requires_new_access_even_for_volume_listeners() {
+        let old = manifest("lua", &["network", "events", "speaker.volume"]);
+        let mut new = old.clone();
+        new.permissions.push("speaker.volume.sync".into());
+        let extra = wider(&scan(&old, &[]), &scan(&new, &[]));
+        assert_eq!(ids(&extra.access), ["speaker.volume.sync"]);
+        assert_eq!(extra.access[0].level, Warn);
+        for call in ["jarvis.audio.speaker_volume()", "jarvis.audio.sync_volume(25, 30)"] {
+            let code = [("main.lua", call.as_bytes())];
+            assert_eq!(ids(&scan(&old, &code).found), ["undeclared.speaker.volume.sync"]);
+            assert!(scan(&new, &code).found.is_empty());
+        }
+    }
+
+    #[test]
+    fn profiles_read_is_new_access_and_detected_when_undeclared() {
+        let old = manifest("lua", &["tools"]);
+        let mut new = old.clone();
+        new.permissions.push("profiles.read".into());
+        let extra = wider(&scan(&old, &[]), &scan(&new, &[]));
+        assert_eq!(ids(&extra.access), ["profiles.read"]);
+        assert_eq!(extra.access[0].level, Warn);
+        let undeclared = scan(&old, &[("main.lua", b"local p = jarvis.profiles.list()")]);
+        assert_eq!(ids(&undeclared.found), ["undeclared.profiles.read"]);
     }
 }

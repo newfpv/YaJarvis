@@ -430,15 +430,8 @@ pub(super) async fn apply(app: &App, cmd: Local) -> ResultMsg<String> {
             })
         }
         Toggle("режим без Алисы", enable) => {
-            crate::web::set_no_alice(app, enable).await?;
-            Ok(format!(
-                "Режим без Алисы {}. Чтобы применить изменение, перезагрузите колонку.",
-                if enable {
-                    "включён"
-                } else {
-                    "выключен"
-                }
-            ))
+            let (_, reboot) = crate::web::set_no_alice(app, enable).await?;
+            Ok(no_alice_reply(enable, reboot))
         }
         _ => {
             let mut result = String::new();
@@ -497,8 +490,29 @@ pub(super) async fn apply(app: &App, cmd: Local) -> ResultMsg<String> {
     }
 }
 
+/// Ответ на «включи режим без Алисы». Режим обычно применяется сразу; о хабе умного дома
+/// предупреждаем, потому что вместе с Алисой останавливаются все службы прошивки (#477).
+fn no_alice_reply(enable: bool, reboot: bool) -> String {
+    let mut reply = format!("Режим без Алисы {}.", if enable { "включён" } else { "выключен" });
+    if enable {
+        reply.push_str(" Хаб умного дома Яндекса на этой колонке тоже выключен.");
+    }
+    if reboot {
+        reply.push_str(" Чтобы применить изменение, перезагрузите колонку.");
+    }
+    reply
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn no_alice_reply_warns_about_the_hub_and_asks_to_reboot_only_when_needed() {
+        assert_eq!(super::no_alice_reply(false, false), "Режим без Алисы выключен.");
+        let on = super::no_alice_reply(true, false);
+        assert!(on.contains("Хаб умного дома") && !on.contains("перезагрузите"), "{on}");
+        assert!(super::no_alice_reply(true, true).ends_with("перезагрузите колонку."));
+    }
+
     use super::*;
     #[test]
     fn spoken_destinations() {

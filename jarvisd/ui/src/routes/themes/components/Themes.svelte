@@ -2,17 +2,19 @@
   import { onMount } from "svelte";
   import { icon, toast } from "#helpers/core.js";
   import { askLeave, trackDraft } from "#helpers/drafts.js";
-  import { SCHEME_COLORS, schemeColors, switchScheme, themeVars, unreadable } from "#helpers/themeColors.js";
+  import { EXTRA_COLORS, SCHEME_COLORS, accentOf, autoColor, extraColors, fromHsl, paletteFrom, schemeColors, switchScheme, themeVars, unreadable } from "#helpers/themeColors.js";
   import {
     activateTheme,
     deleteCustomTheme,
     deleteThemeWallpaper,
+    endThemeTrial,
     exportThemeUrl,
     importThemeFile,
     installCatalogTheme,
     loadThemeCatalog,
     loadThemes,
     saveCustomTheme,
+    tryTheme,
     uploadThemeWallpaper,
   } from "#state/panelTheme.js";
   import { loadIconPacks } from "#state/iconPack.js";
@@ -23,6 +25,7 @@
   import HomeWidgetsSettings from "./HomeWidgetsSettings.svelte";
   import IconPacks from "./IconPacks.svelte";
   import ThemePreview from "./ThemePreview.svelte";
+  import ThemeStyle from "./ThemeStyle.svelte";
 
   // 1-в-1 структура фильтров и источников как в Catalog.svelte (каталог плагинов)
   const schemes = [
@@ -74,6 +77,9 @@
   let editPreviewScreen = $state("home");
   let editColors = $state.raw(SCHEME_COLORS.dark);
   let editOriginal = $state.raw(null); // тема, из которой открыли редактор: её оттенки не теряем
+  let editExtra = $state.raw({}); // дополнительные цвета, заданные вручную
+  let editStyle = $state.raw({}); // рамки, тени, кнопки, фон
+  let editTrial = $state(true); // примерять на самой панели
   let editRadius = $state(16);
   let editBlur = $state(0);
   let editBgOpacity = $state(30);
@@ -94,13 +100,37 @@
     id: editId || "preview",
     name: editName || "Моя тема",
     scheme: editScheme,
-    vars: themeVars(editOriginal, editColors, editRadius),
+    vars: themeVars(editOriginal, editColors, editRadius, editExtra),
+    style: editStyle,
   });
   let poorText = $derived(unreadable(editColors));
 
-  const draftState = () => JSON.stringify([editName, editScheme, editColors, editRadius, editBlur, editBgOpacity, editCustomCss, editIcons, editFont]);
+  const draftState = () => JSON.stringify([editName, editScheme, editColors, editRadius, editBlur, editBgOpacity, editCustomCss, editIcons, editFont, editExtra, editStyle]);
   const draftChanged = () => view === "editor" && draftState() !== savedDraft;
   onMount(() => trackDraft(draftChanged));
+
+  const themePayload = () => ({
+    id: editId,
+    name: editName.trim(),
+    scheme: editScheme,
+    vars: themeVars(editOriginal, editColors, editRadius, editExtra),
+    backdrop_blur: Number(editBlur) || 0,
+    bg_opacity: Math.max(5, Math.min(100, Number(editBgOpacity) || 30)) / 100,
+    custom_css: editCustomCss,
+    icon_pack: editIcons,
+    font: editFont,
+    style: editStyle,
+  });
+
+  // Примерка на панели: чуть ждём, чтобы не слать запрос на каждое движение ползунка.
+  $effect(() => {
+    if (view !== "editor" || !editTrial) return endThemeTrial();
+    const payload = themePayload();
+    // Недописанный CSS колонка не примет: на панели остаётся последний верный вид.
+    const timer = setTimeout(() => { tryTheme({ ...payload, name: payload.name || "Тема" }).catch(() => {}); }, 200);
+    return () => clearTimeout(timer);
+  });
+  onMount(() => endThemeTrial);
 
   function openEditorFor(theme) {
     if (!theme) return;
@@ -109,6 +139,8 @@
     editName = theme.builtin ? `${theme.name} (копия)` : theme.name;
     editScheme = theme.scheme === "light" ? "light" : "dark";
     editColors = schemeColors(theme.vars, editScheme);
+    editExtra = theme.builtin ? {} : extraColors(theme.vars);
+    editStyle = { ...theme.style };
     editRadius = parseInt(String(theme.vars?.["--radius"] || "16"), 10) || 16;
     editBlur = Number(theme.backdrop_blur || 0);
     editBgOpacity = Math.round(Number(theme.bg_opacity ?? 0.3) * 100);
@@ -134,6 +166,28 @@
   function pickScheme(event) {
     editScheme = event.currentTarget.value;
     editColors = switchScheme(editColors, editScheme);
+  }
+
+  function pickPalette(accent) {
+    editColors = paletteFrom(accent, editScheme);
+    editExtra = {};
+  }
+
+  const randomPalette = () => pickPalette(fromHsl(Math.floor(Math.random() * 360), 0.55 + Math.random() * 0.4, editScheme === "light" ? 0.4 : 0.6));
+
+  function paletteFromWallpaper() {
+    void run("fromBg", async () => {
+      const image = new Image();
+      image.src = `/api/panel/themes/${encodeURIComponent(editId)}/bg?t=${Date.now()}`;
+      await image.decode().catch(() => { throw new Error("Не удалось прочитать обои"); });
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 64;
+      const context = canvas.getContext("2d");
+      context.drawImage(image, 0, 0, 64, 64);
+      const accent = accentOf(context.getImageData(0, 0, 64, 64).data);
+      if (!accent) throw new Error("В обоях нет яркого цвета: выберите акцент сами");
+      pickPalette(accent);
+    });
   }
 
   async function refreshThemes() {
@@ -314,8 +368,8 @@
 
   async function installTheme(item) {
     await run("inst:" + item.id, async () => {
-      await installCatalogTheme(item, true);
-      await refreshThemes();
+      // Стили темы могли не пройти проверку, но сама тема уже стоит: список обновляем в любом случае.
+      try { await installCatalogTheme(item, true); } finally { await refreshThemes(); }
       if (galleryTheme?.id === item.id) {
         galleryTheme = mergedThemes.find((t) => t.id === item.id) || galleryTheme;
       }
@@ -380,18 +434,7 @@
       return;
     }
     await run("save", async () => {
-      const res = await saveCustomTheme({
-        id: editId,
-        name: editName.trim(),
-        scheme: editScheme,
-        vars: themeVars(editOriginal, editColors, editRadius),
-        backdrop_blur: Number(editBlur) || 0,
-        bg_opacity: Math.max(5, Math.min(100, Number(editBgOpacity) || 30)) / 100,
-        custom_css: editCustomCss,
-        icon_pack: editIcons,
-        font: editFont,
-        activate: true,
-      });
+      const res = await saveCustomTheme({ ...themePayload(), activate: true });
       await refreshThemes();
       if (res.theme) openEditorFor({ ...res.theme, installed: true });
       toast("Тема сохранена и применена");
@@ -427,7 +470,7 @@
   <section class="sec ed-preview">
     <div class="sec-h">
       <h2>Предпросмотр</h2>
-      <p>Изменения палитры сразу видны на макете панели.</p>
+      <p>{editTrial ? "Изменения сразу видны на макете и на самой панели. Другим они не видны, пока не сохраните." : "Изменения видны на макете."}</p>
     </div>
     <div class="sec-b ed-preview-box">
       <div class="ed-preview-bar">
@@ -436,7 +479,7 @@
           <button type="button" role="tab" aria-selected={editPreviewScreen === "settings"} class:on={editPreviewScreen === "settings"} onclick={() => (editPreviewScreen = "settings")}>Настройки</button>
           <button type="button" role="tab" aria-selected={editPreviewScreen === "palette"} class:on={editPreviewScreen === "palette"} onclick={() => (editPreviewScreen = "palette")}>Виджеты</button>
         </div>
-        <span class="ed-live-meta">{editName || "Моя тема"} · {editScheme === "light" ? "светлая" : "тёмная"}</span>
+        <label class="sw ed-trial" for="th-trial"><input id="th-trial" type="checkbox" bind:checked={editTrial}><span class="tr"></span><span>Примерять на панели</span></label>
       </div>
       <div class="ed-preview-stage">
         <ThemePreview theme={liveEditTheme} screen={editPreviewScreen} />
@@ -480,9 +523,14 @@
   <section class="sec">
     <div class="sec-h">
       <h2>Палитра цветов</h2>
-      <p>Нажмите на цветной кружок, чтобы подобрать оттенок.</p>
+      <p>Нажмите на цветной кружок, чтобы подобрать оттенок. Или получите всю палитру из одного цвета.</p>
     </div>
     <div class="sec-b ed-palette-wrap">
+      <div class="ed-palette-tools">
+        <button type="button" class="btn" onclick={() => pickPalette(editColors["--acc"])}>Подобрать по акценту</button>
+        <button type="button" class="btn" onclick={randomPalette}>Случайная</button>
+        {#if editHasBg && editId}<button type="button" class="btn" disabled={!!busy} onclick={paletteFromWallpaper}>Из обоев</button>{/if}
+      </div>
       <div class="color-grid">
         {#each paletteFields as [key, label] (key)}
           <label class="color-card">
@@ -502,8 +550,28 @@
       {#if poorText.length}
         <p class="note bad ed-poor" role="status">Плохо читается: {poorText.join(", ").toLowerCase()}. Сделайте текст контрастнее.</p>
       {/if}
+      <details class="ed-more">
+        <summary>Ещё цвета</summary>
+        <div class="color-grid">
+          {#each EXTRA_COLORS as [key, label] (key)}
+            {@const shown = editExtra[key] || autoColor(key, editColors, editScheme)}
+            <div class="color-card">
+              <label class="color-dot-wrap" aria-label={label}>
+                <svg class="color-dot" viewBox="0 0 28 28" aria-hidden="true"><circle cx="14" cy="14" r="12.5" fill={shown} stroke="currentColor" stroke-opacity="0.22" stroke-width="1.5" /></svg>
+                <input type="color" value={shown} oninput={(e) => { editExtra = { ...editExtra, [key]: e.currentTarget.value }; }}>
+              </label>
+              <span class="color-info"><b>{label}</b><code>{editExtra[key] || "сам"}</code></span>
+              {#if editExtra[key]}
+                <button type="button" class="btn sm ghost" aria-label={`${label}: подбирать самому`} onclick={() => { const { [key]: _, ...rest } = editExtra; editExtra = rest; }}>Сам</button>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      </details>
     </div>
   </section>
+
+  <ThemeStyle bind:style={editStyle} hasWallpaper={editHasBg && !!editId} blur={editBlur} accent={editColors["--acc"]} page={editColors["--bg0"]} />
 
   <section class="sec">
     <div class="sec-h">
@@ -890,13 +958,18 @@
   }
   .ed-preview-box { padding: 14px 16px !important; display: grid; gap: 10px; }
   .ed-preview-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; border: 0 !important; padding: 0 !important; }
-  .ed-live-meta { font-size: 12.5px; color: var(--fg2); }
+  .ed-trial { font-size: 13px; }
+  .ed-palette-tools { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; border: 0 !important; padding: 0 !important; }
+  .ed-more { border: 0 !important; padding: 12px 0 0 !important; }
+  .ed-more summary { cursor: pointer; font-size: 13.5px; font-weight: 600; color: var(--fg2); margin-bottom: 10px; }
+  .ed-more .color-card { cursor: default; }
+  .ed-more .color-info { flex: 1; }
   .ed-preview-stage { border: 1px solid var(--soft-line) !important; border-radius: 14px; overflow: hidden; padding: 0 !important; }
   .ed-palette-wrap { padding: 14px 16px !important; }
   .color-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; border: 0 !important; padding: 0 !important; }
   .color-card {
     display: flex; align-items: center; gap: 12px; padding: 10px 12px;
-    border-radius: 12px; border: 1px solid var(--soft-line); background: var(--bg0);
+    border-radius: 12px; border: 1px solid var(--soft-line); background: color-mix(in srgb, var(--fg) 4%, var(--card));
     cursor: pointer; transition: border-color .15s, background .15s; min-width: 0;
   }
   .color-card:hover { border-color: var(--acc); background: var(--raise); }

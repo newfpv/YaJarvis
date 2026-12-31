@@ -29,12 +29,15 @@ pub enum Heard {
     /// Похож на этого человека и явно не на других, но до порога не дотянул.
     Likely(String),
     Known(String),
+    /// Узнан уверенно, и человек просил называть его по имени в начале ответа.
+    Address(String),
 }
 
 pub type Speaker = tokio::sync::watch::Receiver<Heard>;
 
 /// Строка для инструкций голосового ИИ. Пустая, если биометрия выключена или не успела.
-pub async fn speaker_note(speaker: Option<Speaker>) -> String {
+/// `first_turn`: в Classic инструкции собираются на каждый ход, а имя нужно только в первом ответе.
+pub async fn speaker_note(speaker: Option<Speaker>, first_turn: bool) -> String {
     let Some(mut rx) = speaker else { return String::new() };
     let heard = match tokio::time::timeout(NAME_WAIT, rx.wait_for(|h| *h != Heard::Pending)).await {
         Ok(Ok(h)) => h.clone(),
@@ -44,7 +47,10 @@ pub async fn speaker_note(speaker: Option<Speaker>) -> String {
         }
     };
     let note = match heard {
-        Heard::Known(name) => format!(
+        Heard::Address(name) if first_turn => format!(
+            "\nПо голосу сейчас говорит {name}. Это догадка по звуку, а не подтверждение прав доступа. Начни свой ответ с обращения по имени: «{name}, …». В следующих ответах этого разговора имя не повторяй."
+        ),
+        Heard::Known(name) | Heard::Address(name) => format!(
             "\nПо голосу сейчас говорит {name}. Можно обращаться по имени. Это догадка по звуку, а не подтверждение прав доступа."
         ),
         Heard::Likely(name) => format!(
@@ -109,6 +115,12 @@ pub struct Voiceprint {
     /// Выбирать его ассистента по уверенно узнанному голосу в начале разговора.
     #[serde(default)]
     pub auto_assistant: bool,
+    /// Характер из раздела «Характеры», которым отвечают этому человеку (id). Пусто — характер ассистента.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub character: String,
+    /// Начинать первый ответ ИИ с имени, когда голос узнан уверенно.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub say_name: bool,
 }
 
 impl Default for Voiceprint {
@@ -123,6 +135,8 @@ impl Default for Voiceprint {
             disabled: false,
             memory: true,
             auto_assistant: false,
+            character: String::new(),
+            say_name: false,
         }
     }
 }
@@ -202,6 +216,9 @@ pub struct SpeakerMatch {
     /// Человеку разрешено выбирать своего ассистента по голосу (тоже только внутреннее).
     #[serde(skip)]
     pub auto_assistant: bool,
+    /// Характер человека (id): плагинам не отдаём.
+    #[serde(skip)]
+    pub character: String,
 }
 
 #[derive(Debug)]
@@ -346,6 +363,34 @@ impl BioStore {
         self.prints.lock().unwrap().iter().any(|p| p.auto_assistant && !p.disabled && !p.embeddings.is_empty() && !p.profile_id.is_empty())
     }
 
+    /// Есть ли человек, которому отвечают своим характером.
+    pub fn picks_character(&self) -> bool {
+        self.prints.lock().unwrap().iter().any(|p| !p.disabled && !p.embeddings.is_empty() && !p.character.is_empty())
+    }
+
+    /// Выбран ли этот характер у кого-то из людей.
+    pub fn uses_character(&self, prompt_id: &str) -> bool {
+        self.prints.lock().unwrap().iter().any(|p| p.character == prompt_id)
+    }
+
+    /// Характеры, выбранные у людей.
+    pub fn characters(&self) -> std::collections::BTreeSet<String> {
+        self.prints.lock().unwrap().iter().filter(|p| !p.character.is_empty()).map(|p| p.character.clone()).collect()
+    }
+
+    /// Характер получил другой id: общий убрали из библиотеки дома, а у нас осталась личная копия.
+    pub fn rename_character(&self, old: &str, new: &str) -> Result<(), String> {
+        let mut current = self.prints.lock().unwrap();
+        if !current.iter().any(|p| p.character == old) {
+            return Ok(());
+        }
+        let mut next = current.clone();
+        for person in next.iter_mut().filter(|p| p.character == old) {
+            person.character = new.to_string();
+        }
+        self.commit(&mut current, next)
+    }
+
     /// Есть ли хоть один человек, которого сейчас реально узнаём по голосу.
     pub fn has_recognizable(&self) -> bool {
         self.prints.lock().unwrap().iter().any(|p| !p.disabled && !p.embeddings.is_empty())
@@ -364,6 +409,8 @@ impl BioStore {
                 "recognize": !p.disabled,
                 "memory": p.memory,
                 "auto_assistant": p.auto_assistant,
+                "character": p.character,
+                "say_name": p.say_name,
                 "other_model": self.outdated(p),
             }))
             .collect();
@@ -451,6 +498,17 @@ impl BioStore {
     /// Включать/выключать персональный выбор ассистента по голосу.
     pub fn set_auto_assistant(&self, id: &str, enabled: bool) -> Result<(), String> {
         self.update_person(id, |p| p.auto_assistant = enabled)
+    }
+
+    /// Каким характером отвечать человеку: id из раздела «Характеры», пусто — характер ассистента.
+    pub fn set_character(&self, id: &str, character: &str) -> Result<(), String> {
+        let character = character.trim().to_string();
+        self.update_person(id, |p| p.character = character)
+    }
+
+    /// Называть ли человека по имени в начале ответа.
+    pub fn set_say_name(&self, id: &str, enabled: bool) -> Result<(), String> {
+        self.update_person(id, |p| p.say_name = enabled)
     }
 
     fn update_person(&self, id: &str, f: impl FnOnce(&mut Voiceprint)) -> Result<(), String> {
@@ -664,7 +722,7 @@ impl BioStore {
         let Some(m) = match_embedding(&prints, &voice.emb, threshold) else { return (None, Heard::Unknown) };
         let second = prints.iter().filter(|p| p.id != m.id).map(|p| best_score(p, &voice.emb)).fold(0.0, f32::max);
         let heard = if m.confident {
-            Heard::Known(m.name.clone())
+            if prints.iter().any(|p| p.id == m.id && p.say_name) { Heard::Address(m.name.clone()) } else { Heard::Known(m.name.clone()) }
         } else if m.score - second >= LIKELY_LEAD {
             Heard::Likely(m.name.clone())
         } else {
@@ -759,6 +817,7 @@ pub fn match_embedding(prints: &[Voiceprint], emb: &[f32], threshold: f32) -> Op
         confident,
         memory: best_vp.memory,
         auto_assistant: best_vp.auto_assistant,
+        character: best_vp.character.clone(),
     })
 }
 
@@ -1001,37 +1060,110 @@ mod tests {
         assert_eq!(st.hear(&voice(&[0.1, 0.1, 0.99]), 0.9).1, Heard::Unknown);
         let (tx, rx) = tokio::sync::watch::channel(Heard::Pending);
         tx.send(Heard::Likely("Анна".into())).unwrap();
-        let note = speaker_note(Some(rx)).await;
+        let note = speaker_note(Some(rx), true).await;
         assert!(note.contains("Анна") && note.contains("не точно"), "{note}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn the_voice_now_beats_the_name_from_past_talks() {
-        for heard in [Heard::Known("Анна".into()), Heard::Likely("Анна".into()), Heard::Unknown] {
+        for heard in [Heard::Known("Анна".into()), Heard::Address("Анна".into()), Heard::Likely("Анна".into()), Heard::Unknown] {
             let (tx, rx) = tokio::sync::watch::channel(Heard::Pending);
             tx.send(heard.clone()).unwrap();
-            let note = speaker_note(Some(rx)).await;
+            let note = speaker_note(Some(rx), true).await;
             assert!(note.contains("В прошлых репликах мог говорить другой человек"), "{heard:?}: {note}");
         }
     }
 
+    #[test]
+    fn person_character_is_an_id_that_plugins_and_old_files_never_see() {
+        let old: Voiceprint = serde_json::from_str(r#"{"id":"1","name":"Анна","profile_id":"","embeddings":[]}"#).unwrap();
+        assert!(old.character.is_empty());
+        assert!(!serde_json::to_string(&old).unwrap().contains("character"));
+        let (dir, st) = store();
+        st.enroll("Иван", "", voice(&[1.0, 0.0, 0.0]), None).unwrap();
+        st.enroll("Анна", "", voice(&[0.0, 1.0, 0.0]), None).unwrap();
+        assert!(!st.picks_character());
+        let id = st.list_view()["voiceprints"][1]["id"].as_str().unwrap().to_owned();
+        st.set_character(&id, " c1a2b3c4d ").unwrap();
+        let again = BioStore::open(&dir);
+        assert_eq!(again.list_view()["voiceprints"][1]["character"], "c1a2b3c4d");
+        assert!(again.picks_character() && again.uses_character("c1a2b3c4d") && !again.uses_character("bro"));
+        // Общий характер убрали из библиотеки дома: у человека остаётся личная копия под новым id.
+        assert_eq!(again.characters().into_iter().collect::<Vec<_>>(), ["c1a2b3c4d"]);
+        again.rename_character("c1a2b3c4d", "local-1").unwrap();
+        again.rename_character("нет-такого", "local-2").unwrap();
+        assert!(again.uses_character("local-1") && !again.uses_character("c1a2b3c4d") && !again.uses_character("local-2"));
+        again.rename_character("local-1", "c1a2b3c4d").unwrap();
+        let (found, _) = st.hear(&voice(&[0.1, 0.8, 0.591_6]), 0.75);
+        let found = found.unwrap();
+        assert_eq!(found.character, "c1a2b3c4d");
+        // В события и инструменты плагинов уходит прежний набор полей.
+        assert!(!serde_json::to_string(&found).unwrap().contains("c1a2b3c4d"));
+        assert_eq!(st.hear(&voice(&[1.0, 0.0, 0.0]), 0.75).0.unwrap().character, "");
+        // Человека, которого не узнаём, ждать незачем.
+        st.set_recognize(&id, false).unwrap();
+        assert!(!st.picks_character());
+        st.set_character(&id, "").unwrap();
+        assert!(!st.uses_character("c1a2b3c4d"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn name_opens_only_the_first_reply_of_a_person_who_asked_for_it() {
+        let note = |heard: Heard, first_turn: bool| async move {
+            let (tx, rx) = tokio::sync::watch::channel(Heard::Pending);
+            tx.send(heard).unwrap();
+            speaker_note(Some(rx), first_turn).await
+        };
+        let first = note(Heard::Address("Анна".into()), true).await;
+        assert!(first.contains("Начни свой ответ с обращения по имени: «Анна, …»"), "{first}");
+        // Classic собирает инструкции на каждый ход: дальше имя только разрешено.
+        let later = note(Heard::Address("Анна".into()), false).await;
+        assert!(later.contains("Анна") && !later.contains("Начни"), "{later}");
+        for heard in [Heard::Known("Анна".into()), Heard::Likely("Анна".into()), Heard::Unknown] {
+            let text = note(heard.clone(), true).await;
+            assert!(!text.contains("Начни"), "{heard:?}: {text}");
+        }
+    }
+
+    #[test]
+    fn say_name_is_off_by_default_and_needs_a_confident_voice() {
+        let old: Voiceprint = serde_json::from_str(r#"{"id":"1","name":"Анна","profile_id":"","embeddings":[]}"#).unwrap();
+        assert!(!old.say_name);
+        assert!(!serde_json::to_string(&old).unwrap().contains("say_name"));
+        let (dir, st) = store();
+        st.enroll("Иван", "", voice(&[1.0, 0.0, 0.0]), None).unwrap();
+        st.enroll("Анна", "", voice(&[0.0, 1.0, 0.0]), None).unwrap();
+        let anna = [0.1, 0.8, 0.591_6];
+        assert_eq!(st.hear(&voice(&anna), 0.75).1, Heard::Known("Анна".into()));
+        let id = st.list_view()["voiceprints"][1]["id"].as_str().unwrap().to_owned();
+        st.set_say_name(&id, true).unwrap();
+        assert_eq!(BioStore::open(&dir).list_view()["voiceprints"][1]["say_name"], true);
+        assert_eq!(st.hear(&voice(&anna), 0.75).1, Heard::Address("Анна".into()));
+        // Неуверенное узнавание имя не навязывает.
+        assert_eq!(st.hear(&voice(&anna), 0.9).1, Heard::Likely("Анна".into()));
+        // Другой человек, узнанный уверенно, имени не просил.
+        assert_eq!(st.hear(&voice(&[1.0, 0.0, 0.0]), 0.75).1, Heard::Known("Иван".into()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn speaker_note_never_blocks_the_dialog() {
-        assert!(speaker_note(None).await.is_empty());
+        assert!(speaker_note(None, true).await.is_empty());
         let (tx, rx) = tokio::sync::watch::channel(Heard::Pending);
         // Анализ не ответил: разговор начинается без имени.
-        assert!(speaker_note(Some(rx.clone())).await.is_empty());
+        assert!(speaker_note(Some(rx.clone()), true).await.is_empty());
         tx.send(Heard::Known("Анна".into())).unwrap();
         // Повторное открытие сессии тоже получает имя.
         for _ in 0..2 {
-            assert!(speaker_note(Some(rx.clone())).await.contains("Анна"));
+            assert!(speaker_note(Some(rx.clone()), true).await.contains("Анна"));
         }
         tx.send(Heard::Unknown).unwrap();
-        assert!(speaker_note(Some(rx.clone())).await.contains("не узнан"));
+        assert!(speaker_note(Some(rx.clone()), true).await.contains("не узнан"));
         let (tx, rx) = tokio::sync::watch::channel(Heard::Pending);
         drop(tx);
-        assert!(speaker_note(Some(rx)).await.is_empty());
+        assert!(speaker_note(Some(rx), true).await.is_empty());
     }
 
     #[test]
@@ -1049,6 +1181,7 @@ mod tests {
             confident: true,
             memory: true,
             auto_assistant: true,
+            character: String::new(),
         };
         assert_eq!(voice_profile_target(&s, "main", Some(&matched)).map(|p| p.id.as_str()), Some("p1"));
         // Выключенный у человека выбор ассистента по голосу не переключает профиль.

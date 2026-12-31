@@ -23,6 +23,7 @@ enum Request {
     Call(String, Value, Value, Reply),
     /// Ответ на `jarvis.plugins.call_async`: (номер колбэка, результат).
     Deliver(u64, Value),
+    Socket(u64, api::ws::Event, oneshot::Sender<()>),
     Configure(Map<String, Value>),
     Event(Value),
     Stop,
@@ -69,6 +70,7 @@ struct Vm {
     wall: Arc<Mutex<Instant>>,
     timers: api::Timers,
     callbacks: api::Callbacks,
+    sockets: api::ws::Sockets,
     ring: Arc<super::ring::Session>,
     audio: Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>,
 }
@@ -127,6 +129,7 @@ impl Vm {
         )?;
         let api = lua.create_table()?;
         let callbacks = api::Callbacks::default();
+        let sockets = api::ws::Sockets::default();
         let (timers, audio) = api::install(
             &lua,
             &api,
@@ -139,6 +142,7 @@ impl Vm {
             wall.clone(),
             mailbox,
             callbacks.clone(),
+            &sockets,
             ring.clone(),
         )?;
         extra::install(&lua, &api, &host, root.clone(), source.len())?;
@@ -180,6 +184,42 @@ impl Vm {
                         (h.hooks.say)(super::clip(&text, 600));
                     }
                     Ok(())
+                })?,
+            )?;
+        }
+        // Отложенное уведомление (с 0.11.10): колонка молчит и ждёт «что нового». Имя плагина — из манифеста.
+        if m.permissions.iter().any(|p| p == "notify") {
+            let cancel = (host.clone(), stopped.clone(), m.id.clone(), m.name.clone());
+            let (host, stopped, id, name) = (host.clone(), stopped.clone(), m.id.clone(), m.name.clone());
+            api.set(
+                "notify",
+                lua.create_function(move |_, (text, opts): (String, Option<Table>)| {
+                    if stopped.load(Ordering::Relaxed) {
+                        return Ok((false, Some("stopped".to_string())));
+                    }
+                    let key = opts.as_ref().map(|o| o.get::<Option<String>>("id")).transpose()?.flatten();
+                    let days = opts.as_ref().map(|o| o.get::<Option<f64>>("ttl_days")).transpose()?.flatten();
+                    let ttl_s = match days {
+                        Some(d) if !d.is_finite() => return Ok((false, Some("invalid_ttl".to_string()))),
+                        Some(d) => Some((d * 86400.0) as i64),
+                        None => None,
+                    };
+                    let note = super::Note::Add { text: &text, key: key.as_deref(), ttl_s };
+                    let result = host.upgrade().map_or(Err("unavailable"), |h| (h.hooks.notify)(&id, &name, note));
+                    Ok(match result {
+                        Ok(_) => (true, None),
+                        Err(reason) => (false, Some(reason.to_string())),
+                    })
+                })?,
+            )?;
+            let (host, stopped, id, name) = cancel;
+            api.set(
+                "notify_cancel",
+                lua.create_function(move |_, key: String| {
+                    if stopped.load(Ordering::Relaxed) {
+                        return Ok(false);
+                    }
+                    Ok(host.upgrade().is_some_and(|h| (h.hooks.notify)(&id, &name, super::Note::Cancel(&key)).unwrap_or(false)))
                 })?,
             )?;
         }
@@ -298,6 +338,7 @@ impl Vm {
             wall,
             timers,
             callbacks,
+            sockets,
             ring,
             audio: audio.clone(),
         };
@@ -530,6 +571,14 @@ impl Script {
                             }
                         }
                         Request::Deliver(id, value) => vm.deliver(id, value),
+                        Request::Socket(id, event, done) => {
+                            vm.budget();
+                            if api::ws::deliver(&vm.lua, &vm.sockets, id, event).is_err() {
+                                vm.ring.release();
+                                log::info!("Ошибка обработчика WebSocket в Lua, соединение закрыто");
+                            }
+                            let _ = done.send(());
+                        }
                         Request::Call(name, args, ctx, reply) => {
                             if !reply.is_closed() {
                                 let _ = reply.send(vm.call(&name, args, ctx).map_err(|e| {
@@ -817,6 +866,10 @@ pub(crate) fn user_error(raw: &str) -> String {
 }
 
 #[cfg(test)]
+#[path = "lua_ws_tests.rs"]
+mod ws_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::plugins::{Hooks, Host};
@@ -861,7 +914,7 @@ mod tests {
         assert!(host.tools().is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
-    async fn fixture(source: &str, permissions: Vec<&str>) -> (Arc<Host>, PathBuf) {
+    pub(super) async fn fixture(source: &str, permissions: Vec<&str>) -> (Arc<Host>, PathBuf) {
         fixture_hooks(source, permissions, Hooks::default()).await
     }
     async fn fixture_hooks(
@@ -1158,6 +1211,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clock_display_needs_permission_and_is_rate_limited() {
+        let source = r#"return {tools={{name='probe',description='x',parameters={type='object'},handler=function()
+            if not jarvis.display then return {permitted=false} end
+            local caps = jarvis.display.capabilities()
+            assert(type(caps.supported)=='boolean' and (caps.digits==4) == caps.supported and (caps.kind~=nil) == caps.supported)
+            local first = jarvis.display.show('привет мир', 99999)
+            assert(type(first)=='boolean')
+            -- второй вызов в ту же секунду отклоняется
+            assert(jarvis.display.show('25:00')==false)
+            return {permitted=true}
+        end}}}"#;
+        for allowed in [false, true] {
+            let permissions = if allowed { vec!["tools", "display"] } else { vec!["tools", "led.rgb"] };
+            let (host, dir) = fixture(source, permissions).await;
+            let response: Value = serde_json::from_str(&host.call_tool("probe", "{}").await.unwrap()).unwrap();
+            assert_eq!(response, json!({"permitted": allowed}));
+            host.stop_all().await;
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
     async fn spectrum_and_udp_need_permissions() {
         let (host, dir) = fixture(r#"return {tools={{name='probe',description='x',parameters={type='object'},handler=function()
             return {music = jarvis.music ~= nil, udp = jarvis.udp ~= nil, plugins = jarvis.plugins ~= nil}
@@ -1350,7 +1425,7 @@ mod tests {
             for redirect in [false, true] {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = [0; 4096];
-                socket.read(&mut request).await.unwrap();
+                assert!(socket.read(&mut request).await.unwrap() > 0);
                 let bytes = if redirect {
                     "HTTP/1.1 302 Found\r\nLocation: http://forbidden.invalid/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 } else {
@@ -1986,6 +2061,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// #512: самую длинную фразу classic (45 с) плагин распознавания должен суметь отправить
+    /// строкой `body`, например внутри JSON.
+    #[tokio::test]
+    async fn stt_plugin_posts_the_longest_phrase() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+        let app = axum::Router::new()
+            .route("/stt", axum::routing::post(|body: axum::body::Bytes| async move { body.len().to_string() }))
+            .layer(axum::extract::DefaultBodyLimit::disable());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let source = format!(
+            r#"local function post(body)
+                return jarvis.fetch('http://{addr}/stt', {{ method = 'POST', body = body }}).body
+            end
+            return {{ transcribe = function(req)
+                if req.oversize then return {{ text = post(string.rep('a', 3 * 1024 * 1024 + 1)) }} end
+                return {{ text = post(jarvis.json.encode({{ audio = req.audio_b64 }})) }}
+            end }}"#
+        );
+        let dir = std::env::temp_dir().join(format!("jarvis-lua-stt-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins/demo");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("main.lua"), source).unwrap();
+        std::fs::write(plugin.join("plugin.json"), json!({"id":"demo","name":"Lua STT","version":"1","kind":"lua",
+            "category":"assistant","main":"main.lua","provides":["stt"],"permissions":["network"],
+            "network_allow":["127.0.0.1"]}).to_string()).unwrap();
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+        let wav = vec![0u8; 44 + 45 * 16_000 * 2];
+        let audio_b64 = B64.encode(&wav);
+        let sent = audio_b64.len() + r#"{"audio":""}"#.len();
+        let answer = host.plugin_stt("demo", json!({ "audio_b64": audio_b64 })).await.unwrap();
+        assert_eq!(answer["text"], sent.to_string());
+
+        let error = host.plugin_stt("demo", json!({ "oversize": true })).await.unwrap_err();
+        assert!(error.contains("HTTP body больше 3 МБ"), "{error}");
+        host.stop_all().await;
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test]
     async fn ask_and_transcribe_respect_permissions() {
         let (host_none, dir_none) = fixture("jarvis.ask('x'); return {}", vec![]).await;
@@ -2381,6 +2498,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn notify_leaves_a_note_only_with_the_notify_permission() {
+        let src = r#"
+            return {
+                tools = {{
+                    name = 'new_chapter', description = 'x', parameters = {type='object', properties={}},
+                    handler = function()
+                        if not jarvis.notify then return 'нет права' end
+                        local ok = jarvis.notify('Вышла глава 7', {id = 'ch', ttl_days = 2})
+                        local bad, why = jarvis.notify('')
+                        return tostring(ok) .. tostring(bad) .. why .. tostring(jarvis.notify_cancel('ch'))
+                    end,
+                }}
+            }
+        "#;
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = calls.clone();
+        let hooks = Hooks {
+            notify: Box::new(move |id, name, note| match note {
+                super::super::Note::Add { text: "", .. } => Err("empty"),
+                super::super::Note::Add { text, key, ttl_s } => {
+                    log.lock().unwrap().push(format!("{id}/{name}: {text} {key:?} {ttl_s:?}"));
+                    Ok(true)
+                }
+                super::super::Note::Cancel(key) => Ok(key == "ch"),
+                super::super::Note::Forget => {
+                    log.lock().unwrap().push(format!("{id}: удалён"));
+                    Ok(true)
+                }
+            }),
+            ..Default::default()
+        };
+        let (host, dir) = fixture_hooks(src, vec!["tools", "notify"], hooks).await;
+        assert_eq!(host.call_tool("new_chapter", "{}").await.unwrap(), "truefalseemptytrue");
+        // Удалённый плагин забирает свои записи с собой.
+        host.uninstall("demo").await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), ["demo/Lua demo: Вышла глава 7 Some(\"ch\") Some(172800)", "demo: удалён"]);
+        let _ = std::fs::remove_dir_all(dir);
+        let (host, dir) = fixture(src, vec!["tools", "say"]).await;
+        assert_eq!(host.call_tool("new_chapter", "{}").await.unwrap(), "нет права");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn plugin_ends_the_dialog_only_with_permission() {
         let src = r#"
             return {
@@ -2458,7 +2619,7 @@ mod tests {
             end
             return {
                 tools = {{ name = 'names', description = 'x', parameters = {}, handler = function() return names end }} }"#;
-        let all = ["tools", "say", "storage", "network", "timers", "ask", "transcribe", "station_diagnostics", "spectrum", "dialog", "udp", "plugins"];
+        let all = ["tools", "say", "storage", "network", "timers", "ask", "transcribe", "station_diagnostics", "spectrum", "dialog", "udp", "plugins", "display"];
         let (host, dir) = fixture(src, all.to_vec()).await;
         let names: Vec<String> = serde_json::from_str(&host.call_tool("names", "{}").await.unwrap()).unwrap();
         let doc = include_str!("../../../../docs/PLUGIN-AGENT.md");
@@ -2488,7 +2649,9 @@ mod tests {
         };
         let first = page(json!({"kind": "", "dish": "", "people": 3})).await;
         assert_eq!(first["fields"]["kind"], json!({"options": [{"value": "Завтрак", "label": "Завтрак"}, {"value": "Ужин", "label": "Ужин"}], "value": "Завтрак"}));
-        assert_eq!(first["fields"]["people"]["hint"], "Понадобится: Яйца 6 шт., Молоко 150 мл");
+        assert_eq!(first["fields"]["people"]["hint"], "Понадобится:\n• Яйца 6 шт.\n• Молоко 150 мл");
+        assert_eq!(first["fields"]["dish"]["tone"], "ok");
+        assert_eq!(host.list()[0]["settings"][1]["row"], "pick");
         // Сменили раздел: прежнего блюда в нём нет, плагин подставил своё.
         let dinner = page(json!({"kind": "Ужин", "dish": "omelette"})).await;
         assert_eq!((&dinner["fields"]["dish"]["value"], &dinner["fields"]["dish"]["hint"]), (&json!("pasta"), &json!("Готовится 20 мин")));
@@ -2507,7 +2670,7 @@ mod tests {
             handler = function(_, ctx) return ctx and ctx.speaker and ctx.speaker.name or 'не узнал' end }} }"#;
         let (host, dir) = fixture(src, vec!["tools"]).await;
         assert_eq!(host.call_tool("who", "{}").await.unwrap(), "не узнал");
-        let dima = crate::bio::SpeakerMatch { id: "vp-1".into(), name: "Дима".into(), profile_id: String::new(), score: 0.8, confident: true, auto_assistant: false, memory: false };
+        let dima = crate::bio::SpeakerMatch { id: "vp-1".into(), name: "Дима".into(), profile_id: String::new(), score: 0.8, confident: true, auto_assistant: false, memory: false, character: String::new() };
         assert_eq!(host.call_tool_by("who", "{}", Some(&dima), None).await.unwrap(), "Дима");
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
@@ -2627,7 +2790,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let log = calls.clone();
         let hooks = super::super::Hooks {
-            dialog_start: Box::new(move |id, text, prompt| {
+            dialog_start: Box::new(move |id, text, prompt, _, _| {
                 assert!(prompt.is_none());
                 log.lock().unwrap().push((id.into(), text.into()));
                 Ok(())
@@ -2663,7 +2826,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let log = calls.clone();
         let hooks = super::super::Hooks {
-            dialog_start: Box::new(move |_, text, prompt| {
+            dialog_start: Box::new(move |_, text, prompt, _, _| {
                 log.lock().unwrap().push((text.into(), prompt.unwrap().into()));
                 Ok(())
             }),
@@ -2675,6 +2838,174 @@ mod tests {
         host.set_dialog_prompt_allowed("demo", true).unwrap();
         assert_eq!(host.call_tool("prompt_test", "{}").await.unwrap(), "true:");
         assert_eq!(*calls.lock().unwrap(), vec![("Как дела?".into(), "Говори с юмором.".into())]);
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn plugin_dialog_options_are_strict_and_require_independent_grants() {
+        let src = r#"
+            return {tools = {{
+                name = 'options_test', description = 'x', parameters = {type='object', properties={}},
+                handler = function()
+                    local function reason(text, prompt, options)
+                        local r = jarvis.dialog.start(text, prompt, options)
+                        return r.ok and 'ok' or r.reason
+                    end
+                    return table.concat({
+                        reason('hello', 'style', 7),
+                        reason('hello', 'style', {memory='true'}),
+                        reason('hello', 'style', {unknown=false}),
+                        reason('hello', 'style', {[1]=true}),
+                        reason('hello', nil, {}),
+                        reason('hello', 'style', {memory=true, tools=true})
+                    }, ',')
+                end,
+            }}}
+        "#;
+        let calls = Arc::new(Mutex::new(Vec::<super::super::dialog_access::PromptOptions>::new()));
+        let log = calls.clone();
+        let hooks = super::super::Hooks {
+            dialog_start: Box::new(move |_, _, _, options, _| {
+                log.lock().unwrap().push(options);
+                Ok(())
+            }),
+            ..Default::default()
+        };
+        let (host, dir) = fixture_hooks(src, vec!["tools", "dialog.start", "dialog.prompt", "dialog.memory", "dialog.tools"], hooks).await;
+        host.set_dialog_start_allowed("demo", true).unwrap();
+        host.set_dialog_prompt_allowed("demo", true).unwrap();
+        let invalid = "invalid_options,invalid_options,invalid_options,invalid_options,invalid_options,";
+        assert_eq!(host.call_tool("options_test", "{}").await.unwrap(), format!("{invalid}permission_denied"));
+        host.set_dialog_memory_allowed("demo", true).unwrap();
+        assert_eq!(host.call_tool("options_test", "{}").await.unwrap(), format!("{invalid}permission_denied"));
+        host.set_dialog_tools_allowed("demo", true).unwrap();
+        assert_eq!(host.call_tool("options_test", "{}").await.unwrap(), format!("{invalid}ok"));
+        assert_eq!(*calls.lock().unwrap(), vec![super::super::dialog_access::PromptOptions {memory:true, tools:true}]);
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn plugin_dialog_start_accepts_quiet_hours_in_options_or_fourth_arg() {
+        let src = r#"
+            return {tools = {{
+                name = 'quiet_test', description = 'x', parameters = {type='object', properties={}},
+                handler = function()
+                    local function reason(text, prompt, options, quiet)
+                        local r = jarvis.dialog.start(text, prompt, options, quiet)
+                        return r.ok and 'ok' or r.reason
+                    end
+                    return table.concat({
+                        reason('a', nil, {quiet_hours = {mode = 'brightness', threshold = 10}}),
+                        reason('b', 'style', {memory = true, quiet_hours = {from = '23:00', to = '08:00'}}),
+                        reason('c', nil, nil, {mode = 'brightness', threshold = 15}),
+                        reason('d', nil, {quiet_hours = 42}),
+                        reason('e', nil, {quiet_hours = {mode = 'brightness'}}, {from = '23:00', to = '08:00'}),
+                        reason('f', nil, nil, 'bad'),
+                        reason('g', nil, {quiet_hours = {'arr'}}),
+                    }, ',')
+                end,
+            }}}
+        "#;
+        let calls = Arc::new(Mutex::new(Vec::<(String, bool, Option<serde_json::Value>)>::new()));
+        let log = calls.clone();
+        let hooks = super::super::Hooks {
+            dialog_start: Box::new(move |_, text, _, options, quiet| {
+                log.lock().unwrap().push((text.into(), options.memory, quiet.cloned()));
+                Ok(())
+            }),
+            ..Default::default()
+        };
+        let (host, dir) = fixture_hooks(src, vec!["tools", "dialog.start", "dialog.prompt", "dialog.memory"], hooks).await;
+        host.set_dialog_start_allowed("demo", true).unwrap();
+        host.set_dialog_prompt_allowed("demo", true).unwrap();
+        host.set_dialog_memory_allowed("demo", true).unwrap();
+        assert_eq!(
+            host.call_tool("quiet_test", "{}").await.unwrap(),
+            "ok,ok,ok,invalid_quiet_hours,invalid_quiet_hours,invalid_quiet_hours,invalid_quiet_hours"
+        );
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                ("a".into(), false, Some(serde_json::json!({"mode": "brightness", "threshold": 10}))),
+                ("b".into(), true, Some(serde_json::json!({"from": "23:00", "to": "08:00"}))),
+                ("c".into(), false, Some(serde_json::json!({"mode": "brightness", "threshold": 15}))),
+            ]
+        );
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn profiles_list_exposes_only_minimal_live_entries_with_permission() {
+        let src = r#"
+            return { tools = {{
+                name = 'who', description = 'who', parameters = {type='object', properties={}},
+                handler = function()
+                    if not jarvis.profiles then return 'no_access' end
+                    local out = {}
+                    for _, p in ipairs(jarvis.profiles.list()) do
+                        table.insert(out, p.id .. ':' .. p.name .. ':' .. tostring(p.active))
+                    end
+                    return table.concat(out, ',')
+                end,
+            }}}
+        "#;
+        let name = Arc::new(Mutex::new("Гладос".to_string()));
+        let current = name.clone();
+        let hooks = super::super::Hooks {
+            profiles: Box::new(move || vec![
+                json!({"id": "p1", "name": "Джарвис", "active": true}),
+                json!({"id": "p2", "name": current.lock().unwrap().clone(), "active": false}),
+            ]),
+            ..Default::default()
+        };
+        let (host, dir) = fixture_hooks(src, vec!["tools", "profiles.read"], hooks).await;
+        assert_eq!(host.call_tool("who", "{}").await.unwrap(), "p1:Джарвис:true,p2:Гладос:false");
+        *name.lock().unwrap() = "Орион".into();
+        assert_eq!(host.call_tool("who", "{}").await.unwrap(), "p1:Джарвис:true,p2:Орион:false");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (host, dir) = fixture(src, vec!["tools"]).await;
+        assert_eq!(host.call_tool("who", "{}").await.unwrap(), "no_access");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn journal_append_requires_permission_in_lua() {
+        let src = r#"
+            return { tools = {{
+                name = 'note', description = 'note', parameters = {type='object', properties={}},
+                handler = function()
+                    if not jarvis.journal then return 'no_access' end
+                    local r = jarvis.journal.append('Привет из плагина', 'Раунд 1')
+                    return tostring(r.ok) .. ':' .. tostring(r.id)
+                end,
+            }}}
+        "#;
+        let seen = Arc::new(Mutex::new(Vec::<(String, String, String, String)>::new()));
+        let log = seen.clone();
+        let hooks = super::super::Hooks {
+            journal_append: Box::new(move |id, name, label, text| {
+                log.lock().unwrap().push((id.into(), name.into(), label.into(), text.into()));
+                Ok(7)
+            }),
+            ..Default::default()
+        };
+        let (host, dir) = fixture_hooks(src, vec!["tools", "journal.write"], hooks).await;
+        assert_eq!(host.call_tool("note", "{}").await.unwrap(), "true:7");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("demo".into(), "Lua demo".into(), "Раунд 1".into(), "Привет из плагина".into())]
+        );
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (host, dir) = fixture(src, vec!["tools"]).await;
+        assert_eq!(host.call_tool("note", "{}").await.unwrap(), "no_access");
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2701,6 +3032,60 @@ mod tests {
         host.emit_event(json!({"type": "dialog.ended", "ts": 2, "profile": "p1", "engine": "classic", "reason": "stop"}));
         let got = host.call_tool("get_log", "{}").await.unwrap();
         assert_eq!(got, "dialog.listening:слово,dialog.ended:stop");
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn volume_events_only_for_plugins_that_ask() {
+        let src = r#"
+            local log = {}
+            return {
+                on_event = function(ev) table.insert(log, ev.type .. ':' .. tostring(ev.percent or '') .. ':' .. tostring(ev.max)) end,
+                tools = {{
+                    name = 'get_log', description = 'read', parameters = {type='object', properties={}},
+                    handler = function() return table.concat(log, ',') end,
+                }}
+            }
+        "#;
+        let volume = json!({"type": "speaker.volume", "ts": 1, "percent": 100, "max": true});
+        let dialog = json!({"type": "dialog.ended", "ts": 2, "profile": "p1", "engine": "classic", "reason": "stop"});
+        for (permissions, want) in [
+            (vec!["tools", "events"], "dialog.ended::nil"),
+            (vec!["tools", "events", "speaker.volume"], "speaker.volume:100:true,dialog.ended::nil"),
+        ] {
+            let (host, dir) = fixture(src, permissions).await;
+            host.emit_event(volume.clone());
+            host.emit_event(dialog.clone());
+            assert_eq!(host.call_tool("get_log", "{}").await.unwrap(), want);
+            host.stop_all().await;
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Пример из plugins/examples/lua-loud говорит фразу только на максимуме.
+    #[tokio::test]
+    async fn loud_example_speaks_at_full_volume() {
+        let dir = std::env::temp_dir().join(format!("jarvis-lua-loud-{}", crate::settings::rand_hex(6)));
+        let plugin = dir.join("plugins/lua-loud");
+        std::fs::create_dir_all(&plugin).unwrap();
+        let mut manifest: Value = serde_json::from_str(include_str!("../../../../plugins/examples/lua-loud/plugin.json")).unwrap();
+        manifest.as_object_mut().unwrap().remove("min_core");
+        std::fs::write(plugin.join("plugin.json"), manifest.to_string()).unwrap();
+        std::fs::write(plugin.join("main.lua"), include_str!("../../../../plugins/examples/lua-loud/main.lua")).unwrap();
+        let said = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = said.clone();
+        let host = Host::new(dir.clone(), Hooks { say: Box::new(move |text| log.lock().unwrap().push(text)), ..Default::default() });
+        host.load().await;
+        assert_eq!(host.list()[0]["running"], true, "{:?}", host.list());
+        host.emit_event(json!({"type": "dialog.ended", "ts": 1, "profile": "p1", "engine": "classic", "reason": "stop"}));
+        host.emit_event(json!({"type": "speaker.volume", "ts": 2, "percent": 90, "max": false}));
+        host.emit_event(json!({"type": "speaker.volume", "ts": 3, "percent": 100, "max": true}));
+        for _ in 0..100 {
+            if !said.lock().unwrap().is_empty() { break; }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(*said.lock().unwrap(), ["Ты там это, не оглохни смотри."]);
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2745,8 +3130,14 @@ mod tests {
                         local args = req.args or {{}}
                         if op == 'play' then
                             active = true; playing = true; paused = false
-                            cur = {{ ID = '{id}-1', Title = args.query or 'Трек', Author = '{id}' }}
+                            cur = {{ ID = '{id}-1', Title = args.query or 'Трек', Author = '{id}', Shuffle = args.shuffle }}
                             return {{ value = cur, state = st() }}
+                        elseif op == 'shuffle' then
+                            if args.on == false and not paused then
+                                return {{ error = 'Плеер должен оставаться на паузе', state = st() }}
+                            end
+                            cur.Shuffle = args.on
+                            return {{ value = true, state = st() }}
                         elseif op == 'play_liked' then
                             active = true; playing = true; paused = false
                             cur = {{ ID = '{id}-like', Title = 'Любимый трек', Author = '{id}' }}
@@ -2783,7 +3174,7 @@ mod tests {
                     "category": "media",
                     "main": "main.lua",
                     "provides": ["music"],
-                    "permissions": ["tools"]
+                    "permissions": ["tools", "dialog.start", "dialog.prompt", "dialog.tools"]
                 })
                 .to_string(),
             )
@@ -2838,6 +3229,21 @@ mod tests {
         assert!(play_def["parameters"]["properties"]["source"].is_object());
         assert!(defs.iter().any(|d| d["name"] == "music_control"));
 
+        // Плеер выбирает источник сам. Инициатор недоступен и по явному id.
+        use crate::plugins::dialog_access::{PromptAccess, PromptOptions};
+        host.set_dialog_start_allowed("alpha", true).unwrap();
+        host.set_dialog_prompt_allowed("alpha", true).unwrap();
+        host.set_dialog_tools_allowed("alpha", true).unwrap();
+        let access = PromptAccess::new(&host, "alpha", PromptOptions { memory: false, tools: true });
+        let scoped = tools.for_prompt(access);
+        let defs = scoped.definitions().await;
+        let play = defs.iter().find(|d| d["name"] == "play_music").unwrap().to_string();
+        assert!(!play.contains("Alpha Music") && play.contains("Beta VK Music"));
+        let refused = scoped.call("play_music", r#"{"query":"Jazz","source":"alpha"}"#).await;
+        assert!(refused.contains("сервис инициатора недоступен"), "{refused}");
+        assert!(music.active_provider_id().is_none());
+        assert_eq!(host.music_providers().len(), 2);
+
         let res_beta = tools
             .call("play_music", r#"{"query":"Кукушка","source":"beta"}"#)
             .await;
@@ -2853,12 +3259,41 @@ mod tests {
         assert_eq!(music.active_provider_id().as_deref(), Some("alpha"));
         assert_eq!(host.call_tool("beta_stops", "{}").await.as_deref(), Some("1"));
 
+        // Уже играющий сервис нельзя подменить соседним или остановить при переключении.
+        let pause = scoped.call("music_control", r#"{"command":"пауза"}"#).await;
+        assert!(pause.contains("сервис инициатора недоступен"), "{pause}");
+        let switch = scoped.call("play_music", r#"{"query":"Кукушка","source":"beta"}"#).await;
+        assert!(switch.contains("сервис инициатора недоступен"), "{switch}");
+        assert_eq!(music.active_provider_id().as_deref(), Some("alpha"));
+        assert!(music.state().playing);
+
+        let shuffled = crate::tools::ASKED.scope(
+            "поставь Jazz с перемешиванием".into(),
+            tools.call("play_music", r#"{"query":"Jazz","source":"alpha"}"#),
+        ).await;
+        assert_eq!(shuffled, "Включил (Alpha Music): Jazz.");
+        assert_eq!(music.state().cur["Shuffle"], true);
+
         let snap = music.snapshot(&host).await;
         assert_eq!(snap["source"], "alpha");
         assert_eq!(snap["source_name"], "Alpha Music");
         assert_eq!(snap["sources"].as_array().map(Vec::len), Some(2));
 
         assert_eq!(music.control(&host, "пауза").await.as_deref(), Some("Пауза."));
+        assert!(music.state().paused);
+        let before = music.state().cur["ID"].clone();
+        let shuffled = tools.call("music_control", r#"{"command":"включи перемешивание"}"#).await;
+        assert_eq!(shuffled, "Перемешал очередь со следующего трека.");
+        assert!(music.state().paused);
+        assert_eq!(music.state().cur["ID"], before);
+        assert_eq!(music.state().cur["Shuffle"], true);
+        let restored = crate::tools::ASKED.scope(
+            "выключи перемешивание".into(),
+            tools.call("music_control", r#"{"command":"включи перемешивание"}"#),
+        ).await;
+        assert_eq!(restored, "Вернул исходный порядок оставшихся треков.");
+        assert_eq!(music.state().cur["ID"], before);
+        assert_eq!(music.state().cur["Shuffle"], false);
         assert!(music.state().paused);
 
         let intent_res = music.play_intent(&host, "включи мои лайки в вк").await.unwrap();

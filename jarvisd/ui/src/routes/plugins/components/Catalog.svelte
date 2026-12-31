@@ -2,6 +2,7 @@
   // Каталог плагинов: всё бесплатно, ставится в одно нажатие.
   import { installConnectionPlugin, refreshConnectionCatalog, updateConnectionPlugin, updateConnectionPlugins, uploadConnectionPlugin } from "#state/connections.js";
   import { icon, plural } from "#helpers/core.js";
+  import { availableTypes, keepType, pluginShown, pluginTypes as types, typesOf } from "#helpers/pluginCatalog.js";
   import { matchesPlugin } from "#helpers/pluginSearch.js";
   import { plIcon, plSize } from "#state/plugins.js";
   import PluginName from "./PluginName.svelte";
@@ -11,13 +12,6 @@
     ["info", "Погода и справки"], ["productivity", "Дела и заметки"], ["dev", "Кодинг и IT"],
     ["fun", "Игры и развлечения"], ["system", "Колонка и система"], ["other", "Другое"],
   ];
-  // Что плагин добавляет; список тот же, что в jarvis/core/src/plugins/types.rs.
-  const types = [
-    ["voice", "Разговор голосом"], ["llm", "Нейросеть"], ["tts", "Озвучка ответов"], ["stt", "Распознавание речи"],
-    ["music", "Источник музыки"], ["home", "Управление техникой"], ["tools", "Новые команды"], ["widget", "Виджет на главной"],
-    ["network", "VPN и сеть"], ["wake", "Слово активации"], ["other", "Другое"],
-  ];
-  const typesOf = (x) => x.types || x.inst?.types || ["other"];
   const typeNames = (x) => types.filter(([id]) => id !== "other" && typesOf(x).includes(id)).map(([, name]) => name).join(", ");
   const sources = [["all", "Все"], ["official", "Официальные"], ["community", "От сообщества"], ["installed", "Установленные"]];
   const sorts = [["popular", "По популярности"], ["installed", "По установке"], ["fresh", "По обновлению"], ["name", "По названию"]];
@@ -32,15 +26,7 @@
   let filePicker = $state();
 
   let items = $derived.by(() => {
-    const list = (catalog?.plugins || []).filter((plugin) => {
-      const x = plugin.x;
-      if (source === "official" && !x.official) return false;
-      if (source === "community" && x.official) return false;
-      if (source === "installed" && !x.inst) return false;
-      if (category && (x.category || "other") !== category) return false;
-      if (type && !typesOf(x).includes(type)) return false;
-      return matchesPlugin(plugin, query);
-    });
+    const list = (catalog?.plugins || []).filter((plugin) => pluginShown(plugin.x, { source, category, type }) && matchesPlugin(plugin, query));
     const by = {
       popular: (a, b) => (Number(b.x.stars) || 0) - (Number(a.x.stars) || 0),
       installed: (a, b) => Number(Boolean(b.x.inst)) - Number(Boolean(a.x.inst)) || (Number(b.x.stars) || 0) - (Number(a.x.stars) || 0),
@@ -49,9 +35,10 @@
     }[sort];
     return list.sort((a, b) => by(a, b) || a.name.localeCompare(b.name, "ru"));
   });
-  // Функции — второй шаг после категории: только те, что в ней есть, и только если есть из чего выбирать.
-  let shownTypes = $derived(category ? types.filter(([id]) => id === type || (catalog?.plugins || []).some((plugin) =>
-    (plugin.x.category || "other") === category && typesOf(plugin.x).includes(id))) : []);
+  // Функции — второй фильтр: работают и по всему каталогу, и внутри категории. Пока выбрана, список не прячем;
+  // от поиска зависят только счётчики, иначе строка фильтров прыгала бы при вводе.
+  let hasTypes = $derived(type !== "" || availableTypes(catalog?.plugins, { source, category }).length > 1);
+  let shownTypes = $derived(availableTypes((catalog?.plugins || []).filter((plugin) => matchesPlugin(plugin, query)), { source, category, type }));
   let installedCount = $derived((catalog?.plugins || []).filter((plugin) => plugin.x.inst).length);
   let loading = $derived(!catalog || (!catalog.officialReady && !catalog.officialError));
 
@@ -88,7 +75,7 @@
       <div class="f">
         <label for="cat-update">Обновления</label>
         <button id="cat-update" class="btn primary" type="button" disabled={!!busy} onclick={() => run("update", updateConnectionPlugins)}>{busy === "update" ? "Обновляю…" : "Обновить все"}</button>
-        <small>{#if catalog?.updates?.length}Обновятся: {catalog.updates.map((u) => u.to ? `${u.name} (${u.from} → ${u.to})` : u.name).join(", ")}.{:else}Для установленных плагинов вышли новые версии.{/if}</small>
+        <small>{#if catalog?.updates?.length}Обновятся: {catalog.updates.map((u) => u.to ? `${u.name} (${u.from} → ${u.to})` : `${u.name} (версии в каталоге нет, проверю)`).join(", ")}.{:else}Для установленных плагинов вышли новые версии.{/if}</small>
       </div>
     {/if}
     <div class="f">
@@ -109,16 +96,16 @@
 <div class="cat-bar">
   <div class="cat-tools">
     <label class="cat-search">{@html icon("search")}<input type="search" placeholder="Найти плагин" aria-label="Найти плагин" bind:value={query}></label>
-    <select aria-label="Категория" bind:value={category} onchange={() => { type = ""; }}>
+    <select class="cat-cat" aria-label="Категория" bind:value={category} onchange={() => { type = keepType(catalog?.plugins, { source, category, type }); }}>
       {#each categories as [id, name] (id)}<option value={id}>{name}</option>{/each}
     </select>
-    {#if shownTypes.length > 1}
+    {#if hasTypes}
       <select class="cat-type" aria-label="Что добавляет плагин" bind:value={type}>
         <option value="">Все функции</option>
-        {#each shownTypes as [id, name] (id)}<option value={id}>{name}</option>{/each}
+        {#each shownTypes as [id, name, count] (id)}<option value={id}>{name} · {count}</option>{/each}
       </select>
     {/if}
-    <select aria-label="Сортировка" bind:value={sort}>
+    <select class="cat-sort" aria-label="Сортировка" bind:value={sort}>
       {#each sorts as [id, name] (id)}<option value={id}>{name}</option>{/each}
     </select>
   </div>
@@ -169,9 +156,9 @@
 </section>
 
 <style>
-  .cat-bar {display:grid;gap:10px;margin:0 0 22px}
-  .cat-tools {display:grid;grid-template-columns:minmax(0,1fr);grid-auto-flow:column;grid-auto-columns:auto;gap:8px}
-  .cat-tools select {padding:0 32px 0 12px;text-align:left;text-align-last:left;width:auto;height:var(--pref-h,34px);min-height:var(--pref-h,34px);border-radius:var(--pref-r,8px);font-size:13.5px}
+  .cat-bar {display:grid;gap:10px;margin:0 0 22px;container-type:inline-size}
+  .cat-tools {display:grid;grid-template-columns:minmax(160px,1fr);grid-auto-flow:column;grid-auto-columns:auto;gap:8px}
+  .cat-tools select {padding:0 32px 0 12px;text-align:left;text-align-last:left;width:auto;max-width:220px;height:var(--pref-h,34px);min-height:var(--pref-h,34px);border-radius:var(--pref-r,8px);font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .cat-sources {margin:0;width:fit-content;max-width:100%;flex-wrap:wrap;border-radius:var(--pref-r,8px)}
   .cat-sources button {height:calc(var(--pref-h,34px) - 6px);min-height:0;padding:0 12px;border-radius:calc(var(--pref-r,8px) - 2px);font-size:13px}
   .cat-sources small {margin-left:6px;color:var(--fg2)}
@@ -191,15 +178,24 @@
   .cat-install:hover:not(:disabled) {border-color:var(--acc);color:var(--acc-ink)}
   @media (min-width:861px) {
     :global(#view.pinned-page) .cat-bar {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:24px}
-    :global(#view.pinned-page) .cat-tools {flex:1 1 400px;max-width:660px}
+    :global(#view.pinned-page) .cat-tools {flex:1 1 min(740px,100%);max-width:860px}
     :global(#view.pinned-page) .cat-row {padding:15px 0}
   }
-  @media (max-width:560px) {
+  /* Узко для четырёх полей в ряд: поиск и сортировка сверху, категория и функция под ними — две ровные строки. */
+  @container (max-width:740px) {
     .cat-tools {grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-flow:row}
+    .cat-search {grid-area:1/1}
+    .cat-sort {grid-area:1/2}
+    .cat-tools:not(:has(.cat-type)) .cat-cat {grid-column:1/-1}
+    .cat-tools select {width:100%;max-width:none}
+  }
+  @container (max-width:420px) {
+    .cat-search {grid-area:auto;grid-column:1/-1}
+    .cat-sort {grid-area:auto}
+  }
+  @media (max-width:560px) {
     .cat-sources {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:100%}
     .cat-sources button {height:40px;padding:0 6px;white-space:nowrap}
-    .cat-search,.cat-type {grid-column:1/-1}
-    .cat-type {order:1}
     .cat-tools select {width:100%;height:42px;padding:0 28px 0 10px;font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
     .cat-row {grid-template-columns:36px minmax(0,1fr)}
     .cat-row .btn,.cat-actions {grid-column:2;justify-self:start;justify-content:flex-start}

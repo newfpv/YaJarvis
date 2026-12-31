@@ -161,10 +161,30 @@ fn set_flag(name: &str, value: bool, fallback: &str) {
     }
 }
 
+#[cfg(unix)]
+fn ensure_controller_ready() {
+    // On Amlogic-based stations (e.g. Yandex Station Midi) the Bluetooth
+    // controller can be left in a down/rfkill-blocked state after an idle
+    // power-off. BlueZ then accepts "Powered=true" but cannot bring hci0 up,
+    // so enable_pairing() fails with "Не удалось подтвердить открытие...".
+    // Unblock the common rfkill switch and re-run the platform HCI init
+    // before asking BlueZ to power the adapter on.
+    let _ = std::fs::write("/sys/class/rfkill/rfkill0/soft", "0");
+    let _ = std::fs::write("/sys/class/rfkill/rfkill0/state", "1");
+    if std::path::Path::new("/etc/init.d/S50hci0").exists() {
+        let _ = std::process::Command::new("/etc/init.d/S50hci0")
+            .arg("restart")
+            .status();
+    }
+}
+
 pub fn enable_pairing(alias: Option<&str>) -> Result<String, String> {
     #[cfg(unix)]
     {
         let mut opened = PAIRING.lock().unwrap();
+        if !properties().powered {
+            ensure_controller_ready();
+        }
         set_flag("Powered", true, "power");
         super::ensure_pairing_agent();
         if let Some(name) = alias.and_then(super::clean_name) {

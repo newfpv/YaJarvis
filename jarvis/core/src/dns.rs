@@ -1644,7 +1644,23 @@ mod android {
 
 // ---------- Общий вход ----------
 
-fn load_settings(data_dir: &std::path::Path) -> Result<crate::settings::Settings, String> {
+fn string_or_null<'de, D>(de: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(<Option<String> as serde::Deserialize>::deserialize(de)?.unwrap_or_default())
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct DnsSettings {
+    #[serde(deserialize_with = "string_or_null")]
+    dns_mode: String,
+    #[serde(deserialize_with = "string_or_null")]
+    dns_servers: String,
+}
+
+fn load_settings(data_dir: &std::path::Path) -> Result<DnsSettings, String> {
     let path = data_dir.join("settings.json");
     let data = std::fs::read(&path).map_err(|e| format!("не удалось прочитать {}: {e}", path.display()))?;
     serde_json::from_slice(&data).map_err(|e| format!("некорректный settings.json: {e}"))
@@ -2054,6 +2070,39 @@ forward-zone:
         assert_eq!(info(&dir)["error"], "не удалось применить DNS");
         std::fs::write(&path, " \n").unwrap();
         assert!(info(&dir).get("error").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_settings_ignores_encrypted_vpn_fingerprint() {
+        let dir = std::env::temp_dir().join(format!("jarvis-dns-enc-{}", crate::settings::rand_hex(4)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        std::fs::write(
+            &path,
+            r#"{"dns_mode":"custom","dns_servers":"1.1.1.1","vpn_subscriptions":[{"id":"s1","fingerprint":"enc:v1:AAAA"}]}"#,
+        )
+        .unwrap();
+        let s = load_settings(&dir).unwrap();
+        assert_eq!(s.dns_mode, "custom");
+        assert_eq!(s.dns_servers, "1.1.1.1");
+
+        std::fs::write(
+            &path,
+            r#"{"dns_mode":null,"dns_servers":null,"vpn_subscriptions":[{"id":"s1","fingerprint":"enc:v1:BBBB"}]}"#,
+        )
+        .unwrap();
+        let s = load_settings(&dir).unwrap();
+        assert_eq!(s.dns_mode, "");
+        assert_eq!(s.dns_servers, "");
+
+        std::fs::write(&path, r#"{"vpn_subscriptions":[{"id":"s1","fingerprint":"enc:v1:CCCC"}]}"#).unwrap();
+        let s = load_settings(&dir).unwrap();
+        assert_eq!(s.dns_mode, "");
+        assert_eq!(s.dns_servers, "");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

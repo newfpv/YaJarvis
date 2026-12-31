@@ -272,7 +272,7 @@
     }
   }
   async function saveNoAlice(value) {
-    if (value && !await ask("Выключить Алису? Таймеры, громкость и умный дом будут работать напрямую через Джарвис. Джарвис перезапустится, это займёт около 20 секунд.")) {
+    if (value && !await ask("Выключить Алису? Таймеры и громкость перейдут к Джарвису. Вместе с Алисой на колонке остановится хаб умного дома Яндекса: устройства Zigbee и Matter, подключённые через эту колонку, будут не в сети, пока режим включён. Джарвис перезапустится, это займёт около 20 секунд.")) {
       return;
     }
     void enqueue("standalone_no_alice", async () => {
@@ -431,7 +431,7 @@
 {#snippet aliceModeFields()}
   {@render toggle("Режим без Алисы", "standalone_no_alice", !!settings.standalone_no_alice,
     saveNoAlice,
-    settings.hybrid_alice ? "Сначала отключите вызов Джарвиса по имени «Алиса»." : "Джарвис управляет таймерами, громкостью, Bluetooth и умным домом. Штатный ассистент отключается.",
+    settings.hybrid_alice ? "Сначала отключите вызов Джарвиса по имени «Алиса»." : "Таймеры, громкость и Bluetooth — у Джарвиса. Хаб умного дома Яндекса на этой колонке тоже выключается: устройства Zigbee и Matter, подключённые через неё, будут не в сети. Переключается сразу; если микрофоны или часы не подхватятся, перезагрузите колонку.",
     !settings.standalone_no_alice && (!!settings.hybrid_alice || pending.has("hybrid_alice") || state.standalone?.factory_wake === "switching"))}
   {@render toggle("Использовать «Алиса» в контуре Джарвиса", "hybrid_alice", !!settings.hybrid_alice,
     (value) => saveToggle("hybrid_alice", value, state.standalone?.local_wake ? "Переключаю модель на «Яндекс»" : "Проверяю имя", state.standalone?.local_wake ? "Возвращаю штатную «Алису»" : "Дополнительный вызов отключён"),

@@ -1649,6 +1649,30 @@ fn plugin_prompt_stop_command(text: &str, wake_phrase: &str) -> bool {
     fastcmd::is_stop(&command) || fastcmd::norm_text(&command) == "пауза"
 }
 
+// Normalize only the wake address: the light parser needs %, commas and signs.
+pub(crate) fn ambilight_command<'a>(text: &'a str, wake_phrase: &str) -> &'a str {
+    let wake = fastcmd::norm_text(wake_phrase);
+    let text = text.trim_start();
+    if !wake.is_empty() {
+        for (end, _) in text.match_indices(|c: char| c.is_whitespace() || c == ',') {
+            let prefix = fastcmd::norm_text(&text[..end]);
+            let (lead, rest) = prefix.split_once(' ').unwrap_or((&prefix, ""));
+            let address = if matches!(lead, "эй" | "слушай" | "так" | "ну") {
+                rest
+            } else {
+                &prefix
+            };
+            if prefix == wake || address == wake {
+                return text[end..].trim_start_matches(|c: char| c.is_whitespace() || c == ',');
+            }
+            if !wake.starts_with(&prefix) && !wake.starts_with(address) {
+                break;
+            }
+        }
+    }
+    text
+}
+
 const SAY_CACHE_BUDGET: u64 = 4 << 20;
 const SAY_CACHE_MAX_CHARS: usize = 80;
 const SAY_CACHE_MIN_MS: u128 = 150;
@@ -6807,7 +6831,9 @@ impl Engine {
                         || self.tools.local_vacuum_room(&command)
                         || (question.is_none() && crate::delayed::matches(&command, &self.store.now()))
                         || (question.is_none() && crate::home::get().is_some_and(|h| crate::home::manage::matches(&h, &command)))
-                        || crate::led::lamp_wanted(&command) || is_stop
+                        || crate::led::lamp_wanted(&command)
+                        || crate::ambilight::wanted(ambilight_command(&text, &wake_phrase))
+                        || is_stop
                         || set_alarm_music
                         || (question.is_none()
                             && ((!local_timers && schedule == fastcmd::AliceSchedule::Ready)
@@ -7173,6 +7199,16 @@ impl Engine {
             let answer = self.store.reset_panel_theme();
             note("панель", answer);
             return HandleResult::DoneSay(answer.into());
+        }
+        if let Some(answer) = crate::ambilight::voice(ambilight_command(text, wake_phrase)) {
+            quiet();
+            log::info!("Джарвис: «{text}» → задняя подсветка ({from})");
+            note("подсветка", &answer);
+            if x.dialog().user_turns() == 1 {
+                self.iot_earcon(&cmd, true);
+                return HandleResult::Done;
+            }
+            return HandleResult::DoneSay(answer);
         }
         if crate::multiroom::house::matches(&cmd) {
             quiet();

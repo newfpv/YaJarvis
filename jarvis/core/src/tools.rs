@@ -401,6 +401,10 @@ pub(crate) fn combine_fast_replies(r1: FastHomeReply, r2: FastHomeReply) -> Fast
     }
 }
 
+pub(crate) fn waits_for_local_command(name: &str) -> bool {
+    matches!(name, "schedule" | "delayed_action" | "set_lamp" | "set_ambilight")
+}
+
 impl Tools {
     pub fn new(host: Arc<Host>, store: Store) -> Tools {
         Tools {
@@ -1155,6 +1159,9 @@ impl Tools {
             defs.extend(self.host.tools_excluding(skip_plugin, Some(access.plugin())));
             defs.retain(|d| !matches!(d["name"].as_str(), Some("recall_conversation" | "edit_memory")));
         } else {
+            if crate::ambilight::available() {
+                defs.push(def("set_ambilight"));
+            }
             defs.extend(self.host.tools_except(skip_plugin));
         }
         defs.extend(self.mcp.iter().flat_map(|mcp| mcp.definitions()));
@@ -1173,6 +1180,7 @@ impl Tools {
             || crate::multiroom::house::matches(text)
             || self.local_vacuum_room(text)
             || crate::led::lamp_wanted(text)
+            || crate::ambilight::wanted(text)
             || crate::delayed::matches(text, &self.store.now())
             || crate::home::get().is_some_and(|h| crate::home::manage::matches(&h, text))
             || self.timers.as_ref().is_some_and(|tm| self.store.with(|s|
@@ -1182,7 +1190,7 @@ impl Tools {
     /// Модель и локальный разбор слышат одну фразу. Для таймеров и ночника решаем, кто её выполняет,
     /// иначе таймер ставится дважды. Возвращает готовый ответ модели, если команда уже у колонки.
     pub(crate) async fn taken_by_speaker(&self, name: &str, args: &str) -> Option<String> {
-        if !matches!(name, "schedule" | "delayed_action" | "set_lamp") {
+        if !waits_for_local_command(name) {
             return None;
         }
         let ctx = self.session_ctx.lock().unwrap().clone()?;
@@ -1227,7 +1235,7 @@ impl Tools {
         if !self.called().await {
             return "Имя послышалось: обращались не к тебе. Ничего не делай и молчи.".into();
         }
-        if self.prompt_denied() || (self.prompt_access.is_some() && matches!(name, "recall_conversation" | "edit_memory")) {
+        if self.prompt_denied() || (self.prompt_access.is_some() && matches!(name, "recall_conversation" | "edit_memory" | "set_ambilight")) {
             return "Инструмент недоступен в этом разговоре.".into();
         }
         if self.prompt_access.is_none() && self.session_ctx.lock().unwrap().as_ref().is_some_and(|c| crate::multiroom::house::matches(&(c.user_turn)().text)){
@@ -1269,7 +1277,7 @@ impl Tools {
         }
         // Просьбу с отсрочкой модель не должна выполнить сейчас другим инструментом.
         if matches!(name, "home_assistant" | "xiaomi_home" | "smart_life" | "smart_home" | "home_control"
-                | "alice_command" | "music_control" | "set_lamp" | "speaker_scenario")
+                | "alice_command" | "music_control" | "set_lamp" | "set_ambilight" | "speaker_scenario")
             && self.session_ctx.lock().unwrap().as_ref()
                 .is_some_and(|c| crate::delayed::matches(&(c.user_turn)().text, &self.store.now()))
         {
@@ -1354,6 +1362,9 @@ impl Tools {
                 },
                 Err(why) => format!("Не получилось: {why}."),
             };
+        }
+        if name == "set_ambilight" {
+            return crate::ambilight::tool(&a);
         }
         if name == "show_mood" {
             let Some(mood) = crate::led_face::Mood::parse(&field("mood")) else {
@@ -2211,6 +2222,14 @@ fn normalize_play_music_target(query: &str, user_text: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambilight_waits_for_the_local_command_before_cloud_execution() {
+        for name in ["set_ambilight", "set_lamp", "schedule", "delayed_action"] {
+            assert!(waits_for_local_command(name));
+        }
+        assert!(!waits_for_local_command("play_music"));
+    }
 
     #[tokio::test]
     async fn plugin_music_does_not_fall_back_to_alice_home() {

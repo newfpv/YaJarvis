@@ -684,6 +684,19 @@ impl Classic {
         let command = if context.phrase == crate::wake_profiles::DEFAULT_PHRASE { text.to_owned() }
             else { crate::fastcmd::command_for_phrase(text, &context.phrase) };
         let command = command.as_str();
+        let ambilight_command = crate::engine::ambilight_command(text, &context.phrase);
+        if let Some(answer) = crate::ambilight::voice(ambilight_command) {
+            crate::engine::emit_dialog_event_for(&context.host, "dialog.thinking", &context.profile, json!({"text": text}));
+            self.dialog.annotate("подсветка", &answer);
+            if self.dialog.user_turns() == 1 {
+                self.play_confirmation(context, command, generation).await?;
+                self.close_after_reply();
+            } else {
+                self.speak(context, &answer, generation).await?;
+            }
+            self.dialog.finish_turn("");
+            return Ok(());
+        }
         if let Some(answer)=crate::multiroom::house::command_with_transcript(command, text).await{
             // Пустой ответ: просьба ушла Алисе, она ответит сама.
             self.dialog.annotate("колонки",if answer.is_empty(){crate::multiroom::house::ASKED_ALICE}else{&answer});

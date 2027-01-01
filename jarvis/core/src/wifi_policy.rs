@@ -39,32 +39,22 @@ impl PolicyView {
 fn runtime_flags(s: &Snapshot) -> Flags {
     s.networks.iter().map(|n| (n.id, n.disabled)).collect()
 }
-fn saved_flags(s: &Snapshot, raw: &str) -> Result<(SavedFlags, Flags), String> {
-    if !add::valid_semantic_config(raw) {
-        return Err("Формат сохранённых сетей не поддерживается".into());
-    }
-    let saved = config_flags(raw)?;
-    if s.networks.len() != saved.len() {
+fn saved_flags(s: &Snapshot, saved: &SavedFlags) -> Result<Flags, String> {
+    let runtime = super::runtime_flags(s).ok_or("Сохранённые профили неоднозначны")?;
+    if runtime.keys().ne(saved.keys()) {
         return Err("Списки сохранённых и текущих сетей отличаются".into());
     }
-    let mut ids = Flags::new();
-    let mut identities = std::collections::BTreeSet::new();
-    for row in &s.networks {
-        let identity = (row.ssid.clone(), row.bssid.clone());
-        if !identities.insert(identity.clone())
-            || ids
-                .insert(
-                    row.id,
-                    *saved
-                        .get(&identity)
-                        .ok_or("Списки сохранённых и текущих сетей отличаются")?,
-                )
-                .is_some()
-        {
-            return Err("Сохранённые профили неоднозначны".into());
-        }
-    }
-    Ok((saved, ids))
+    s.networks
+        .iter()
+        .map(|n| {
+            Ok((
+                n.id,
+                *saved
+                    .get(&(n.ssid.clone(), n.bssid.clone()))
+                    .ok_or("Списки сохранённых и текущих сетей отличаются")?,
+            ))
+        })
+        .collect()
 }
 fn policy_revision(s: &Snapshot, flags: &SavedFlags) -> String {
     // Only public network identities and flags enter the revision, never raw config or credentials.
@@ -75,12 +65,19 @@ fn policy_revision(s: &Snapshot, flags: &SavedFlags) -> String {
 fn current_only_flags(s: &Snapshot, current: u32) -> Flags {
     s.networks.iter().map(|n| (n.id, n.id != current)).collect()
 }
-fn view_raw(s: &Snapshot, raw: &str) -> Result<PolicyView, String> {
+pub(super) fn view_flags(s: &Snapshot, saved: &SavedFlags) -> Result<PolicyView, String> {
     let current = s.current()?;
     if !s.ready(current) {
         return Err("Нет подтверждённого адреса текущей сети".into());
     }
-    let (saved, disk) = saved_flags(s, raw)?;
+    let identities = super::runtime_flags(s).ok_or("Сохранённые профили неоднозначны")?;
+    if identities.keys().ne(saved.keys()) {
+        return Ok(PolicyView {
+            state: "runtime_profiles_differ",
+            ..PolicyView::unsupported()
+        });
+    }
+    let disk = saved_flags(s, saved)?;
     let runtime = runtime_flags(s);
     let single = current_only_flags(s, current);
     let matched = runtime == disk;
@@ -91,11 +88,14 @@ fn view_raw(s: &Snapshot, raw: &str) -> Result<PolicyView, String> {
         } else {
             "runtime_flags_differ"
         },
-        revision: Some(policy_revision(s, &saved)),
+        revision: Some(policy_revision(s, saved)),
         can_restore_saved: !matched && disk.get(&current) == Some(&false),
         can_current_only: !current_only,
         current_only,
     })
+}
+fn view_raw(s: &Snapshot, raw: &str) -> Result<PolicyView, String> {
+    view_flags(s, &config_flags(raw)?)
 }
 pub(crate) fn policy_view(s: &Snapshot) -> PolicyView {
     add::read_config(&wifi::detect_wpa_conf_path())
@@ -104,31 +104,30 @@ pub(crate) fn policy_view(s: &Snapshot) -> PolicyView {
 }
 
 // Deliberately no select() method: policy reconciliation cannot initiate an association.
-trait PolicyBackend {
+trait PolicyBackend: ConfigBackend {
     fn snapshot(&mut self) -> Result<Snapshot, String>;
-    fn config(&mut self) -> Result<String, String>;
     fn flag(&mut self, id: u32, disabled: bool) -> Result<(), String>;
-    fn save(&mut self) -> Result<(), String>;
-    fn restore_config(&mut self, raw: &str) -> Result<(), String>;
 }
 struct RealPolicy {
-    path: std::path::PathBuf,
+    file: FileConfig,
 }
 impl PolicyBackend for RealPolicy {
     fn snapshot(&mut self) -> Result<Snapshot, String> {
         snapshot()
     }
-    fn config(&mut self) -> Result<String, String> {
-        add::read_config(&self.path)
-    }
     fn flag(&mut self, id: u32, disabled: bool) -> Result<(), String> {
         Real.flag(id, disabled)
     }
+}
+impl ConfigBackend for RealPolicy {
+    fn config(&mut self) -> Result<String, String> {
+        self.file.config()
+    }
     fn save(&mut self) -> Result<(), String> {
-        command(&["save_config"])
+        self.file.save()
     }
     fn restore_config(&mut self, raw: &str) -> Result<(), String> {
-        wifi::write_wpa_supplicant_conf(&self.path, raw)
+        self.file.restore_config(raw)
     }
 }
 fn stable_current(original: &Snapshot, now: &Snapshot, current: u32) -> Result<(), String> {
@@ -231,11 +230,12 @@ fn reconcile_with(b: &mut impl PolicyBackend, request: &PolicyRequest) -> Result
     let original = b.snapshot()?;
     let current = original.current()?;
     let saved = b.config()?;
-    let view = view_raw(&original, &saved)?;
+    let flags = config_flags(&saved)?;
+    let view = view_flags(&original, &flags)?;
     if view.revision.as_deref() != Some(&request.revision) {
         return Err("Параметры Wi-Fi изменились. Обновите список".into());
     }
-    let (_, disk) = saved_flags(&original, &saved)?;
+    let disk = saved_flags(&original, &flags)?;
     let before = runtime_flags(&original);
     let desired = match request.policy {
         PolicyChoice::RestoreSaved if view.can_restore_saved => disk.clone(),
@@ -250,8 +250,7 @@ fn reconcile_with(b: &mut impl PolicyBackend, request: &PolicyRequest) -> Result
     if b.config()? != saved {
         return Err("Сохранённые сети изменились".into());
     }
-    let mut save_attempted = false;
-    let mut post_save: Option<String> = None;
+    let mut observation: Option<SaveObservation> = None;
     let mut attempted = Vec::new();
     let result = (|| -> Result<(), String> {
         apply_runtime(b, &original, current, &before, &desired, &mut attempted)?;
@@ -260,16 +259,10 @@ fn reconcile_with(b: &mut impl PolicyBackend, request: &PolicyRequest) -> Result
         }
         check_runtime(b, &original, current, &desired)?;
         if persistent {
-            save_attempted = true;
-            let save_result = b.save();
-            // Capture the bytes immediately after our attempt, even if the command lost its reply.
-            // A later writer may replace this file; never overwrite bytes we did not observe here.
-            post_save = b.config().ok();
-            if save_result.is_err()
-                || !post_save
-                    .as_ref()
-                    .is_some_and(|raw| add::verify_saved_policy(&saved, raw, &wanted))
-            {
+            let saved_now = save_observed(b, |raw| add::verify_saved_policy(&saved, raw, &wanted));
+            let verified = saved_now.verified;
+            observation = Some(saved_now);
+            if !verified {
                 return Err("Не удалось подтвердить сохранение автоподключения".into());
             }
         } else if !config_flags(&saved).is_ok_and(|flags| flags == wanted) {
@@ -278,9 +271,7 @@ fn reconcile_with(b: &mut impl PolicyBackend, request: &PolicyRequest) -> Result
         check_runtime(b, &original, current, &desired)?;
         // If another writer changed the file before this final observation, do not report success.
         if persistent {
-            if !b.config().is_ok_and(|raw| {
-                post_save.as_ref() == Some(&raw) && add::verify_saved_policy(&saved, &raw, &wanted)
-            }) {
+            if !observation.as_ref().is_some_and(|ours| ours.matches(b)) {
                 return Err("Сохранённые сети изменились после сохранения".into());
             }
         } else if b.config()? != saved {
@@ -291,22 +282,13 @@ fn reconcile_with(b: &mut impl PolicyBackend, request: &PolicyRequest) -> Result
     if let Err(error) = result {
         // Restore only if the exact immediately observed post-save bytes are still present,
         // and the original roster/current association is trustworthy. No reconfigure/reload.
-        let disk_ok = if !save_attempted {
-            // No write belongs to us, but a concurrent file change still prevents claiming full rollback.
-            b.config().is_ok_and(|raw| raw == saved)
-        } else if let Some(ours) = post_save.as_ref() {
+        let disk_ok = if let Some(ours) = observation.as_ref() {
             let stable = b
                 .snapshot()
                 .is_ok_and(|now| stable_current(&original, &now, current).is_ok());
-            if !stable || !b.config().is_ok_and(|raw| &raw == ours) {
-                false
-            } else if ours == &saved {
-                true
-            } else {
-                b.restore_config(&saved).is_ok() && b.config().is_ok_and(|raw| raw == saved)
-            }
+            restore_observed_config(b, &saved, ours, stable)
         } else {
-            false
+            b.config().is_ok_and(|raw| raw == saved)
         };
         let runtime_ok = rollback_runtime(b, &original, current, &before, &attempted).is_ok();
         return Err(if disk_ok && runtime_ok {
@@ -320,7 +302,7 @@ fn reconcile_with(b: &mut impl PolicyBackend, request: &PolicyRequest) -> Result
 pub(crate) fn reconcile_policy(request: &PolicyRequest) -> Result<(), String> {
     reconcile_with(
         &mut RealPolicy {
-            path: wifi::detect_wpa_conf_path(),
+            file: FileConfig::current(),
         },
         request,
     )
@@ -404,10 +386,7 @@ mod tests {
             }
         }
     }
-    impl PolicyBackend for FakePolicy {
-        fn snapshot(&mut self) -> Result<Snapshot, String> {
-            Ok(self.now.clone())
-        }
+    impl ConfigBackend for FakePolicy {
         fn config(&mut self) -> Result<String, String> {
             if let Some(reads) = self.save_reads.as_mut() {
                 *reads += 1;
@@ -416,6 +395,33 @@ mod tests {
                 }
             }
             Ok(self.raw.clone())
+        }
+        fn save(&mut self) -> Result<(), String> {
+            self.commands.push(Call::Save);
+            if self.external_after_save {
+                self.save_reads = Some(0);
+            }
+            self.raw = render(&self.now, &runtime_flags(&self.now));
+            if let Some(mode) = self.corrupt_save {
+                self.raw = match mode {
+                    "priority" => self.raw.replacen("priority=5", "priority=8", 1),
+                    "credential" => self
+                        .raw
+                        .replacen("fixture passphrase", "other passphrase", 1),
+                    _ => unreachable!(),
+                };
+            }
+            Ok(())
+        }
+        fn restore_config(&mut self, raw: &str) -> Result<(), String> {
+            self.commands.push(Call::Restore);
+            self.raw = raw.into();
+            Ok(())
+        }
+    }
+    impl PolicyBackend for FakePolicy {
+        fn snapshot(&mut self) -> Result<Snapshot, String> {
+            Ok(self.now.clone())
         }
         fn flag(&mut self, id: u32, disabled: bool) -> Result<(), String> {
             assert_ne!(id, 3, "current must never be mutated");
@@ -448,28 +454,6 @@ mod tests {
                 self.fail_flag = None;
                 return Err("fake flag lost response".into());
             }
-            Ok(())
-        }
-        fn save(&mut self) -> Result<(), String> {
-            self.commands.push(Call::Save);
-            if self.external_after_save {
-                self.save_reads = Some(0);
-            }
-            self.raw = render(&self.now, &runtime_flags(&self.now));
-            if let Some(mode) = self.corrupt_save {
-                self.raw = match mode {
-                    "priority" => self.raw.replacen("priority=5", "priority=8", 1),
-                    "credential" => self
-                        .raw
-                        .replacen("fixture passphrase", "other passphrase", 1),
-                    _ => unreachable!(),
-                };
-            }
-            Ok(())
-        }
-        fn restore_config(&mut self, raw: &str) -> Result<(), String> {
-            self.commands.push(Call::Restore);
-            self.raw = raw.into();
             Ok(())
         }
     }
@@ -593,7 +577,10 @@ mod tests {
         let req = b.request(PolicyChoice::RestoreSaved);
         assert!(reconcile_with(&mut b, &req).is_err());
         b.now.networks[1].ssid = "reused id".into();
-        assert!(view_raw(&b.now, &b.raw).is_err());
+        assert_eq!(
+            view_raw(&b.now, &b.raw).unwrap().state,
+            "runtime_profiles_differ"
+        );
         assert!(b.commands.is_empty());
     }
     #[test]
@@ -636,5 +623,13 @@ mod tests {
         assert!(b.raw.contains("priority=29"));
         assert!(!b.commands.contains(&Call::Save) && !b.commands.contains(&Call::Restore));
         assert_eq!(b.now.networks, original.networks);
+    }
+    #[test]
+    fn valid_disk_runtime_roster_mismatch_has_explicit_nonmutating_view() {
+        let mut b = FakePolicy::new();
+        b.now.networks.retain(|n| n.id != 7);
+        let view = view_raw(&b.now, &b.raw).unwrap();
+        assert_eq!(view.state, "runtime_profiles_differ");
+        assert!(view.revision.is_none() && !view.can_current_only && !view.can_restore_saved);
     }
 }

@@ -57,6 +57,9 @@ impl Snapshot {
 }
 
 pub(crate) fn snapshot() -> Result<Snapshot, String> {
+    snapshot_with_blank(false)
+}
+fn snapshot_with_blank(allow_blank: bool) -> Result<Snapshot, String> {
     if !cfg!(target_os = "linux") {
         return Err("Настройка сохранённых сетей не поддерживается".into());
     }
@@ -69,7 +72,11 @@ pub(crate) fn snapshot() -> Result<Snapshot, String> {
     };
     Ok(Snapshot {
         status,
-        networks: wifi::manager_list_networks()?,
+        networks: if allow_blank {
+            wifi::manager_list_networks_allow_blank()?
+        } else {
+            wifi::manager_list_networks()?
+        },
         interface_ip,
     })
 }
@@ -157,6 +164,91 @@ trait Backend {
     fn select(&mut self, id: u32) -> Result<(), String>;
     fn flag(&mut self, id: u32, disabled: bool) -> Result<(), String>;
 }
+// A transient read failure must not spend the entire rollback opportunity. A successful
+// observation is returned immediately; callers validate identity once and never retry drift.
+fn rollback_snapshot(
+    b: &mut impl Backend,
+    clock: &mut impl Clock,
+    deadline: Instant,
+) -> Result<Snapshot, String> {
+    loop {
+        if clock.now() >= deadline {
+            return Err("Не удалось прочитать сети для безопасного отката".into());
+        }
+        if let Ok(now) = b.snapshot() {
+            if clock.now() >= deadline {
+                return Err("Не удалось прочитать сети для безопасного отката".into());
+            }
+            return Ok(now);
+        }
+        clock.sleep(Duration::from_millis(500));
+    }
+}
+fn stable_snapshot(expected: &Snapshot, now: &Snapshot) -> bool {
+    expected.current().is_ok_and(|id| now.ready(id))
+        && expected.revision() == now.revision()
+        && expected.status.bssid == now.status.bssid
+        && expected.interface_ip == now.interface_ip
+}
+trait ConfigBackend {
+    fn config(&mut self) -> Result<String, String>;
+    fn save(&mut self) -> Result<(), String>;
+    fn restore_config(&mut self, raw: &str) -> Result<(), String>;
+}
+struct FileConfig {
+    path: std::path::PathBuf,
+}
+impl FileConfig {
+    fn current() -> Self {
+        Self {
+            path: wifi::detect_wpa_conf_path(),
+        }
+    }
+}
+impl ConfigBackend for FileConfig {
+    fn config(&mut self) -> Result<String, String> {
+        add::read_config(&self.path)
+    }
+    fn save(&mut self) -> Result<(), String> {
+        command(&["save_config"])
+    }
+    fn restore_config(&mut self, raw: &str) -> Result<(), String> {
+        wifi::write_wpa_supplicant_conf(&self.path, raw)
+    }
+}
+struct SaveObservation {
+    bytes: Option<String>,
+    verified: bool,
+}
+impl SaveObservation {
+    fn matches(&self, b: &mut impl ConfigBackend) -> bool {
+        self.bytes
+            .as_ref()
+            .is_some_and(|ours| b.config().is_ok_and(|raw| &raw == ours))
+    }
+}
+fn save_observed(b: &mut impl ConfigBackend, verify: impl FnOnce(&str) -> bool) -> SaveObservation {
+    let result = b.save();
+    // Read even on a lost/error reply; bytes immediately after our attempt are the only
+    // available ownership witness. They are never exposed or logged.
+    let bytes = b.config().ok();
+    let verified = result.is_ok() && bytes.as_deref().is_some_and(verify);
+    SaveObservation { bytes, verified }
+}
+fn restore_observed_config(
+    b: &mut impl ConfigBackend,
+    saved: &str,
+    observation: &SaveObservation,
+    stable: bool,
+) -> bool {
+    if !stable || !observation.matches(b) {
+        return false;
+    }
+    if observation.bytes.as_deref() == Some(saved) {
+        return true;
+    }
+    b.restore_config(saved).is_ok() && b.config().is_ok_and(|raw| raw == saved)
+}
 struct Real;
 fn command(args: &[&str]) -> Result<(), String> {
     let answer = wifi::run_wpa(args)?;
@@ -181,19 +273,36 @@ impl Backend for Real {
         }
     }
 }
+fn restore_profile_flags(
+    b: &mut impl Backend,
+    original: &Snapshot,
+    current: u32,
+    project: impl Fn(&Snapshot) -> Result<Snapshot, String>,
+) -> Result<Snapshot, String> {
+    let current_snapshot = b.snapshot()?;
+    for (id, disabled) in flag_changes(original, &project(&current_snapshot)?, current)? {
+        let now = b.snapshot()?;
+        let fresh = flag_changes(original, &project(&now)?, current)?;
+        if !fresh.contains(&(id, disabled)) {
+            continue;
+        }
+        if disabled && now.current() == Ok(id) {
+            return Err("Нельзя отключить текущее подключение".into());
+        }
+        b.flag(id, disabled)?;
+    }
+    let after = b.snapshot()?;
+    if !flag_changes(original, &project(&after)?, current)?.is_empty() {
+        return Err("Не восстановились параметры сохранённых сетей".into());
+    }
+    Ok(after)
+}
 fn restore_flags(
     b: &mut impl Backend,
     original: &Snapshot,
     current: u32,
 ) -> Result<Snapshot, String> {
-    for (id, disabled) in flag_changes(original, &b.snapshot()?, current)? {
-        b.flag(id, disabled)?;
-    }
-    let after = b.snapshot()?;
-    if !flag_changes(original, &after, current)?.is_empty() {
-        return Err("Не восстановились параметры сохранённых сетей".into());
-    }
-    Ok(after)
+    restore_profile_flags(b, original, current, |s| Ok(s.clone()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -246,7 +355,14 @@ impl Manager {
             out
         })
     }
-    pub fn begin(&self, original: &Snapshot, revision: &str, id: u32) -> Result<Operation, String> {
+    fn reserve_operation(
+        &self,
+        kind: &'static str,
+        target_id: Option<u32>,
+        target_ssid: String,
+        phase: Phase,
+        ip: String,
+    ) -> Result<Operation, String> {
         let mut state = self.pending.lock().unwrap();
         if state.as_ref().is_some_and(|p| {
             matches!(
@@ -256,29 +372,13 @@ impl Manager {
         }) {
             return Err("Уже выполняется операция Wi-Fi".into());
         }
-        let selected = prepare_select(original, revision, id)?;
-        let phase = if selected.previous == id {
-            Phase::Confirmed
-        } else {
-            Phase::Connecting
-        };
         let op = Operation {
             id: self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
-            kind: "select",
-            target_id: Some(selected.target),
-            target_ssid: original
-                .networks
-                .iter()
-                .find(|n| n.id == id)
-                .unwrap()
-                .ssid
-                .clone(),
+            kind,
+            target_id,
+            target_ssid,
             phase,
-            ip: if phase == Phase::Confirmed {
-                original.status.ip.clone()
-            } else {
-                String::new()
-            },
+            ip,
             remaining_seconds: 0,
             error: String::new(),
         };
@@ -288,6 +388,27 @@ impl Manager {
             decision: None,
         });
         Ok(op)
+    }
+    pub fn begin(&self, original: &Snapshot, revision: &str, id: u32) -> Result<Operation, String> {
+        let selected = prepare_select(original, revision, id)?;
+        let phase = if selected.previous == id {
+            Phase::Confirmed
+        } else {
+            Phase::Connecting
+        };
+        let ssid = original
+            .networks
+            .iter()
+            .find(|n| n.id == id)
+            .unwrap()
+            .ssid
+            .clone();
+        let ip = if phase == Phase::Confirmed {
+            original.status.ip.clone()
+        } else {
+            String::new()
+        };
+        self.reserve_operation("select", Some(selected.target), ssid, phase, ip)
     }
     pub fn decide(&self, id: u64, confirm: bool) -> Result<Operation, String> {
         let mut state = self.pending.lock().unwrap();
@@ -330,6 +451,61 @@ impl Manager {
                 Confirmation::Expired
             }
             None => Confirmation::Wait,
+        }
+    }
+    // Common connection budget. Each caller retains its identity/flag policy and its
+    // separate persistence/ownership rules; no address is accepted without observed freshness.
+    fn wait_target<B: Backend>(
+        &self,
+        b: &mut B,
+        clock: &mut impl Clock,
+        target: u32,
+        prior_ip: &Option<String>,
+        restore_each_ready: bool,
+        mut restore: impl FnMut(&mut B) -> Result<Snapshot, String>,
+    ) -> Result<(Snapshot, bool), String> {
+        let deadline = clock.now() + Duration::from_secs(45);
+        let mut restored_once = false;
+        let mut gap = false;
+        let mut accepted = false;
+        while clock.now() < deadline {
+            if self.decision() == Some(false) {
+                return Err("Отменено".into());
+            }
+            if let Ok(now) = b.snapshot() {
+                gap |= now.interface_ip.is_none();
+                let observed =
+                    if now.current() == Ok(target) && (!restored_once || restore_each_ready) {
+                        restored_once = true;
+                        restore(b)?
+                    } else {
+                        now
+                    };
+                gap |= observed.interface_ip.is_none();
+                if observed.ready(target) && (&observed.interface_ip != prior_ip || gap) {
+                    accepted = true;
+                    break;
+                }
+            }
+            clock.sleep(Duration::from_millis(500));
+        }
+        if !accepted {
+            return Err("Новая сеть не получила адрес".into());
+        }
+        let now = restore(b)?;
+        if !now.ready(target) || (&now.interface_ip == prior_ip && !gap) {
+            return Err("Не подтверждён новый адрес сети".into());
+        }
+        Ok((now, gap))
+    }
+    fn wait_confirmation(&self, clock: &mut impl Clock) -> Result<(), String> {
+        loop {
+            match self.confirmation_step(clock.now()) {
+                Confirmation::Cancel => return Err("Отменено".into()),
+                Confirmation::Accept => return Ok(()),
+                Confirmation::Expired => return Err("Нет подтверждения новой сети".into()),
+                Confirmation::Wait => clock.sleep(Duration::from_millis(250)),
+            }
         }
     }
     fn update(&self, phase: Phase, ip: String, error: String, deadline: Option<Instant>) {
@@ -395,40 +571,10 @@ impl Manager {
         }
         let result = (|| -> Result<(), String> {
             b.select(target)?;
-            let deadline = clock.now() + Duration::from_secs(45);
-            let mut initial_flags_restored = false;
-            let mut saw_address_absent = false;
-            let mut accepted_address = false;
-            while clock.now() < deadline {
-                if self.decision() == Some(false) {
-                    return Err("Отменено".into());
-                }
-                if let Ok(now) = b.snapshot() {
-                    saw_address_absent |= now.interface_ip.is_none();
-                    if now.current() == Ok(target) && !initial_flags_restored {
-                        restore_flags(b, &original, target)?;
-                        initial_flags_restored = true;
-                    }
-                    if now.ready(target)
-                        && (now.interface_ip != original.interface_ip || saw_address_absent)
-                    {
-                        // A retained address alone does not establish a fresh lease, even in the same subnet.
-                        accepted_address = true;
-                        break;
-                    }
-                }
-                clock.sleep(Duration::from_millis(500));
-            }
-            let actual = b.snapshot()?;
-            if !accepted_address || !actual.ready(target) {
-                return Err("Новая сеть не получила адрес".into());
-            }
-            let now = restore_flags(b, &original, target)?;
-            if !now.ready(target)
-                || (now.interface_ip == original.interface_ip && !saw_address_absent)
-            {
-                return Err("Не подтверждён новый адрес сети".into());
-            }
+            let (now, saw_address_absent) =
+                self.wait_target(b, clock, target, &original.interface_ip, false, |b| {
+                    restore_flags(b, &original, target)
+                })?;
             // Never commit automatically on an address; authenticated confirmation is mandatory.
             let deadline = clock.now() + Duration::from_secs(75);
             self.update(
@@ -438,33 +584,23 @@ impl Manager {
                 Some(deadline),
             );
             network_changed(&now.status.ip);
-            loop {
-                match self.confirmation_step(clock.now()) {
-                    Confirmation::Cancel => return Err("Отменено".into()),
-                    Confirmation::Accept => {
-                        let confirmed = b.snapshot()?;
-                        if !confirmed.ready(target)
-                            || (confirmed.interface_ip == original.interface_ip
-                                && !saw_address_absent)
-                            || !flag_changes(&original, &confirmed, target)?.is_empty()
-                        {
-                            return Err("Соединение с новой сетью потеряно".into());
-                        }
-                        self.update(Phase::Confirmed, confirmed.status.ip, String::new(), None);
-                        return Ok(());
-                    }
-                    Confirmation::Expired => break,
-                    Confirmation::Wait => {}
-                }
-                clock.sleep(Duration::from_millis(250));
+            self.wait_confirmation(clock)?;
+            let confirmed = b.snapshot()?;
+            if !confirmed.ready(target)
+                || (confirmed.interface_ip == original.interface_ip && !saw_address_absent)
+                || !flag_changes(&original, &confirmed, target)?.is_empty()
+            {
+                return Err("Соединение с новой сетью потеряно".into());
             }
-            Err("Нет подтверждения новой сети".into())
+            self.update(Phase::Confirmed, confirmed.status.ip, String::new(), None);
+            Ok(())
         })();
         if let Err(error) = result {
             self.update(Phase::RollingBack, String::new(), error.clone(), None);
             let rolled = (|| -> Result<String, String> {
                 // Never reselect an id after the runtime roster was replaced or reused externally.
-                let before = b.snapshot()?;
+                let deadline = clock.now() + Duration::from_secs(30);
+                let before = rollback_snapshot(b, clock, deadline)?;
                 flag_changes(&original, &before, previous)?;
                 let rollback_ip = before.interface_ip;
                 let mut saw_address_absent = rollback_ip.is_none();
@@ -475,9 +611,9 @@ impl Manager {
                     }
                     return Err(e);
                 }
-                let deadline = clock.now() + Duration::from_secs(30);
                 while clock.now() < deadline {
                     if let Ok(now) = b.snapshot() {
+                        flag_changes(&original, &now, previous)?;
                         saw_address_absent |= now.interface_ip.is_none();
                         if now.current() == Ok(previous) {
                             let after = restore_flags(b, &original, previous)?;
@@ -509,94 +645,47 @@ impl Manager {
     }
 }
 
-// A persistent save rewrites every live profile, not just the one being removed.
-// A mismatch (including an unrelated temporarily disabled network) must fail closed.
-fn config_flags(raw: &str) -> Result<std::collections::BTreeMap<(String, String), bool>, String> {
-    let mut result = std::collections::BTreeMap::new();
-    let mut block: Option<(Option<String>, String, bool)> = None;
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        if t.starts_with("network=") && t.ends_with('{') {
-            if block.is_some() {
-                return Err("Неподдерживаемый формат сохранённых сетей".into());
-            }
-            block = Some((None, "any".into(), false));
-            continue;
-        }
-        if t == "}" {
-            if let Some((ssid, bssid, disabled)) = block.take() {
-                let ssid = ssid.ok_or("Неподдерживаемый формат сохранённых сетей")?;
-                if result.insert((ssid, bssid), disabled).is_some() {
-                    return Err("Сохранённые профили неоднозначны".into());
-                }
-            }
-            continue;
-        }
-        let Some((ssid, bssid, disabled)) = block.as_mut() else {
-            continue;
-        };
-        let Some((k, v)) = t.split_once('=') else {
-            continue;
-        };
-        let v = v.trim();
-        match k.trim() {
-            "ssid" => {
-                let value =
-                    if let Some(inner) = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
-                        if inner.contains('\\') || inner.contains('"') {
-                            return Err("Неподдерживаемый формат SSID".into());
-                        }
-                        inner.to_string()
-                    } else {
-                        if v.len() % 2 != 0 {
-                            return Err("Неподдерживаемый формат SSID".into());
-                        }
-                        let bytes = (0..v.len())
-                            .step_by(2)
-                            .map(|i| v.get(i..i + 2).and_then(|x| u8::from_str_radix(x, 16).ok()))
-                            .collect::<Option<Vec<_>>>()
-                            .ok_or("Неподдерживаемый формат SSID")?;
-                        String::from_utf8(bytes).map_err(|_| "Неподдерживаемый формат SSID")?
-                    };
-                *ssid = Some(value);
-            }
-            "bssid" => *bssid = v.to_ascii_lowercase(),
-            "disabled" => {
-                *disabled = match v {
-                    "0" => false,
-                    "1" => true,
-                    _ => return Err("Неподдерживаемый формат сохранённых сетей".into()),
-                }
-            }
-            _ => {}
-        }
-    }
-    if block.is_some() {
-        return Err("Неподдерживаемый формат сохранённых сетей".into());
-    }
-    Ok(result)
+// A persistent save rewrites every live profile, not just the intended one.
+// One strict parser serves both nonsecret flags and full semantic readback.
+type SavedFlags = std::collections::BTreeMap<(String, String), bool>;
+fn config_flags(raw: &str) -> Result<SavedFlags, String> {
+    add::config_flags(raw)
 }
-fn config_matches(raw: &str, s: &Snapshot) -> bool {
-    let mut runtime = std::collections::BTreeMap::new();
+fn runtime_flags(s: &Snapshot) -> Option<SavedFlags> {
+    let mut runtime = SavedFlags::new();
     for n in &s.networks {
         if runtime
             .insert((n.ssid.clone(), n.bssid.clone()), n.disabled)
             .is_some()
         {
-            return false;
+            return None;
         }
     }
-    config_flags(raw).is_ok_and(|flags| flags == runtime)
+    Some(runtime)
 }
+fn config_matches(raw: &str, s: &Snapshot) -> bool {
+    config_flags(raw).is_ok_and(|flags| runtime_flags(s).is_some_and(|runtime| flags == runtime))
+}
+// GET only: one bounded private read and one strict parse; never cache secrets or derive credentials here.
+pub(crate) fn view_features(s: &Snapshot) -> (bool, PolicyView) {
+    let Ok(flags) =
+        add::read_config(&wifi::detect_wpa_conf_path()).and_then(|raw| config_flags(&raw))
+    else {
+        return (false, PolicyView::unsupported());
+    };
+    (
+        add::add_supported_from_flags(s, &flags),
+        policy::view_flags(s, &flags).unwrap_or_else(|_| PolicyView::unsupported()),
+    )
+}
+const FORGET_UNCERTAIN: &str = "Удаление не подтверждено: текущий и сохранённый списки сетей могут расходиться. Обновите список; восстановление сохранённых профилей требует осознанного перечитывания настроек или ручного перезапуска колонки. Автоматический перезапуск не выполнялся.";
+const FORGET_DISK_RESTORED: &str = "Удаление не сохранено: профиль удалён из текущего списка, но остался в сохранённом файле. Списки расходятся. Обновите список; профиль может вернуться при ручном перезапуске колонки. Автоматический перезапуск не выполнялся.";
 pub(crate) fn forget(id: u32, revision: &str, confirm: bool) -> Result<(), String> {
     let before = snapshot()?;
     prepare_forget(&before, revision, id, confirm)?;
-    let path = wifi::detect_wpa_conf_path();
-    let saved = add::read_config(&path)?;
-    if !config_matches(&saved, &before) || !add::valid_semantic_config(&saved) {
+    let mut file = FileConfig::current();
+    let saved = file.config()?;
+    if !config_matches(&saved, &before) {
         return Err(
             "Текущие параметры Wi-Fi отличаются от сохранённых. Не удалось безопасно забыть сеть."
                 .into(),
@@ -605,60 +694,47 @@ pub(crate) fn forget(id: u32, revision: &str, confirm: bool) -> Result<(), Strin
     // Recheck identity immediately before removal. No arbitrary text reaches the command.
     let now = snapshot()?;
     prepare_forget(&now, revision, id, confirm)?;
-    let current = now.current()?;
     let removed = now
         .networks
         .iter()
         .find(|n| n.id == id)
         .ok_or("Сеть больше не сохранена")?
         .clone();
-    if add::read_config(&path)? != saved {
+    if file.config()? != saved {
         return Err("Сохранённые сети изменились".into());
     }
-    command(&["remove_network", &id.to_string()])?;
-    let expected: Vec<_> = now
-        .networks
-        .iter()
-        .filter(|n| n.id != id)
-        .cloned()
-        .collect();
-    let after = snapshot()?;
-    if !after.ready(current) || after.networks != expected {
-        return Err("Состояние сетей изменилось; удаление не сохранено".into());
+    if command(&["remove_network", &id.to_string()]).is_err() {
+        return Err(FORGET_UNCERTAIN.into());
     }
-    if add::read_config(&path)? != saved {
-        return Err("Сохранённые сети изменились; удаление не сохранено".into());
+    let mut expected = now.clone();
+    expected.networks.retain(|n| n.id != id);
+    let after = snapshot().map_err(|_| FORGET_UNCERTAIN.to_owned())?;
+    if !stable_snapshot(&expected, &after) || !file.config().is_ok_and(|raw| raw == saved) {
+        return Err(FORGET_UNCERTAIN.into());
     }
-    persist_verified_forget(
-        &saved,
-        &after,
-        &removed,
-        || command(&["save_config"]),
-        || add::read_config(&path),
-        |raw| wifi::write_wpa_supplicant_conf(&path, raw),
-    )
+    persist_verified_forget(&saved, &after, &removed, &mut file, snapshot)
 }
 fn persist_verified_forget(
     saved: &str,
     after: &Snapshot,
     removed: &wifi::SavedNetwork,
-    save: impl FnOnce() -> Result<(), String>,
-    read: impl FnOnce() -> Result<String, String>,
-    restore: impl FnOnce(&str) -> Result<(), String>,
+    b: &mut impl ConfigBackend,
+    mut snapshot: impl FnMut() -> Result<Snapshot, String>,
 ) -> Result<(), String> {
-    let persistent = save().is_ok()
-        && read().is_ok_and(|raw| {
-            config_matches(&raw, after) && add::verify_saved_forget(saved, &raw, removed)
-        });
-    if persistent {
+    let observation = save_observed(b, |raw| {
+        config_matches(raw, after) && add::verify_saved_forget(saved, raw, removed)
+    });
+    let stable = snapshot().is_ok_and(|now| stable_snapshot(after, &now));
+    if observation.verified && stable && observation.matches(b) {
         return Ok(());
     }
-    // Save may fail after modifying the file. Restore exact old private bytes; don't restart Wi-Fi.
-    let restored = restore(saved).is_ok();
+    let stable = snapshot().is_ok_and(|now| stable_snapshot(after, &now));
+    // File rollback does not recreate a removed runtime profile. Never reload/restart automatically.
+    let restored = restore_observed_config(b, saved, &observation, stable);
     Err(if restored {
-        "Не удалось сохранить удаление. Старые настройки сохранены на диске."
+        FORGET_DISK_RESTORED
     } else {
-        "Не удалось подтвердить сохранение удаления; проверьте настройки Wi-Fi."
+        FORGET_UNCERTAIN
     }
     .into())
 }
@@ -769,6 +845,7 @@ mod tests {
         pending_gap: bool,
         stale_rollback: bool,
         external_replacement: std::rc::Rc<std::cell::Cell<bool>>,
+        snapshot_errors: std::rc::Rc<std::cell::Cell<usize>>,
     }
     impl Fake {
         fn new() -> Self {
@@ -782,11 +859,16 @@ mod tests {
                 pending_gap: false,
                 stale_rollback: false,
                 external_replacement: Default::default(),
+                snapshot_errors: Default::default(),
             }
         }
     }
     impl Backend for Fake {
         fn snapshot(&mut self) -> Result<Snapshot, String> {
+            if self.snapshot_errors.get() > 0 {
+                self.snapshot_errors.set(self.snapshot_errors.get() - 1);
+                return Err("temporary snapshot error".into());
+            }
             let mut snapshot = self.now.clone();
             if self.external_replacement.get() {
                 snapshot.networks[0].ssid = "reused id".into();
@@ -859,6 +941,40 @@ mod tests {
     }
 
     #[test]
+    fn rollback_retries_first_temporary_snapshot_failure() {
+        let manager = Manager::default();
+        let original = snap();
+        let op = manager.begin(&original, &original.revision(), 7).unwrap();
+        let mut b = Fake::new();
+        let errors = b.snapshot_errors.clone();
+        let mut clock = FakeClock(Instant::now());
+        manager.run_with(original.clone(), 7, &mut b, &mut clock, |ip| {
+            if ip == "192.168.20.2" {
+                errors.set(1);
+                manager.decide(op.id, false).unwrap();
+            }
+        });
+        assert_eq!(manager.operation().unwrap().phase, Phase::RolledBack);
+        assert_eq!(b.now.networks, original.networks);
+    }
+    #[test]
+    fn rollback_read_budget_exhaustion_never_selects_unverified_id() {
+        let manager = Manager::default();
+        let original = snap();
+        let op = manager.begin(&original, &original.revision(), 7).unwrap();
+        let mut b = Fake::new();
+        let errors = b.snapshot_errors.clone();
+        let mut clock = FakeClock(Instant::now());
+        manager.run_with(original, 7, &mut b, &mut clock, |ip| {
+            if ip == "192.168.20.2" {
+                errors.set(1000);
+                manager.decide(op.id, false).unwrap();
+            }
+        });
+        assert_eq!(manager.operation().unwrap().phase, Phase::Failed);
+        assert!(!b.commands.iter().any(|c| c == "select 3"));
+    }
+    #[test]
     fn confirmed_switch_is_runtime_only_and_restores_exact_other_flags() {
         let manager = Manager::default();
         let original = snap();
@@ -924,6 +1040,36 @@ mod tests {
         ));
         assert!(config_flags("network={\nssid=00bad1\n}").is_err());
     }
+    struct FakeConfig {
+        raw: String,
+        post: String,
+        fail: bool,
+        drift: bool,
+        reads: usize,
+        restored: bool,
+    }
+    impl ConfigBackend for FakeConfig {
+        fn config(&mut self) -> Result<String, String> {
+            self.reads += 1;
+            if self.drift && self.reads == 2 {
+                self.raw = self.raw.replace("priority=5", "priority=23");
+            }
+            Ok(self.raw.clone())
+        }
+        fn save(&mut self) -> Result<(), String> {
+            self.raw = self.post.clone();
+            if self.fail {
+                Err("lost save reply".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn restore_config(&mut self, raw: &str) -> Result<(), String> {
+            self.restored = true;
+            self.raw = raw.into();
+            Ok(())
+        }
+    }
     #[test]
     fn forget_save_false_ok_changed_unrelated_fields_restores_exact_original() {
         let before = snap();
@@ -932,33 +1078,42 @@ mod tests {
         after.networks.remove(1);
         let old = "network={\nssid=\"Дом\"\npriority=5\n}\nnetwork={\nssid=\"Дом\"\nbssid=00:aa:bb:cc:dd:ee\ndisabled=1\n}\nnetwork={\nssid=\"Резерв\"\n}\n";
         let correct = "network={\nssid=\"Дом\"\npriority=5\n}\nnetwork={\nssid=\"Резерв\"\n}\n";
-        assert!(
-            persist_verified_forget(
-                old,
-                &after,
-                &removed,
-                || Ok(()),
-                || Ok(correct.into()),
-                |_| panic!("no restore on valid save")
-            )
-            .is_ok()
-        );
-        let mut restored = None;
-        assert!(
-            persist_verified_forget(
-                old,
-                &after,
-                &removed,
-                || Ok(()),
-                || Ok(correct.replace("priority=5", "priority=7")),
-                |raw| {
-                    restored = Some(raw.to_owned());
-                    Ok(())
+        for mode in ["ok", "false-ok", "lost-reply", "drift", "roster-drift"] {
+            let mut file = FakeConfig {
+                raw: old.into(),
+                post: if mode == "false-ok" {
+                    correct.replace("priority=5", "priority=7")
+                } else {
+                    correct.into()
+                },
+                fail: mode == "lost-reply",
+                drift: mode == "drift",
+                reads: 0,
+                restored: false,
+            };
+            let result = persist_verified_forget(old, &after, &removed, &mut file, || {
+                let mut now = after.clone();
+                if mode == "roster-drift" {
+                    now.networks[0].ssid = "replacement".into();
                 }
-            )
-            .is_err()
-        );
-        assert_eq!(restored.as_deref(), Some(old));
+                Ok(now)
+            });
+            if mode == "ok" {
+                assert!(result.is_ok());
+                assert!(!file.restored);
+            } else if mode == "false-ok" || mode == "lost-reply" {
+                assert_eq!(result.unwrap_err(), FORGET_DISK_RESTORED);
+                assert!(file.restored);
+                assert_eq!(file.raw, old);
+                assert!(file.reads >= 2);
+            } else {
+                assert_eq!(result.unwrap_err(), FORGET_UNCERTAIN);
+                assert!(!file.restored);
+                if mode == "drift" {
+                    assert!(file.raw.contains("priority=23"));
+                }
+            }
+        }
     }
     #[test]
     fn same_address_requires_real_transition() {

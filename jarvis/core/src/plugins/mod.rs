@@ -18,6 +18,7 @@ pub mod bridge;
 mod process;
 mod llm_stream;
 mod ring;
+mod volume;
 mod official;
 pub(crate) mod modules;
 #[cfg(feature = "native-plugins")]
@@ -581,6 +582,9 @@ pub struct Manifest {
     /// самому ядру он не доверяется.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tls_roots: Vec<String>,
+    /// Плагин показывает собственные слайдеры громкости в плеере панели.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub volume_controls: bool,
 }
 
 /// Сколько удаление ждёт, пока плагин приберёт за собой: зависший плагин всё равно удалится.
@@ -832,6 +836,9 @@ impl Manifest {
             && !self.supports_streaming_stt()
         {
             return Err("Для stt_stream нужен Rust-плагин с API 2 и поддержкой stt".into());
+        }
+        if self.volume_controls && (self.kind != "rust" || self.api < 2) {
+            return Err("volume_controls допустим только для Rust-плагина с api: 2".into());
         }
         if self.provides("realtime")
             && (self.kind != "rust" || self.api != 2 || crate::plugin_voice::RESERVED.contains(&self.id.as_str()))
@@ -1364,6 +1371,8 @@ pub struct Host {
     yandex_accounts: Mutex<Option<Value>>,
     /// Плагин VPN запустился или остановился: адрес туннеля уже другой.
     pub(crate) vpn_changed: tokio::sync::Notify,
+    volume_cache: Mutex<volume::Cache>,
+    volume_fetch: tokio::sync::Mutex<()>,
 }
 
 /// Открытый потоковый HTTP-ответ TTS-плагина (PCM или WAV).
@@ -1445,6 +1454,8 @@ impl Host {
             tts_stream_plugins: Mutex::default(),
             yandex_accounts: Mutex::default(),
             vpn_changed: tokio::sync::Notify::new(),
+            volume_cache: Mutex::default(),
+            volume_fetch: tokio::sync::Mutex::new(()),
         });
         let _ = host.self_weak.set(Arc::downgrade(&host));
         host
@@ -3069,6 +3080,100 @@ pub fn clip(s: &str, n: usize) -> String {
 
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 
+impl Host {
+    pub async fn player_volume_controls(&self) -> Vec<Value> {
+        let now = std::time::Instant::now();
+        if let Some(cached) = self.volume_cache.lock().unwrap().get(now) {
+            return cached;
+        }
+        let _guard = self.volume_fetch.lock().await;
+        let now = std::time::Instant::now();
+        if let Some(cached) = self.volume_cache.lock().unwrap().get(now) {
+            return cached;
+        }
+        let targets: Vec<(String, Runtime)> = {
+            let g = self.inner.lock().unwrap();
+            g.plugins
+                .iter()
+                .filter_map(|(id, p)| {
+                    let rt = p.rt.as_ref()?;
+                    if p.manifest.volume_controls && rt.running() {
+                        Some((id.clone(), rt.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let futs = targets.into_iter().map(|(id, rt)| async move {
+            let resp = tokio::time::timeout(
+                volume::RENDER_TIMEOUT,
+                rt.request("panel.volume.render", json!({}), volume::RENDER_TIMEOUT),
+            )
+            .await;
+            let Ok(Ok(resp)) = resp else {
+                return Vec::<Value>::new();
+            };
+            volume::checked_list(&resp)
+                .into_iter()
+                .filter_map(|mut c| {
+                    let obj = c.as_object_mut()?;
+                    obj.insert("plugin".into(), json!(id));
+                    Some(c)
+                })
+                .collect::<Vec<Value>>()
+        });
+        let mut controls: Vec<Value> = futures_util::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        controls.truncate(volume::MAX_CONTROLS);
+        self.volume_cache
+            .lock()
+            .unwrap()
+            .put(controls.clone(), std::time::Instant::now());
+        controls
+    }
+
+    pub async fn set_player_volume(&self, plugin: &str, id: &str, value: f64) -> Result<Vec<Value>, String> {
+        if !value.is_finite() {
+            return Err("value must be finite".into());
+        }
+        let rt = {
+            let g = self.inner.lock().unwrap();
+            let p = g
+                .plugins
+                .get(plugin)
+                .ok_or_else(|| format!("plugin not found: {plugin}"))?;
+            if !p.manifest.volume_controls {
+                return Err(format!("plugin has no volume controls: {plugin}"));
+            }
+            let rt = p
+                .rt
+                .as_ref()
+                .ok_or_else(|| format!("plugin not running: {plugin}"))?;
+            if !rt.running() {
+                return Err(format!("plugin not running: {plugin}"));
+            }
+            rt.clone()
+        };
+        let resp = rt
+            .request(
+                "panel.volume.set",
+                json!({"id": id, "value": value}),
+                volume::SET_TIMEOUT,
+            )
+            .await?;
+        if !(resp.get("controls").is_some_and(|v| v.is_array()) || resp.is_array()) {
+            return Err("plugin returned invalid volume.set response".into());
+        }
+        let _ = volume::checked_list(&resp);
+        self.volume_cache.lock().unwrap().clear();
+        Ok(self.player_volume_controls().await)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -3210,6 +3315,37 @@ mod tests {
         assert_eq!(manifest(Vec::new()).validate(), Ok(()));
         let parsed: Manifest = serde_json::from_value(json!({"id":"x1","network_allow":["192.168.0.0/16"]})).unwrap();
         assert_eq!(parsed.network_allow, ["192.168.0.0/16"]);
+    }
+
+    #[test]
+    fn manifest_volume_controls_requires_rust_api2() {
+        let mut m = Manifest {
+            id: "bt".into(),
+            name: "BT".into(),
+            kind: "lua".into(),
+            main: "main.lua".into(),
+            arch: String::new(),
+            api: 0,
+            category: "media".into(),
+            ..Default::default()
+        };
+        // volume_controls=true -> lua/api0 rejected
+        m.volume_controls = true;
+        let err = m.validate().unwrap_err();
+        assert!(err.contains("volume_controls"), "{err}");
+        assert!(err.contains("api: 2"), "{err}");
+
+        // kind=rust api=1 -> error
+        m.kind = "rust".into();
+        m.arch = arch().into();
+        m.main = "bt".into();
+        m.api = 1;
+        let err = m.validate().unwrap_err();
+        assert!(err.contains("volume_controls"), "{err}");
+
+        // kind=rust api=2 -> ok
+        m.api = 2;
+        assert!(m.validate().is_ok());
     }
 
     #[test]
@@ -3646,6 +3782,65 @@ fn row_joins_only_neighbouring_simple_fields() {
     assert!(ok(nested).is_err());
     assert!(serde_json::to_value(&serde_json::from_value::<Setting>(json!({"key": "a"})).unwrap()).unwrap().get("row").is_none());
 }
+
+    #[tokio::test]
+    async fn volume_controls_skip_plugins_without_flag_or_stopped() {
+        let host = Host::new(std::env::temp_dir().join("jarvis-test-volume"), Hooks::default());
+        {
+            let mut g = host.inner.lock().unwrap();
+            g.plugins.insert(
+                "plain".into(),
+                Plugin {
+                    manifest: Manifest {
+                        id: "plain".into(),
+                        name: "Plain".into(),
+                        kind: "rust".into(),
+                        main: "plain".into(),
+                        arch: arch().into(),
+                        api: 2,
+                        category: "media".into(),
+                        ..Default::default()
+                    },
+                    dir: std::path::PathBuf::from("/tmp/plain"),
+                    rt: None,
+                    err: String::new(),
+                },
+            );
+            g.plugins.insert(
+                "bt".into(),
+                Plugin {
+                    manifest: Manifest {
+                        id: "bt".into(),
+                        name: "BT".into(),
+                        kind: "rust".into(),
+                        main: "bt".into(),
+                        arch: arch().into(),
+                        api: 2,
+                        category: "media".into(),
+                        volume_controls: true,
+                        ..Default::default()
+                    },
+                    dir: std::path::PathBuf::from("/tmp/bt"),
+                    rt: None,
+                    err: String::new(),
+                },
+            );
+        }
+        let controls = host.player_volume_controls().await;
+        assert!(controls.is_empty());
+        // no volume_controls flag -> set_player_volume rejects
+        let err = host.set_player_volume("plain", "x", 10.0).await.unwrap_err();
+        assert!(err.contains("no volume controls"), "{err}");
+        // has flag but not running -> rejects
+        let err = host.set_player_volume("bt", "x", 10.0).await.unwrap_err();
+        assert!(err.contains("not running"), "{err}");
+        // missing plugin
+        let err = host.set_player_volume("missing", "x", 10.0).await.unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        // non-finite
+        let err = host.set_player_volume("bt", "x", f64::NAN).await.unwrap_err();
+        assert!(err.contains("finite"), "{err}");
+    }
 
 #[tokio::test]
 async fn conditional_section_is_atomic_and_retains_password_and_collection() {

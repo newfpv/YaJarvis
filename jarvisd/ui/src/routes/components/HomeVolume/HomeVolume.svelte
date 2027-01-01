@@ -12,9 +12,9 @@
     setVolume(v);
   }
 
-  function onCommit(v) {
+  function onCommit(v, button = false) {
     level = v;
-    setVolume(v);
+    setVolume(v, button);
     refreshVolume();
   }
 </script>

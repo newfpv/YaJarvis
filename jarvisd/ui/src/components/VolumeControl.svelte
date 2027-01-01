@@ -28,38 +28,56 @@
   function mountSlider(node) {
     let curMin = min;
     let curMax = max;
-    slider = jelly(node, {
-      label,
-      min,
-      max,
-      step,
-      value: value ?? min,
-      format: (v) => format(v),
-      onInput(v) {
-        dragging = true;
-        shown = v;
-        onInput?.(v);
-      },
-      onChange(v) {
-        shown = v;
-        Promise.resolve(onChange?.(v)).finally(() => {
+    let curStep = step;
+    let curLabel = label;
+
+    function create(initial) {
+      slider = jelly(node, {
+        label: curLabel,
+        min: curMin,
+        max: curMax,
+        step: curStep,
+        value: initial ?? Math.round((curMin + curMax) / 2),
+        format: (v) => format(v),
+        onInput(v) {
+          dragging = true;
+          shown = v;
+          onInput?.(v);
+        },
+        onChange(v) {
+          shown = v;
+          Promise.resolve(onChange?.(v)).finally(() => {
+            dragging = false;
+            shown = null;
+          });
+        },
+        onCancel() {
           dragging = false;
           shown = null;
-        });
-      },
-      onCancel() {
-        dragging = false;
-        shown = null;
-      },
-    });
+        },
+      });
+    }
+
+    create(value);
     return {
       update(next) {
+        if (next.step !== curStep || next.label !== curLabel) {
+          if (dragging || slider?.dragging) return;
+          slider.destroy();
+          curMin = next.min;
+          curMax = next.max;
+          curStep = next.step;
+          curLabel = next.label;
+          create(next.value);
+          if (next.value != null) slider.set(next.value);
+          return;
+        }
         if (next.min !== curMin || next.max !== curMax) {
           curMin = next.min;
           curMax = next.max;
           slider.range(next.min, next.max);
         }
-        if (!dragging && !slider.dragging && next.value != null) slider.set(next.value);
+        if (!dragging && !slider.dragging && next.value != null) slider.set(next.value, true);
       },
       destroy() {
         slider.destroy();
@@ -73,7 +91,7 @@
     const next = Math.max(min, Math.min(max, value + delta * step));
     if (next === value) return;
     shown = next;
-    Promise.resolve(onChange?.(next)).finally(() => { shown = null; });
+    Promise.resolve(onChange?.(next, true)).finally(() => { shown = null; });
   }
 </script>
 
@@ -84,7 +102,7 @@
     {:else}
       <span class="vol-ic" aria-hidden="true">{@html icon(value > 0 ? "speaker" : "mute")}</span>
     {/if}
-    <div class="jelly-host" {title} use:mountSlider={{ value, min, max }}></div>
+    <div class="jelly-host" {title} use:mountSlider={{ value, min, max, step, label }}></div>
     <output class="vol-val">{display}</output>
     {#if adjust}
       <div class="adjust">
@@ -226,6 +244,7 @@
     min-width: 0;
     touch-action: pan-y;
     height: 32px;
+    overflow: clip;
   }
   .meter :global(.j-track) {
     top: calc(50% - 1.5px);

@@ -668,10 +668,17 @@ fn sort_outputs_by_order(items: &mut [Value], order: &[String]) {
     items.sort_by_key(rank);
 }
 
-fn merge_outputs_snapshot(house: &Value, virt: Option<&Value>) -> Value {
+fn merge_outputs_snapshot(
+    house: &Value,
+    virt: Option<&Value>,
+    bt: Option<&crate::bluetooth::OutputPickerState>,
+) -> Value {
     let local_name = house["local_name"].as_str().unwrap_or("Колонка").to_string();
     let local_model = house["model"].as_str().unwrap_or("unknown");
     let house_local_active = house["local_active"].as_bool().unwrap_or(true);
+    let bt_target = bt.and_then(|s| s.active.as_ref());
+    let bt_active = bt_target.is_some_and(|b| b.active);
+    let bt_mode = bt.map(|s| s.mode.as_str()).unwrap_or("sink");
     let output_order: Vec<String> = house["output_order"]
         .as_array()
         .into_iter()
@@ -716,7 +723,9 @@ fn merge_outputs_snapshot(house: &Value, virt: Option<&Value>) -> Value {
         .and_then(|v| v["sync_buffer_ms"].as_u64())
         .unwrap_or(260);
 
-    let local_active = if !virt_active_nodes.is_empty() {
+    let local_active = if bt_active {
+        false
+    } else if !virt_active_nodes.is_empty() {
         virt_local && house_local_active
     } else {
         house_local_active
@@ -799,13 +808,58 @@ fn merge_outputs_snapshot(house: &Value, virt: Option<&Value>) -> Value {
         }
     }
 
+    let mut bluetooth_items = Vec::new();
+    if let Some(b) = bt_target {
+        let wire_id = format!("bt:{}", b.mac);
+        let codec_label = if b.codec.is_empty() { "A2DP" } else { b.codec.as_str() };
+        let sub = format!("через {local_name} · {codec_label}");
+        if b.active {
+            active_ids.push(wire_id.clone());
+            active_names.push(b.name.clone());
+        }
+        bluetooth_items.push(json!({
+            "id": wire_id,
+            "kind": "bluetooth",
+            "bt_mac": b.mac,
+            "group": "bluetooth",
+            "label": b.name,
+            "host_name": local_name,
+            "sub": sub,
+            "icon": b.icon,
+            "codec": b.codec,
+            "online": true,
+            "active": b.active,
+        }));
+    }
+    if bt_mode == "source" {
+        for d in bt.map(|s| s.saved.as_slice()).unwrap_or(&[]) {
+            bluetooth_items.push(json!({
+                "id": format!("bt:{}", d.mac),
+                "kind": "bluetooth",
+                "bt_mac": d.mac,
+                "group": "bluetooth",
+                "label": d.name,
+                "host_name": local_name,
+                "sub": format!("через {local_name} · не подключена"),
+                "icon": "speaker",
+                "codec": "",
+                "online": false,
+                "active": false,
+                "auto_connect": d.auto_connect,
+            }));
+        }
+    }
+
     sort_outputs_by_order(&mut physical, &output_order);
     sort_outputs_by_order(&mut virtual_items, &output_order);
+    sort_outputs_by_order(&mut bluetooth_items, &output_order);
     let mut outputs = physical;
     outputs.extend(virtual_items);
+    let has_bluetooth = !bluetooth_items.is_empty();
+    outputs.extend(bluetooth_items);
 
     let online_count = all_online_ids.len();
-    let all_active = online_count >= 2 && active_ids.len() == online_count;
+    let all_active = !bt_active && online_count >= 2 && active_ids.len() == online_count;
     let mut active_label = if all_active {
         format!("Все колонки ({})", active_ids.len())
     } else if active_names.len() == 1 {
@@ -823,7 +877,9 @@ fn merge_outputs_snapshot(house: &Value, virt: Option<&Value>) -> Value {
     json!({
         "available": true,
         "has_virtual": outputs.iter().any(|o| o["group"] == "virtual"),
-        "has_extra": online_count >= 2,
+        "has_bluetooth": has_bluetooth,
+        "bt_mode": bt_mode,
+        "has_extra": online_count >= 2 || has_bluetooth || bt_mode == "source",
         "local_name": local_name,
         "active_ids": active_ids,
         "active_label": active_label,
@@ -844,8 +900,14 @@ fn merge_outputs_snapshot(house: &Value, virt: Option<&Value>) -> Value {
 fn plan_merged_selection(
     house: &Value,
     virt: Option<&Value>,
+    bt: Option<&crate::bluetooth::OutputTarget>,
     v: &Value,
-) -> Result<(bool, Vec<String>, Vec<String>), String> {
+) -> Result<(bool, Vec<String>, Vec<String>, bool), String> {
+    if house["is_follower"] == true {
+        return Err("Сначала выйдите из группы на ведущей колонке.".into());
+    }
+    let bt_mac = bt.map(|b| b.mac.as_str());
+    let bt_active = bt.is_some_and(|b| b.active);
     let peers = house["peers"].as_array().cloned().unwrap_or_default();
     let online_house: Vec<String> = peers
         .iter()
@@ -879,19 +941,29 @@ fn plan_merged_selection(
         .filter(|id| online_nodes.iter().any(|x| x == id))
         .map(str::to_string)
         .collect();
-    let cur_local = if !cur_node_ids.is_empty() {
+    let cur_local = if bt_active {
+        false
+    } else if !cur_node_ids.is_empty() {
         virt.and_then(|x| x["active_local"].as_bool()).unwrap_or(true) && cur_house_local
     } else {
         cur_house_local
     };
 
     if let Some(arr) = v["targets"].as_array() {
+        if arr.len() > 1 && arr.iter().any(|s| s.as_str().is_some_and(|id| id.starts_with("bt:"))) {
+            return Err("Bluetooth-выход нельзя объединить с другими колонками.".into());
+        }
         let mut local = false;
         let mut house_ids = Vec::new();
         let mut node_ids = Vec::new();
         for item in arr {
             let s = item.as_str().unwrap_or("");
-            if s == "all" {
+            if let Some(mac) = s.strip_prefix("bt:") {
+                if bt_mac == Some(mac) {
+                    return Ok((false, Vec::new(), Vec::new(), true));
+                }
+                return Err("Bluetooth-колонка сейчас не подключена.".into());
+            } else if s == "all" {
                 local = true;
                 house_ids = online_house.clone();
                 node_ids = online_nodes.clone();
@@ -913,10 +985,20 @@ fn plan_merged_selection(
         if !local && house_ids.is_empty() && node_ids.is_empty() {
             return Err("Выберите хотя бы одну колонку.".into());
         }
-        return Ok((local, house_ids, node_ids));
+        return Ok((local, house_ids, node_ids, false));
     }
 
     if let Some(toggle) = v["toggle"].as_str() {
+        if let Some(mac) = toggle.strip_prefix("bt:") {
+            if bt_mac != Some(mac) {
+                return Err("Bluetooth-колонка сейчас не подключена.".into());
+            }
+            return if bt_active {
+                Ok((true, Vec::new(), Vec::new(), false))
+            } else {
+                Ok((false, Vec::new(), Vec::new(), true))
+            };
+        }
         let mut local = cur_local;
         let mut house_ids = cur_house_ids;
         let mut node_ids = cur_node_ids;
@@ -944,23 +1026,29 @@ fn plan_merged_selection(
         if !local && house_ids.is_empty() && node_ids.is_empty() {
             return Err("Должна остаться хотя бы одна колонка.".into());
         }
-        return Ok((local, house_ids, node_ids));
+        return Ok((local, house_ids, node_ids, false));
     }
 
     let target = v["target"].as_str().unwrap_or("station");
-    if target == "all" {
-        Ok((true, online_house, online_nodes))
+    if let Some(mac) = target.strip_prefix("bt:") {
+        if bt_mac == Some(mac) {
+            Ok((false, Vec::new(), Vec::new(), true))
+        } else {
+            Err("Bluetooth-колонка сейчас не подключена.".into())
+        }
+    } else if target == "all" {
+        Ok((true, online_house, online_nodes, false))
     } else if target == "station" {
-        Ok((true, Vec::new(), Vec::new()))
+        Ok((true, Vec::new(), Vec::new(), false))
     } else if let Some(hid) = target.strip_prefix("house:") {
         if online_house.iter().any(|x| x == hid) {
-            Ok((false, vec![hid.to_string()], Vec::new()))
+            Ok((false, vec![hid.to_string()], Vec::new(), false))
         } else {
             Err("Эта колонка сейчас не в сети.".into())
         }
     } else if let Some(nid) = target.strip_prefix("node:") {
         if online_nodes.iter().any(|x| x == nid) {
-            Ok((false, Vec::new(), vec![nid.to_string()]))
+            Ok((false, Vec::new(), vec![nid.to_string()], false))
         } else {
             Err("Эта виртуальная колонка сейчас не подключена.".into())
         }
@@ -969,20 +1057,42 @@ fn plan_merged_selection(
     }
 }
 
+fn set_bt_music_route(store: &crate::settings::Store, enabled: bool) -> Result<(), String> {
+    if !store.with(|s| s.bt_mode == "source" && s.bt_route_music != enabled) {
+        return Ok(());
+    }
+    store.update(|s| -> Result<(), std::io::Error> {
+        if s.bt_mode != "source" {
+            return Err(std::io::Error::other("Режим Bluetooth изменился"));
+        }
+        s.bt_route_music = enabled;
+        Ok(())
+    }).map_err(|e| format!("Не удалось обновить маршрут Bluetooth: {e}"))?;
+    store.with(crate::bluetooth::sync_settings);
+    Ok(())
+}
+
 async fn audio_bridge_outputs(State(_app): State<App>) -> Response {
     let house = crate::multiroom::house::physical_snapshot();
-    reply(StatusCode::OK, merge_outputs_snapshot(&house, None))
+    let bt_state = crate::bluetooth::output_picker_state();
+    reply(StatusCode::OK, merge_outputs_snapshot(&house, None, Some(&bt_state)))
 }
 
 pub(crate) async fn apply_bridge_output_command(
+    store: &crate::settings::Store,
     _plugins: &crate::plugins::Host,
     v: &Value,
 ) -> Result<Value, String> {
+    // Serialize the group change and the routing preference across panel clients.
+    static SELECT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _select = SELECT.lock().await;
     let virt: Option<Value> = None;
+    let bt_state = crate::bluetooth::output_picker_state();
+    let bt = bt_state.active.as_ref();
     if v.get("leave_follower").and_then(Value::as_bool) == Some(true) {
         crate::multiroom::house::disconnect_current().await?;
         let house_after = crate::multiroom::house::physical_snapshot();
-        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref()));
+        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref(), Some(&bt_state)));
     }
     if let Some(arr) = v.get("order").and_then(Value::as_array) {
         let ids: Vec<String> = arr
@@ -991,21 +1101,26 @@ pub(crate) async fn apply_bridge_output_command(
             .map(str::to_string)
             .collect();
         let house_after = crate::multiroom::house::set_output_order(&ids).await?;
-        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref()));
+        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref(), Some(&bt_state)));
     }
     if let Some(enabled) = v.get("sync_volume").and_then(Value::as_bool) {
         crate::multiroom::house::apply_sync_volume_current(enabled).await?;
         let house_after = crate::multiroom::house::physical_snapshot();
-        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref()));
+        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref(), Some(&bt_state)));
     }
     if let Some(stereo) = v.get("stereo").and_then(Value::as_object) {
         let partner_id = stereo.get("partner_id").and_then(Value::as_str).unwrap_or("");
         let side = stereo.get("side").and_then(Value::as_str).unwrap_or("");
         let house_after = crate::multiroom::house::set_stereo_mode(partner_id, side).await?;
-        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref()));
+        if side != "off" {
+            set_bt_music_route(store, false)?;
+        }
+        let bt_after = crate::bluetooth::output_picker_state();
+        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref(), Some(&bt_after)));
     }
     let house = crate::multiroom::house::physical_snapshot();
-    let (want_local, want_house_ids, _want_node_ids) = plan_merged_selection(&house, virt.as_ref(), v)?;
+    let (want_local, want_house_ids, _want_node_ids, want_bt) =
+        plan_merged_selection(&house, virt.as_ref(), bt, v)?;
 
     let cur_house_local = house["local_active"].as_bool().unwrap_or(true);
     let cur_house_ids: Vec<String> = house["active_peers"]
@@ -1015,6 +1130,29 @@ pub(crate) async fn apply_bridge_output_command(
         .filter_map(Value::as_str)
         .map(str::to_string)
         .collect();
+    let stereo_active = house["stereo_side"].as_str().is_some_and(|s| s != "off");
+
+    if want_bt {
+        let mac = bt.ok_or("Bluetooth-колонка сейчас не подключена.")?.mac.clone();
+        let check = mac.clone();
+        if !tokio::task::spawn_blocking(move || crate::bluetooth::music_output_ready(&check))
+            .await.unwrap_or(false)
+        {
+            return Err("Bluetooth-колонка сейчас не подключена.".into());
+        }
+        let house_after = if !cur_house_local || !cur_house_ids.is_empty() || stereo_active {
+            crate::multiroom::house::set_physical_outputs(true, &[]).await?
+        } else {
+            house
+        };
+        if !crate::bluetooth::output_picker_state().active.is_some_and(|target| target.mac == mac) {
+            return Err("Bluetooth-выход изменился. Выберите устройство ещё раз.".into());
+        }
+        set_bt_music_route(store, true)?;
+        let bt_after = crate::bluetooth::output_picker_state();
+        return Ok(merge_outputs_snapshot(&house_after, None, Some(&bt_after)));
+    }
+
     let phys_changed = want_house_ids != cur_house_ids
         || (!want_house_ids.is_empty() && want_local != cur_house_local)
         || (want_house_ids.is_empty() && !cur_house_ids.is_empty());
@@ -1025,11 +1163,13 @@ pub(crate) async fn apply_bridge_output_command(
         house
     };
 
-    Ok(merge_outputs_snapshot(&house_after, None))
+    set_bt_music_route(store, false)?;
+    let bt_after = crate::bluetooth::output_picker_state();
+    Ok(merge_outputs_snapshot(&house_after, None, Some(&bt_after)))
 }
 
 async fn audio_bridge_set_output(State(app): State<App>, Json(v): Json<Value>) -> Response {
-    match apply_bridge_output_command(&app.plugins, &v).await {
+    match apply_bridge_output_command(&app.store, &app.plugins, &v).await {
         Ok(snap) => reply(StatusCode::OK, snap),
         Err(err) => bad(err),
     }
@@ -1194,7 +1334,7 @@ mod tests {
                 { "id": "p2", "name": "Спальня", "online": true, "active": false }
             ]
         });
-        let merged = merge_outputs_snapshot(&house, None);
+        let merged = merge_outputs_snapshot(&house, None, None);
         assert_eq!(merged["active_label"], "Зал + Кухня · L/R");
         assert_eq!(merged["stereo_side"], "left");
         assert_eq!(merged["stereo_partner_id"], "p1");
@@ -1220,7 +1360,7 @@ mod tests {
                 { "id": "lead", "name": "Зал", "online": true, "active": false }
             ]
         });
-        let merged_f = merge_outputs_snapshot(&follower, None);
+        let merged_f = merge_outputs_snapshot(&follower, None, None);
         assert_eq!(merged_f["is_follower"], true);
         assert_eq!(merged_f["lead_name"], "Зал");
         assert_eq!(merged_f["can_stereo"], false);
@@ -1241,7 +1381,7 @@ mod tests {
                 { "id": "node:on1", "node_id": "on1", "kind": "node", "group": "virtual", "label": "ESP32", "online": true }
             ]
         });
-        let merged = merge_outputs_snapshot(&house, Some(&virt));
+        let merged = merge_outputs_snapshot(&house, Some(&virt), None);
         assert_eq!(merged["has_virtual"], true);
         let outputs = merged["outputs"].as_array().unwrap();
         assert_eq!(outputs.len(), 2);
@@ -1254,7 +1394,7 @@ mod tests {
                 { "id": "node:off1", "node_id": "off1", "kind": "node", "group": "virtual", "label": "ПК", "online": false }
             ]
         });
-        let merged_none = merge_outputs_snapshot(&house, Some(&all_offline));
+        let merged_none = merge_outputs_snapshot(&house, Some(&all_offline), None);
         assert_eq!(merged_none["has_virtual"], false);
         assert_eq!(merged_none["outputs"].as_array().unwrap().len(), 1);
     }
@@ -1279,7 +1419,7 @@ mod tests {
                 { "id": "node:ph1", "node_id": "ph1", "kind": "node", "group": "virtual", "label": "Телефон", "icon": "phone", "online": true }
             ]
         });
-        let merged = merge_outputs_snapshot(&house, Some(&virt));
+        let merged = merge_outputs_snapshot(&house, Some(&virt), None);
         let ids: Vec<&str> = merged["outputs"]
             .as_array()
             .unwrap()
@@ -1293,5 +1433,154 @@ mod tests {
         assert_eq!(merged["outputs"][2]["model"], "lite2");
         assert_eq!(merged["outputs"][3]["icon"], "phone");
         assert_eq!(merged["outputs"][4]["icon"], "pc");
+    }
+
+    #[test]
+    fn merge_outputs_snapshot_and_selection_handle_bluetooth_target() {
+        let bt_off = crate::bluetooth::OutputTarget {
+            mac: "AA:BB:CC:DD:EE:FF".into(),
+            name: "JBL Charge 5".into(),
+            icon: "speaker".into(),
+            codec: "SBC-XQ".into(),
+            active: false,
+        };
+        let state_off = crate::bluetooth::OutputPickerState {
+            mode: "source".into(),
+            active: Some(bt_off.clone()),
+            saved: vec![crate::bluetooth::SavedOutput {
+                mac: "11:22:33:44:55:66".into(),
+                name: "Marshall".into(),
+                auto_connect: true,
+            }],
+        };
+        let solo = json!({
+            "local_name": "Зал",
+            "model": "midi",
+            "local_active": true,
+            "peers": []
+        });
+        let snap_off = merge_outputs_snapshot(&solo, None, Some(&state_off));
+        assert_eq!(snap_off["has_bluetooth"], true);
+        assert_eq!(snap_off["bt_mode"], "source");
+        assert_eq!(snap_off["has_extra"], true);
+        assert_eq!(snap_off["online_count"], 1);
+        assert_eq!(snap_off["all_active"], false);
+        assert_eq!(snap_off["active_label"], "Зал");
+        let outs = snap_off["outputs"].as_array().unwrap();
+        assert_eq!(outs.len(), 3);
+        assert_eq!(outs[0]["active"], true);
+        assert_eq!(outs[1]["id"], "bt:AA:BB:CC:DD:EE:FF");
+        assert_eq!(outs[1]["group"], "bluetooth");
+        assert_eq!(outs[1]["label"], "JBL Charge 5");
+        assert_eq!(outs[1]["host_name"], "Зал");
+        assert_eq!(outs[1]["sub"], "через Зал · SBC-XQ");
+        assert_eq!(outs[1]["online"], true);
+        assert_eq!(outs[1]["active"], false);
+        assert_eq!(outs[2]["id"], "bt:11:22:33:44:55:66");
+        assert_eq!(outs[2]["group"], "bluetooth");
+        assert_eq!(outs[2]["label"], "Marshall");
+        assert_eq!(outs[2]["host_name"], "Зал");
+        assert_eq!(outs[2]["sub"], "через Зал · не подключена");
+        assert_eq!(outs[2]["online"], false);
+        assert_eq!(outs[2]["active"], false);
+
+        let bt_on = crate::bluetooth::OutputTarget { active: true, ..bt_off.clone() };
+        let state_on = crate::bluetooth::OutputPickerState {
+            mode: "source".into(),
+            active: Some(bt_on.clone()),
+            saved: vec![],
+        };
+        let house = json!({
+            "local_name": "Зал",
+            "model": "midi",
+            "local_active": true,
+            "active_peers": [],
+            "peers": [{ "id": "p1", "name": "Кухня", "online": true, "active": false }]
+        });
+        let snap_on = merge_outputs_snapshot(&house, None, Some(&state_on));
+        assert_eq!(snap_on["active_label"], "JBL Charge 5");
+        assert_eq!(snap_on["all_active"], false);
+        assert_eq!(snap_on["outputs"][0]["active"], false, "station must be unchecked when BT plays");
+        assert_eq!(snap_on["outputs"][2]["active"], true);
+
+        // Toggle BT on from idle station
+        assert_eq!(
+            plan_merged_selection(&house, None, Some(&bt_off), &json!({"toggle": "bt:AA:BB:CC:DD:EE:FF"})).unwrap(),
+            (false, vec![], vec![], true)
+        );
+        // Toggle active BT off returns to station
+        assert_eq!(
+            plan_merged_selection(&house, None, Some(&bt_on), &json!({"toggle": "bt:AA:BB:CC:DD:EE:FF"})).unwrap(),
+            (true, vec![], vec![], false)
+        );
+        // Toggle station while BT is active switches back to station and disables BT
+        assert_eq!(
+            plan_merged_selection(&house, None, Some(&bt_on), &json!({"toggle": "station"})).unwrap(),
+            (true, vec![], vec![], false)
+        );
+        // Toggle house peer while BT is active switches to house peer and disables BT
+        assert_eq!(
+            plan_merged_selection(&house, None, Some(&bt_on), &json!({"toggle": "house:p1"})).unwrap(),
+            (false, vec!["p1".to_string()], vec![], false)
+        );
+        // "all" excludes BT and disables bt_route_music
+        assert_eq!(
+            plan_merged_selection(&house, None, Some(&bt_on), &json!({"target": "all"})).unwrap(),
+            (true, vec!["p1".to_string()], vec![], false)
+        );
+        // Unknown BT MAC returns an error
+        assert!(plan_merged_selection(&house, None, Some(&bt_off), &json!({"toggle": "bt:11:22:33:44:55:66"})).is_err());
+        assert!(plan_merged_selection(&house, None, None, &json!({"target": "bt:AA:BB:CC:DD:EE:FF"})).is_err());
+
+        for targets in [
+            json!(["all", "bt:AA:BB:CC:DD:EE:FF"]),
+            json!(["bt:AA:BB:CC:DD:EE:FF", "station"]),
+            json!(["house:p1", "bt:AA:BB:CC:DD:EE:FF"]),
+        ] {
+            assert!(plan_merged_selection(&house, None, Some(&bt_on), &json!({"targets": targets})).is_err());
+        }
+        assert!(plan_merged_selection(&json!({"is_follower":true}), None, Some(&bt_off),
+            &json!({"target":"bt:AA:BB:CC:DD:EE:FF"})).is_err());
+
+        // Bluetooth appears after virtual outputs in merged snapshot
+        let virt = json!({
+            "active_local": true,
+            "active_node_ids": [],
+            "outputs": [
+                { "id": "node:esp1", "node_id": "esp1", "kind": "node", "group": "virtual", "label": "ESP32", "online": true }
+            ]
+        });
+        let snap_with_virt = merge_outputs_snapshot(&house, Some(&virt), Some(&state_off));
+        let ids: Vec<&str> = snap_with_virt["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["station", "house:p1", "node:esp1", "bt:AA:BB:CC:DD:EE:FF", "bt:11:22:33:44:55:66"]
+        );
+
+        // output_order reorders Bluetooth items inside the Bluetooth group
+        let house_bt_ordered = json!({
+            "local_name": "Зал",
+            "model": "midi",
+            "local_active": true,
+            "output_order": ["bt:11:22:33:44:55:66", "bt:AA:BB:CC:DD:EE:FF"],
+            "active_peers": [],
+            "peers": [{ "id": "p1", "name": "Кухня", "online": true, "active": false }]
+        });
+        let snap_bt_ordered = merge_outputs_snapshot(&house_bt_ordered, Some(&virt), Some(&state_off));
+        let ordered_ids: Vec<&str> = snap_bt_ordered["outputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ordered_ids,
+            vec!["station", "house:p1", "node:esp1", "bt:11:22:33:44:55:66", "bt:AA:BB:CC:DD:EE:FF"]
+        );
     }
 }

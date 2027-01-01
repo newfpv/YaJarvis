@@ -1,6 +1,7 @@
 <script>
   import { onMount } from "svelte";
   import { api, toast } from "#helpers/core.js";
+  import { refreshOutputs } from "#components/OutputPicker.svelte";
 
   let bt = $state.raw(null);
   let busy = $state(false);
@@ -78,6 +79,7 @@
         bt = reply.status;
         failed = false;
       }
+      void refreshOutputs(true);
       toast(reply.message || "Готово");
     } catch (error) {
       toast(error.message, true);
@@ -180,6 +182,15 @@
         {/if}
       </div>
       {#if bt?.supported}
+        <div class="f">
+          <label for="bt-sync-volume">Громкость с телефона</label>
+          <label class="sw">
+            <input id="bt-sync-volume" type="checkbox" role="switch" disabled={busy} checked={!!bt.sync_volume}
+              onchange={(e) => { const next = e.currentTarget.checked; e.currentTarget.checked = !!bt.sync_volume; updateRoute("sync_volume", next); }}>
+            <span class="tr"></span>
+          </label>
+          <small>При воспроизведении изменения громкости на телефоне передаются колонке. Само подключение громкость не меняет. Нужна поддержка абсолютной громкости.</small>
+        </div>
         {#if bt.powered && !pairing}
           <div class="f">
             <label for="bt-pair">{connected.length ? "Другое устройство" : "Сопряжение"}</label>

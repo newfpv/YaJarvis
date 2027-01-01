@@ -53,7 +53,7 @@ struct Home {
     /// На слово активации отвечает одна колонка дома — услышавшая громче (ближайшая).
     #[serde(default)]
     wake_arb: bool,
-    /// Пользовательский порядок колонок в меню вывода (физические и виртуальные).
+    /// Пользовательский порядок колонок в меню вывода (физические, виртуальные и Bluetooth).
     #[serde(default)]
     output_order: Vec<String>,
 }
@@ -506,7 +506,8 @@ fn sanitize_output_order(raw: &[String]) -> Vec<String> {
         let s = item.trim();
         let valid_id = s == "station"
             || (s.starts_with("house:") && s.len() > 6)
-            || (s.starts_with("node:") && s.len() > 5);
+            || (s.starts_with("node:") && s.len() > 5)
+            || s.strip_prefix("bt:").and_then(crate::bluetooth::normalize_mac).is_some();
         if valid_id && s.len() <= 80 && !out.iter().any(|x: &String| x == s) {
             out.push(s.to_string());
             if out.len() >= 64 {
@@ -2033,6 +2034,7 @@ async fn execute(app: App, p: Peer, op: &str, text: &str) -> ResultMsg<String> {
         }
         "both_only" => {
             let snap = crate::web::apply_bridge_output_command(
+                &app.store,
                 &app.plugins,
                 &serde_json::json!({ "target": "all" }),
             )
@@ -3564,11 +3566,13 @@ mod tests {
             "house:abc".to_string(),
             "bad".to_string(),
             "node:pc1".to_string(),
+            "bt:AA:BB:CC:DD:EE:FF".to_string(),
+            "bt:".to_string(),
             "house:".to_string(),
         ];
         assert_eq!(
             sanitize_output_order(&raw_order),
-            vec!["house:abc", "station", "node:pc1"]
+            vec!["house:abc", "station", "node:pc1", "bt:AA:BB:CC:DD:EE:FF"]
         );
         let id_with_model = Identity {
             id: hex::encode([7; 16]),

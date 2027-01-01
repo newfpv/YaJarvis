@@ -164,6 +164,18 @@ pub fn receiving() -> bool {
             && (us() as u64).saturating_sub(g.last.load(Acquire)) < 600_000
     })
 }
+/// A2DP has its own delay. A reconnect must not redirect one side of a group.
+pub(crate) fn group_output_active() -> bool {
+    current().is_some_and(|g| {
+        if g.cfg.host.is_some() {
+            !g.is_detached() && g.peers.load(Acquire) > 0
+        } else {
+            let output = *g.output.lock().unwrap();
+            output == Output::Remote || (output != Output::Local && g.peers.load(Acquire) > 0)
+        }
+    })
+}
+
 pub fn follower_active() -> bool {
     current().is_some_and(|g| {
         g.cfg.host.is_some()

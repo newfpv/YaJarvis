@@ -2904,7 +2904,8 @@ impl Engine {
                     }
                     let playback_active = muted_input || playing_voice;
                     let barge_enabled = e.voice_barge_in()
-                        && live.as_ref().is_some_and(|session| session.voice_barge_in());
+                        && live.as_ref().is_some_and(|session| session.voice_barge_in())
+                        && !crate::bluetooth::voice_on_speaker();
                     let closing = live.as_ref().is_some_and(|session| {
                         session.dialog().close_after_reply_requested() || session.dialog().followups_blocked()
                     });

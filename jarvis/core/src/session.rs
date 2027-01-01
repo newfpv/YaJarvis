@@ -161,6 +161,8 @@ pub struct UserTurnSnapshot {
 
 /// Учёт хода разговора; есть в сессии каждого движка.
 pub struct Dialog {
+    pub(crate) trace: Option<crate::lat::LiveTrace>,
+    pub(crate) flow: crate::flow::Flow,
     pub(crate) deferred: crate::deferred::Inbox,
     journal: Arc<Journal>,
     route: String,
@@ -200,6 +202,8 @@ pub fn last_sentence(s: &str) -> &str {
 impl Dialog {
     pub fn new(journal: Arc<Journal>, route: &str, model: &str) -> Dialog {
         Dialog {
+            trace: None,
+            flow: Default::default(),
             deferred: Default::default(),
             journal,
             route: route.into(),
@@ -428,6 +432,7 @@ impl Dialog {
 
     /// Отметить, что живая модель уже вызвала инструмент в текущем ходе.
     pub fn note_tool_call(&self) {
+        self.flow.hit(crate::flow::Event::Tool);
         let mut st = self.st.lock().unwrap();
         if st.turn == 0 || (st.turn_complete && !st.dictation) {
             self.next_turn(&mut st);
@@ -447,6 +452,9 @@ impl Dialog {
 
     fn finish_turn_locked(&self, st: &mut DState) {
         if st.turn != 0 {
+            if let Some(trace) = &self.trace {
+                trace.finish_turn(st.turn_user.chars().count(), st.turn_bot.chars().count());
+            }
             if let Some(row) = st.addressed.back_mut().filter(|row| row.journal == st.turn) {
                 row.seal(&st.turn_bot);
             }
@@ -473,6 +481,7 @@ impl Dialog {
         } else if st.turn == 0 || st.turn_complete || st.turn_bot_t0.is_some_and(|t| now - t > Duration::from_millis(1500)) {
             self.next_turn(st);
         }
+        if let Some(trace) = &self.trace { trace.transcript(); }
         if st.turn_user.is_empty() {
             st.user_turns += 1;
         }
@@ -505,6 +514,7 @@ impl Dialog {
 
     /// Очередной кусочек расшифровки речи человека.
     pub fn on_user(&self, d: &str) {
+        if !d.is_empty() { self.flow.hit(crate::flow::Event::LiveInput); }
         let mut st = self.st.lock().unwrap();
         if st.reading_saved_answer && self.followups_blocked() {
             return;
@@ -597,6 +607,7 @@ impl Dialog {
     }
 
     pub fn provider_turn_complete(&self) {
+        self.flow.hit(crate::flow::Event::LiveDone);
         // Keep the text visible to the command handler until the next input arrives.
         let mut st = self.st.lock().unwrap();
         st.turn_complete = true;
@@ -616,6 +627,7 @@ impl Dialog {
 
     /// Очередной кусочек текста ответа модели.
     pub fn on_bot(&self, d: &str) {
+        if !d.is_empty() { self.flow.hit(crate::flow::Event::LiveText); }
         let mut st = self.st.lock().unwrap();
         if self.plugin_opening && st.last_mic.is_none() { return; }
         st.last_activity = Some(Instant::now());
@@ -624,6 +636,7 @@ impl Dialog {
             self.next_turn(&mut st);
         }
         if st.turn_bot_t0.is_none() {
+            if let Some(trace) = &self.trace { trace.output_text(); }
             st.turn_bot_t0 = Some(Instant::now());
             // модель начала отвечать: дальше в записи — уже следующая реплика человека
             if let Some((_, pos)) = self.heard_pos() {
@@ -784,6 +797,7 @@ impl Dialog {
 
     /// Закрыть текущую реплику; err — что пошло не так (покажется в переписке).
     pub fn finish_turn(&self, err: &str) {
+        if !err.is_empty() { self.flow.hit(crate::flow::Event::Error); }
         let mut st = self.st.lock().unwrap();
         if !err.is_empty() {
             if st.turn == 0 {

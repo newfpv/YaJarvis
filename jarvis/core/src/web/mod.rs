@@ -222,6 +222,7 @@ pub fn router(app: App) -> Router {
         .route("/api/storage", get(storage::get))
         .route("/api/storage/clear", post(storage::clear))
         .route("/api/health", get(diagnostics::health))
+        .route("/api/voice/flow", get(crate::flow::recent))
         .route("/api/logs", get(diagnostics::logs))
         .route("/api/logs/hardware", get(diagnostics::hardware))
         .route("/api/logs/report", get(diagnostics::report))

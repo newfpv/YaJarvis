@@ -309,7 +309,12 @@ impl SentenceChunker {
         self.buf.push_str(delta);
     }
 
+    #[cfg(test)]
     pub async fn next_batch(&mut self, rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> Vec<String> {
+        self.next_batch_traced(rx, || {}).await
+    }
+
+    pub async fn next_batch_traced(&mut self, rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>, first_token: impl Fn()) -> Vec<String> {
         use tokio::time::{Instant, timeout_at};
 
         let mut deadline = None;
@@ -318,6 +323,7 @@ impl SentenceChunker {
                 self.push(&next);
             }
             if self.emitted == 0 && deadline.is_none() && !self.buf.trim().is_empty() {
+                first_token();
                 crate::lat::mark("LLM: первый токен");
                 deadline = Some(Instant::now() + FIRST_WAIT);
             }

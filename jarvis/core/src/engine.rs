@@ -2251,6 +2251,17 @@ impl Engine {
             *until = Some(Instant::now() + Duration::from_secs(4));
         } else if event.contains("finished") {
             *until = Some(Instant::now() + Duration::from_millis(300));
+        } else {
+            return;
+        }
+        drop(until);
+        if let Ok(st) = self.st.try_lock() && let Some(live) = &st.live {
+            let started = event.contains("started");
+            let dialog = live.dialog();
+            if let Some(trace) = &dialog.trace {
+                trace.vad(started);
+            }
+            dialog.flow.hit(if started { crate::flow::Event::Speech } else { crate::flow::Event::VadEnd });
         }
     }
 
@@ -5768,6 +5779,7 @@ impl Engine {
         let mut speaker = None;
         // Сравнивать не с чем или программа недавно не смогла — не запускаем её на каждое имя.
         let recognize = by_word && self.bio.available() && self.bio.has_recognizable() && !self.bio.resting();
+        let before_wake_ms = if by_word { crate::flow::onset_ms(&clip) } else { None };
         let speaker_slot = if recognize && clip.len() >= 16000 {
             let slot = crate::bio::SpeakerSlot::pending();
             let slot_tx = slot.clone();
@@ -6084,8 +6096,16 @@ impl Engine {
             if cancelled() { return Err(None); }
             let session_from = opening_at.elapsed();
             let x = self.new_session_with_wake(&s, &p, &wake_phrase, speaker.clone(), opening.map(|(o, _)| o), recipient.is_some());
-            let _ = x.dialog().log_settings.set(self.store.clone());
+            if opening.is_none() && recipient.is_none() {
+                let _ = x.dialog().log_settings.set(self.store.clone());
+                x.dialog().flow.begin(&p, opening_at, by_word, before_wake_ms);
+            }
             let session_done = opening_at.elapsed();
+            if let Some(trace) = &x.dialog().trace {
+                if by_word { trace.activated(opening_at); }
+                trace.emit("состояние при вызове", format_args!("alice={} plugin={} whisper={}",
+                    self.music.alice_playing(), self.music.plugin_playing(), whispered));
+            }
             *active_session.lock().unwrap() = Some(Arc::downgrade(&x));
             // Отклик («Угу», «Да?») играет сразу, как только после слова короткая тишина, а не после
             // окна быстрых фраз Vosk (раньше это стоило 0.7 с). Слитную фразу не перебиваем.
@@ -6139,6 +6159,10 @@ impl Engine {
                     &x,
                 )
             };
+            if let Some(trace) = &x.dialog().trace {
+                trace.emit("начальный буфер передан", format_args!("buffer_ms={} cue={}",
+                    samples_to_ms(init_stats.fed_samples as u64), init_stats.has_wake_reply));
+            }
             self.initial_audio.lock().unwrap().record(init_stats);
             log::debug!(
                 "начальный буфер: preroll={}ms (в feed {}ms), hold={}ms, передано={}ms, отброшено preroll={}ms hold={}ms, отклик={}, речь={}",
@@ -6162,6 +6186,8 @@ impl Engine {
                 if self.st.lock().unwrap().aborted {
                     return Err(None);
                 }
+                x.dialog().flow.hit(crate::flow::Event::Error);
+                if let Some(trace) = &x.dialog().trace { trace.mark("сессия не открылась"); }
                 log::info!("разговор не открылся: {e}");
                 x.dialog().finish_turn(&format!("разговор не открылся: {}", short(&e)));
                 let vpn_blocked = matches!(self.proxy.route(provider_id), crate::vpn::Route::Blocked(_));
@@ -6182,6 +6208,7 @@ impl Engine {
             }
             *out = x.take_audio();
             *ready_at = Instant::now();
+            if let Some(trace) = &x.dialog().trace { trace.mark("плеер готов"); }
             if p.engine == "gemini" {
                 log::info!("Gemini: разговор готов за {:.2} с", opening_at.elapsed().as_secs_f64());
             } else if p.engine == "eleven_realtime" {
@@ -6212,6 +6239,7 @@ impl Engine {
             events.listening("ready", None, if sure { None } else { activation });
         }
         let x = sess.clone().unwrap();
+        x.dialog().flow.hit(crate::flow::Event::Ready);
         let _active = (!p.single_reply).then(|| x.dialog().deferred.activate());
         let out = out.unwrap();
         let mut tick = Instant::now();
@@ -6222,10 +6250,15 @@ impl Engine {
                 match name.look(Instant::now(), &heard, &wake_phrase, x.dialog().delegations() > 0, p.engine == "gemini") {
                     Some(true) => {
                         let waited = name.answer.map_or(0.0, |at| at.elapsed().as_secs_f64());
+                        if let Some(trace) = &x.dialog().trace {
+                            trace.emit("имя подтверждено", format_args!("held_ms={}", (waited * 1000.0) as u64));
+                        }
                         log::info!("Джарвис: имя есть в расшифровке, ответ ждал {waited:.1} с");
                         x.dialog().touch();
                     }
                     Some(false) => {
+                        x.dialog().flow.hit(crate::flow::Event::Rejected);
+                        if let Some(trace) = &x.dialog().trace { trace.mark("имя не подтверждено"); }
                         log::info!("Джарвис: ложное срабатывание (имени нет в расшифровке) — молчу");
                         x.dialog().mute();
                         self.player.stop(true);
@@ -6420,6 +6453,10 @@ impl Engine {
                             output_error = false;
                             let now = Instant::now();
                             let delay = self.player.delay();
+                            if let Some(trace) = &x.dialog().trace {
+                                trace.player(pcm.len(), is_loud, delay);
+                            }
+                            if is_loud { x.dialog().flow.hit_at(crate::flow::Event::Audio, now); }
                             let mut st = self.st.lock().unwrap();
                             st.echo.delay = delay;
                             st.echo.played(now, &pcm, x.rate());
@@ -6471,6 +6508,7 @@ impl Engine {
                                 }
                                 speaking = false;
                                 x.dialog().touch();
+                                x.dialog().flow.hit(crate::flow::Event::Drained);
                                 x.playback("drained_est");
                                 events.speaking_end(false);
                                 if !x.dialog().followups_blocked() {
@@ -6594,6 +6632,7 @@ impl Engine {
                 drop(st);
                 speaking = false;
                 x.dialog().touch();
+                x.dialog().flow.hit(crate::flow::Event::Drained);
                 x.playback("drained_est");
                 events.speaking_end(false);
                 if !x.dialog().followups_blocked() {
@@ -6702,6 +6741,8 @@ impl Engine {
                 ready_at.elapsed(),
                 last_voice.map(|t| t.elapsed()),
             ) {
+                x.dialog().flow.hit(crate::flow::Event::Timeout);
+                if let Some(trace) = &x.dialog().trace { trace.mark("таймаут без ответа"); }
                 log::info!("разговор: нет ответа модели — закрываю сессию");
                 self.player.stop(true);
                 self.player.wait_released(Duration::from_millis(1500));

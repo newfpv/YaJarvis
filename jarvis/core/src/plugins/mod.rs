@@ -2650,6 +2650,26 @@ impl Host {
         Self::scenario_target(p).filter(|rt| matches!(rt, Runtime::Process(_))).cloned()
     }
 
+    /// Объявляем показ эмоций только при наличии работающего получателя.
+    pub fn has_mood_listener(&self) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.plugins.values().any(|p| {
+            let m = &p.manifest;
+            if !m.permissions.iter().any(|right| right == "led.mood") {
+                return false;
+            }
+            match p.rt.as_ref() {
+                #[cfg(feature = "lua")]
+                Some(Runtime::Lua(script)) => script.listens_for_events(),
+                Some(Runtime::Process(process)) => process.running()
+                    && (m.provides("events") || m.permissions.iter().any(|right| right == "events")),
+                #[cfg(feature = "native-plugins")]
+                Some(Runtime::Native(plugin)) => plugin.listens_for_events(),
+                _ => false,
+            }
+        })
+    }
+
     /// Разослать событие всем запущенным подписчикам без блокировки. dialog.* — всем с правом events,
     /// остальные типы (speaker.volume) — только тем, кто назвал тип в permissions: старые плагины их не ждут.
     pub fn emit_event(&self, payload: Value) {

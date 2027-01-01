@@ -897,6 +897,20 @@ async fn run(f: Flags, store: settings::Store) {
             led_scene::prefetch_weather().await;
         });
     }
+    {
+        // Вызовы могут приходить с потока подсветки вне Tokio.
+        let sink = Arc::downgrade(&host);
+        let listener = sink.clone();
+        let rt = tokio::runtime::Handle::current();
+        leds.set_event_sink(
+            move |payload| {
+                let Some(host) = sink.upgrade() else { return };
+                let _guard = rt.enter();
+                host.emit_event(payload);
+            },
+            move || listener.upgrade().is_some_and(|host| host.has_mood_listener()),
+        );
+    }
     leds.make_global();
     #[cfg(target_os = "linux")]
     cradle::start(&f.data, &leds);

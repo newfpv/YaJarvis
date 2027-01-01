@@ -891,7 +891,13 @@ fn mini2_index(seg: &str) -> Option<usize> {
     }
 }
 
+struct LedEvents {
+    emit: Box<dyn Fn(serde_json::Value) + Send + Sync>,
+    has_mood_listener: Box<dyn Fn() -> bool + Send + Sync>,
+}
+
 struct Inner {
+    events: std::sync::OnceLock<LedEvents>,
     st: Mutex<St>,
     wake: Condvar,
     source: Box<dyn Fn() -> LedSettings + Send + Sync>,
@@ -3175,6 +3181,7 @@ impl Leds {
                     ..Midi::default()
                 },
             }),
+            events: Default::default(),
             wake: Condvar::new(),
             source,
         });
@@ -3519,10 +3526,19 @@ impl Leds {
         self.inner.mood(mood, duration)
     }
 
-    /// Есть чем показывать настроения (Миди: кольцо через фреймбуфер или дисплей).
     pub fn moods_available(&self) -> bool {
-        let st = self.inner.st.lock().unwrap();
-        st.can_show_mood()
+        self.inner.moods_available()
+    }
+
+    pub fn set_event_sink(
+        &self,
+        emit: impl Fn(serde_json::Value) + Send + Sync + 'static,
+        has_mood_listener: impl Fn() -> bool + Send + Sync + 'static,
+    ) {
+        let _ = self.inner.events.set(LedEvents {
+            emit: Box::new(emit),
+            has_mood_listener: Box::new(has_mood_listener),
+        });
     }
 
     /// Регистрирует подсветку для событий из других частей Джарвиса (умный дом и т.п.).
@@ -4162,10 +4178,7 @@ pub fn show_mood(mood: crate::led_face::Mood, duration: Duration) -> Result<(), 
 
 /// Можно ли сейчас показывать настроения (для списка инструментов модели).
 pub fn moods_available() -> bool {
-    GLOBAL.get().and_then(std::sync::Weak::upgrade).is_some_and(|inner| {
-        let st = inner.st.lock().unwrap();
-        st.can_show_mood()
-    })
+    GLOBAL.get().and_then(std::sync::Weak::upgrade).is_some_and(|inner| inner.moods_available())
 }
 
 impl Inner {
@@ -4193,7 +4206,8 @@ impl Inner {
         if lamp.map_or(st.lamps().is_empty(), |lamp| !st.lamps().contains(&lamp)) {
             return false;
         }
-        if st.lamp.as_ref().map(|l| l.lamp) != lamp {
+        let changed = st.lamp.as_ref().map(|l| l.lamp) != lamp;
+        if changed {
             if lamp.is_some() { st.drop_plugin_ring(); }
             st.lamp = lamp.map(crate::led_scene::LampShow::new);
             if lamp.is_none() && st.mode == Mode::Off && !st.muted && st.midi.ring.is_none() {
@@ -4206,19 +4220,48 @@ impl Inner {
             }
         }
         self.wake.notify_one();
+        drop(st);
+        if changed && let Some(events) = self.events.get() {
+            (events.emit)(serde_json::json!({
+                "type": "led.lamp",
+                "lamp": lamp.map(|l| l.id()),
+                "on": lamp.is_some(),
+            }));
+        }
         true
     }
 
+    fn moods_available(&self) -> bool {
+        let st = self.st.lock().unwrap();
+        if st.off { return false; }
+        if st.can_show_mood() { return true; }
+        drop(st);
+        self.events.get().is_some_and(|events| (events.has_mood_listener)())
+    }
+
     fn mood(&self, mood: crate::led_face::Mood, duration: Duration) -> bool {
-        let mut st = self.st.lock().unwrap();
-        if st.off || !st.can_show_mood() {
-            return false;
-        }
-        let now = Instant::now();
         let duration = duration.clamp(Duration::from_secs(1), Duration::from_secs(15));
-        st.mood = Some(MoodShow { mood, start: now, until: now + duration });
-        log::info!("подсветка: настроение «{}» на {:.0} с", mood.title(), duration.as_secs_f64());
-        self.wake.notify_one();
+        let local = {
+            let mut st = self.st.lock().unwrap();
+            if st.off { return false; }
+            let local = st.can_show_mood();
+            if local {
+                let now = Instant::now();
+                st.mood = Some(MoodShow { mood, start: now, until: now + duration });
+                log::info!("подсветка: настроение «{}» на {:.0} с", mood.title(), duration.as_secs_f64());
+                self.wake.notify_one();
+            }
+            local
+        };
+        // Код плагинов не вызываем под блокировкой подсветки.
+        let Some(events) = self.events.get() else { return local };
+        if !local && !(events.has_mood_listener)() { return false; }
+        (events.emit)(serde_json::json!({
+            "type": "led.mood",
+            "mood": mood.id(),
+            "duration_s": duration.as_secs_f64(),
+            "local": local,
+        }));
         true
     }
 
@@ -4819,6 +4862,7 @@ mod tests {
                 alice_active_until: None,
                 midi: Midi::default(),
             }),
+            events: Default::default(),
             wake: Condvar::new(),
             source: Box::new(crate::settings::default_led),
         };
@@ -4916,6 +4960,7 @@ mod tests {
                 alice_active_until: None,
                     midi: Midi::default(),
                 }),
+                events: Default::default(),
                 wake: Condvar::new(),
                 source: Box::new(crate::settings::default_led),
             }),
@@ -5139,6 +5184,7 @@ mod tests {
                     alice_active_until: None,
                     midi: Midi::default(),
                 }),
+                events: Default::default(),
                 wake: Condvar::new(),
                 source: Box::new(crate::settings::default_led),
             }),
@@ -5241,6 +5287,7 @@ mod tests {
                     alice_active_until: None,
                     midi: Midi::default(),
                 }),
+                events: Default::default(),
                 wake: Condvar::new(),
                 source: Box::new(crate::settings::default_led),
             }),
@@ -5420,6 +5467,18 @@ mod tests {
         st.draw_station3_clock(None);
         assert!(st.mood.is_none());
         assert_eq!(std::fs::read(&fb).unwrap(), [42; 756]);
+
+        st.clock_fn = Some(source(false));
+        let leds = Leds { inner: Arc::new(inner_of(st)) };
+        let (send, received) = std::sync::mpsc::channel();
+        leds.set_event_sink(move |event| send.send(event).unwrap(), || false);
+        assert!(leds.moods_available());
+        assert!(leds.mood(crate::led_face::Mood::Love, Duration::ZERO));
+        assert!(leds.inner.st.lock().unwrap().mood.is_some());
+        assert_eq!(received.try_recv().unwrap(), serde_json::json!({
+            "type": "led.mood", "mood": "love", "duration_s": 1.0, "local": true,
+        }));
+        drop(leds);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -5907,6 +5966,7 @@ mod tests {
         let leds = Leds {
             inner: Arc::new(Inner {
                 st: Mutex::new(st),
+                events: Default::default(),
                 wake: Condvar::new(),
                 source: Box::new(|| LedSettings {
                     listening: "#ff0000".into(), brightness: 50, auto_brightness: false,
@@ -5980,7 +6040,7 @@ mod tests {
             hh: 12, mm: 34, brightness: 100, dot: None, timer: false, preview: false, auto_ceiling: 100, timer_elapsed: None,
         })));
         let leds = Leds {
-            inner: Arc::new(Inner { st: Mutex::new(st), wake: Condvar::new(), source: Box::new(crate::settings::default_led) }),
+            inner: Arc::new(Inner { events: Default::default(), st: Mutex::new(st), wake: Condvar::new(), source: Box::new(crate::settings::default_led) }),
         };
         let lit = |name: &str| read_int(&dir.join(format!("plum_white_clock_{name}/brightness"))) > 0;
         leds.flash_volume_step(7.0, 1);
@@ -6106,7 +6166,7 @@ mod tests {
 
     #[test]
     fn alice_animations_keep_jarvis_off_the_ring() {
-        let inner = Arc::new(Inner { st: Mutex::new(state_with_clock(vec![])), wake: Condvar::new(), source: Box::new(crate::settings::default_led) });
+        let inner = Arc::new(Inner { events: Default::default(), st: Mutex::new(state_with_clock(vec![])), wake: Condvar::new(), source: Box::new(crate::settings::default_led) });
         let leds = Leds { inner };
         leds.set_firmware(true, true);
         leds.flash_volume_step(5.0, 1);
@@ -6158,7 +6218,7 @@ mod tests {
         // Разговор начался, пока на часах температура: запоминаем время, а не её.
         st.start_show(show.clone());
         st.frame();
-        let inner = Inner { st: Mutex::new(st), wake: Condvar::new(), source: Box::new(crate::settings::default_led) };
+        let inner = Inner { events: Default::default(), st: Mutex::new(st), wake: Condvar::new(), source: Box::new(crate::settings::default_led) };
         inner.set_inner(Mode::Listening, false);
         assert!(inner.st.lock().unwrap().midi.show.is_none());
         // В ответе — снова температура, и разговор кончился раньше неё.
@@ -6206,7 +6266,7 @@ mod tests {
             timer: tf.load(std::sync::atomic::Ordering::Relaxed),
             preview: false, auto_ceiling: 100, timer_elapsed: None,
         })));
-        let inner = Arc::new(Inner { st: Mutex::new(st), wake: Condvar::new(), source: Box::new(crate::settings::default_led) });
+        let inner = Arc::new(Inner { events: Default::default(), st: Mutex::new(st), wake: Condvar::new(), source: Box::new(crate::settings::default_led) });
         let leds = Leds { inner };
         assert!(leds.clock_display_available());
 
@@ -6471,7 +6531,7 @@ mod tests {
     fn shown(st: &St) -> Vec<i64> { st.clock.iter().map(|c| read_int(&c.path)).collect() }
 
     fn inner_of(st: St) -> Inner {
-        Inner { st: Mutex::new(st), wake: Condvar::new(), source: Box::new(crate::settings::default_led) }
+        Inner { events: Default::default(), st: Mutex::new(st), wake: Condvar::new(), source: Box::new(crate::settings::default_led) }
     }
 
     #[test]
@@ -6729,6 +6789,42 @@ mod tests {
         bright.store(100, std::sync::atomic::Ordering::Relaxed);
         st.draw_clock_time();
         assert_ne!(shown(&st), theirs, "включённые часы снова видны");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn led_events_emit_mood_and_lamp() {
+        let (dir, chans) = six_leds("events_lite", "[none] timer");
+        let mut st = state_with_clock(vec![]);
+        (st.chans, st.groups) = (chans, 6);
+        let leds = Leds { inner: Arc::new(inner_of(st)) };
+        let mood = crate::led_face::Mood::Happy;
+        assert!(!leds.moods_available());
+        assert!(!leds.mood(mood, Duration::from_secs(4)));
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let weak = Arc::downgrade(&leds.inner);
+        leds.set_event_sink(move |event| {
+            assert!(weak.upgrade().unwrap().st.try_lock().is_ok());
+            captured.lock().unwrap().push(event);
+        }, || true);
+        assert!(leds.moods_available());
+        assert!(leds.mood(mood, Duration::from_secs(30)));
+        assert!(leds.inner.st.lock().unwrap().mood.is_none());
+        assert!(leds.set_lamp(Some(Lamp::Lava)));
+        assert!(leds.set_lamp(Some(Lamp::Lava)));
+        assert!(leds.set_lamp(None));
+        assert!(leds.set_lamp(None));
+        leds.inner.st.lock().unwrap().off = true;
+        assert!(!leds.moods_available());
+        assert!(!leds.mood(mood, Duration::from_secs(4)));
+        assert_eq!(*events.lock().unwrap(), vec![
+            serde_json::json!({"type":"led.mood","mood":"happy","duration_s":15.0,"local":false}),
+            serde_json::json!({"type":"led.lamp","lamp":"lava","on":true}),
+            serde_json::json!({"type":"led.lamp","lamp":null,"on":false}),
+        ]);
+        drop(leds);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

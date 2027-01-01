@@ -818,6 +818,10 @@ impl Script {
             *self.status.lock().unwrap() = format!("настройки не применены: {e}");
         }
     }
+    pub(super) fn listens_for_events(&self) -> bool {
+        self.events && self.running()
+    }
+
     /// Отправить событие диалога в `on_event` без ожидания ответа.
     pub fn emit_event(&self, payload: Value) {
         if !self.events || self.stopped.load(Ordering::Relaxed) {
@@ -3061,6 +3065,52 @@ mod tests {
             host.stop_all().await;
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[tokio::test]
+    async fn led_events_only_for_plugins_that_ask() {
+        let src = r#"
+            local log = {}
+            return {
+                on_event = function(ev)
+                    table.insert(log, ev.type .. ':' .. tostring(ev.mood or ev.lamp or '') .. ':' .. tostring(ev.on))
+                end,
+                tools = {{
+                    name = 'get_log', description = 'read', parameters = {type='object', properties={}},
+                    handler = function() return table.concat(log, ',') end,
+                }}
+            }
+        "#;
+        let mood = json!({"type": "led.mood", "mood": "happy", "duration_s": 4.0, "local": false});
+        let lamp = json!({"type": "led.lamp", "lamp": "lava", "on": true});
+        let dialog = json!({"type": "dialog.ended", "ts": 2, "profile": "p1", "engine": "classic", "reason": "stop"});
+        for (permissions, want_mood_listener, want) in [
+            (vec!["tools", "events"], false, "dialog.ended::nil"),
+            (vec!["tools", "events", "led.lamp"], false, "led.lamp:lava:true,dialog.ended::nil"),
+            (vec!["tools", "events", "led.mood"], true, "led.mood:happy:nil,dialog.ended::nil"),
+            (
+                vec!["tools", "events", "led.mood", "led.lamp"],
+                true,
+                "led.mood:happy:nil,led.lamp:lava:true,dialog.ended::nil",
+            ),
+        ] {
+            let (host, dir) = fixture(src, permissions).await;
+            assert_eq!(host.has_mood_listener(), want_mood_listener);
+            host.emit_event(mood.clone());
+            host.emit_event(lamp.clone());
+            host.emit_event(dialog.clone());
+            assert_eq!(host.call_tool("get_log", "{}").await.unwrap(), want);
+            host.stop_all().await;
+            assert!(!host.has_mood_listener());
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        // Разрешения без обработчика не добавляют инструмент показа эмоций.
+        let (host, dir) = fixture("return {}", vec!["events", "led.mood"]).await;
+        assert!(!host.running().is_empty());
+        assert!(!host.has_mood_listener());
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Пример из plugins/examples/lua-loud говорит фразу только на максимуме.

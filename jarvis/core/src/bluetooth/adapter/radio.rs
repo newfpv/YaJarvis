@@ -102,6 +102,7 @@ mod tests {
         fs::create_dir(&root).unwrap();
         assert!(!only_hci0(&root));
         fs::create_dir(root.join("hci0")).unwrap();
+        #[cfg(unix)]
         fs::create_dir(root.join("hci0:1")).unwrap();
         assert!(only_hci0(&root));
         fs::create_dir(root.join("hci1")).unwrap();

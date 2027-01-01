@@ -54,6 +54,8 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "ignore_mentions",
         "keep_assistant",
         "whisper_reply",
+        "character_rotation",
+        "character_rotation_time",
         "end_chime",
         "wake_reply_enabled",
         "wake_reply_instant",
@@ -388,6 +390,12 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         if !time.is_empty() && crate::settings::hhmm(time).is_none() {
             return Err(invalid("Время ночного режима — HH:MM"));
         }
+    }
+    if input.contains_key("character_rotation_time") {
+        let Some(minutes) = crate::settings::hhmm(&next.character_rotation_time) else {
+            return Err(invalid("Время смены характера должно быть в формате ЧЧ:ММ"));
+        };
+        next.character_rotation_time = format!("{:02}:{:02}", minutes / 60, minutes % 60);
     }
     if crate::settings::hhmm(&next.modes.from).is_none() || crate::settings::hhmm(&next.modes.to).is_none()
         || next.modes.brightness > 100
@@ -877,6 +885,21 @@ mod tests {
         assert!(s.modes.dnd && s.night.enabled && s.memory.separate);
         assert_eq!((s.modes.brightness, s.night.bright), (40, 20));
         assert!(patch_settings(&mut s, &json!({"modes": 5})).is_err());
+    }
+
+    #[test]
+    fn character_rotation_rejects_bad_time_and_protects_the_day() {
+        let mut s = Settings::default();
+        assert!(!s.character_rotation);
+        assert_eq!(s.character_rotation_time, "04:00");
+        assert!(patch_settings(&mut s, &json!({"character_rotation":true,"character_rotation_time":"25:99"})).is_err());
+        assert!(!s.character_rotation);
+        patch_settings(&mut s, &json!({"character_rotation":true,"character_rotation_time":"2:30"})).unwrap();
+        assert!(s.character_rotation);
+        assert_eq!(s.character_rotation_time, "02:30");
+        assert!(patch_settings(&mut s, &json!({"character_rotation":"да"})).is_err());
+        assert!(patch_settings(&mut s, &json!({"character_rotation_day":"2030-01-01"})).is_err());
+        assert!(s.character_rotation_day.is_empty());
     }
 
     #[test]

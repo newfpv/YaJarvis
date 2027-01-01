@@ -286,11 +286,13 @@ fn restore_profile_flags(
     b: &mut impl Backend,
     original: &Snapshot,
     current: u32,
+    clock: &mut impl Clock,
+    deadline: Instant,
     project: impl Fn(&Snapshot) -> Result<Snapshot, String>,
 ) -> Result<Snapshot, String> {
-    let current_snapshot = b.snapshot()?;
+    let current_snapshot = rollback_snapshot(b, clock, deadline)?;
     for (id, disabled) in flag_changes(original, &project(&current_snapshot)?, current)? {
-        let now = b.snapshot()?;
+        let now = rollback_snapshot(b, clock, deadline)?;
         let fresh = flag_changes(original, &project(&now)?, current)?;
         if !fresh.contains(&(id, disabled)) {
             continue;
@@ -300,7 +302,7 @@ fn restore_profile_flags(
         }
         b.flag(id, disabled)?;
     }
-    let after = b.snapshot()?;
+    let after = rollback_snapshot(b, clock, deadline)?;
     if !flag_changes(original, &project(&after)?, current)?.is_empty() {
         return Err("Не восстановились параметры сохранённых сетей".into());
     }
@@ -310,8 +312,10 @@ fn restore_flags(
     b: &mut impl Backend,
     original: &Snapshot,
     current: u32,
+    clock: &mut impl Clock,
+    deadline: Instant,
 ) -> Result<Snapshot, String> {
-    restore_profile_flags(b, original, current, |s| Ok(s.clone()))
+    restore_profile_flags(b, original, current, clock, deadline, |s| Ok(s.clone()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -464,14 +468,14 @@ impl Manager {
     }
     // Common connection budget. Each caller retains its identity/flag policy and its
     // separate persistence/ownership rules; no address is accepted without observed freshness.
-    fn wait_target<B: Backend>(
+    fn wait_target<B: Backend, C: Clock>(
         &self,
         b: &mut B,
-        clock: &mut impl Clock,
+        clock: &mut C,
         target: u32,
         prior_ip: &Option<String>,
         restore_each_ready: bool,
-        mut restore: impl FnMut(&mut B) -> Result<Snapshot, String>,
+        mut restore: impl FnMut(&mut B, &mut C, Instant) -> Result<Snapshot, String>,
     ) -> Result<(Snapshot, bool), String> {
         let deadline = clock.now() + Duration::from_secs(45);
         let mut restored_once = false;
@@ -489,7 +493,7 @@ impl Manager {
                 let observed =
                     if now.current() == Ok(target) && (!restored_once || restore_each_ready) {
                         restored_once = true;
-                        restore(b)?
+                        restore(b, clock, deadline)?
                     } else {
                         now
                     };
@@ -507,7 +511,7 @@ impl Manager {
         if !accepted {
             return Err("Новая сеть не получила адрес".into());
         }
-        let now = restore(b)?;
+        let now = restore(b, clock, deadline)?;
         if clock.now() >= deadline || !now.ready(target) || (&now.interface_ip == prior_ip && !gap)
         {
             return Err("Не подтверждён новый адрес сети".into());
@@ -587,10 +591,14 @@ impl Manager {
         }
         let result = (|| -> Result<(), String> {
             b.select(target)?;
-            let (now, saw_address_absent) =
-                self.wait_target(b, clock, target, &original.interface_ip, false, |b| {
-                    restore_flags(b, &original, target)
-                })?;
+            let (now, saw_address_absent) = self.wait_target(
+                b,
+                clock,
+                target,
+                &original.interface_ip,
+                false,
+                |b, clock, deadline| restore_flags(b, &original, target, clock, deadline),
+            )?;
             // Never commit automatically on an address; authenticated confirmation is mandatory.
             let deadline = clock.now() + Duration::from_secs(75);
             self.update(
@@ -621,9 +629,9 @@ impl Manager {
                 let rollback_ip = before.interface_ip;
                 let mut saw_address_absent = rollback_ip.is_none();
                 if let Err(e) = b.select(previous) {
-                    if let Ok(now) = b.snapshot() {
+                    if let Ok(now) = rollback_snapshot(b, clock, deadline) {
                         let preserve = now.current().unwrap_or(previous);
-                        let _ = restore_flags(b, &original, preserve);
+                        let _ = restore_flags(b, &original, preserve, clock, deadline);
                     }
                     return Err(e);
                 }
@@ -632,7 +640,7 @@ impl Manager {
                         flag_changes(&original, &now, previous)?;
                         saw_address_absent |= now.interface_ip.is_none();
                         if now.current() == Ok(previous) {
-                            let after = restore_flags(b, &original, previous)?;
+                            let after = restore_flags(b, &original, previous, clock, deadline)?;
                             saw_address_absent |= after.interface_ip.is_none();
                             if clock.now() < deadline
                                 && after.ready(previous)
@@ -645,9 +653,9 @@ impl Manager {
                     clock.sleep(Duration::from_millis(500));
                 }
                 // Restore original fallback flags even if old AP itself is unavailable.
-                if let Ok(now) = b.snapshot() {
+                if let Ok(now) = rollback_snapshot(b, clock, deadline) {
                     let preserve = now.current().unwrap_or(previous);
-                    let _ = restore_flags(b, &original, preserve);
+                    let _ = restore_flags(b, &original, preserve, clock, deadline);
                 }
                 Err("Не удалось восстановить прежнее подключение".into())
             })();
@@ -872,6 +880,8 @@ mod tests {
         stale_rollback: bool,
         external_replacement: std::rc::Rc<std::cell::Cell<bool>>,
         snapshot_errors: std::rc::Rc<std::cell::Cell<usize>>,
+        rollback_select_error: bool,
+        errors_after_flag: usize,
         slow_target_read: Option<std::rc::Rc<std::cell::Cell<Instant>>>,
         slow_rollback_flag: Option<std::rc::Rc<std::cell::Cell<Instant>>>,
     }
@@ -888,6 +898,8 @@ mod tests {
                 stale_rollback: false,
                 external_replacement: Default::default(),
                 snapshot_errors: Default::default(),
+                rollback_select_error: false,
+                errors_after_flag: 0,
                 slow_target_read: None,
                 slow_rollback_flag: None,
             }
@@ -951,6 +963,10 @@ mod tests {
                 n.current = n.id == id;
                 n.disabled = n.id != id;
             }
+            if id == 3 && self.rollback_select_error {
+                self.snapshot_errors.set(1);
+                return Err("select response lost".into());
+            }
             Ok(())
         }
         fn flag(&mut self, id: u32, disabled: bool) -> Result<(), String> {
@@ -977,6 +993,10 @@ mod tests {
                 .find(|n| n.id == id)
                 .unwrap()
                 .disabled = disabled;
+            if self.now.status.id == Some(3) && self.errors_after_flag > 0 {
+                self.snapshot_errors
+                    .set(std::mem::take(&mut self.errors_after_flag));
+            }
             Ok(())
         }
     }
@@ -997,6 +1017,71 @@ mod tests {
         });
         assert_eq!(manager.operation().unwrap().phase, Phase::RolledBack);
         assert_eq!(b.now.networks, original.networks);
+    }
+    #[test]
+    fn rollback_retries_transient_inner_flag_read_without_repeating_mutation() {
+        let manager = Manager::default();
+        let original = snap();
+        let op = manager.begin(&original, &original.revision(), 7).unwrap();
+        let mut b = Fake::new();
+        b.errors_after_flag = 1;
+        let mut clock = FakeClock(Instant::now());
+        manager.run_with(original.clone(), 7, &mut b, &mut clock, |ip| {
+            if ip == "192.168.20.2" {
+                manager.decide(op.id, false).unwrap();
+            }
+        });
+        assert_eq!(manager.operation().unwrap().phase, Phase::RolledBack);
+        assert_eq!(b.now.networks, original.networks);
+        assert_eq!(
+            b.commands
+                .iter()
+                .filter(|c| *c == "enable no-connect 9")
+                .count(),
+            2
+        );
+    }
+    #[test]
+    fn lost_rollback_select_reply_retries_cleanup_but_never_claims_success() {
+        let manager = Manager::default();
+        let original = snap();
+        let op = manager.begin(&original, &original.revision(), 7).unwrap();
+        let mut b = Fake::new();
+        b.rollback_select_error = true;
+        let mut clock = FakeClock(Instant::now());
+        manager.run_with(original.clone(), 7, &mut b, &mut clock, |ip| {
+            if ip == "192.168.20.2" {
+                manager.decide(op.id, false).unwrap();
+            }
+        });
+        assert_eq!(manager.operation().unwrap().phase, Phase::Failed);
+        assert_eq!(b.now.networks, original.networks);
+        assert_eq!(b.commands.iter().filter(|c| *c == "select 3").count(), 1);
+    }
+    #[test]
+    fn rollback_inner_read_exhausts_shared_budget_without_repeating_mutation() {
+        let manager = Manager::default();
+        let original = snap();
+        let op = manager.begin(&original, &original.revision(), 7).unwrap();
+        let mut b = Fake::new();
+        b.errors_after_flag = 1000;
+        let mut clock = FakeClock(Instant::now());
+        let start = clock.now();
+        manager.run_with(original.clone(), 7, &mut b, &mut clock, |ip| {
+            if ip == "192.168.20.2" {
+                manager.decide(op.id, false).unwrap();
+            }
+        });
+        assert_eq!(manager.operation().unwrap().phase, Phase::Failed);
+        assert_eq!(b.now.networks, original.networks);
+        assert_eq!(
+            b.commands
+                .iter()
+                .filter(|c| *c == "enable no-connect 9")
+                .count(),
+            2
+        );
+        assert!(clock.now() - start <= Duration::from_secs(31));
     }
     #[test]
     fn rollback_read_budget_exhaustion_never_selects_unverified_id() {

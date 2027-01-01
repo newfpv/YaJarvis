@@ -387,8 +387,10 @@ fn restore_old_flags(
     id: u32,
     ssid: &str,
     current: u32,
+    clock: &mut impl Clock,
+    deadline: Instant,
 ) -> Result<Snapshot, String> {
-    restore_profile_flags(b, original, current, |now| {
+    restore_profile_flags(b, original, current, clock, deadline, |now| {
         owned_snapshot(original, now, id, ssid, false)
     })
 }
@@ -531,9 +533,16 @@ impl Manager {
             }
             selected = true; // SELECT may mutate even if response lost.
             b.select(id)?;
-            let (now, gap) = self.wait_target(b, clock, id, &original.interface_ip, true, |b| {
-                restore_old_flags(b, &original, id, &ssid, id)
-            })?;
+            let (now, gap) = self.wait_target(
+                b,
+                clock,
+                id,
+                &original.interface_ip,
+                true,
+                |b, clock, deadline| {
+                    restore_old_flags(b, &original, id, &ssid, id, clock, deadline)
+                },
+            )?;
             self.update(
                 Phase::AwaitingConfirmation,
                 now.status.ip.clone(),
@@ -601,7 +610,7 @@ impl Manager {
                 rollback_owned(&original, &now, id, &ssid, configure_attempted)?;
                 gap |= now.interface_ip.is_none();
                 b.remove(id)?;
-                let after = restore_flags(b, &original, previous)?;
+                let after = restore_flags(b, &original, previous, clock, deadline)?;
                 gap |= after.interface_ip.is_none();
                 if b.config()? != saved {
                     return Err("Не удалось подтвердить восстановление настроек".into());

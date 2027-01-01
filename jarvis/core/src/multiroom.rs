@@ -714,6 +714,7 @@ impl Group {
     fn is_music_source(&self) -> bool {
         self.cfg.host.is_none()
             && !crate::speakervol::is_alarm_vol_active()
+            && !crate::speakervol::is_announce_vol_active()
             && self.app.upgrade().is_some_and(|app| {
                 let e = &app.engine;
                 !e.timers.is_ringing() && !e.is_alarm_streaming() && !e.is_alarm_previewing()

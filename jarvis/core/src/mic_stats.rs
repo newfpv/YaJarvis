@@ -137,7 +137,7 @@ pub fn apply_on_wake(cap: Option<i64>) {
     let current = crate::speakervol::speaker_percent();
     observe_volume(current);
     let Some(current) = current else { return };
-    if manual_recently() || crate::speakervol::is_alice_available() || crate::speakervol::is_alarm_vol_active() {
+    if manual_recently() || crate::speakervol::is_alice_available() || crate::speakervol::is_alarm_vol_active() || crate::speakervol::is_announce_vol_active() {
         return;
     }
     // 3 последних блока (1,5 с) — само слово активации

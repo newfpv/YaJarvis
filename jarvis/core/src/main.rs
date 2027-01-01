@@ -533,6 +533,7 @@ async fn run(f: Flags, store: settings::Store) {
         let st = store.clone();
         speakervol::set_duck_depth(move || st.with(|s| s.alice_duck_db) as f64);
         speakervol::recover_stale_duck();
+        speakervol::recover_stale_announce();
     }
     // Раньше плагинов: они могут оставить уведомление сразу при запуске.
     let timers = timers::Timers::open(f.data.join("timers.json"));

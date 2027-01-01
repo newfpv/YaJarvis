@@ -383,7 +383,7 @@ pub fn step_volume_fine(dir: i64) -> f64 {
 
 /// Громкость колонки в процентах 0..100 с шагом 5 (None — неизвестна).
 pub fn speaker_percent() -> Option<i64> {
-    let fine = if alarm_active_level().is_some() || ducked_level().is_some() {
+    let fine = if alarm_active_level().is_some() || announce_active_level().is_some() || ducked_level().is_some() {
         None
     } else {
         let pct_now = master_percent();
@@ -437,14 +437,18 @@ pub fn set_volume_percent_from_sync(pct: i64) -> Result<i64, String> {
         log::debug!("ночной режим: синхронизация {target}% отклонена, остаётся {current}%");
         return Ok(current);
     }
-    apply_volume_percent(pct)
+    let _write = VOLUME_WRITE.lock().unwrap();
+    if is_alarm_vol_active() || is_announce_vol_active() {
+        return speaker_percent().ok_or_else(|| "Громкость занята".into());
+    }
+    apply_volume_percent_locked(target, is_alice_available())
 }
 
 /// Пульт плагина должен знать дискретность шкалы перед регистрацией плеера.
 #[cfg(feature = "lua")]
 pub(crate) fn player_volume() -> Option<(i64, i64)> {
     let _write = VOLUME_WRITE.try_lock().ok()?;
-    if is_alarm_vol_active() {
+    if is_alarm_vol_active() || is_announce_vol_active() {
         return None;
     }
     let percent = speaker_percent()?;
@@ -480,7 +484,7 @@ pub(crate) fn sync_player_volume(pct: i64, expected: i64) -> Result<Option<i64>,
     let night = NIGHT_ACTIVE.get().is_some_and(|night| night());
     let limited = night && !NIGHT_VOLUME.lock().unwrap().dismissed;
     let Ok(_write) = VOLUME_WRITE.try_lock() else { return Ok(None) };
-    if is_alarm_vol_active() {
+    if is_alarm_vol_active() || is_announce_vol_active() {
         return Ok(None);
     }
     let whole_steps = is_alice_available();
@@ -583,6 +587,8 @@ pub fn update_live_volume(level_0_10: f64) {
         let pct = ((clamped * 2.0).round() * 5.0) as i64;
         let prev = LAST_LIVE_PCT.lock().unwrap().replace(pct);
         if prev.is_some_and(|old| old != pct) && !VOL.lock().unwrap().busy {
+            // Внешняя смена через Алису (кнопка, приложение): не перезатирать прямым возвратом Master.
+            cancel_announce_vol_restore(true);
             // Одна служебная запись — одно сообщение Алисы: дальше громкость меняет уже человек.
             let service = SERVICE_VOLUME.lock().unwrap().take()
                 .is_some_and(|(own, at)| own == pct && at.elapsed() < Duration::from_secs(10));
@@ -709,6 +715,9 @@ pub fn speaker_volume() -> Option<i64> {
     if let Some(level) = alarm_active_level() {
         return Some(level.round() as i64);
     }
+    if let Some(level) = announce_pre_level() {
+        return Some(level);
+    }
     if let Some(level) = ducked_level() {
         return Some(level.round() as i64);
     }
@@ -727,6 +736,9 @@ pub fn speaker_volume() -> Option<i64> {
 fn current_volume() -> Option<f64> {
     if let Some(level) = ducked_level() {
         return Some(level);
+    }
+    if let Some(level) = announce_pre_level() {
+        return Some(level as f64);
     }
     if let Some(v) = live_volume() {
         return Some(v);
@@ -1114,7 +1126,7 @@ pub fn duck_gain() -> Option<f64> {
 
 /// Убавить Master на время разговора. false — на этой колонке так нельзя (или уже тихо).
 pub fn duck_begin() -> bool {
-    if is_alarm_vol_active() || is_muted() || bypass_pcm().is_none() {
+    if is_alarm_vol_active() || is_announce_vol_active() || is_muted() || bypass_pcm().is_none() {
         return false;
     }
     if let Some(d) = DUCK.lock().unwrap().as_mut() {
@@ -1531,6 +1543,270 @@ static ALARM_VOL: Mutex<Option<AlarmVol>> = Mutex::new(None);
 // Readers never take this lock, since a mixer command may wait for a subprocess.
 static VOLUME_WRITE: Mutex<()> = Mutex::new(());
 
+// Временная громкость объявлений (HA / плагины): меняем ALSA Master напрямую без сигналов
+// и анимации Алисы, а по завершении возвращаем точный исходный процент.
+// Порядок блокировок строго односторонний: VOLUME_WRITE -> ANNOUNCE_VOL (внутри ANNOUNCE_VOL другие не берём).
+struct AnnounceVol {
+    id: u64,
+    pre_master_pct: Option<i64>,
+    applied_master_pct: Option<i64>,
+    target_level: i64,
+    pre_level: Option<i64>,
+    used_alice_fallback: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AnnounceVolumeRestore {
+    Master { pct: i64, level: i64 },
+    Alice { expected: i64, to: i64 },
+}
+
+impl AnnounceVol {
+    fn restore_target(&self, current_master_pct: Option<i64>) -> Option<AnnounceVolumeRestore> {
+        if let (Some(pre_pct), Some(applied_pct)) = (self.pre_master_pct, self.applied_master_pct) {
+            if !current_master_pct.is_some_and(|now| (now - applied_pct).abs() <= 1) {
+                return None;
+            }
+            let level = self
+                .pre_level
+                .unwrap_or_else(|| master_level_from_pct(pre_pct).round() as i64);
+            Some(AnnounceVolumeRestore::Master { pct: pre_pct, level })
+        } else if self.used_alice_fallback {
+            self.pre_level.map(|to| AnnounceVolumeRestore::Alice {
+                expected: self.target_level,
+                to,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+static ANNOUNCE_VOL: Mutex<Option<AnnounceVol>> = Mutex::new(None);
+static ANNOUNCE_VOL_NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) struct AnnounceVolumeGuard {
+    id: u64,
+}
+
+impl Drop for AnnounceVolumeGuard {
+    fn drop(&mut self) {
+        announce_vol_end(self.id);
+    }
+}
+
+pub fn is_announce_vol_active() -> bool {
+    ANNOUNCE_VOL.lock().unwrap().is_some()
+}
+
+fn announce_active_level() -> Option<f64> {
+    let st = ANNOUNCE_VOL.lock().unwrap();
+    st.as_ref()
+        .filter(|a| a.applied_master_pct.is_some())
+        .map(|a| a.target_level as f64)
+}
+
+fn announce_pre_level() -> Option<i64> {
+    let st = ANNOUNCE_VOL.lock().unwrap();
+    let a = st.as_ref()?;
+    a.applied_master_pct?;
+    a.pre_level
+        .or_else(|| a.pre_master_pct.map(|pct| master_level_from_pct(pct).round() as i64))
+}
+
+fn announce_needs_change(pre_level: Option<i64>, target: i64, alarm: bool, muted: bool) -> bool {
+    !alarm && !muted && pre_level != Some(target)
+}
+
+fn announce_marker_path() -> std::path::PathBuf {
+    #[cfg(test)]
+    return std::env::temp_dir().join(format!("jarvisd-announce-test-{}", std::process::id()));
+    #[cfg(not(test))]
+    std::env::temp_dir().join("jarvisd-announce-master")
+}
+
+fn save_announce_marker(pre_pct: i64, applied_pct: i64) {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    if let Ok(mut file) = options.open(announce_marker_path()) {
+        let _ = write!(file, "{pre_pct} {applied_pct}");
+    }
+}
+
+fn clear_announce_marker() {
+    let _ = std::fs::remove_file(announce_marker_path());
+}
+
+/// Что вернуть в Master по метке прерванного объявления (оно может быть как тише, так и громче).
+fn stale_announce_restore(marker: &str, now_pct: i64) -> Option<i64> {
+    let mut it = marker.split_whitespace().map(|v| v.parse::<i64>().ok());
+    let (pre, applied) = (it.next()??, it.next()??);
+    if it.next().is_some() || !(0..=100).contains(&pre) || !(0..=100).contains(&applied) {
+        return None;
+    }
+    (now_pct.abs_diff(applied) <= 1 && pre != now_pct).then_some(pre)
+}
+
+/// При старте: если прошлый запуск упал во время объявления, не оставлять временную громкость.
+pub fn recover_stale_announce() {
+    use std::io::Read;
+    let path = announce_marker_path();
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let Ok(file) = options.open(&path) else { return };
+    let Ok(meta) = file.metadata() else { return };
+    if !meta.is_file() || meta.len() > 16 { return; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 { return; }
+    }
+    let mut marker = String::new();
+    if file.take(17).read_to_string(&mut marker).is_err() { return; }
+    let _ = std::fs::remove_file(&path);
+    if is_announce_vol_active() || is_alarm_vol_active() {
+        return;
+    }
+    let Some((now, _)) = master_state() else { return };
+    if let Some(pre) = stale_announce_restore(&marker, now)
+        && amixer_set(&[&format!("{pre}%")]).is_ok()
+    {
+        log::info!("громкость колонки возвращена после прерванного объявления: {now}% → {pre}%");
+    }
+}
+
+/// Временно выставить громкость объявления (1..10). При наличии ALSA Master меняет его напрямую
+/// без сигналов подтверждения и цифр на экране; Алиса используется только как запасной путь.
+pub(crate) fn announce_vol_begin(target_level: i64) -> Option<AnnounceVolumeGuard> {
+    let target = target_level.clamp(1, 10);
+    let _write = VOLUME_WRITE.lock().unwrap();
+    if is_alarm_vol_active() || is_muted() {
+        return None;
+    }
+    duck_end();
+    let _ = announce_vol_end_locked();
+    let pre_level = speaker_volume();
+    if !announce_needs_change(pre_level, target, false, false) {
+        return None;
+    }
+    let pre_master_pct = master_percent();
+    let alice_worker_active = VOL.lock().unwrap().busy;
+    let id = ANNOUNCE_VOL_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    if !alice_worker_active
+        && let Some(pre_pct) = pre_master_pct
+    {
+        let target_pct = direct_master_pct(target);
+        if (pre_pct - target_pct).abs() <= 1 {
+            return None;
+        }
+        if let Ok(applied) = amixer_set_read(&format!("{target_pct}%")) {
+            let applied_pct = applied.unwrap_or(target_pct);
+            save_announce_marker(pre_pct, applied_pct);
+            crate::vqe_ctl::set_volume(target);
+            *ANNOUNCE_VOL.lock().unwrap() = Some(AnnounceVol {
+                id,
+                pre_master_pct: Some(pre_pct),
+                applied_master_pct: Some(applied_pct),
+                target_level: target,
+                pre_level,
+                used_alice_fallback: false,
+            });
+            log::info!("объявление: временная громкость Master {pre_pct}% → {applied_pct}% (уровень {target})");
+            return Some(AnnounceVolumeGuard { id });
+        }
+    }
+    // Без исходного уровня возврат через Алису невозможен. Не перезаписываем
+    // незавершённую ручную регулировку или сохранённый уровень прямого выхода.
+    if pre_level.is_none() || alice_worker_active || !is_alice_available() || mini1_direct_active()
+        || apply_volume_level(target).is_err() {
+        return None;
+    }
+    *ANNOUNCE_VOL.lock().unwrap() = Some(AnnounceVol {
+        id,
+        pre_master_pct: None,
+        applied_master_pct: None,
+        target_level: target,
+        pre_level,
+        used_alice_fallback: true,
+    });
+    drop(_write);
+    service_volume_changed(target * 10);
+    Some(AnnounceVolumeGuard { id })
+}
+
+fn announce_vol_end(id: u64) {
+    let _write = VOLUME_WRITE.lock().unwrap();
+    let taken = {
+        let mut st = ANNOUNCE_VOL.lock().unwrap();
+        if st.as_ref().is_some_and(|a| a.id == id) {
+            st.take()
+        } else {
+            None
+        }
+    };
+    let Some(a) = taken else { return };
+    let alice_restore = restore_announce_locked(&a);
+    drop(_write);
+    if let Some(to) = alice_restore {
+        service_volume_changed(to.clamp(0, 10) * 10);
+    }
+}
+
+fn announce_vol_end_locked() -> Option<i64> {
+    let a = ANNOUNCE_VOL.lock().unwrap().take()?;
+    restore_announce_locked(&a)
+}
+
+fn restore_announce_locked(a: &AnnounceVol) -> Option<i64> {
+    clear_announce_marker();
+    let current_pct = a.applied_master_pct.and_then(|_| master_percent());
+    match a.restore_target(current_pct) {
+        Some(AnnounceVolumeRestore::Master { pct, level }) => {
+            match amixer_set(&[&format!("{pct}%")]) {
+                Ok(()) => {
+                    crate::vqe_ctl::set_volume(level);
+                    log::info!("объявление: громкость колонки возвращена к Master {pct}%");
+                }
+                Err(e) => log::warn!("объявление: не удалось вернуть громкость колонки к Master {pct}%: {e}"),
+            }
+            None
+        }
+        Some(AnnounceVolumeRestore::Alice { expected, to }) => {
+            if speaker_volume() == Some(expected) && apply_volume_level(to).is_ok() {
+                Some(to)
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+fn cancel_announce_vol_restore(only_master: bool) {
+    let removed = {
+        let mut st = ANNOUNCE_VOL.lock().unwrap();
+        if st.as_ref().is_some_and(|a| !only_master || !a.used_alice_fallback) {
+            st.take().is_some()
+        } else {
+            false
+        }
+    };
+    if removed {
+        clear_announce_marker();
+    }
+}
+
 pub fn is_alarm_vol_active() -> bool {
     ALARM_VOL.lock().unwrap().is_some()
 }
@@ -1576,6 +1852,7 @@ pub fn alarm_vol_begin(target_level: u8, fade_in_s: u16) -> bool {
     let _write = VOLUME_WRITE.lock().unwrap();
     let target_level = target_level.clamp(1, 10);
     duck_end();
+    let _ = announce_vol_end_locked();
     let existing = {
         let st = ALARM_VOL.lock().unwrap();
         st.as_ref().map(|a| (a.pre_master_pct, a.pre_level, a.pre_muted))
@@ -1804,13 +2081,6 @@ pub fn set_alice_volume(lvl: i64) -> Result<(), String> {
     note_user_volume_change();
     set_volume_internal(lvl, false)?;
     volume_changed(lvl.clamp(0, 10) * 10);
-    Ok(())
-}
-
-/// Служебная запись громкости (анонс HA, возврат после него): ночной режим не отменяет.
-pub(crate) fn set_alice_volume_quiet(lvl: i64) -> Result<(), String> {
-    set_volume_internal(lvl, false)?;
-    service_volume_changed(lvl.clamp(0, 10) * 10);
     Ok(())
 }
 
@@ -2057,6 +2327,9 @@ pub fn speaker_level() -> f64 {
     if let Some(level) = alarm_active_level() {
         return level;
     }
+    if let Some(level) = announce_active_level() {
+        return level;
+    }
     if let Some(level) = ducked_level() {
         return level;
     }
@@ -2178,6 +2451,7 @@ static NIGHT_ACTIVE: OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = OnceLock::n
 /// ночной режим по громкости до конца окна; служебные записи его не вызывают.
 /// Должен вызываться до захвата `VOLUME_WRITE`.
 pub fn note_user_volume_change() {
+    cancel_announce_vol_restore(false);
     if is_alarm_vol_active() {
         return;
     }
@@ -2222,7 +2496,7 @@ fn night_cap_checked(store: &Store) -> bool {
     let _ = state.sync(
         night,
         cap,
-        is_alarm_vol_active(),
+        is_alarm_vol_active() || is_announce_vol_active(),
         || speaker_volume(),
         |lvl| set_volume_internal(lvl, true),
     );
@@ -3100,5 +3374,121 @@ mod voice_step_tests {
         assert!(!proc_net_has_listener(&time_wait, 9875));
         assert!(!proc_net_has_listener(&other_port, 9875));
         assert!(!proc_net_has_listener(hdr, 9875));
+    }
+
+    #[test]
+    fn announce_volume_restore_preserves_exact_pre_master_and_user_changes() {
+        let master = AnnounceVol {
+            id: 1,
+            pre_master_pct: Some(50),
+            applied_master_pct: Some(35),
+            target_level: 3,
+            pre_level: Some(5),
+            used_alice_fallback: false,
+        };
+        assert_eq!(master.restore_target(Some(35)), Some(AnnounceVolumeRestore::Master { pct: 50, level: 5 }));
+        assert_eq!(master.restore_target(Some(34)), Some(AnnounceVolumeRestore::Master { pct: 50, level: 5 }));
+        assert_eq!(master.restore_target(Some(36)), Some(AnnounceVolumeRestore::Master { pct: 50, level: 5 }));
+        assert_eq!(master.restore_target(Some(40)), None);
+        assert_eq!(master.restore_target(None), None);
+
+        let alice = AnnounceVol {
+            id: 2,
+            pre_master_pct: None,
+            applied_master_pct: None,
+            target_level: 6,
+            pre_level: Some(4),
+            used_alice_fallback: true,
+        };
+        assert_eq!(alice.restore_target(None), Some(AnnounceVolumeRestore::Alice { expected: 6, to: 4 }));
+        assert_eq!(
+            AnnounceVol { pre_level: None, ..alice }.restore_target(None),
+            None
+        );
+    }
+
+    #[test]
+    fn announce_volume_skips_same_level_alarm_and_muted() {
+        assert!(announce_needs_change(Some(5), 3, false, false));
+        assert!(announce_needs_change(None, 3, false, false));
+        assert!(!announce_needs_change(Some(3), 3, false, false));
+        assert!(!announce_needs_change(Some(5), 3, true, false));
+        assert!(!announce_needs_change(Some(5), 3, false, true));
+    }
+
+    #[test]
+    fn announce_volume_cancel_suppresses_restore_and_respects_mode() {
+        *ANNOUNCE_VOL.lock().unwrap() = Some(AnnounceVol {
+            id: 10,
+            pre_master_pct: Some(50),
+            applied_master_pct: Some(35),
+            target_level: 3,
+            pre_level: Some(5),
+            used_alice_fallback: false,
+        });
+        save_announce_marker(50, 35);
+        // Старый guard не должен завершать новое объявление.
+        drop(AnnounceVolumeGuard { id: 9 });
+        assert!(is_announce_vol_active());
+        cancel_announce_vol_restore(true);
+        assert!(!is_announce_vol_active());
+        assert!(!announce_marker_path().exists());
+
+        *ANNOUNCE_VOL.lock().unwrap() = Some(AnnounceVol {
+            id: 11,
+            pre_master_pct: None,
+            applied_master_pct: None,
+            target_level: 6,
+            pre_level: Some(4),
+            used_alice_fallback: true,
+        });
+        cancel_announce_vol_restore(true);
+        assert!(is_announce_vol_active());
+        cancel_announce_vol_restore(false);
+        assert!(!is_announce_vol_active());
+    }
+
+    #[test]
+    fn stale_announce_marker_restores_quieter_and_louder_untouched_master() {
+        assert_eq!(stale_announce_restore("70 45", 45), Some(70));
+        assert_eq!(stale_announce_restore("70 45", 46), Some(70));
+        assert_eq!(stale_announce_restore("40 75", 75), Some(40));
+        assert_eq!(stale_announce_restore("40 75", 74), Some(40));
+        assert_eq!(stale_announce_restore("70 45", 60), None);
+        assert_eq!(stale_announce_restore("70 70", 70), None);
+        assert_eq!(stale_announce_restore("мусор", 45), None);
+        assert_eq!(stale_announce_restore("", 45), None);
+        for bad in ["120 45", "-1 45", "90 45 12", "80 -9223372036854775808"] {
+            assert_eq!(stale_announce_restore(bad, 45), None);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn announce_volume_live_master_roundtrip() {
+        let pre_pct = master_percent().expect("ALSA Master должен быть доступен на колонке");
+        let target = if master_level_from_pct(pre_pct).round() as i64 == 3 { 5 } else { 3 };
+        let expected_pct = direct_master_pct(target);
+        let t0 = Instant::now();
+        let guard = announce_vol_begin(target).expect("должен примениться временный уровень Master");
+        let begin_ms = t0.elapsed().as_millis();
+        assert!(is_announce_vol_active());
+        assert_eq!(announce_active_level(), Some(target as f64));
+        let during_pct = master_percent().expect("Master читается во время объявления");
+        assert!(
+            (during_pct - expected_pct).abs() <= 1,
+            "ожидался Master ~{expected_pct}%, получен {during_pct}%"
+        );
+        assert!(announce_marker_path().exists(), "метка восстановления должна существовать");
+        let t1 = Instant::now();
+        drop(guard);
+        let restore_ms = t1.elapsed().as_millis();
+        assert!(!is_announce_vol_active());
+        assert!(!announce_marker_path().exists(), "метка восстановления должна быть удалена");
+        let after_pct = master_percent().expect("Master читается после возврата");
+        assert_eq!(after_pct, pre_pct, "Master должен вернуться ровно к исходному {pre_pct}%");
+        println!(
+            "announce_volume_live_master_roundtrip ok: pre={pre_pct}% -> during={during_pct}% (level {target}, {begin_ms}ms) -> after={after_pct}% ({restore_ms}ms)"
+        );
     }
 }

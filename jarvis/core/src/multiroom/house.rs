@@ -160,7 +160,7 @@ pub(crate) fn on_local_volume_changed(percent: i64) {
     if !is_volume_sync_active(&g) {
         return;
     }
-    if crate::speakervol::is_alarm_vol_active() || crate::speakervol::is_ducked() {
+    if crate::speakervol::is_alarm_vol_active() || crate::speakervol::is_announce_vol_active() || crate::speakervol::is_ducked() {
         return;
     }
     let pct = percent.clamp(0, 100);
@@ -927,7 +927,7 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
             let Some(g) = current().filter(|g| g.cfg.key == key && is_volume_sync_active(g)) else {
                 return link.answer(Err(LOST.into())).await;
             };
-            if app.timers.is_ringing() || crate::speakervol::is_alarm_vol_active() {
+            if app.timers.is_ringing() || crate::speakervol::is_alarm_vol_active() || crate::speakervol::is_announce_vol_active() {
                 return link.answer(Ok("Занято".into())).await;
             }
             let pct = percent.clamp(0, 100);

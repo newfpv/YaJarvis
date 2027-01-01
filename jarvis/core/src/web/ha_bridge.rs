@@ -305,7 +305,10 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
         .or_else(|| saved.as_ref().map(|p| p.volume))
         .or_else(|| (!phrase_id.is_empty() || req.cache == Some(true) || saved.is_some()).then_some(DEFAULT_HA_PHRASE_VOLUME))
         .filter(|&v| v != 0)
-        .map(|v| v.clamp(1, 10));
+        .map(|v| app.store.with(|s| {
+            let cap = if s.is_night() { s.night.speaker.clamp(1, 10) } else { 10 };
+            v.clamp(1, cap)
+        }));
     let force = req.force;
     let rewrite_as_jarvis = req.rewrite_as_jarvis;
     let saved_phrase_id = saved.as_ref().map(|p| p.id.clone());
@@ -314,14 +317,6 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
     impl Drop for RestoreLed<'_> {
         fn drop(&mut self) {
             self.0.engine.leds.configure(&self.0.store.led_for());
-        }
-    }
-    struct RestoreVol(Option<i64>);
-    impl Drop for RestoreVol {
-        fn drop(&mut self) {
-            if let Some(old) = self.0.take() {
-                let _ = crate::speakervol::set_alice_volume_quiet(old);
-            }
         }
     }
     enum AnnounceOutcome {
@@ -364,13 +359,7 @@ pub async fn announce(State(app): State<App>, Json(req): Json<AnnounceReq>) -> R
         } else {
             None
         };
-        let _vol_guard = if let Some(v) = target_vol {
-            let old = crate::speakervol::speaker_volume();
-            let _ = crate::speakervol::set_alice_volume_quiet(v);
-            Some(RestoreVol(old))
-        } else {
-            None
-        };
+        let _vol_guard = target_vol.and_then(crate::speakervol::announce_vol_begin);
         if let Some(kind) = chime_kind {
             engine.play_sound(kind);
         }

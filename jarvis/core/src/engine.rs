@@ -7854,6 +7854,11 @@ impl Engine {
                     if !gate.accept(is_loud, Instant::now()) {
                         continue;
                     }
+                    // Фраза кончилась, ждём только очередь. ChatGPT дальше шлёт тишину в темпе речи:
+                    // с ней очередь вывода, запустившегося с опозданием, не опустела бы до SAY_MAX.
+                    if heard && !is_loud && quiet_since.elapsed() >= opts.silence_done {
+                        continue;
+                    }
                     if !started {
                         if !is_loud {
                             continue;
@@ -11024,6 +11029,69 @@ end}"#).unwrap();
                 "{res:?}"
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 01.01.2027, Станция 1: после «напомнить через час» кольцо горело и колонка не слышала имя.
+    /// Вывод звука запускался с опозданием, а тишина от ChatGPT не давала очереди опустеть.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn local_reply_ends_while_chatgpt_keeps_sending_silence() {
+        use std::{os::unix::fs::PermissionsExt, sync::{Arc, Mutex, mpsc}, time::{Duration, Instant}};
+        struct Clocked {
+            dialog: crate::session::Dialog,
+            tx: Mutex<Option<mpsc::SyncSender<Vec<i16>>>>,
+        }
+        impl crate::session::Session for Clocked {
+            fn feed(&self, _pcm: &[i16]) {}
+            fn take_audio(&self) -> Option<mpsc::Receiver<Vec<i16>>> { None }
+            fn rate(&self) -> usize { 24_000 }
+            fn ready(&self, _timeout: Duration) -> Result<(), String> { Ok(()) }
+            fn say(&self, _text: &str) -> Result<(), String> {
+                let Some(tx) = self.tx.lock().unwrap().take() else { return Ok(()) };
+                std::thread::spawn(move || {
+                    let start = Instant::now();
+                    for i in 0u32.. {
+                        std::thread::sleep((Duration::from_millis(20) * i).saturating_sub(start.elapsed()));
+                        // 0,3 с модель думает, 0,6 с говорит, дальше тишина без конца.
+                        let level = if (15..45).contains(&i) { 6000 } else { 0 };
+                        if tx.send(vec![level; 480]).is_err() { return; }
+                    }
+                });
+                Ok(())
+            }
+            fn close(&self) {}
+            fn dialog(&self) -> &crate::session::Dialog { &self.dialog }
+        }
+
+        let dir = std::env::temp_dir().join(format!("jarvis-silent-tail-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Вывод запускается секунду и дальше играет в темпе речи: 9600 байт — это 0,1 с.
+        let helper = dir.join("mini1-pcm");
+        std::fs::write(&helper, "#!/bin/sh\nsleep 1\nwhile [ \"$(head -c 9600 | wc -c)\" -eq 9600 ]; do sleep 0.1; done\n").unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let engine = test_engine_with_player(&dir, &dir);
+        let profile = crate::settings::Profile { engine: "chatgpt".into(), voice: "cove".into(), ..Default::default() };
+        let (tx, rx) = mpsc::sync_channel(512);
+        let sess = Clocked {
+            dialog: crate::session::Dialog::new(Arc::new(super::Journal::default()), "chatgpt", "gpt-live"),
+            tx: Mutex::new(Some(tx)),
+        };
+        let epoch = engine.speech_epoch.load(super::Ordering::SeqCst);
+        let speaker = engine.clone();
+        let reply = std::thread::spawn(move || {
+            speaker.play_said_on_open(&sess, &rx, &profile, "Удалил напоминание.", None, epoch)
+        });
+        let start = Instant::now();
+        while !reply.is_finished() && start.elapsed() < Duration::from_secs(15) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let ended = reply.is_finished();
+        engine.speech_epoch.fetch_add(1, super::Ordering::SeqCst);
+        let result = reply.join().unwrap();
+        assert!(ended, "ответ не закончился: колонка не слышала бы имя ещё пять минут");
+        assert!(start.elapsed() > Duration::from_millis(1600), "фразу не обрываем: {:?}", start.elapsed());
+        assert_eq!(result, Ok(()));
         let _ = std::fs::remove_dir_all(dir);
     }
 

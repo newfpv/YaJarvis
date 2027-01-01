@@ -357,6 +357,7 @@ mod tests {
         replace_identity: bool,
         change_unrelated: bool,
         external_after_save: bool,
+        external_before_first_read: bool,
         external_during_flag: bool,
         save_reads: Option<usize>,
     }
@@ -374,6 +375,7 @@ mod tests {
                 replace_identity: false,
                 change_unrelated: false,
                 external_after_save: false,
+                external_before_first_read: false,
                 external_during_flag: false,
                 save_reads: None,
             }
@@ -390,7 +392,13 @@ mod tests {
         fn config(&mut self) -> Result<String, String> {
             if let Some(reads) = self.save_reads.as_mut() {
                 *reads += 1;
-                if *reads == 2 {
+                if *reads
+                    == if self.external_before_first_read {
+                        1
+                    } else {
+                        2
+                    }
+                {
                     self.raw = self.raw.replacen("priority=5", "priority=23", 1);
                 }
             }
@@ -398,7 +406,7 @@ mod tests {
         }
         fn save(&mut self) -> Result<(), String> {
             self.commands.push(Call::Save);
-            if self.external_after_save {
+            if self.external_after_save || self.external_before_first_read {
                 self.save_reads = Some(0);
             }
             self.raw = render(&self.now, &runtime_flags(&self.now));
@@ -524,7 +532,7 @@ mod tests {
         assert!(view_raw(&b.now, &b.raw).unwrap().current_only);
     }
     #[test]
-    fn false_save_ok_changed_semantics_restores_file_and_runtime() {
+    fn unknown_first_save_semantics_preserves_file_and_restores_runtime() {
         for mode in ["priority", "credential"] {
             let mut b = FakePolicy::new();
             for row in &mut b.now.networks {
@@ -535,10 +543,10 @@ mod tests {
             let req = b.request(PolicyChoice::CurrentOnly);
             b.corrupt_save = Some(mode);
             let err = reconcile_with(&mut b, &req).unwrap_err();
-            assert!(err.contains("Исходные параметры восстановлены"));
-            assert_eq!(b.raw, raw);
+            assert!(err.contains("проверьте"));
+            assert_ne!(b.raw, raw);
             assert_eq!(b.now.networks, original.networks);
-            assert!(b.commands.contains(&Call::Save) && b.commands.contains(&Call::Restore));
+            assert!(b.commands.contains(&Call::Save) && !b.commands.contains(&Call::Restore));
             assert!(!err.contains("fixture passphrase"));
         }
     }
@@ -631,5 +639,15 @@ mod tests {
         let view = view_raw(&b.now, &b.raw).unwrap();
         assert_eq!(view.state, "runtime_profiles_differ");
         assert!(view.revision.is_none() && !view.can_current_only && !view.can_restore_saved);
+    }
+    #[test]
+    fn external_file_change_before_first_post_save_read_is_not_owned() {
+        let mut b = FakePolicy::new();
+        let req = b.request(PolicyChoice::CurrentOnly);
+        b.external_before_first_read = true;
+        let err = reconcile_with(&mut b, &req).unwrap_err();
+        assert!(err.contains("проверьте"));
+        assert_eq!(b.commands, [Call::Save]);
+        assert!(b.raw.contains("priority=23"));
     }
 }

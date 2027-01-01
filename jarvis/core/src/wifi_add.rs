@@ -578,7 +578,10 @@ impl Manager {
                 let deadline = clock.now() + Duration::from_secs(30);
                 let Some(id) = owned else {
                     let now = rollback_snapshot(b, clock, deadline)?;
-                    if now.revision() == original.revision() && now.ready(previous) {
+                    if clock.now() < deadline
+                        && now.revision() == original.revision()
+                        && now.ready(previous)
+                    {
                         return Ok(now.status.ip);
                     }
                     return Err(
@@ -603,10 +606,14 @@ impl Manager {
                 if b.config()? != saved {
                     return Err("Не удалось подтвердить восстановление настроек".into());
                 }
-                if !selected && after.ready(previous) {
+                if clock.now() < deadline && !selected && after.ready(previous) {
                     return Ok(after.status.ip);
                 }
-                if selected && after.ready(previous) && (after.interface_ip != rollback_ip || gap) {
+                if clock.now() < deadline
+                    && selected
+                    && after.ready(previous)
+                    && (after.interface_ip != rollback_ip || gap)
+                {
                     return Ok(after.status.ip);
                 }
                 while clock.now() < deadline {
@@ -615,7 +622,8 @@ impl Manager {
                         if !flag_changes(&original, &now, previous)?.is_empty() {
                             return Err("Параметры прежней сети изменились".into());
                         }
-                        if now.ready(previous)
+                        if clock.now() < deadline
+                            && now.ready(previous)
                             && (!selected || now.interface_ip != rollback_ip || gap)
                         {
                             return Ok(now.status.ip);
@@ -674,9 +682,12 @@ mod tests {
         changed_old: bool,
         bad_ip: bool,
         snapshot_errors: std::rc::Rc<std::cell::Cell<usize>>,
+        late_read: std::rc::Rc<std::cell::Cell<bool>>,
+        shared_clock: Option<std::rc::Rc<std::cell::Cell<Instant>>>,
         fail_after_allocate: bool,
         replace_after_allocate: bool,
         external_after_save: bool,
+        external_before_first_read: bool,
         save_reads: Option<usize>,
     }
     impl FakeAdd {
@@ -691,9 +702,12 @@ mod tests {
                 changed_old: false,
                 bad_ip: false,
                 snapshot_errors: Default::default(),
+                late_read: Default::default(),
+                shared_clock: None,
                 fail_after_allocate: false,
                 replace_after_allocate: false,
                 external_after_save: false,
+                external_before_first_read: false,
                 save_reads: None,
             }
         }
@@ -703,6 +717,11 @@ mod tests {
             if self.snapshot_errors.get() > 0 {
                 self.snapshot_errors.set(self.snapshot_errors.get() - 1);
                 return Err("temporary snapshot error".into());
+            }
+            if self.late_read.replace(false)
+                && let Some(clock) = self.shared_clock.as_ref()
+            {
+                clock.set(clock.get() + Duration::from_secs(31));
             }
             Ok(self.s.clone())
         }
@@ -747,7 +766,13 @@ mod tests {
         fn config(&mut self) -> Result<String, String> {
             if let Some(reads) = self.save_reads.as_mut() {
                 *reads += 1;
-                if *reads == 2 {
+                if *reads
+                    == if self.external_before_first_read {
+                        1
+                    } else {
+                        2
+                    }
+                {
                     self.raw =
                         self.raw
                             .replacen("ssid=\"Дом\"\n", "ssid=\"Дом\"\npriority=29\n", 1);
@@ -757,7 +782,7 @@ mod tests {
         }
         fn save(&mut self) -> Result<(), String> {
             self.commands.push("save");
-            if self.external_after_save {
+            if self.external_after_save || self.external_before_first_read {
                 self.save_reads = Some(0);
             }
             self.raw = if self.wrong_saved {
@@ -861,13 +886,14 @@ mod tests {
     }
     #[test]
     fn add_external_file_drift_after_own_save_is_not_overwritten() {
-        for mode in ["verified", "false-ok", "lost-reply"] {
+        for mode in ["verified", "false-ok", "lost-reply", "first-read-drift"] {
             let s = original();
             let req = request("Новая", Security::WpaPsk, "safe passphrase");
             let mgr = Manager::default();
             let op = mgr.begin_add(&s, &req).unwrap();
             let mut b = FakeAdd::new();
-            b.external_after_save = true;
+            b.external_after_save = mode != "first-read-drift";
+            b.external_before_first_read = mode == "first-read-drift";
             b.wrong_saved = mode == "false-ok";
             b.bad_save = mode == "lost-reply";
             let mut clock = TestClock(Instant::now());
@@ -894,6 +920,27 @@ mod tests {
         mgr.run_add_with(s, req, &mut b, &mut clock, |_| {});
         assert_eq!(mgr.operation().unwrap().phase, Phase::Failed);
         assert_eq!(b.commands, ["allocate"]);
+    }
+    #[test]
+    fn late_rollback_read_still_removes_owned_profile_without_claiming_timely_success() {
+        let s = original();
+        let req = request("Новая", Security::WpaPsk, "safe passphrase");
+        let mgr = Manager::default();
+        let op = mgr.begin_add(&s, &req).unwrap();
+        let mut b = FakeAdd::new();
+        let time = std::rc::Rc::new(std::cell::Cell::new(Instant::now()));
+        b.shared_clock = Some(time.clone());
+        let late = b.late_read.clone();
+        let mut clock = super::super::tests::SharedClock(time);
+        mgr.run_add_with(s.clone(), req, &mut b, &mut clock, |ip| {
+            if ip == "192.168.20.2" {
+                late.set(true);
+                mgr.decide(op.id, false).unwrap();
+            }
+        });
+        assert_eq!(mgr.operation().unwrap().phase, Phase::Failed);
+        assert!(b.commands.contains(&"remove-owned"));
+        assert_eq!(b.s.networks, s.networks);
     }
     #[test]
     fn direct_add_only_persists_after_confirm_and_preserves_flags() {
@@ -949,9 +996,22 @@ mod tests {
                     }
                 }
             });
-            assert_eq!(mgr.operation().unwrap().phase, Phase::RolledBack, "{mode}");
+            let unknown = mode == "wrong-saved" || mode == "changed-old";
+            assert_eq!(
+                mgr.operation().unwrap().phase,
+                if unknown {
+                    Phase::Failed
+                } else {
+                    Phase::RolledBack
+                },
+                "{mode}"
+            );
             assert_eq!(b.s.networks, s.networks, "{mode}");
-            assert_eq!(b.raw, BASE, "{mode}");
+            if unknown {
+                assert_ne!(b.raw, BASE);
+            } else {
+                assert_eq!(b.raw, BASE, "{mode}");
+            }
             assert_eq!(
                 b.commands.iter().filter(|c| **c == "remove-owned").count(),
                 1,
@@ -961,10 +1021,7 @@ mod tests {
                 b.commands.contains(&"save"),
                 mode == "save-fail" || mode == "wrong-saved" || mode == "changed-old"
             );
-            assert_eq!(
-                b.commands.contains(&"restore-file"),
-                mode == "save-fail" || mode == "wrong-saved" || mode == "changed-old"
-            );
+            assert_eq!(b.commands.contains(&"restore-file"), mode == "save-fail");
         }
     }
     #[test]

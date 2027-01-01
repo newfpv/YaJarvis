@@ -171,15 +171,14 @@ fn rollback_snapshot(
     clock: &mut impl Clock,
     deadline: Instant,
 ) -> Result<Snapshot, String> {
+    // One bounded read is still useful for safe cleanup even if a previous command
+    // consumed the budget. Only transient failures are retried while time remains.
     loop {
+        if let Ok(now) = b.snapshot() {
+            return Ok(now);
+        }
         if clock.now() >= deadline {
             return Err("Не удалось прочитать сети для безопасного отката".into());
-        }
-        if let Ok(now) = b.snapshot() {
-            if clock.now() >= deadline {
-                return Err("Не удалось прочитать сети для безопасного отката".into());
-            }
-            return Ok(now);
         }
         clock.sleep(Duration::from_millis(500));
     }
@@ -218,6 +217,7 @@ impl ConfigBackend for FileConfig {
 }
 struct SaveObservation {
     bytes: Option<String>,
+    owned: bool,
     verified: bool,
 }
 impl SaveObservation {
@@ -232,8 +232,14 @@ fn save_observed(b: &mut impl ConfigBackend, verify: impl FnOnce(&str) -> bool) 
     // Read even on a lost/error reply; bytes immediately after our attempt are the only
     // available ownership witness. They are never exposed or logged.
     let bytes = b.config().ok();
-    let verified = result.is_ok() && bytes.as_deref().is_some_and(verify);
-    SaveObservation { bytes, verified }
+    // A reply is not ownership. Unknown semantic changes may belong to another writer.
+    let owned = bytes.as_deref().is_some_and(verify);
+    let verified = result.is_ok() && owned;
+    SaveObservation {
+        bytes,
+        owned,
+        verified,
+    }
 }
 fn restore_observed_config(
     b: &mut impl ConfigBackend,
@@ -246,6 +252,9 @@ fn restore_observed_config(
     }
     if observation.bytes.as_deref() == Some(saved) {
         return true;
+    }
+    if !observation.owned {
+        return false;
     }
     b.restore_config(saved).is_ok() && b.config().is_ok_and(|raw| raw == saved)
 }
@@ -473,6 +482,9 @@ impl Manager {
                 return Err("Отменено".into());
             }
             if let Ok(now) = b.snapshot() {
+                if clock.now() >= deadline {
+                    break;
+                }
                 gap |= now.interface_ip.is_none();
                 let observed =
                     if now.current() == Ok(target) && (!restored_once || restore_each_ready) {
@@ -482,6 +494,9 @@ impl Manager {
                         now
                     };
                 gap |= observed.interface_ip.is_none();
+                if clock.now() >= deadline {
+                    break;
+                }
                 if observed.ready(target) && (&observed.interface_ip != prior_ip || gap) {
                     accepted = true;
                     break;
@@ -493,7 +508,8 @@ impl Manager {
             return Err("Новая сеть не получила адрес".into());
         }
         let now = restore(b)?;
-        if !now.ready(target) || (&now.interface_ip == prior_ip && !gap) {
+        if clock.now() >= deadline || !now.ready(target) || (&now.interface_ip == prior_ip && !gap)
+        {
             return Err("Не подтверждён новый адрес сети".into());
         }
         Ok((now, gap))
@@ -618,7 +634,8 @@ impl Manager {
                         if now.current() == Ok(previous) {
                             let after = restore_flags(b, &original, previous)?;
                             saw_address_absent |= after.interface_ip.is_none();
-                            if after.ready(previous)
+                            if clock.now() < deadline
+                                && after.ready(previous)
                                 && (after.interface_ip != rollback_ip || saw_address_absent)
                             {
                                 return Ok(after.status.ip);
@@ -835,6 +852,15 @@ mod tests {
             self.0 += duration;
         }
     }
+    pub(super) struct SharedClock(pub(super) std::rc::Rc<std::cell::Cell<Instant>>);
+    impl Clock for SharedClock {
+        fn now(&self) -> Instant {
+            self.0.get()
+        }
+        fn sleep(&mut self, d: Duration) {
+            self.0.set(self.0.get() + d);
+        }
+    }
     struct Fake {
         now: Snapshot,
         commands: Vec<String>,
@@ -846,6 +872,8 @@ mod tests {
         stale_rollback: bool,
         external_replacement: std::rc::Rc<std::cell::Cell<bool>>,
         snapshot_errors: std::rc::Rc<std::cell::Cell<usize>>,
+        slow_target_read: Option<std::rc::Rc<std::cell::Cell<Instant>>>,
+        slow_rollback_flag: Option<std::rc::Rc<std::cell::Cell<Instant>>>,
     }
     impl Fake {
         fn new() -> Self {
@@ -860,6 +888,8 @@ mod tests {
                 stale_rollback: false,
                 external_replacement: Default::default(),
                 snapshot_errors: Default::default(),
+                slow_target_read: None,
+                slow_rollback_flag: None,
             }
         }
     }
@@ -868,6 +898,11 @@ mod tests {
             if self.snapshot_errors.get() > 0 {
                 self.snapshot_errors.set(self.snapshot_errors.get() - 1);
                 return Err("temporary snapshot error".into());
+            }
+            if self.now.status.id == Some(7)
+                && let Some(clock) = self.slow_target_read.take()
+            {
+                clock.set(clock.get() + Duration::from_secs(46));
             }
             let mut snapshot = self.now.clone();
             if self.external_replacement.get() {
@@ -930,6 +965,12 @@ mod tests {
             if self.refuse_flag {
                 return Err("test flag refused".into());
             }
+            if self.now.status.id == Some(3)
+                && id == 9
+                && let Some(clock) = self.slow_rollback_flag.take()
+            {
+                clock.set(clock.get() + Duration::from_secs(31));
+            }
             self.now
                 .networks
                 .iter_mut()
@@ -973,6 +1014,43 @@ mod tests {
         });
         assert_eq!(manager.operation().unwrap().phase, Phase::Failed);
         assert!(!b.commands.iter().any(|c| c == "select 3"));
+    }
+    #[test]
+    fn late_ready_read_does_not_open_confirmation_but_safe_rollback_runs() {
+        let manager = Manager::default();
+        let original = snap();
+        manager.begin(&original, &original.revision(), 7).unwrap();
+        let mut b = Fake::new();
+        let time = std::rc::Rc::new(std::cell::Cell::new(Instant::now()));
+        b.slow_target_read = Some(time.clone());
+        let mut clock = SharedClock(time);
+        let mut ips = vec![];
+        manager.run_with(original.clone(), 7, &mut b, &mut clock, |ip| {
+            ips.push(ip.to_owned())
+        });
+        assert_eq!(manager.operation().unwrap().phase, Phase::RolledBack);
+        assert_eq!(ips, ["192.168.10.2"]);
+        assert_eq!(b.now.networks, original.networks);
+    }
+    #[test]
+    fn late_rollback_flag_restore_is_not_claimed_as_timely_success() {
+        let manager = Manager::default();
+        let original = snap();
+        let op = manager.begin(&original, &original.revision(), 7).unwrap();
+        let mut b = Fake::new();
+        let time = std::rc::Rc::new(std::cell::Cell::new(Instant::now()));
+        b.slow_rollback_flag = Some(time.clone());
+        let mut clock = SharedClock(time);
+        let mut ips = vec![];
+        manager.run_with(original.clone(), 7, &mut b, &mut clock, |ip| {
+            ips.push(ip.to_owned());
+            if ip == "192.168.20.2" {
+                manager.decide(op.id, false).unwrap();
+            }
+        });
+        assert_eq!(manager.operation().unwrap().phase, Phase::Failed);
+        assert_eq!(ips, ["192.168.20.2"]);
+        assert_eq!(b.now.networks, original.networks);
     }
     #[test]
     fn confirmed_switch_is_runtime_only_and_restores_exact_other_flags() {
@@ -1044,14 +1122,14 @@ mod tests {
         raw: String,
         post: String,
         fail: bool,
-        drift: bool,
+        drift_at: Option<usize>,
         reads: usize,
         restored: bool,
     }
     impl ConfigBackend for FakeConfig {
         fn config(&mut self) -> Result<String, String> {
             self.reads += 1;
-            if self.drift && self.reads == 2 {
+            if self.drift_at == Some(self.reads) {
                 self.raw = self.raw.replace("priority=5", "priority=23");
             }
             Ok(self.raw.clone())
@@ -1078,7 +1156,14 @@ mod tests {
         after.networks.remove(1);
         let old = "network={\nssid=\"Дом\"\npriority=5\n}\nnetwork={\nssid=\"Дом\"\nbssid=00:aa:bb:cc:dd:ee\ndisabled=1\n}\nnetwork={\nssid=\"Резерв\"\n}\n";
         let correct = "network={\nssid=\"Дом\"\npriority=5\n}\nnetwork={\nssid=\"Резерв\"\n}\n";
-        for mode in ["ok", "false-ok", "lost-reply", "drift", "roster-drift"] {
+        for mode in [
+            "ok",
+            "false-ok",
+            "lost-reply",
+            "drift",
+            "first-read-drift",
+            "roster-drift",
+        ] {
             let mut file = FakeConfig {
                 raw: old.into(),
                 post: if mode == "false-ok" {
@@ -1087,7 +1172,13 @@ mod tests {
                     correct.into()
                 },
                 fail: mode == "lost-reply",
-                drift: mode == "drift",
+                drift_at: if mode == "drift" {
+                    Some(2)
+                } else if mode == "first-read-drift" {
+                    Some(1)
+                } else {
+                    None
+                },
                 reads: 0,
                 restored: false,
             };
@@ -1101,7 +1192,7 @@ mod tests {
             if mode == "ok" {
                 assert!(result.is_ok());
                 assert!(!file.restored);
-            } else if mode == "false-ok" || mode == "lost-reply" {
+            } else if mode == "lost-reply" {
                 assert_eq!(result.unwrap_err(), FORGET_DISK_RESTORED);
                 assert!(file.restored);
                 assert_eq!(file.raw, old);
@@ -1109,8 +1200,11 @@ mod tests {
             } else {
                 assert_eq!(result.unwrap_err(), FORGET_UNCERTAIN);
                 assert!(!file.restored);
-                if mode == "drift" {
+                if mode == "drift" || mode == "first-read-drift" {
                     assert!(file.raw.contains("priority=23"));
+                }
+                if mode == "false-ok" {
+                    assert!(file.raw.contains("priority=7"));
                 }
             }
         }

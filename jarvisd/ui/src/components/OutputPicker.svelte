@@ -62,8 +62,6 @@
   let btLoading = $state(false);
   let btScanning = $state(false);
   let btConnectingMac = $state("");
-  let btPendingMac = $state("");
-  let btModeSwitching = $state(false);
   let btScanHint = $state("");
   let btRevision = 0;
   let btWriting = $state(false);
@@ -204,7 +202,7 @@
   }
 
   $effect(() => {
-    if (!open) return;
+    if (!open || btWriting || btScanning) return;
     const needPoll =
       (Boolean(btState?.scanning) && !btScanning) ||
       (Boolean(btState?.connecting_mac) && !btConnectingMac);
@@ -230,7 +228,7 @@
   }
 
   async function loadBt(silent = false) {
-    if (btWriting && !silent) return;
+    if (btWriting || btScanning) return;
     const request = ++btRevision;
     btLoading = !silent;
     const wasBusy = Boolean(btState?.scanning || btState?.connecting_mac);
@@ -262,16 +260,7 @@
   async function btAct(action, extra = {}) {
     if (btConnectLocked) return;
     const mac = String(extra?.mac || "").toUpperCase();
-    if (action === "connect") {
-      if (btConnectLocked) return;
-      btConnectingMac = mac;
-    } else if (action === "mode") {
-      if (btModeSwitching) return;
-      btModeSwitching = true;
-    } else if (action === "disconnect" || action === "forget" || action === "device_auto") {
-      if (mac && btPendingMac === mac) return;
-      btPendingMac = mac;
-    }
+    if (action === "connect") btConnectingMac = mac;
     btRevision++;
     btLoading = false;
     btWriting = true;
@@ -283,15 +272,12 @@
       toast(reply?.message || "Готово");
     } catch (err) {
       toast(err?.message || "Ошибка Bluetooth", true);
+      btWriting = false;
       await loadBt(true);
       await refreshOutputs(true);
     } finally {
       btWriting = false;
       if (action === "connect") btConnectingMac = "";
-      else if (action === "mode") btModeSwitching = false;
-      else if (action === "disconnect" || action === "forget" || action === "device_auto") {
-        if (btPendingMac === mac) btPendingMac = "";
-      }
     }
   }
 
@@ -925,7 +911,7 @@
             <button
               class="op-action-btn"
               type="button"
-              disabled={btConnectLocked || btModeSwitching}
+              disabled={btConnectLocked}
               onclick={() => btAct("mode", { mode: "source" })}>
               Включить режим передачи
             </button>

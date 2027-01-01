@@ -71,6 +71,8 @@ pub struct BtStatus {
     pub connections_known: bool,
     #[serde(default)]
     pub idle_timeout_s: u64,
+    #[serde(default)]
+    pub sync_volume: bool,
     pub mode: String,
     pub codec_quality: String,
     pub auto_connect: bool,
@@ -508,7 +510,7 @@ pub fn output_pcm_for(role: AudioRole) -> Option<String> {
     if role != AudioRole::Music && is_source_mode() {
         let pcms = audio_pcms();
         let mut rt = RUNTIME.write().unwrap();
-        let selected = select_output(&pcms, &rt.active_mac);
+        let selected = configured_output(&pcms, &rt.active_mac, rt.auto_connect, &rt.saved);
         rt.set_output(selected);
         return output_pcm_from(&rt, role);
     }
@@ -742,6 +744,25 @@ fn parse_bluealsa_pcms(raw: &str) -> Vec<AudioPcms> {
 fn select_output<'a>(pcms: &'a [AudioPcms], preferred: &str) -> Option<&'a AudioPcms> {
     let preferred = normalize_mac(preferred);
     pcms.iter().max_by_key(|p| (p.a2dp, Some(&p.mac) == preferred.as_ref()))
+}
+
+/// При пропаже выбранного выхода не используем случайный PCM другого устройства.
+/// Исключение — сохранённые приёмники, для которых включено автоподключение.
+fn configured_output<'a>(
+    pcms: &'a [AudioPcms], preferred: &str, auto: bool, saved: &[BtSavedDevice],
+) -> Option<&'a AudioPcms> {
+    if let Some(mac) = normalize_mac(preferred) {
+        if let Some(pcm) = pcms.iter().find(|p| p.mac == mac) {
+            return Some(pcm);
+        }
+    } else if saved.is_empty() && pcms.len() == 1 {
+        return select_output(pcms, "");
+    }
+    if !auto { return None; }
+    saved.iter().filter(|d| d.auto_connect)
+        .filter_map(|d| normalize_mac(&d.mac))
+        .filter_map(|mac| pcms.iter().find(|p| p.mac == mac))
+        .max_by_key(|p| p.a2dp)
 }
 
 pub fn parse_managed_devices(raw: &str) -> Vec<DeviceInfo> {
@@ -1924,7 +1945,7 @@ pub fn spawn_supervisor(store: crate::settings::Store, mic: Arc<crate::audio::Mi
 
                 let Ok(_guard) = CONNECT_LOCK.try_lock() else { continue };
                 let pcms = audio_pcms();
-                let mut output = select_output(&pcms, &s.bt_active_mac).cloned();
+                let mut output = configured_output(&pcms, &s.bt_active_mac, s.bt_auto_connect, &s.bt_devices).cloned();
                 // Invalidate a vanished endpoint before a potentially slow reconnect.
                 RUNTIME.write().unwrap().set_output(output.as_ref());
                 let need_music = s.bt_route_music || !s.bt_route_mic;
@@ -1958,6 +1979,10 @@ pub fn spawn_supervisor(store: crate::settings::Store, mic: Arc<crate::audio::Mi
                     output.as_ref().is_some_and(|_| rt.connected_name.is_empty() || rt.connected_icon.is_empty())
                 };
                 drop(_guard);
+                #[cfg(unix)]
+                if output.as_ref().is_some_and(|p| p.a2dp) && (s.bt_route_music || s.bt_route_voice || s.bt_route_sounds) {
+                    crate::speakervol::refresh_bt_gain();
+                }
                 if need_meta && let Some(ref pcm) = output
                     && let Some(dev) = live_managed_devices().into_iter().find(|d| d.mac == pcm.mac)
                 {
@@ -1994,6 +2019,7 @@ pub fn status_for(s: &Settings) -> BtStatus {
     }
     st.codec_quality = if s.bt_codec_quality.is_empty() { "auto".into() } else { s.bt_codec_quality.clone() };
     st.auto_connect = s.bt_auto_connect;
+    st.sync_volume = s.bt_sync_volume;
     st.saved = s.bt_devices.clone();
     st.supports_xq = detect_bluealsa_kind() == BlueAlsaKind::BlueAlsaD;
     st.routes = BtRoutes {
@@ -2007,7 +2033,7 @@ pub fn status_for(s: &Settings) -> BtStatus {
     if st.mode == "source" {
         st.connected.clear();
         let pcms = audio_pcms();
-        if st.powered && let Some(pcm) = select_output(&pcms, &st.active_mac) {
+        if st.powered && let Some(pcm) = configured_output(&pcms, &st.active_mac, s.bt_auto_connect, &s.bt_devices) {
             st.active_mac = pcm.mac.clone();
             st.active_profile = pcm.profile().into();
             st.active_codec = pcm.codec.clone();
@@ -2238,6 +2264,20 @@ mod tests {
         let phone = pcms.iter().find(|p| p.mac.ends_with(":04")).unwrap();
         assert!(phone.ready(false) && !phone.ready(true) && !phone.mic);
         assert!(parse_bluealsa_pcms("Profiles: A2DP-source : SBC").is_empty());
+    }
+
+    #[test]
+    fn a_missing_output_only_falls_back_to_explicit_auto_connect() {
+        let a = "00:11:22:33:44:55";
+        let b = "00:11:22:33:44:66";
+        let pcms = parse_bluealsa_pcms("/org/bluealsa/hci0/dev_00_11_22_33_44_55/a2dpsrc/sink\n/org/bluealsa/hci0/dev_00_11_22_33_44_66/a2dpsrc/sink");
+        let mut saved = [BtSavedDevice { mac: b.into(), name: "test".into(), auto_connect: false }];
+        assert_eq!(configured_output(&pcms, a, false, &saved).unwrap().mac, a);
+        assert!(configured_output(&pcms[1..], a, true, &saved).is_none());
+        saved[0].auto_connect = true;
+        assert!(configured_output(&pcms[1..], a, false, &saved).is_none());
+        assert_eq!(configured_output(&pcms[1..], a, true, &saved).unwrap().mac, b);
+        assert!(configured_output(&pcms, "", true, &[]).is_none());
     }
 
     #[test]

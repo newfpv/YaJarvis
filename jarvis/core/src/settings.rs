@@ -1168,6 +1168,9 @@ pub struct Settings {
     pub bt_codec_quality: String,
     #[serde(default = "default_true")]
     pub bt_auto_connect: bool,
+    /// Следовать изменениям абсолютной громкости активного источника A2DP.
+    #[serde(default)]
+    pub bt_sync_volume: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bt_active_mac: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1381,6 +1384,7 @@ impl Default for Settings {
             bt_mode: default_bt_mode(),
             bt_codec_quality: default_bt_codec_quality(),
             bt_auto_connect: true,
+            bt_sync_volume: false,
             bt_active_mac: String::new(),
             bt_devices: Vec::new(),
             bt_route_mic: false,

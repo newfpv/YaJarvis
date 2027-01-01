@@ -204,6 +204,23 @@ fn phone_volume_limits_do_not_wrap_or_claim_an_unknown_level() {
 }
 
 #[test]
+fn paused_volume_never_overrides_an_active_transport() {
+    let paused = player(DEVICE, "paused");
+    let idle = stream("110b", "idle").replace("/sep1/", "/sep2/") + "string \"Volume\"\nvariant uint16 127";
+    let active = stream("110b", "active") + "string \"Volume\"\nvariant uint16 32";
+    let r = read_remote(&format!("{paused}{idle}"), None).unwrap();
+    assert_eq!(r.transport_volume, Some((format!("{DEVICE}/sep2/fd0"), 127)));
+    assert!(!r.active());
+    for snapshot in [format!("{active}{idle}"), format!("{idle}{active}")] {
+        let r = read_remote(&snapshot, None).unwrap();
+        assert_eq!(r.transport_volume, Some((format!("{DEVICE}/sep1/fd0"), 32)));
+        assert!(r.active());
+    }
+    let missing = stream("110b", "active") + &idle;
+    assert_eq!(read_remote(&missing, None).unwrap().transport_volume, None);
+}
+
+#[test]
 fn absolute_volume_is_bound_to_the_playing_sink() {
     let v = r#"string "Volume"
         variant uint16 64"#;

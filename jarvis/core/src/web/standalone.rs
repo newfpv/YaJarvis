@@ -801,6 +801,7 @@ pub async fn bt_post(State(app): State<App>, Json(v): Json<Value>) -> Response {
                 if let Some(val) = v["music"].as_bool() { s.bt_route_music = val; }
                 if let Some(val) = v["sounds"].as_bool() { s.bt_route_sounds = val; }
                 if let Some(val) = v["auto_connect"].as_bool() { s.bt_auto_connect = val; }
+                if let Some(val) = v["sync_volume"].as_bool() { s.bt_sync_volume = val; }
                 if let Some(q) = v["codec_quality"].as_str() {
                     let q = q.trim();
                     if matches!(q, "auto" | "xq+" | "xq" | "high" | "medium") && s.bt_codec_quality != q {

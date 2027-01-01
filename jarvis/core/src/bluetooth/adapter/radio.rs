@@ -32,7 +32,9 @@ pub(super) fn only_hci0(root: &Path) -> bool {
     found
 }
 
-fn blocked_switch(root: &Path) -> Option<PathBuf> {
+// None means that the hardware cannot be identified safely. Some(None)
+// means that a known controller is present and already unblocked.
+fn controller(root: &Path) -> Option<Option<PathBuf>> {
     let mut candidate = None;
     let (mut hci, mut board) = (false, false);
     for entry in fs::read_dir(root).ok()? {
@@ -61,7 +63,91 @@ fn blocked_switch(root: &Path) -> Option<PathBuf> {
             _ => return None,
         }
     }
-    candidate
+    (hci || board).then_some(candidate)
+}
+
+fn blocked_switch(root: &Path) -> Option<PathBuf> {
+    controller(root).flatten()
+}
+
+#[cfg(target_os = "linux")]
+fn restart_hci(script: &Path, limit: std::time::Duration) -> bool {
+    use std::{
+        os::unix::process::CommandExt,
+        process::{Command, Stdio},
+        time::Instant,
+    };
+    let Ok(mut child) = Command::new(script)
+        .arg("restart")
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if start.elapsed() < limit => {
+                std::thread::sleep(std::time::Duration::from_millis(25))
+            }
+            _ => {
+                // A stuck init script may be waiting for its own subprocess.
+                // We created a private process group for this attempt.
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn recover(
+    root: &Path,
+    hci: &Path,
+    model: &str,
+    power: impl Fn() -> bool,
+    restart: impl FnOnce() -> bool,
+) -> bool {
+    if power() {
+        return true;
+    }
+    let fallback = || {
+        model == "midi"
+            && only_hci0(hci)
+            && matches!(controller(root), Some(None))
+            && restart()
+            && power()
+    };
+    match controller(root) {
+        // Keep rollback in retry() if both the normal and firmware recovery fail.
+        Some(Some(_)) => retry(root, || power() || fallback()),
+        Some(None) => fallback(),
+        None => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn power_for_pairing(power: impl Fn() -> bool) -> bool {
+    recover(
+        Path::new("/sys/class/rfkill"),
+        Path::new("/sys/class/bluetooth"),
+        crate::hardware::station_model().id,
+        power,
+        || {
+            restart_hci(
+                Path::new("/etc/init.d/S50hci0"),
+                std::time::Duration::from_secs(3),
+            )
+        },
+    )
 }
 
 pub(super) fn retry(root: &Path, power_on: impl FnOnce() -> bool) -> bool {
@@ -69,7 +155,7 @@ pub(super) fn retry(root: &Path, power_on: impl FnOnce() -> bool) -> bool {
         return false;
     };
     let soft = path.join("soft");
-    // Open an existing sysfs attribute only. Do not start/stop firmware services.
+    // Open an existing sysfs attribute only.
     use std::io::{Seek, Write};
     let Ok(mut switch) = fs::OpenOptions::new().write(true).open(&soft) else {
         return false;
@@ -93,6 +179,73 @@ pub(super) fn retry(root: &Path, power_on: impl FnOnce() -> bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_failed_midi_retry_can_restart_a_single_known_radio() {
+        let dir =
+            std::env::temp_dir().join(format!("jarvis-recover-{}", crate::settings::rand_hex(8)));
+        let bt = dir.join("rfkill5");
+        fs::create_dir_all(&bt).unwrap();
+        fs::create_dir(dir.join("hci0")).unwrap();
+        for (attr, value) in [
+            ("type", "bluetooth"),
+            ("name", "hci0"),
+            ("hard", "0"),
+            ("soft", "1"),
+        ] {
+            fs::write(bt.join(attr), value).unwrap();
+        }
+        let never = || panic!("unexpected HCI restart");
+        assert!(recover(&dir, &dir, "midi", || true, never));
+        assert_eq!(read(&bt, "soft").unwrap(), "1");
+        assert!(recover(
+            &dir,
+            &dir,
+            "midi",
+            || read(&bt, "soft").unwrap() == "0",
+            never
+        ));
+        assert!(!recover(&dir, &dir, "mini3", || false, never));
+        let running = std::cell::Cell::new(false);
+        assert!(recover(
+            &dir,
+            &dir,
+            "midi",
+            || running.get(),
+            || {
+                running.set(true);
+                true
+            }
+        ));
+        fs::write(bt.join("soft"), "1").unwrap();
+        assert!(!recover(&dir, &dir, "midi", || false, || false));
+        assert_eq!(read(&bt, "soft").unwrap(), "1");
+        fs::write(bt.join("hard"), "1").unwrap();
+        assert!(!recover(&dir, &dir, "midi", || false, never));
+        fs::write(bt.join("hard"), "0").unwrap();
+        fs::create_dir(dir.join("hci1")).unwrap();
+        assert!(!recover(&dir, &dir, "midi", || false, never));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stuck_hci_script_is_bounded() {
+        use std::{
+            os::unix::fs::PermissionsExt,
+            time::{Duration, Instant},
+        };
+        let script = std::env::temp_dir().join(format!(
+            "jarvis-hci-script-{}",
+            crate::settings::rand_hex(8)
+        ));
+        fs::write(&script, "#!/bin/sh\nsleep 10\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let start = Instant::now();
+        assert!(!restart_hci(&script, Duration::from_millis(100)));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        fs::remove_file(script).unwrap();
+    }
 
     #[test]
     fn default_controller_requires_a_single_visible_hci0() {

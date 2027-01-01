@@ -203,7 +203,7 @@ pub fn enable_pairing(alias: Option<&str>) -> Result<String, String> {
     {
         let mut opened = PAIRING.lock().unwrap();
         #[cfg(target_os = "linux")]
-        if !power_on() && !radio::retry(std::path::Path::new("/sys/class/rfkill"), power_on) {
+        if !radio::power_for_pairing(power_on) {
             return Err("Не удалось включить Bluetooth. Сопряжение не открыто.".into());
         }
         #[cfg(not(target_os = "linux"))]

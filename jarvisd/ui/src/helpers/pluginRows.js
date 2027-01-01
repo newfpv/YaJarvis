@@ -15,6 +15,7 @@ export function tableRows(rows, key) {
 // Malformed or repeated identifiers must not disable the ordinary editor.
 export function canCheckRows(field, rows) {
   if (field.type !== "repeater" || !Array.isArray(field.checklist)) return false;
+  if (field.fields?.some((f) => f.key === "enabled" && f.readonly)) return false;
   const keys = new Set();
   return rows.every((row) => {
     if (typeof row?.tool !== "string" || !row.tool.trim() || keys.has(row.tool)) return false;

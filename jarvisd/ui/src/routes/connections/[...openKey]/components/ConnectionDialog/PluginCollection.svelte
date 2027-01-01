@@ -3,6 +3,7 @@
   import SettingSelect from "#components/SettingSelect.svelte";
   import RichHint from "#components/RichHint.svelte";
   import { icon, toast } from "#helpers/core.js";
+  import { atDefault, canReset, displayValue, hasReadonlyChild, resetValue } from "#helpers/pluginSettings.js";
   import { optionList } from "#helpers/pluginOptions.js";
   import { tableRows, canCheckRows, checkedRows } from "#helpers/pluginRows.js";
   import PluginCollection from "./PluginCollection.svelte";
@@ -29,6 +30,7 @@
   let subfields = $derived(Array.isArray(field?.fields) ? field.fields : []);
   let maxItems = $derived(Math.min(200, Math.max(1, Number(field?.max_items) || 200)));
   let canReorder = $derived(field?.reorder !== false && (Boolean(field?.reorder) || field?.type === "sequence" || field?.type === "repeater"));
+  let readonlyRows = $derived(hasReadonlyChild(field));
   let checklist = $derived(canCheckRows(field, rows));
   let titles = $derived(new Map(optionList(subfields.find((sub) => sub.key === "tool"))
     .map(({ value, label }) => [value, label])));
@@ -36,7 +38,7 @@
   let groupKey = $derived(groupField?.type !== "password" ? groupField?.key : undefined);
   let groupInput = $state("");
   let rowToggle = $derived(field.type === "table" && field.row_toggle &&
-    subfields.some((sub) => sub.key === "enabled" && sub.type === "bool"));
+    subfields.some((sub) => sub.key === "enabled" && sub.type === "bool" && !sub.readonly));
   let visibleFields = $derived(subfields.filter((sub) => !sub.hidden && !(rowToggle && sub.key === "enabled")));
   let columns = $derived(
     field?.columns?.length
@@ -113,7 +115,7 @@
   function addRow(group) {
     if (rows.length >= maxItems) return;
     const nextRow = createEmptyRow();
-    if (groupKey && group !== undefined) nextRow[groupKey] = group;
+    if (groupKey && !groupField.readonly && group !== undefined) nextRow[groupKey] = group;
     const next = [...clone(rows), nextRow];
     onchange(next);
     if (field?.type === "table") {
@@ -202,7 +204,7 @@
     const input = event.currentTarget;
     const file = input?.files?.[0];
     if (input) input.value = "";
-    if (!file) return;
+    if (!file || readonlyRows) return;
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
@@ -282,7 +284,18 @@
 </script>
 
 {#snippet controlFor(sub, val, id, onSet)}
-  {#if isCollection(sub) && depth < 3}
+  {@render editorControl(sub, val, id, onSet)}
+  {#if canReset(sub)}
+    <button type="button" class="btn sm ghost" data-reset={id} disabled={atDefault(sub, val)}
+      aria-label={"Сбросить поле «" + (sub.label || sub.key) + "» к значению по умолчанию"}
+      onclick={() => onSet(resetValue(sub))}>Сбросить</button>
+  {/if}
+{/snippet}
+
+{#snippet editorControl(sub, val, id, onSet)}
+  {#if sub.readonly}
+    <input {id} type="text" readonly value={displayValue(sub, val ?? sub.default)} data-readonly="true" />
+  {:else if isCollection(sub) && depth < 3}
     <PluginCollection
       field={sub}
       value={Array.isArray(val) ? val : []}
@@ -378,7 +391,7 @@
           {#if heading}
             <div class={styles.group} role="listitem">
               <strong>{group === "" ? field.group_none_label || "Без группы" : formatCell(row, groupKey)}</strong>
-              <button type="button" class="btn sm ghost" disabled={rows.length >= maxItems}
+              <button type="button" class="btn sm ghost" disabled={groupField?.readonly || rows.length >= maxItems}
                 onclick={() => addRow(group)}>Добавить запись</button>
             </div>
           {/if}
@@ -488,7 +501,7 @@
         {@render editor()}
       {/if}
     {/if}
-    {#if groupKey && ["text", "string", ""].includes(groupField.type || "")}
+    {#if groupKey && !groupField.readonly && ["text", "string", ""].includes(groupField.type || "")}
       <div class={styles.group}>
         <input aria-label="Название группы" placeholder="Название группы" bind:value={groupInput} />
         <button type="button" class="btn sm" disabled={!groupInput.trim() || rows.length >= maxItems}
@@ -572,6 +585,8 @@
         type="button"
         class="btn sm ghost"
         data-col-import={field.key}
+        disabled={readonlyRows}
+        title={readonlyRows ? "В списке есть поля только для чтения" : undefined}
         onclick={() => importInput?.click()}
       >
         Импорт JSON

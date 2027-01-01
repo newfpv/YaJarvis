@@ -108,7 +108,7 @@ impl Host {
             (plugin.rt.clone().ok_or("Плагин не запущен")?, plugin.manifest.settings.clone())
         };
         let mut values = request.values;
-        values.retain(|key, _| declared.iter().any(|s| s.key == *key && s.kind != "password"));
+        values.retain(|key, _| declared.iter().any(|s| s.key == *key && s.kind != "password" && !s.readonly));
         let mut params = json!({"values": values});
         if !request.changed.is_empty() {
             params["changed"] = request.changed.into();

@@ -10,6 +10,7 @@
   import RichHint from "#components/RichHint.svelte";
   import { onDestroy, untrack } from "svelte";
   import { livePage, optionList } from "#state/pluginPage.svelte.js";
+  import { atDefault, canReset, conditionValues, displayValue, isCollection, resetValue } from "#helpers/pluginSettings.js";
   import { settingRows } from "#helpers/pluginOptions.js";
   import {
     installConnectionPlugin, openRelatedService, removeConnectionPlugin, saveConnectionPlugin,
@@ -26,13 +27,12 @@
   const live = livePage(() => installed, () => draft);
   onDestroy(() => live.stop());
   let fields = $derived(guidedYandex ? [] : live.fields(installed?.settings || []));
-  const COLLECTION_TYPES = new Set(["table", "repeater", "sequence"]);
-  const isCollection = (type) => COLLECTION_TYPES.has(type);
   const cloneJson = (v) => (v == null ? [] : JSON.parse(JSON.stringify(v)));
 
-  let draft = $state(untrack(() => Object.fromEntries(fields.map((field) => [field.key, initialValue(field)]))));
+  let draft = $state(untrack(() => Object.fromEntries(fields.filter((field) => !field.readonly).map((field) => [field.key, initialValue(field)]))));
   // Filtering controls presentation and submission only. The draft spans every section.
-  let visible = $derived(fields.filter((field) => shownFor(field, draft)));
+  let conditions = $derived(conditionValues(installed?.settings || [], installed?.values, draft));
+  let visible = $derived(fields.filter((field) => shownFor(field, conditions)));
   let topFields = $derived(visible.filter((field) => !field.section));
   let sectionGroups = $derived.by(() => {
     const groups = [];
@@ -130,9 +130,23 @@
     return value ?? "";
   }
 
+  let revisions = $state({});
+
+  function resetField(field) {
+    if (!canReset(field)) return;
+    draft[field.key] = resetValue(field);
+    // Закрываем редактор старой строки при сбросе всей таблицы.
+    if (isCollection(field.type)) revisions[field.key] = (revisions[field.key] || 0) + 1;
+  }
+
+  function readonlyText(field) {
+    const value = live.readonlyValue(field.key) ?? installed?.values?.[field.key] ?? field.default;
+    return displayValue(field, value);
+  }
+
   $effect.pre(() => {
     for (const field of fields) {
-      if (!Object.hasOwn(draft, field.key)) draft[field.key] = initialValue(field);
+      if (!field.readonly && !Object.hasOwn(draft, field.key)) draft[field.key] = initialValue(field);
     }
   });
 
@@ -160,7 +174,7 @@
 
   let changes = $derived(Object.fromEntries(visible.flatMap((field) => {
     const { key, type } = field;
-    if (!Object.hasOwn(draft, key)) return [];
+    if (field.readonly || !Object.hasOwn(draft, key)) return [];
     const value = settingValue(type, draft[key]);
     const initial = settingValue(type, initialValue(field));
     if (isCollection(type)) {
@@ -286,6 +300,20 @@
   {#if field.hint}<small class={["rich", extra, field.tone && "tone-" + field.tone]}><RichHint text={field.hint} /></small>{/if}
 {/snippet}
 
+{#snippet resetButton(field)}
+  {#if canReset(field)}
+    {@const title = "Сбросить поле «" + (field.label || field.key) + "» к значению по умолчанию"}
+    <button type="button" class="btn sm ghost pl-reset" data-reset={field.key}
+      disabled={saving || atDefault(field, draft[field.key])} {title} aria-label={title}
+      onclick={() => resetField(field)}>↺</button>
+  {/if}
+{/snippet}
+
+{#snippet readonlyControl(field, id)}
+  <input {id} type="text" readonly value={readonlyText(field)}
+    data-k={field.key} data-type={field.type} data-readonly="true">
+{/snippet}
+
 {#snippet rowField(cells)}
   <!-- Несколько простых полей в одну строку (row). На узком экране переносятся. -->
   <div class="f plg-row">
@@ -293,10 +321,22 @@
       {#each cells as field (field.key)}
         {@const id = "pl-setting-" + field.key}
         <div class="plg-cell" class:plg-bool={field.type === "bool"}>
-          {#if field.type === "bool"}
-            <label class="plg-check"><input {id} type="checkbox" data-k={field.key} data-type={field.type} bind:checked={draft[field.key]}>{field.label || field.key}{neededFor(field, draft) ? " *" : ""}</label>
+          {#if field.readonly}
+            <label for={id}>{field.label || field.key}</label>
+            {@render readonlyControl(field, id)}
+          {:else if field.type === "bool"}
+            <span class="pl-ctl pl-bool plg-check-row">
+              <label class="plg-check"><input {id} type="checkbox" data-k={field.key} data-type={field.type} bind:checked={draft[field.key]}>{field.label || field.key}{neededFor(field, conditions) ? " *" : ""}</label>
+              {@render resetButton(field)}
+            </span>
+          {:else if canReset(field)}
+            <label for={id}>{field.label || field.key}{neededFor(field, conditions) ? " *" : ""}</label>
+            <span class="ctl pl-ctl" class:pl-range={isRangeField(field)}>
+              {@render fieldControl(field, id)}
+              {@render resetButton(field)}
+            </span>
           {:else}
-            <label for={id}>{field.label || field.key}{neededFor(field, draft) ? " *" : ""}</label>
+            <label for={id}>{field.label || field.key}{neededFor(field, conditions) ? " *" : ""}</label>
             {@render fieldControl(field, id)}
           {/if}
         </div>
@@ -309,13 +349,38 @@
 {#snippet inlineField(field)}
   {@const id = "pl-setting-" + field.key}
   <div class="f" class:wide={field.type === "textarea" || isCollection(field.type)}>
-    <label for={id}>{field.label || field.key}{neededFor(field, draft) ? " *" : ""}</label>
-    {#if field.type === "bool"}
-      <SettingSelect {id} label={field.label || field.key} value={!!draft[field.key]}
-        onchange={(next) => { draft[field.key] = next; }} />
+    <label for={id}>{field.label || field.key}{field.readonly ? "" : neededFor(field, conditions) ? " *" : ""}</label>
+    {#if field.readonly}
+      {@render readonlyControl(field, id)}
+    {:else if field.type === "bool"}
+      {#if canReset(field)}
+        <span class="ctl pl-ctl">
+          <SettingSelect {id} label={field.label || field.key} value={!!draft[field.key]}
+            onchange={(next) => { draft[field.key] = next; }} />
+          {@render resetButton(field)}
+        </span>
+      {:else}
+        <SettingSelect {id} label={field.label || field.key} value={!!draft[field.key]}
+          onchange={(next) => { draft[field.key] = next; }} />
+      {/if}
     {:else if isCollection(field.type)}
-      <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
-        onchange={(next) => { draft[field.key] = next; }} />
+      {#if canReset(field)}
+        <div class="pl-ctl pl-col-ctl">
+          {#key revisions[field.key]}
+            <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
+              onchange={(next) => { draft[field.key] = next; }} />
+          {/key}
+          {@render resetButton(field)}
+        </div>
+      {:else}
+        <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
+          onchange={(next) => { draft[field.key] = next; }} />
+      {/if}
+    {:else if canReset(field)}
+      <span class="ctl pl-ctl" class:pl-range={isRangeField(field)}>
+        {@render fieldControl(field, id)}
+        {@render resetButton(field)}
+      </span>
     {:else}
       {@render fieldControl(field, id)}
     {/if}
@@ -327,18 +392,41 @@
   {@const value = installed.values?.[field.key]}
   {@const id = "pl-setting-" + field.key}
   {#snippet label()}
-    {field.label || field.key}{neededFor(field, draft) ? " *" : ""}
+    {field.label || field.key}{field.readonly ? "" : neededFor(field, conditions) ? " *" : ""}
   {/snippet}
-  {#if field.type === "bool"}
+  {#if field.readonly}
     <div class="f">
-      <label class="sw"><input type="checkbox" data-k={field.key} data-type={field.type} bind:checked={draft[field.key]}><span class="tr"></span>{@render label()}</label>
+      <label for={id}>{@render label()}</label>
+      {@render readonlyControl(field, id)}
+      {@render hint(field, "muted")}
+    </div>
+  {:else if field.type === "bool"}
+    <div class="f">
+      {#if canReset(field)}
+        <div class="pl-ctl pl-bool">
+          <label class="sw"><input type="checkbox" data-k={field.key} data-type={field.type} bind:checked={draft[field.key]}><span class="tr"></span>{@render label()}</label>
+          {@render resetButton(field)}
+        </div>
+      {:else}
+        <label class="sw"><input type="checkbox" data-k={field.key} data-type={field.type} bind:checked={draft[field.key]}><span class="tr"></span>{@render label()}</label>
+      {/if}
       {@render hint(field, "muted")}
     </div>
   {:else if isCollection(field.type)}
     <div class="f wide">
       <label for={id}>{@render label()}</label>
-      <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
-        onchange={(next) => { draft[field.key] = next; }} />
+      {#if canReset(field)}
+        <div class="pl-ctl pl-col-ctl">
+          {#key revisions[field.key]}
+            <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
+              onchange={(next) => { draft[field.key] = next; }} />
+          {/key}
+          {@render resetButton(field)}
+        </div>
+      {:else}
+        <PluginCollection {field} value={draft[field.key] || []} idPrefix={id}
+          onchange={(next) => { draft[field.key] = next; }} />
+      {/if}
       {@render hint(field, "muted")}
     </div>
   {:else}
@@ -352,6 +440,11 @@
           <button class="btn sm ghost" type="button" onclick={() => { shown[field.key] = !shown[field.key]; }}>
             {shown[field.key] ? "Скрыть" : "Показать"}
           </button>
+        </div>
+      {:else if canReset(field)}
+        <div class="pl-ctl" class:pl-range={isRangeField(field)}>
+          {@render fieldControl(field, id)}
+          {@render resetButton(field)}
         </div>
       {:else}
         {@render fieldControl(field, id)}
@@ -530,7 +623,8 @@
     color: var(--fg2);
     font-size: 13px;
   }
-  .plg-cell > .plg-check {
+  .plg-cell > .plg-check,
+  .plg-check-row {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -539,10 +633,69 @@
     font-size: 14px;
     cursor: pointer;
   }
+  .plg-check-row .plg-check {
+    cursor: pointer;
+  }
   .plg-check input {
     width: 18px;
     height: 18px;
     margin: 0;
     accent-color: var(--acc-ink);
+  }
+  .pl-ctl {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .pl-ctl > :global(:not(button)) {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .pl-ctl > :global(input),
+  .pl-ctl > :global(select),
+  .pl-ctl > :global(textarea) {
+    width: auto;
+  }
+  .pl-ctl > :global(.ctl.rng) {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .pl-ctl > :global(.ctl.rng) > :global(.jelly) {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+  .pl-col-ctl {
+    align-items: flex-start;
+  }
+  .pl-bool {
+    justify-content: space-between;
+  }
+  .pl-bool > :global(.sw) {
+    flex: 0 1 auto;
+  }
+  .pl-reset {
+    flex: none;
+    width: 28px;
+    min-width: 28px;
+    height: 28px;
+    padding: 0;
+    font-size: 15px;
+    line-height: 1;
+  }
+  .pl-reset:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  :global(#view.settings-list) .sec-b > .f > .pl-ctl.pl-range {
+    width: var(--pref-ctl, 280px);
+    flex-wrap: nowrap;
+    justify-content: flex-end;
+  }
+  :global(#view.settings-list) .sec-b > .f > .pl-ctl > .pl-reset {
+    min-height: 28px;
+    width: 28px;
+    padding: 0;
   }
 </style>

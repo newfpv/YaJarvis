@@ -18,16 +18,18 @@ export function livePage(installed, draft) {
 
   const url = () => `/api/plugins/${encodeURIComponent(installed().id)}/page`;
   const live = () => !stopped && installed()?.live_page && installed().running;
-  /** Пароли плагин знает и так, в запрос они не идут. */
+  function editable(data) {
+    const keys = new Set((installed().settings || []).filter((f) => f.type !== "password" && !f.readonly).map((f) => f.key));
+    return Object.fromEntries(Object.entries(data).filter(([key]) => keys.has(key)));
+  }
   function current() {
-    const secret = new Set((installed().settings || []).filter((f) => f.type === "password").map((f) => f.key));
-    return Object.fromEntries(Object.entries($state.snapshot(draft())).filter(([key]) => !secret.has(key)));
+    return editable($state.snapshot(draft()));
   }
   /** `quiet` — обновление без правки: значения не трогаем, иначе затёрли бы то, что человек сейчас печатает. */
   function show(page, quiet) {
     view = page;
     if (quiet) return;
-    values = Object.fromEntries(Object.entries(page?.fields || {}).filter(([, f]) => "value" in f).map(([key, f]) => [key, f.value]));
+    values = editable(Object.fromEntries(Object.entries(page?.fields || {}).filter(([, f]) => "value" in f).map(([key, f]) => [key, f.value])));
     // Свою же подстановку назад не спрашиваем, иначе плагин и панель ходили бы по кругу.
     before = { ...current(), ...values };
     asked = JSON.stringify([before, installed().values]);
@@ -61,6 +63,8 @@ export function livePage(installed, draft) {
   return {
     get error() { return error; },
     get values() { return values; },
+    // При фоновом обновлении меняются только показания, пользовательская правка сохраняется.
+    readonlyValue: (key) => view?.fields?.[key]?.value,
     fields: (declared) => mergeFields(declared, view?.fields),
     /** Поля или сохранённые настройки изменились. Пока человек печатает, ждём паузы. */
     watch(text, saved) {

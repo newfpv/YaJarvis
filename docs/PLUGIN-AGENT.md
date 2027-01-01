@@ -473,6 +473,8 @@ strip = true
 | `"event"` | `{ type, ts, profile, engine, ... }` | `Ok(Value::Null)` (при `provides`/`permissions` `"events"`) | **2 с** |
 | `"voice.command"` | `{ source, phrase, text, profile? }` | `{ status: "handled"\|"declined"\|"failed", answer? }` | **15–20 с** |
 | `"panel.action"` | `{ action, step, value }` | `{ message }` или `{ prompt: { step, type, label, options? } }` | **21 с** |
+| `"panel.volume.render"` | `{}` | `{ "controls": [{ id, label, value, min, max, step, unit, hint? }] }` (или `[]`) | **1 с** |
+| `"panel.volume.set"` | `{ "id": "...", "value": 40 }` | `{ "controls": [...] }` (тот же формат после применения) | **2 с** |
 | `"tool"` | `params`: `{"name": "...", "arguments": {...}, "caller"?: "id", "request_id"?: "..."}` (`caller`/`request_id` есть, когда зовёт другой плагин, `0.11.2+`) | `Ok(json!("Ответ"))`, любой JSON или `Err(msg)` | **15 с** (от плагинов: их `timeout_ms`, до 60 с) |
 | `"llm.chat"` | `{ messages, model, tools, stream_id? }`, в GPT-Live также `live_poll` или опрос по `poll_id` | строка, `{ text, tool_calls }` или `{ text, pending_id }` для ожидания в GPT-Live | **30 с** на вызов |
 | `"stt.transcribe"` | `{ audio_b64, format, rate, model, language }` | `{ text }` или строка | **45 с** |
@@ -551,6 +553,15 @@ strip = true
 - С тем же правом можно вызвать `music.route` без параметров. Ответ содержит `multiroom`, `eq_active`, `bt_mixer`, `device` и `needs_core_pcm` (нужна обработка ядром при обычной громкости). Если `pcm_gain: true`, для приглушения отправляй каждый пакет через `music.pcm` с целым `gain_percent` от 0 до 100 даже при `needs_core_pcm: false`. Без поля пакет идёт на 100%. Это доля амплитуды до эквалайзера и мультирума. Общая громкость не меняется. На старых ядрах при ошибке `music.route` регулируй амплитуду в плагине.
 
 Для потокового STT в Classic быстро подтверждайте приём PCM и освобождайте сессию после Cancel. Когда VAD фиксирует конец фразы, ядро ждёт финал до пяти секунд. В этот срок входит очередь PCM. Для совместимости со старыми хостами сохраните `stt.transcribe`. [Контракт Streaming STT](CLASSIC-STREAMING-STT.md).
+
+### Управление громкостью в плеере (`volume_controls`)
+
+- Манифест: `"volume_controls": true` (только `kind: "rust"`, `api: 2`; по умолчанию `false`). Флаг отдаётся в `/api/plugins`.
+- RPC ядро → плагин (рядом с `panel.widget.*`; отдельного слайдер-блока в виджетах нет):
+  - `"panel.volume.render"` `{}` → `{"controls":[...]}` (или `[]`), таймаут **1 с**.
+  - `"panel.volume.set"` `{"id":"...","value":40}` → `{"controls":[...]}` (после применения), таймаут **2 с**.
+- Контрол: `{ "id", "label", "value", "min", "max", "step", "unit", "hint"? }`. Лимиты: не более 8 контролов; `id` 1..64 символа `[A-Za-z0-9_.:-]`; `label` до 80 символов; `hint` до 120; числа конечные, `min < max`, `step > 0`, `value` зажимается в `[min, max]`.
+- HTTP API панели (cookie-сессия + `X-Jarvis: 1` для POST): `GET /api/panel/volume` и `POST /api/panel/volume` с телом `{"plugin":"...","id":"...","value":40}`. Ответ: `{"controls":[{"plugin":"...","id":"...","label":"...","value":40,"min":0,"max":100,"step":5,"unit":"%"}]}`.
 
 ### Эталонный шаблон `src/main.rs`
 

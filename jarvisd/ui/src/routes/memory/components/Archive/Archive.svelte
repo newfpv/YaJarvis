@@ -13,6 +13,7 @@
   let { busy, run, onforget } = $props();
   const selected = new SvelteSet();
   let query = $state(lastQuery);
+  let queryInput = $state(null);
   let turns = $state.raw([]);
   let hasMore = $state(false);
   let loading = $state(true);
@@ -62,8 +63,8 @@
     }
   }
 
-  function search(event) {
-    query = lastQuery = event.currentTarget.value;
+  function search(value) {
+    query = lastQuery = value;
     request?.abort();
     request = undefined;
     clearTimeout(searchTimer);
@@ -109,10 +110,11 @@
   </div>
   <div class="sec-b">
   <div class={styles.tools}>
-    <label class="cx-search">
+    <div class="cx-search">
       {@html icon("search")}
-      <input type="search" placeholder="Найти в разговорах" value={query} autocomplete="off" aria-label="Поиск по архиву" oninput={search}>
-    </label>
+      <input type="search" placeholder="Найти в разговорах" value={query} autocomplete="off" aria-label="Поиск по архиву" oninput={event => search(event.currentTarget.value)} bind:this={queryInput}>
+      {#if query}<button type="button" class="pref-clear" aria-label="Очистить поиск" title="Очистить поиск" onclick={()=>{search("");queryInput?.focus()}}>{@html icon("x")}</button>{/if}
+    </div>
     {#if selected.size}
       <button class="btn danger" type="button" disabled={busy} onclick={forgetSelected}>
         {@html icon("trash")}Удалить выбранные ({selected.size})

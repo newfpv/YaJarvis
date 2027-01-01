@@ -57,6 +57,7 @@
   // Каталог / редактор (редактор открывается как отдельная страница с возвратом в каталог, как PluginPage)
   let view = $state("catalog"); // "catalog" | "editor"
   let query = $state("");
+  let queryInput = $state(null);
   let schemeFilter = $state("");
   let source = $state("all");
   let sort = $state("installed");
@@ -683,7 +684,7 @@
 
   <div class="cat-bar">
     <div class="cat-tools">
-      <label class="cat-search">{@html icon("search")}<input type="search" placeholder="Найти тему" aria-label="Найти тему" bind:value={query}></label>
+      <div class="cat-search">{@html icon("search")}<input type="search" placeholder="Найти тему" aria-label="Найти тему" bind:value={query} bind:this={queryInput}/>{#if query}<button type="button" class="pref-clear" aria-label="Очистить поиск" title="Очистить поиск" onclick={()=>{query="";queryInput?.focus()}}>{@html icon("x")}</button>{/if}</div>
       <select aria-label="Схема" bind:value={schemeFilter}>
         {#each schemes as [id, name] (id)}<option value={id}>{name}</option>{/each}
       </select>

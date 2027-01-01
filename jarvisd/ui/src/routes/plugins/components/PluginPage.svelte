@@ -6,7 +6,8 @@
   import { reload, refreshRoute } from "#state/panelState.js";
   import { api, toast } from "#helpers/core.js";
   import { removeConnectionPlugin, setConnectionPluginEnabled, updateConnectionPlugin, uploadConnectionPlugin } from "#state/connections.js";
-  import { PL_KIND, plCatItem, plHasUpdate, plInstalled, plLoad, plSize, plSourceUrl } from "#state/plugins.js";
+  import { PL_KIND, PL, plCatItem, plHasUpdate, plInstalled, plLoad, plSize, plSourceUrl } from "#state/plugins.js";
+  import { pluginDepends } from "#helpers/pluginDepends.js";
   import PluginSettings from "../../connections/[...openKey]/components/ConnectionDialog/PluginSettings.svelte";
   import PluginName from "./PluginName.svelte";
   import PluginAccess from "#components/PluginAccess.svelte";
@@ -19,6 +20,7 @@
   // От item, а не installed: каталог приходит позже, сам плагин при этом не меняется.
   let update = $derived(plCatItem(item.x.inst));
   let toggling = $state(false);
+  let depends = $derived(pluginDepends(installed.depends, PL.data?.installed, installed.id));
   let uploading = $state(false);
   let filePicker = $state();
   let changingDialogAccess = $state(false);
@@ -125,6 +127,9 @@
         {:else}{item.about || "Без описания"}{/if}
       </small>
     </div>
+    {#each depends as dep (dep.id)}
+      <p class="note"><a class="lnk" href={dep.href}>{dep.text}</a></p>
+    {/each}
     <div class="f">
       <label for="plugin-update">Версия</label>
       {#if plHasUpdate(installed, update)}

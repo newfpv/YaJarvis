@@ -485,6 +485,9 @@ pub struct Manifest {
     pub category: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub provides: Vec<String>,
+    /// Плагины, без которых этот работает не полностью: только подсказка и предупреждение в логе.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub depends: Vec<String>,
     /// Что добавляет плагин (`types.rs`): по этому полю фильтрует каталог.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub types: Vec<String>,
@@ -1702,6 +1705,22 @@ impl Host {
             if m.needs_newer_core() {
                 g.plugins.get_mut(id).unwrap().err = format!("заработает после обновления Джарвиса до {}", m.min_core);
                 return;
+            }
+            let mut seen = std::collections::HashSet::new();
+            let missing: Vec<String> = m.depends.iter().filter_map(|dep| {
+                if dep == id || !valid_id(dep) || !seen.insert(dep) {
+                    return None;
+                }
+                if !g.plugins.contains_key(dep) {
+                    Some(format!("{dep} (не установлен)"))
+                } else if g.state.get(dep).is_none_or(|s| !s.enabled) {
+                    Some(format!("{dep} (выключен)"))
+                } else {
+                    None
+                }
+            }).collect();
+            if !missing.is_empty() {
+                log::warn!("плагины: {id}: требует {}", missing.join(", "));
             }
             let settings = g.settings_of(id);
             (m, dir, settings)

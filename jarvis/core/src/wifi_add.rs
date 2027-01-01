@@ -192,7 +192,24 @@ fn verify_saved_add(before: &str, after: &str, ssid: &str, expected: &ExpectedPr
     }
 }
 
-fn read_config(path: &std::path::Path) -> Result<String, String> {
+pub(super) fn valid_semantic_config(raw: &str) -> bool {
+    semantic_config(raw).is_some()
+}
+pub(super) fn verify_saved_forget(before: &str, after: &str, removed: &wifi::SavedNetwork) -> bool {
+    let Some((old_globals, mut old_profiles)) = semantic_config(before) else {
+        return false;
+    };
+    let Some((new_globals, new_profiles)) = semantic_config(after) else {
+        return false;
+    };
+    old_profiles
+        .remove(&(removed.ssid.clone(), removed.bssid.clone()))
+        .is_some()
+        && old_globals == new_globals
+        && old_profiles == new_profiles
+}
+
+pub(super) fn read_config(path: &std::path::Path) -> Result<String, String> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(|_| "Не удалось проверить сохранённые сети")?;
     let mut raw = String::new();

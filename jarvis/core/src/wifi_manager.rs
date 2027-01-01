@@ -592,9 +592,8 @@ pub(crate) fn forget(id: u32, revision: &str, confirm: bool) -> Result<(), Strin
     let before = snapshot()?;
     prepare_forget(&before, revision, id, confirm)?;
     let path = wifi::detect_wpa_conf_path();
-    let saved =
-        std::fs::read_to_string(&path).map_err(|_| "Не удалось проверить сохранённые сети")?;
-    if !config_matches(&saved, &before) {
+    let saved = add::read_config(&path)?;
+    if !config_matches(&saved, &before) || !add::valid_semantic_config(&saved) {
         return Err(
             "Текущие параметры Wi-Fi отличаются от сохранённых. Не удалось безопасно забыть сеть."
                 .into(),
@@ -604,6 +603,15 @@ pub(crate) fn forget(id: u32, revision: &str, confirm: bool) -> Result<(), Strin
     let now = snapshot()?;
     prepare_forget(&now, revision, id, confirm)?;
     let current = now.current()?;
+    let removed = now
+        .networks
+        .iter()
+        .find(|n| n.id == id)
+        .ok_or("Сеть больше не сохранена")?
+        .clone();
+    if add::read_config(&path)? != saved {
+        return Err("Сохранённые сети изменились".into());
+    }
     command(&["remove_network", &id.to_string()])?;
     let expected: Vec<_> = now
         .networks
@@ -615,13 +623,32 @@ pub(crate) fn forget(id: u32, revision: &str, confirm: bool) -> Result<(), Strin
     if !after.ready(current) || after.networks != expected {
         return Err("Состояние сетей изменилось; удаление не сохранено".into());
     }
-    let persistent = command(&["save_config"]).is_ok()
-        && std::fs::read_to_string(&path).is_ok_and(|raw| config_matches(&raw, &after));
+    persist_verified_forget(
+        &saved,
+        &after,
+        &removed,
+        || command(&["save_config"]),
+        || add::read_config(&path),
+        |raw| wifi::write_wpa_supplicant_conf(&path, raw),
+    )
+}
+fn persist_verified_forget(
+    saved: &str,
+    after: &Snapshot,
+    removed: &wifi::SavedNetwork,
+    save: impl FnOnce() -> Result<(), String>,
+    read: impl FnOnce() -> Result<String, String>,
+    restore: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    let persistent = save().is_ok()
+        && read().is_ok_and(|raw| {
+            config_matches(&raw, after) && add::verify_saved_forget(saved, &raw, removed)
+        });
     if persistent {
         return Ok(());
     }
     // Save may fail after modifying the file. Restore exact old private bytes; don't restart Wi-Fi.
-    let restored = wifi::write_wpa_supplicant_conf(&path, &saved).is_ok();
+    let restored = restore(saved).is_ok();
     Err(if restored {
         "Не удалось сохранить удаление. Старые настройки сохранены на диске."
     } else {
@@ -890,6 +917,42 @@ mod tests {
             &original
         ));
         assert!(config_flags("network={\nssid=00bad1\n}").is_err());
+    }
+    #[test]
+    fn forget_save_false_ok_changed_unrelated_fields_restores_exact_original() {
+        let before = snap();
+        let removed = before.networks[1].clone();
+        let mut after = before.clone();
+        after.networks.remove(1);
+        let old = "network={\nssid=\"Дом\"\npriority=5\n}\nnetwork={\nssid=\"Дом\"\nbssid=00:aa:bb:cc:dd:ee\ndisabled=1\n}\nnetwork={\nssid=\"Резерв\"\n}\n";
+        let correct = "network={\nssid=\"Дом\"\npriority=5\n}\nnetwork={\nssid=\"Резерв\"\n}\n";
+        assert!(
+            persist_verified_forget(
+                old,
+                &after,
+                &removed,
+                || Ok(()),
+                || Ok(correct.into()),
+                |_| panic!("no restore on valid save")
+            )
+            .is_ok()
+        );
+        let mut restored = None;
+        assert!(
+            persist_verified_forget(
+                old,
+                &after,
+                &removed,
+                || Ok(()),
+                || Ok(correct.replace("priority=5", "priority=7")),
+                |raw| {
+                    restored = Some(raw.to_owned());
+                    Ok(())
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(restored.as_deref(), Some(old));
     }
     #[test]
     fn same_address_requires_real_transition() {

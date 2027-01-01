@@ -3349,6 +3349,10 @@ fn plain_music(cmd: &str) -> Option<&'static str> {
     }
 }
 
+fn personal_music(cmd: &str) -> bool {
+    matches!(cmd, "включи мою музыку" | "включи музыку мою" | "поставь мою музыку" | "запусти мою музыку")
+}
+
 fn local_music(cmd: &str) -> Option<&'static str> {
     let source = plain_music(cmd)?;
     let app = app()?;
@@ -3360,7 +3364,7 @@ fn local_music(cmd: &str) -> Option<&'static str> {
 
 pub fn matches(text: &str) -> bool {
     let cmd = voice::clean(text);
-    voice::local(&cmd).is_some() || intent(text).is_some() || local_music(&cmd).is_some()
+    personal_music(&cmd) || voice::local(&cmd).is_some() || intent(text).is_some() || local_music(&cmd).is_some()
 }
 const NO_TRACK: &str = "В плеере Джарвиса сейчас ничего не играет.";
 
@@ -3435,18 +3439,38 @@ pub async fn typed_command(text: &str, raw: &str) -> Option<String> {
 }
 
 async fn run_command(text: &str, raw: &str, aloud: bool) -> Option<String> {
-    if let Some(cmd)=voice::local(&voice::clean(text)) {
-        return Some(voice::apply(&app()?,cmd).await.unwrap_or_else(|e|e));
+    let cmd = voice::clean(text);
+    if let Some(action) = voice::local(&cmd) {
+        return Some(voice::apply(&app()?, action).await.unwrap_or_else(|e| e));
     }
     let plan = intent(text);
-    if plan.is_none() && let Some(source) = local_music(&voice::clean(text)) {
+    let personal = personal_music(&cmd);
+    let source = local_music(&cmd);
+    if plan.is_none() && (personal || source.is_some()) {
         let app = app()?;
         if app.timers.is_ringing() || app.engine.is_alarm_streaming() || in_call() {
             return Some(BUSY.into());
         }
-        let result = if source.is_empty() {
-            start_by_request(&app, aloud).await
-        } else {
+        if personal {
+            let preferred = app.store.with(|s| s.music_source.trim().to_owned());
+            if preferred == "alice" {
+                if !app.store.with(|s| s.alice_music_enabled()) {
+                    return Some("Алиса недоступна.".into());
+                }
+                return Some(match tokio::task::spawn_blocking(move || crate::alice::text("включи мои любимые треки", !aloud)).await {
+                    Ok(Ok(())) if aloud => {
+                        tokio::spawn(app.engine.clone().watch_alice_start());
+                        String::new()
+                    }
+                    Ok(Ok(())) => "Попросил Алису включить любимые треки.".into(),
+                    Ok(Err(err)) => format!("Не получилось: {err}"),
+                    Err(err) => format!("Не получилось: {err}"),
+                });
+            }
+            let source = (!preferred.is_empty()).then_some(preferred.as_str());
+            return Some(app.engine.music.play_liked_with_source(&app.plugins, source, false, false).await);
+        }
+        let result = if let Some(source) = source.filter(|s| !s.is_empty()) {
             let query = match source {
                 "youtube" => "Популярные музыкальные хиты",
                 "yandex-music" => "Моя волна",
@@ -3454,6 +3478,8 @@ async fn run_command(text: &str, raw: &str, aloud: bool) -> Option<String> {
             };
             app.engine.music.transport_with_source(&app.plugins, Some(source), "play",
                 json!({"query":query,"autoplay":true})).await.map(|_| MUSIC_ON.to_string())
+        } else {
+            start_by_request(&app, aloud).await
         };
         return Some(result.unwrap_or_else(|e| e));
     }
@@ -3694,6 +3720,16 @@ mod tests {
         for cmd in ["включи музыку на колонке маши", "включи музыку на обоих",
             "добавь музыку в очередь", "не включай музыку", "включи музыку и расскажи сказку"] {
             assert_eq!(plain_music(cmd), None);
+        }
+    }
+
+    #[test]
+    fn personal_music_is_a_local_command_only_without_an_explicit_destination() {
+        for text in ["Джарвис, включи мою музыку!", "Включи музыку мою, пожалуйста"] {
+            assert!(matches(text), "{text}");
+        }
+        for text in ["включи музыку", "включи мою музыку на ютубе", "включи мою музыку и расскажи сказку"] {
+            assert!(!personal_music(&voice::clean(text)), "{text}");
         }
     }
 

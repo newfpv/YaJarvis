@@ -1249,10 +1249,35 @@ impl Tools {
         if self.prompt_denied() || (self.prompt_access.is_some() && matches!(name, "recall_conversation" | "edit_memory")) {
             return "Инструмент недоступен в этом разговоре.".into();
         }
-        if self.prompt_access.is_none() && self.session_ctx.lock().unwrap().as_ref().is_some_and(|c| crate::multiroom::house::matches(&(c.user_turn)().text)){
-            // Не «для другой колонки»: местный разбор берёт и свои команды, например «включи музыку»,
-            // а модель по такому ответу переспрашивала, какую колонку включить (#464).
-            return "Команду обрабатывает колонка. Не повторяй действие, не переспрашивай и не озвучивай подтверждение.".into()
+        let a: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+        let transcript = if self.prompt_access.is_none() {
+            self.session_ctx.lock().unwrap().as_ref().map(|ctx| (ctx.user_turn.clone(), ctx.wake_phrase.clone()))
+        } else {
+            None
+        };
+        if let Some((user_turn, wake_phrase)) = transcript {
+            let mut turn = user_turn();
+            let command = if waits_for_music_request(name, &a) {
+                // Вызов плеера может прийти ещё до первых слов расшифровки.
+                let mut first = turn.turn_id;
+                for _ in 0..32 {
+                    if !turn.text.is_empty() && (turn.user_finalized || turn.turn_complete
+                        || turn.since_last_user_chunk >= Duration::from_millis(750)) { break; }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    turn = user_turn();
+                    if first == 0 {
+                        first = turn.turn_id;
+                    } else if turn.turn_id != first {
+                        return "Реплика уже сменилась.".into();
+                    }
+                }
+                fastcmd::command_for_phrase(&turn.text, &wake_phrase)
+            } else {
+                turn.text
+            };
+            if crate::multiroom::house::matches(&command) {
+                return "Команду обрабатывает колонка. Не повторяй действие, не переспрашивай и не озвучивай подтверждение.".into();
+            }
         }
         if name.ends_with("telegram_send") && crate::multiroom::house::linked() {
             let ctx = self.session_ctx.lock().unwrap().clone();
@@ -1278,7 +1303,6 @@ impl Tools {
                 }
             }
         }
-        let a: Value = serde_json::from_str(args).unwrap_or(Value::Null);
         if let Some(mcp) = &self.mcp && let Some(reply) = mcp.call(name, &a).await {
             return reply;
         }
@@ -2120,6 +2144,12 @@ fn guessed_music(providers: &[crate::plugins::MusicProvider], query: &str, user:
     (wave && !user.trim().is_empty() && !fastcmd::norm_text(user).contains("волн")).then_some(false)
 }
 
+fn waits_for_music_request(name: &str, args: &Value) -> bool {
+    name == "play_music" || (name == "alice_command" && args["command"].as_str().is_some_and(|command| {
+        fastcmd::alice_music_request(&fastcmd::strip_lead(&fastcmd::norm_text(command)))
+    }))
+}
+
 /// Источник по умолчанию — Алиса: плагин нужен, только если его назвали, дали ссылку
 /// или просят лайки либо плейлист.
 fn alice_plays_by_default(providers: &[crate::plugins::MusicProvider], query: &str, user_text: Option<&str>) -> bool {
@@ -2570,6 +2600,71 @@ mod tests {
         assert!(dialog.claim_local_schedule());
         assert!(tools.taken_by_speaker("schedule", args).await.is_some());
         assert!(tools.taken_by_speaker("home_assistant", "{}").await.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_music_start_waits_for_the_transcript() {
+        assert!(waits_for_music_request("play_music", &json!({})));
+        assert!(waits_for_music_request("alice_command", &json!({"command":"Включи мою музыку!"})));
+        for command in ["стоп", "поставь музыку на паузу", "включи свет", "поставь таймер на минуту"] {
+            assert!(!waits_for_music_request("alice_command", &json!({"command":command})), "{command}");
+        }
+        assert!(!waits_for_music_request("music_control", &json!({"command":"стоп"})));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_music_tool_does_not_follow_the_next_turn() {
+        let dir = std::env::temp_dir().join(format!("jarvis-music-turn-{}", crate::settings::rand_hex(6)));
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let tools = Tools::new(Host::new(dir.clone(), crate::plugins::Hooks::default()), store);
+        let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+        let empty = ctx.user_turn.clone();
+        let start = tokio::time::Instant::now();
+        ctx.user_turn = Arc::new(move || {
+            let mut turn = empty();
+            if start.elapsed() >= Duration::from_millis(100) {
+                turn.turn_id = 2;
+                turn.text = "стоп".into();
+                turn.user_finalized = true;
+            } else if start.elapsed() >= Duration::from_millis(50) {
+                turn.turn_id = 1;
+            }
+            turn
+        });
+        let _guard = tools.enter_voice_session(ctx);
+        assert_eq!(tools.call("play_music", "{}").await, "Реплика уже сменилась.");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_music_tool_leaves_personal_music_to_the_speaker() {
+        let dir = std::env::temp_dir().join(format!("jarvis-music-tool-{}", crate::settings::rand_hex(6)));
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let tools = Tools::new(host, store);
+        let dialog = Arc::new(crate::session::Dialog::new(
+            Arc::new(crate::journal::Journal::default()), "gemini", "",
+        ));
+        let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+        ctx.wake_phrase = "компьютер".into();
+        ctx.user_turn = { let dialog = dialog.clone(); Arc::new(move || dialog.user_turn_snapshot()) };
+        let _guard = tools.enter_voice_session(ctx);
+
+        dialog.on_user("Компьютер, включи мою");
+        let (reply, ()) = tokio::join!(
+            tools.call("play_music", r#"{"query":"музыка","source":"youtube"}"#),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                dialog.on_streamed_user_final("Компьютер, включи мою музыку");
+            },
+        );
+        assert!(reply.starts_with("Команду обрабатывает колонка."), "{reply}");
+
+        dialog.finish_for_readback();
+        dialog.on_streamed_user_final("включи мою музыку на ютубе");
+        let explicit = tools.call("play_music", r#"{"query":"мои лайки","source":"youtube"}"#).await;
+        assert!(!explicit.starts_with("Команду обрабатывает колонка."), "{explicit}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

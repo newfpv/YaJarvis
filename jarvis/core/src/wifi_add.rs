@@ -151,6 +151,14 @@ fn verify_saved_add(before: &str, after: &str, ssid: &str, expected: &ExpectedPr
     let Some(profile) = new_profiles.remove(&(ssid.into(), "any".into())) else {
         return false;
     };
+    // Newly created profile must contain only the fields we set. Defaults were removed
+    // by normalize_profile; an unexpected WEP key, priority, protocol etc. cannot pass.
+    if profile
+        .keys()
+        .any(|key| !matches!(key.as_str(), "key_mgmt" | "scan_ssid" | "psk"))
+    {
+        return false;
+    }
     if old_globals != new_globals || old_profiles != new_profiles {
         return false;
     }
@@ -923,5 +931,10 @@ mod tests {
             "new",
             &open
         ));
+        let unexpected =
+            format!("{old}network={{\nssid=\"new\"\nkey_mgmt=NONE\nwep_key0=\"12345\"\n}}\n");
+        assert!(!verify_saved_add(old, &unexpected, "new", &open));
+        let priority = format!("{old}network={{\nssid=\"new\"\nkey_mgmt=NONE\npriority=17\n}}\n");
+        assert!(!verify_saved_add(old, &priority, "new", &open));
     }
 }

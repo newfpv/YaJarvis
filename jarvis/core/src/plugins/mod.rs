@@ -15,6 +15,7 @@ pub mod coresvc;
 pub mod install;
 mod builtin;
 pub mod bridge;
+mod system;
 mod process;
 mod llm_stream;
 mod ring;
@@ -1010,6 +1011,8 @@ pub struct Hooks {
     pub feed_mic: Box<dyn Fn(Vec<i16>) + Send + Sync>,
     /// Управление воспроизведением с пульта аудиомоста.
     pub tap_media: Box<dyn Fn(&str) + Send + Sync>,
+    pub system_volume: Box<dyn Fn(crate::speakervol::plugin::Request) -> Result<crate::speakervol::plugin::State, String> + Send + Sync>,
+    pub share_volume: Box<dyn Fn(i64) + Send + Sync>,
 }
 
 impl Default for Hooks {
@@ -1037,6 +1040,8 @@ impl Default for Hooks {
             transcribe: Box::new(|_, _, _| Box::pin(async { Err("Распознавание речи недоступно".to_string()) })),
             feed_mic: Box::new(|_| {}),
             tap_media: Box::new(|_| {}),
+            system_volume: Box::new(|_| Err("Громкость колонки недоступна".into())),
+            share_volume: Box::new(|_| {}),
         }
     }
 }
@@ -1362,6 +1367,7 @@ pub struct Inner {
 pub struct Host {
     pub data_dir: PathBuf,
     pub hooks: Hooks,
+    system: system::System,
     pub inner: Mutex<Inner>,
     install_lock: tokio::sync::Mutex<()>,
     /// Архив, который ждёт согласия владельца: его SHA-256, чей он и статус проверки целостности.
@@ -1445,6 +1451,7 @@ impl Host {
         let host = Arc::new(Host {
             data_dir,
             hooks,
+            system: Default::default(),
             inner: Mutex::default(),
             install_lock: tokio::sync::Mutex::new(()),
             waiting: Mutex::default(),

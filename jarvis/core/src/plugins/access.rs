@@ -78,6 +78,8 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "speaker.volume.sync" => ("speaker.volume.sync", Warn, "Управление громкостью колонки",
             "Может читать и менять общую громкость колонки, включая голос ассистента, с внешнего пульта"),
         "speaker.volume" => ("speaker.volume", Info, "Громкость колонки", "Узнаёт, когда вы меняете громкость"),
+        "system.volume" => ("system.volume", Warn, "Управление звуком колонки",
+            "Видит и меняет общую громкость колонки, может выключить и снова включить звук"),
         "led.rgb" => ("led.rgb", Info, "Подсветка колонки", "Может зажигать кольцо своим цветом"),
         "display" => ("display", Info, "Часы колонки", "Может ненадолго показать на часах свой текст"),
         "station_diagnostics" => ("station_diagnostics", Warn, "Журналы колонки", "Видит состояние и часть настроек. Ключей и паролей там нет"),
@@ -506,6 +508,17 @@ mod tests {
         }
         assert!(checked.len() > 15, "{checked:?}");
         for right in checked { assert!(describe(&right, false).is_some(), "нет описания для {right}"); }
+    }
+
+    #[test]
+    fn volume_control_requires_consent_even_for_a_volume_observer() {
+        let before = scan(&manifest("rust", &["speaker.volume"]), &[]);
+        let after = scan(&manifest("rust", &["speaker.volume", "system.volume"]), &[]);
+        let extra = wider(&before, &after);
+        assert_eq!(ids(&extra.access), ["system.volume"]);
+        assert_eq!(extra.access[0].level, Warn);
+        assert!(after.keys().contains(&"system.volume".to_owned()));
+        assert!(wider(&after, &after).is_empty());
     }
 
     #[test]

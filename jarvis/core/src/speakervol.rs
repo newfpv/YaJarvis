@@ -2,6 +2,7 @@
 //! беззвучными запросами, чтобы её шкала и кольцо остались в согласии; читаем из журнала Алисы и ALSA (Master).
 //! Плюс ночной режим: пока ночь, громкость колонки не выше заданной.
 
+pub(crate) mod plugin;
 use crate::{alice, led::Leds, settings::Store};
 use std::{
     collections::{HashMap, VecDeque},
@@ -441,7 +442,10 @@ pub fn set_volume_percent_from_sync(pct: i64) -> Result<i64, String> {
     if is_alarm_vol_active() || is_announce_vol_active() {
         return speaker_percent().ok_or_else(|| "Громкость занята".into());
     }
-    apply_volume_percent_locked(target, is_alice_available())
+    let applied = apply_volume_percent_locked(target, is_alice_available())?;
+    drop(_write);
+    plugin::notify(applied);
+    Ok(applied)
 }
 
 /// Пульт плагина должен знать дискретность шкалы перед регистрацией плеера.
@@ -455,7 +459,6 @@ pub(crate) fn player_volume() -> Option<(i64, i64)> {
     Some((percent, if is_alice_available() { 10 } else { 20 }))
 }
 
-#[cfg(any(feature = "lua", unix, test))]
 fn checked_player_volume(
     pct: i64,
     expected: i64,
@@ -493,7 +496,9 @@ pub(crate) fn sync_player_volume(pct: i64, expected: i64) -> Result<Option<i64>,
     }
     let whole_steps = is_alice_available();
     checked_player_volume(pct, expected, speaker_percent(), whole_steps, limited, |target| {
-        apply_volume_percent_locked(target, whole_steps)
+        let applied = apply_volume_percent_locked(target, whole_steps)?;
+        plugin::notify(applied);
+        Ok(applied)
     })
 }
 
@@ -531,6 +536,8 @@ pub(crate) fn sync_bt_volume(
         written = Some((current, applied));
         Ok(applied)
     }).ok()?;
+    drop(_write);
+    if let Some((_, applied)) = written { plugin::notify(applied); }
     written
 }
 
@@ -568,6 +575,8 @@ pub fn set_volume_level_fine(level: f64) -> Result<f64, String> {
     if is_alarm_vol_active() || is_alice_available() {
         let lvl = level.round() as i64;
         apply_volume_level(lvl)?;
+        drop(_write);
+        plugin::notify(lvl * 10);
         return Ok(lvl as f64);
     }
     let master = direct_master_pct_f(level);
@@ -613,6 +622,7 @@ pub fn step_volume(dir: i64) -> i64 {
     let next = (speaker_volume().unwrap_or(5) + dir).clamp(0, 10);
     if let Err(e) = apply_volume_level(next) {
         log::info!("громкость: {e}");
+        return speaker_volume().unwrap_or(next);
     }
     log::info!("громкость колонки: {next}");
     drop(_write);
@@ -714,6 +724,11 @@ fn service_volume_changed(pct: i64) {
 /// Громкость поменял человек: синхронизация дома и событие плагинам. Приглушение под разговор
 /// сюда не приходит, а подъём будильника пропускаем.
 fn volume_changed(pct: i64) {
+    plugin::notify(pct);
+    share_volume(pct);
+}
+
+pub(crate) fn share_volume(pct: i64) {
     #[cfg(unix)]
     if !is_alarm_vol_active() && !is_announce_vol_active() {
         crate::bluetooth::media::local_change(pct);
@@ -1498,6 +1513,8 @@ pub fn set_mute(mute: bool) -> Result<(), String> {
     if let Some(a) = ALARM_VOL.lock().unwrap().as_mut() {
         a.ramp_paused = true;
     }
+    drop(_write);
+    plugin::notify_mute();
     Ok(())
 }
 
@@ -2175,7 +2192,10 @@ fn set_volume_internal(lvl: i64, refuse_temporary: bool) -> Result<(), String> {
     if refuse_temporary && (is_alarm_vol_active() || is_announce_vol_active()) {
         return Err("громкость сейчас у будильника или объявления".into());
     }
-    apply_volume_level(clamped)
+    apply_volume_level(clamped)?;
+    drop(_write);
+    if refuse_temporary { plugin::notify(clamped * 10); }
+    Ok(())
 }
 
 fn mini1_direct_active() -> bool {
@@ -2209,26 +2229,27 @@ pub fn set_volume_verified(lvl: i64) -> Result<i64, String> {
         volume_changed(clamped * 10);
         return Ok(clamped);
     }
-    let rx = {
-        let mut v = VOL.lock().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        v.waiters.push(tx);
-        v.set = Some(clamped);
-        v.set_at = Some(Instant::now());
-        let start = !v.busy;
-        v.busy = true;
-        drop(v);
-        crate::vqe_ctl::set_volume(clamped);
-        if start {
-            std::thread::spawn(worker);
-        }
-        rx
-    };
+    let rx = request_alice_volume(clamped, false)?;
     let applied = rx
         .recv_timeout(Duration::from_secs(7))
         .map_err(|_| "Алиса не подтвердила смену громкости".to_string())??;
     volume_changed(applied * 10);
     Ok(applied)
+}
+
+fn request_alice_volume(level: i64, refuse_busy: bool) -> Result<std::sync::mpsc::Receiver<Result<i64, String>>, String> {
+    let mut v = VOL.lock().unwrap();
+    if refuse_busy && v.busy { return Err("Громкость занята".into()); }
+    let (tx, rx) = std::sync::mpsc::channel();
+    v.waiters.push(tx);
+    v.set = Some(level);
+    v.set_at = Some(Instant::now());
+    let start = !v.busy;
+    v.busy = true;
+    drop(v);
+    crate::vqe_ctl::set_volume(level);
+    if start { std::thread::spawn(worker); }
+    Ok(rx)
 }
 
 fn apply_volume_level(lvl: i64) -> Result<(), String> {

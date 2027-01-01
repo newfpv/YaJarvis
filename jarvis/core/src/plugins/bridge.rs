@@ -317,6 +317,11 @@ impl Host {
     ) -> Result<Value, String> {
         let has = |p: &str| m.permissions.iter().any(|x| x == p);
         match method {
+            "system.volume.get" | "system.volume.set" | "system.volume.mute"
+                if m.kind == "rust" && m.api == 2 && has("system.volume") =>
+            {
+                self.system_volume(&m.id, method, params).await
+            }
             "plugins.list" if has("plugins") => Ok(json!(self.plugin_directory(&m.id))),
             "profiles.list" if has("profiles.read") => Ok(json!(self.profile_directory())),
             "plugins.call" if has("plugins") => {

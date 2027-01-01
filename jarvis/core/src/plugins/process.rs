@@ -338,6 +338,7 @@ pub struct Process {
     tx: mpsc::Sender<Call>,
     /// Есть у плагинов api 2: текущее соединение (меняется при перезапуске).
     rpc: Option<Link>,
+    system_events: Arc<tokio::sync::Semaphore>,
     configured: Arc<std::sync::Mutex<Option<watch::Receiver<bool>>>>,
     runtime: tokio::runtime::Handle,
     stop: watch::Sender<bool>,
@@ -443,6 +444,7 @@ impl Process {
         Ok(Arc::new(Self {
             tx,
             rpc: None,
+            system_events: Arc::new(tokio::sync::Semaphore::new(0)),
             configured: Arc::default(),
             runtime: tokio::runtime::Handle::current(),
             rephrase: false,
@@ -572,6 +574,7 @@ impl Process {
         Ok(Arc::new(Self {
             tx,
             rpc: Some(link),
+            system_events: Arc::new(tokio::sync::Semaphore::new(4)),
             configured,
             runtime: tokio::runtime::Handle::current(),
             rephrase: manifest.permissions.iter().any(|p| p == "dialog.rephrase"),
@@ -595,6 +598,17 @@ impl Process {
     pub(super) fn stream_connection(&self) -> Option<Connection> {
         let link = self.rpc.as_ref()?.lock().ok()?;
         link.as_ref().filter(|link| link.peer.running()).cloned()
+    }
+
+    /// Медленный подписчик не должен занять все слоты RPC или очередь задач.
+    /// Ошибка фонового события не освобождает кольцо и не попадает в лог.
+    pub(super) fn push_event(&self, method: &'static str, params: Value) {
+        let Ok(permit) = self.system_events.clone().try_acquire_owned() else { return };
+        let Some((peer, _)) = self.peer() else { return };
+        self.runtime.spawn(async move {
+            let _permit = permit;
+            let _ = peer.call(method, params, Duration::from_secs(2)).await;
+        });
     }
 
     /// Без ожидания ответа: событие или настройки.
@@ -914,6 +928,7 @@ fn main() -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut out = io::stdout().lock();
     let mut current = false;
+    let mut changes = 0;
     loop {
         let Ok(req) = read(&mut input) else { return Ok(()) };
         let id = id_of(&req);
@@ -921,6 +936,12 @@ fn main() -> io::Result<()> {
             write(&mut out, &format!(r#"{{"id":{id},"result":{{"api":2,"tools":[{{"type":"function","name":"ask_core","description":"x","parameters":{{"type":"object"}}}}]}}}}"#))?;
         } else if req.contains("\"method\":\"llm.chat\"") && req.contains("\"model\":\"plugin-model\"") {
             write(&mut out, &format!(r#"{{"id":{id},"result":"plugin reply"}}"#))?;
+        } else if req.contains("\"method\":\"volume.changed\"") {
+            assert!(req.contains("\"origin\":\"dial\"") && req.contains("\"percent\":35"));
+            changes += 1;
+            write(&mut out, &format!(r#"{{"id":{id},"result":true}}"#))?;
+        } else if req.contains("\"method\":\"probe.changes\"") {
+            write(&mut out, &format!(r#"{{"id":{id},"result":{changes}}}"#))?;
         } else if req.contains("\"method\":\"probe.open\"") {
             write(&mut out, r#"{"id":907,"method":"audio.tap.open","params":null}"#)?;
             let reply = read(&mut input)?;
@@ -1056,6 +1077,7 @@ fn main() -> io::Result<()> {
 
         #[cfg(unix)]
         audio_bridge_lifetime(&dir, manifest.clone()).await;
+        volume_event_delivery(&dir, manifest.clone()).await;
         subscription_routing(&dir, manifest.clone()).await;
         // Reuse the fixture for the first start of a deferred network provider.
         settings_during_start(&dir, manifest).await;
@@ -1098,6 +1120,47 @@ fn main() -> io::Result<()> {
         assert_eq!(tap::voice_route(AudioRole::Voice), tap::ChannelRoute::default());
         process.stop().await;
         assert!(host.audio_outputs_peer().is_none());
+    }
+
+    async fn volume_event_delivery(dir: &Path, mut manifest: Manifest) {
+        use super::super::{Hooks, Host, Plugin, Runtime};
+        use crate::speakervol::plugin::{Request, State};
+        let host = Host::new(dir.into(), Hooks {
+            system_volume: Box::new(|request| {
+                assert_eq!(request, Request::Set(35));
+                Ok(State {percent:35, muted:false, ducked:false, changed:true})
+            }),
+            ..Hooks::default()
+        });
+        host.forward_volume_events();
+        manifest.kind = "rust".into();
+        manifest.permissions = vec!["system.volume".into()];
+        let process = Process::start(&manifest, dir, Arc::downgrade(&host), Value::Null, Map::new()).await.unwrap();
+        host.inner.lock().unwrap().plugins.insert(manifest.id.clone(), Plugin {
+            manifest:manifest.clone(), dir:dir.into(), rt:Some(Runtime::Process(process.clone())), err:String::new(),
+        });
+        let unexpected = |_: &str| panic!("event sent to wrong plugin");
+        host.push_event(Some("other"), "volume.changed", &["system.volume"], unexpected);
+        host.push_event(None, "volume.changed", &["system.source"], unexpected);
+        let permit = process.system_events.clone().try_acquire_many_owned(4).unwrap();
+        host.push_event(None, "volume.changed", &["system.volume"], |_| Value::Null);
+        drop(permit);
+        let wait = Duration::from_secs(3);
+        for _ in 0..2 {
+            host.plugin_rpc(&manifest, "system.volume.set", json!({"percent":35,"origin":"dial"})).await.unwrap();
+        }
+        tokio::time::timeout(wait, async {
+            loop {
+                let count = process.request("probe.changes", Value::Null, wait).await.unwrap();
+                if count != 0 {
+                    assert_eq!(count, 1);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        process.stop().await;
+        host.push_event(None, "volume.changed", &["system.volume"], unexpected);
     }
 
     async fn subscription_routing(dir: &Path, mut manifest: Manifest) {

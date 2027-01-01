@@ -696,6 +696,8 @@ async fn run(f: Flags, store: settings::Store) {
                     station_diagnostics::inspect(&engine, section, source, limit)
                 })
             },
+            system_volume: Box::new(speakervol::plugin::apply),
+            share_volume: Box::new(speakervol::share_volume),
             feed_mic: {
                 let cell = engine_cell.clone();
                 Box::new(move |pcm| {
@@ -771,6 +773,7 @@ async fn run(f: Flags, store: settings::Store) {
     };
     let host = plugins::Host::new(f.data.clone(), hooks);
     let _ = host_cell.set(Arc::downgrade(&host));
+    host.start_volume_events();
     {
         // Громкость меняют и из потоков без tokio: рассылаем через рантайм.
         let (host, rt) = (Arc::downgrade(&host), tokio::runtime::Handle::current());

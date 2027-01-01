@@ -31,8 +31,170 @@ fn prepare_add(s: &Snapshot, request: &AddRequest) -> Result<String, String> {
     }
     Ok(ssid)
 }
+// No Debug derives or errors containing configuration/credentials. Conservative semantic parser:
+// unsupported constructs fail closed rather than silently accepting a changed old profile.
+type Fields = std::collections::BTreeMap<String, String>;
+type Profiles = std::collections::BTreeMap<(String, String), Fields>;
+fn key_bytes(ssid: &str, passphrase: &str) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA1,
+        std::num::NonZeroU32::new(4096).unwrap(),
+        ssid.as_bytes(),
+        passphrase.as_bytes(),
+        &mut key,
+    );
+    key
+}
+fn normalized_psk(ssid: &str, value: &str) -> Option<[u8; 32]> {
+    if let Some(clear) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        if clear.contains('\\') || clear.contains('"') || !(8..=63).contains(&clear.len()) {
+            return None;
+        }
+        return Some(key_bytes(ssid, clear));
+    }
+    let bytes = hex::decode(value).ok()?;
+    bytes.try_into().ok()
+}
+fn normalize_profile(mut fields: Fields) -> Option<((String, String), Fields)> {
+    let raw = fields.remove("ssid")?;
+    let ssid = if let Some(inner) = raw.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        if inner.contains('\\') || inner.contains('"') {
+            return None;
+        }
+        inner.to_owned()
+    } else {
+        String::from_utf8(hex::decode(raw).ok()?).ok()?
+    };
+    let bssid = fields
+        .remove("bssid")
+        .unwrap_or("any".into())
+        .to_ascii_lowercase();
+    // These are documented defaults, often omitted by SAVE_CONFIG.
+    for key in ["disabled", "priority", "scan_ssid"] {
+        if fields.get(key).is_some_and(|v| v == "0") {
+            fields.remove(key);
+        }
+    }
+    if let Some(psk) = fields.get_mut("psk") {
+        if let Some(mut key) = normalized_psk(&ssid, psk) {
+            *psk = hex::encode(key);
+            key.fill(0);
+        }
+    }
+    Some(((ssid, bssid), fields))
+}
+fn semantic_config(raw: &str) -> Option<(Fields, Profiles)> {
+    if raw.len() > 1 << 20 {
+        return None;
+    }
+    let mut globals = Fields::new();
+    let mut profiles = Profiles::new();
+    let mut block: Option<Fields> = None;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t == "network={" {
+            if block.is_some() {
+                return None;
+            }
+            block = Some(Fields::new());
+            continue;
+        }
+        if t == "}" {
+            let (identity, fields) = normalize_profile(block.take()?)?;
+            if profiles.insert(identity, fields).is_some() {
+                return None;
+            }
+            continue;
+        }
+        let (key, value) = t.split_once('=')?;
+        let key = key.trim();
+        let value = value.trim();
+        if key.is_empty() || key.contains('{') || value == "{" {
+            return None;
+        }
+        let fields = match block.as_mut() {
+            Some(fields) => fields,
+            None => &mut globals,
+        };
+        if fields.insert(key.into(), value.into()).is_some() {
+            return None;
+        }
+    }
+    if block.is_some() {
+        return None;
+    }
+    Some((globals, profiles))
+}
+struct ExpectedProfile {
+    security: Security,
+    hidden: bool,
+    key: Option<[u8; 32]>,
+}
+impl Drop for ExpectedProfile {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.as_mut() {
+            key.fill(0);
+        }
+    }
+}
+fn verify_saved_add(before: &str, after: &str, ssid: &str, expected: &ExpectedProfile) -> bool {
+    let Some((old_globals, old_profiles)) = semantic_config(before) else {
+        return false;
+    };
+    let Some((new_globals, mut new_profiles)) = semantic_config(after) else {
+        return false;
+    };
+    let Some(profile) = new_profiles.remove(&(ssid.into(), "any".into())) else {
+        return false;
+    };
+    if old_globals != new_globals || old_profiles != new_profiles {
+        return false;
+    }
+    if profile.get("key_mgmt").map(String::as_str)
+        != Some(if expected.security == Security::Open {
+            "NONE"
+        } else {
+            "WPA-PSK"
+        })
+    {
+        return false;
+    }
+    let hidden = profile.get("scan_ssid").map(String::as_str);
+    if hidden != expected.hidden.then_some("1") {
+        return false;
+    }
+    match expected.key.as_ref() {
+        None => !profile.contains_key("psk"),
+        Some(key) => profile
+            .get("psk")
+            .and_then(|v| normalized_psk(ssid, v))
+            .is_some_and(|mut found| {
+                let candidate = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &found);
+                let expected = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+                let tag = ring::hmac::sign(&candidate, b"wifi-persistence-check");
+                let matched =
+                    ring::hmac::verify(&expected, b"wifi-persistence-check", tag.as_ref()).is_ok();
+                found.fill(0);
+                matched
+            }),
+    }
+}
+
 fn read_config(path: &std::path::Path) -> Result<String, String> {
-    std::fs::read_to_string(path).map_err(|_| "Не удалось проверить сохранённые сети".into())
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|_| "Не удалось проверить сохранённые сети")?;
+    let mut raw = String::new();
+    file.take((1 << 20) + 1)
+        .read_to_string(&mut raw)
+        .map_err(|_| "Не удалось проверить сохранённые сети")?;
+    if raw.len() > 1 << 20 {
+        return Err("Конфигурация Wi-Fi слишком велика".into());
+    }
+    Ok(raw)
 }
 fn socket_available() -> bool {
     #[cfg(unix)]
@@ -49,7 +211,8 @@ fn socket_available() -> bool {
 pub(crate) fn add_supported(s: &Snapshot) -> bool {
     socket_available()
         && s.current().is_ok_and(|id| s.ready(id))
-        && read_config(&wifi::detect_wpa_conf_path()).is_ok_and(|raw| config_matches(&raw, s))
+        && read_config(&wifi::detect_wpa_conf_path())
+            .is_ok_and(|raw| config_matches(&raw, s) && semantic_config(&raw).is_some())
 }
 trait AddBackend: Backend {
     fn config(&mut self) -> Result<String, String>;
@@ -225,7 +388,7 @@ impl Manager {
     fn run_add_with(
         &self,
         original: Snapshot,
-        request: AddRequest,
+        mut request: AddRequest,
         b: &mut impl AddBackend,
         clock: &mut impl Clock,
         mut notify: impl FnMut(&str),
@@ -245,7 +408,7 @@ impl Manager {
             }
         };
         let saved = match b.config() {
-            Ok(s) if config_matches(&s, &original) => s,
+            Ok(s) if config_matches(&s, &original) && semantic_config(&s).is_some() => s,
             _ => {
                 self.update(
                     Phase::Failed,
@@ -255,6 +418,15 @@ impl Manager {
                 );
                 return;
             }
+        };
+        let expected = ExpectedProfile {
+            security: request.security,
+            hidden: request.hidden,
+            key: if request.security == Security::WpaPsk {
+                Some(key_bytes(&ssid, &request.psk))
+            } else {
+                None
+            },
         };
         let mut owned = None;
         let mut selected = false;
@@ -291,7 +463,9 @@ impl Manager {
                 .expect("reserved operation")
                 .operation
                 .target_id = Some(id);
-            b.configure(id, &ssid, &request)?;
+            let configured_result = b.configure(id, &ssid, &request);
+            drop(std::mem::take(&mut request.psk)); // release plaintext as early as possible; no erasure guarantee.
+            configured_result?;
             let configured = b.snapshot()?;
             owned_snapshot(&original, &configured, id, &ssid, false)?;
             if !configured.ready(previous)
@@ -356,8 +530,10 @@ impl Manager {
             {
                 return Err("Состояние сетей изменилось; сохранение отменено".into());
             }
-            let persisted =
-                b.save().is_ok() && b.config().is_ok_and(|raw| config_matches(&raw, &now));
+            let persisted = b.save().is_ok()
+                && b.config().is_ok_and(|raw| {
+                    config_matches(&raw, &now) && verify_saved_add(&saved, &raw, &ssid, &expected)
+                });
             if !persisted {
                 let restored = b.restore_config(&saved).is_ok();
                 return Err(if restored {
@@ -468,6 +644,8 @@ mod tests {
         commands: Vec<&'static str>,
         bad_config: bool,
         bad_save: bool,
+        wrong_saved: bool,
+        changed_old: bool,
         bad_ip: bool,
     }
     impl FakeAdd {
@@ -478,6 +656,8 @@ mod tests {
                 commands: vec![],
                 bad_config: false,
                 bad_save: false,
+                wrong_saved: false,
+                changed_old: false,
                 bad_ip: false,
             }
         }
@@ -560,7 +740,18 @@ mod tests {
         }
         fn save(&mut self) -> Result<(), String> {
             self.commands.push("save");
-            self.raw = format!("{BASE}network={{\nssid=\"Новая\"\n}}\n");
+            self.raw = if self.wrong_saved {
+                format!("{BASE}network={{\nssid=\"Новая\"\nkey_mgmt=NONE\n}}\n")
+            } else {
+                format!(
+                    "{BASE}network={{\nssid=\"Новая\"\nkey_mgmt=WPA-PSK\npsk=\"safe passphrase\"\n}}\n"
+                )
+            };
+            if self.changed_old {
+                self.raw = self
+                    .raw
+                    .replacen("ssid=\"Дом\"\n", "ssid=\"Дом\"\npriority=17\n", 1);
+            }
             if self.bad_save {
                 Err("save failed".into())
             } else {
@@ -606,7 +797,15 @@ mod tests {
     }
     #[test]
     fn cancellation_timeout_failed_credentials_address_and_save_cleanup_only_owned_id() {
-        for mode in ["cancel", "timeout", "credential", "no-ip", "save-fail"] {
+        for mode in [
+            "cancel",
+            "timeout",
+            "credential",
+            "no-ip",
+            "save-fail",
+            "wrong-saved",
+            "changed-old",
+        ] {
             let s = original();
             let req = request("Новая", Security::WpaPsk, "safe passphrase");
             let mgr = Manager::default();
@@ -616,12 +815,14 @@ mod tests {
             b.bad_config = mode == "credential";
             b.bad_ip = mode == "no-ip";
             b.bad_save = mode == "save-fail";
+            b.wrong_saved = mode == "wrong-saved";
+            b.changed_old = mode == "changed-old";
             mgr.run_add_with(s.clone(), req, &mut b, &mut clock, |ip| {
                 if ip == "192.168.20.2" {
                     if mode == "cancel" {
                         mgr.decide(op.id, false).unwrap();
                     }
-                    if mode == "save-fail" {
+                    if mode == "save-fail" || mode == "wrong-saved" || mode == "changed-old" {
                         mgr.decide(op.id, true).unwrap();
                     }
                 }
@@ -634,8 +835,14 @@ mod tests {
                 1,
                 "{mode}"
             );
-            assert_eq!(b.commands.contains(&"save"), mode == "save-fail");
-            assert_eq!(b.commands.contains(&"restore-file"), mode == "save-fail");
+            assert_eq!(
+                b.commands.contains(&"save"),
+                mode == "save-fail" || mode == "wrong-saved" || mode == "changed-old"
+            );
+            assert_eq!(
+                b.commands.contains(&"restore-file"),
+                mode == "save-fail" || mode == "wrong-saved" || mode == "changed-old"
+            );
         }
     }
     #[test]
@@ -652,5 +859,69 @@ mod tests {
         });
         assert_eq!(mgr.operation().unwrap().phase, Phase::Failed);
         assert!(b.commands.is_empty());
+    }
+    #[test]
+    fn semantic_readback_checks_security_hidden_derived_key_and_all_old_fields() {
+        let old = "update_config=1\nnetwork={\nssid=\"old\"\nkey_mgmt=WPA-PSK\npsk=\"old passphrase\"\npriority=5\n}\n";
+        let expected = ExpectedProfile {
+            security: Security::WpaPsk,
+            hidden: true,
+            key: Some(key_bytes("new", "new passphrase")),
+        };
+        let new = format!(
+            "{old}network={{\nssid=6e6577\nkey_mgmt=WPA-PSK\npsk={}\nscan_ssid=1\n}}\n",
+            hex::encode(key_bytes("new", "new passphrase"))
+        );
+        assert!(verify_saved_add(old, &new, "new", &expected));
+        assert!(!verify_saved_add(
+            old,
+            &new.replace("scan_ssid=1", "scan_ssid=0"),
+            "new",
+            &expected
+        ));
+        assert!(!verify_saved_add(
+            old,
+            &new.replace("priority=5", "priority=6"),
+            "new",
+            &expected
+        ));
+        assert!(!verify_saved_add(
+            old,
+            &new.replace("old passphrase", "other passphrase"),
+            "new",
+            &expected
+        ));
+        assert!(!verify_saved_add(
+            old,
+            &new.replace("key_mgmt=WPA-PSK", "key_mgmt=NONE"),
+            "new",
+            &expected
+        ));
+        assert!(!verify_saved_add(
+            old,
+            &new.replace(
+                &hex::encode(key_bytes("new", "new passphrase")),
+                &hex::encode(key_bytes("new", "wrong passphrase"))
+            ),
+            "new",
+            &expected
+        ));
+        assert!(!verify_saved_add(
+            old,
+            &new.replace("update_config=1", "update_config=0"),
+            "new",
+            &expected
+        ));
+        let open = ExpectedProfile {
+            security: Security::Open,
+            hidden: false,
+            key: None,
+        };
+        assert!(verify_saved_add(
+            old,
+            &format!("{old}network={{\nssid=\"new\"\nkey_mgmt=NONE\n}}\n"),
+            "new",
+            &open
+        ));
     }
 }

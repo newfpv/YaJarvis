@@ -6977,6 +6977,19 @@ impl Engine {
                         if let Err(error) = x.say(question) {
                             log::info!("уточнение команды: {error}");
                         }
+                    } else if is_stop {
+                        // «Хватит», «стоп» и другие стоп-слова — сразу закрываем разговор, не слая на модель.
+                        x.dialog().request_close_after_reply();
+                        self.cancel_listening();
+                        events.ended("stop");
+                        close(&sess);
+                        {
+                            let mut st = self.st.lock().unwrap();
+                            st.live = None;
+                            st.playback_started_at = None;
+                            st.playback_ends_at = None;
+                        }
+                        return None;
                     } else {
                         match self.handle_with_phrase(&x, &text, "модель", &wake_phrase, &p, &speaker_slot) {
                             HandleResult::Pass => {

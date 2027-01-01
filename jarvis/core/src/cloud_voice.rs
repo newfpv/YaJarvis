@@ -994,6 +994,12 @@ impl Voice {
                         "gemini" => {
                             gemini_calls.complete(value);
                             gemini_calls.flush(&socket).await?;
+                            // После результатов инструментов Gemini должна продолжить генерацию ответа.
+                            if tasks.is_empty() {
+                                let _ = send(&mut socket, json!({
+                                    "clientContent":{"turns":[{"role":"user","parts":[{"text":""}]}],"turnComplete":true}
+                                })).await?;
+                            }
                         }
                         "openai" | "elevenlabs" => {
                             send(&mut socket, value).await?;

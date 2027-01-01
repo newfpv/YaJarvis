@@ -2,6 +2,7 @@
   import HomeVolume from "../HomeVolume/HomeVolume.svelte";
   import CoverBackground from "#components/CoverBackground.svelte";
   import OutputPicker from "#components/OutputPicker.svelte";
+  import PluginVolume from "#components/PluginVolume.svelte";
   import { onMount } from "svelte";
   import { icon } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
@@ -160,6 +161,7 @@
   </form>
   <OutputPicker compact />
   <HomeVolume embedded />
+  <PluginVolume compact />
 </section>
 
 <style>

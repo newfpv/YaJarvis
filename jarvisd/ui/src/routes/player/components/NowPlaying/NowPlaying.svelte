@@ -1,6 +1,7 @@
 <script>
   import CoverBackground from "#components/CoverBackground.svelte";
   import OutputPicker from "#components/OutputPicker.svelte";
+  import PluginVolume from "#components/PluginVolume.svelte";
   import { onMount } from "svelte";
   import { icon, toast } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
@@ -313,6 +314,7 @@
       <div class={styles.volume} class:hidden={level === null} id="np-vol" title="Громкость колонки">
         {@html icon("speaker")}<div bind:this={volume}></div><b class="vol-big" id="vol-big" data-v={level ?? undefined}>{level ?? "–"}%</b>
       </div>
+      <PluginVolume />
     </div>
   </div>
 </section>

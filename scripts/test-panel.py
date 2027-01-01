@@ -667,6 +667,118 @@ def check_wifi_add(browser, width):
     page.close()
 
 
+def check_wifi_policy(browser, width):
+    """Synthetic policy changes, entirely mocked; run only in isolated browser OS."""
+    fixture = Fixture()
+    mobile = width <= 860
+    page = browser.new_page(viewport=dict(width=width, height=840), has_touch=mobile,
+                            is_mobile=mobile, service_workers="block")
+    page.set_default_timeout(8000)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    wifi = dict(status=dict(supported=True, connected=True, id=4, ssid="Основная", ip="192.0.2.10",
+                            bssid="02:00:00:00:00:04", state="COMPLETED"),
+                networks=[dict(id=4, ssid="Основная", current=True, disabled=False, bssid="any"),
+                          dict(id=9, ssid="Запасная", current=False, disabled=False, bssid="any")],
+                manager_supported=True, add_supported=False, revision="r1", operation=None,
+                policy=dict(state="runtime_flags_differ", revision="p1", can_restore_saved=True,
+                            can_current_only=True, current_only=False))
+    calls = []
+    offline = False
+    lose_reply = False
+    def intercept(route):
+        nonlocal offline, lose_reply
+        req = route.request
+        url = urlparse(req.url)
+        if url.hostname != "panel.test" or not url.path.startswith("/api/wifi"):
+            return fixture.intercept(route)
+        assert req.headers["x-jarvis"] == "1"
+        assert not url.query
+        if url.path == "/api/wifi" and req.method == "GET":
+            return route.abort() if offline else route.fulfill(json=wifi)
+        assert url.path == "/api/wifi/policy/reconcile" and req.method == "POST"
+        body = req.post_data_json
+        assert body == dict(revision=wifi["policy"]["revision"], policy=body["policy"], confirm=True)
+        assert body["policy"] in ("current_only", "restore_saved")
+        calls.append(body)
+        primary = body["policy"] == "current_only"
+        wifi["networks"][1]["disabled"] = primary
+        wifi["add_supported"] = True
+        wifi["policy"] = dict(state="matched", revision="p-new", can_restore_saved=False,
+                              can_current_only=not primary, current_only=primary)
+        if lose_reply:
+            lose_reply = False
+            offline = True
+            return route.abort()
+        return route.fulfill(json=dict(ok=True))
+    page.route("**/*", intercept)
+    page.goto(ORIGIN + "/speaker#bluetooth")
+    manager = page.locator(".wifi-manager")
+    policy = manager.locator("#wifi-policy")
+    primary = manager.locator("#wifi-policy-current-only")
+    restore = manager.locator("#wifi-policy-restore")
+    backup = manager.locator('[data-network-id="9"]')
+    add = manager.locator("#wifi-add-open")
+    expect(policy).to_contain_text("Текущие правила отличаются от сохранённых")
+    expect(policy).to_contain_text("добавление и удаление сетей временно недоступны")
+    expect(primary).to_be_enabled()
+    expect(restore).to_be_enabled()
+    expect(add).to_have_count(0)
+    expect(backup.get_by_role("button", name="Забыть", exact=False)).to_be_disabled()
+    expect(backup.get_by_role("button", name="Подключить сейчас", exact=False)).to_be_enabled()
+    primary.click()
+    dialog = page.locator("dialog.ask[open]")
+    expect(dialog).to_contain_text("Основная")
+    expect(dialog).to_contain_text("Остальные сети и пароли останутся сохранёнными")
+    dialog.locator("[data-no]").click()
+    assert not calls
+    primary.click()
+    dialog.locator("[data-yes]").click()
+    expect(policy).to_contain_text("Текущая сеть — основная, остальные вручную")
+    expect(backup).to_contain_text("Только вручную")
+    expect(primary).to_have_count(0)
+    expect(restore).to_have_count(0)
+    expect(add).to_be_enabled()
+    expect(backup.get_by_role("button", name="Забыть", exact=False)).to_be_enabled()
+    assert calls == [dict(revision="p1", policy="current_only", confirm=True)]
+    # Another external manual switch can recreate a mismatch; lost response must not be replayed.
+    wifi["policy"].update(state="runtime_flags_differ", revision="p2", current_only=False,
+                          can_restore_saved=True, can_current_only=True)
+    wifi["add_supported"] = False
+    manager.locator("#wifi-refresh").click()
+    expect(restore).to_be_enabled()
+    lose_reply = True
+    restore.click()
+    expect(dialog).to_contain_text("Восстановить сохранённые правила автоподключения")
+    dialog.locator("[data-yes]").click()
+    expect(policy).to_contain_text("Последнее известное состояние")
+    expect(manager.locator("#wifi-current")).to_contain_text("Результат сохранения правил неизвестен")
+    expect(restore).to_be_disabled()
+    expect(primary).to_be_disabled()
+    assert len(calls) == 2
+    offline = False
+    manager.locator("#wifi-refresh").click()
+    expect(policy).to_contain_text("Используются сохранённые правила автоподключения")
+    expect(restore).to_have_count(0)
+    expect(primary).to_be_enabled()
+    expect(add).to_be_enabled()
+    assert calls[-1] == dict(revision="p2", policy="restore_saved", confirm=True)
+    assert len(calls) == 2
+    wifi["policy"].update(state="unsupported", revision=None, can_restore_saved=False,
+                          can_current_only=False, current_only=False)
+    wifi["add_supported"] = False
+    manager.locator("#wifi-refresh").click()
+    expect(policy).to_contain_text("Не удалось безопасно проверить")
+    expect(primary).to_have_count(0)
+    expect(restore).to_have_count(0)
+    expect(add).to_have_count(0)
+    expect(manager.locator("#wifi-ap")).to_be_enabled()
+    expect(backup.get_by_role("button", name="Забыть", exact=False)).to_be_disabled()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
+    assert not errors, errors
+    page.close()
+
+
 def check_system_sounds(browser, width):
     fixture = Fixture()
     mobile = width <= 860
@@ -1177,6 +1289,7 @@ def check(browser, width):
     check_system_sounds(browser, width)
     check_wifi_manager(browser, width)
     check_wifi_add(browser, width)
+    check_wifi_policy(browser, width)
     check_wake_training(browser, width)
     check_vpn(browser, width)
     fixture = Fixture()

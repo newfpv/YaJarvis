@@ -38,6 +38,7 @@ export const settingsIndex = [
   ["Текущая сеть Wi-Fi", "/speaker#bluetooth", "вайфай подключить ip bssid"],
   ["Сохранённые сети Wi-Fi", "/speaker#bluetooth", "вайфай переключить подключить забыть профили"],
   ["Добавить сеть Wi-Fi", "/speaker#bluetooth", "другая сеть вайфай подключить точка доступа"],
+  ["Автоподключение Wi-Fi", "/speaker#bluetooth", "основная сеть вручную приоритет восстановить правила"],
   ["DNS", "/speaker#bluetooth", "днс сервер имён dhcp роутер", "", undefined, "dns"],
   ["Готовые DNS-серверы", "/speaker#bluetooth", "днс cloudflare google quad9 adguard 1.1.1.1 8.8.8.8 без рекламы семейный детский", "", "0.11.10", "dns"],
   ["Шифрование DNS", "/speaker#bluetooth", "днс dot doh tls https", "", "0.11.10", "dns"],

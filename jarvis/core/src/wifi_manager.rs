@@ -623,6 +623,9 @@ pub(crate) fn forget(id: u32, revision: &str, confirm: bool) -> Result<(), Strin
     if !after.ready(current) || after.networks != expected {
         return Err("Состояние сетей изменилось; удаление не сохранено".into());
     }
+    if add::read_config(&path)? != saved {
+        return Err("Сохранённые сети изменились; удаление не сохранено".into());
+    }
     persist_verified_forget(
         &saved,
         &after,

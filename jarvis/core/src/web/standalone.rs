@@ -989,38 +989,51 @@ pub async fn bt_post(State(app): State<App>, Json(v): Json<Value>) -> Response {
     }
 }
 
-pub async fn wifi_get() -> Json<Value> {
-    let (status, networks) = tokio::task::spawn_blocking(|| {
-        (
-            crate::wifi::status(),
-            crate::wifi::list_networks().unwrap_or_default(),
-        )
-    })
-    .await
-    .unwrap_or_default();
-    Json(json!({"status": status, "networks": networks}))
+pub async fn wifi_get(State(app): State<App>) -> Json<Value> {
+    let result=tokio::task::spawn_blocking(crate::wifi_manager::snapshot).await;
+    let operation=app.wifi_setup.wifi_manager.operation();
+    match result {
+        Ok(Ok(s))=>Json(json!({"status":s.status,"networks":s.networks,"revision":s.revision(),"manager_supported":true,"operation":operation})),
+        _=>Json(json!({"status":crate::wifi::WifiStatus::default(),"networks":[],"revision":"","manager_supported":false,"operation":operation})),
+    }
 }
 
-pub async fn wifi_scan() -> Response {
-    match tokio::task::spawn_blocking(crate::wifi::scan).await {
+pub async fn wifi_scan(State(app): State<App>) -> Response {
+    let guard=match app.wifi_setup.reserve_wifi(){Ok(x)=>x,Err(e)=>return reply(StatusCode::CONFLICT,json!({"error":e}))};
+    match tokio::task::spawn_blocking(move || {let _guard=guard;crate::wifi::scan()}).await {
         Ok(Ok(list)) => reply(StatusCode::OK, json!({"networks": list})),
         Ok(Err(e)) => bad(e),
         Err(e) => bad(e.to_string()),
     }
 }
 
-pub async fn wifi_connect(Json(v): Json<Value>) -> Response {
-    let ssid = v["ssid"].as_str().unwrap_or("").to_string();
-    let psk = v["psk"].as_str().unwrap_or("").to_string();
-    match tokio::task::spawn_blocking(move || crate::wifi::connect(&ssid, &psk)).await {
-        Ok(Ok(msg)) => reply(StatusCode::OK, json!({"ok": true, "message": msg})),
-        Ok(Err(e)) => bad(e),
-        Err(e) => bad(e.to_string()),
+#[derive(serde::Deserialize)]
+pub struct WifiSelect { id:u32, revision:String }
+#[derive(serde::Deserialize)]
+pub struct WifiForget { revision:String, confirm:bool }
+
+pub async fn wifi_select(State(app): State<App>, Json(v):Json<WifiSelect>)->Response {
+    match app.wifi_setup.select_saved(v.id,v.revision).await {
+        Ok(op)=>reply(StatusCode::ACCEPTED,json!({"ok":true,"operation":op})),
+        Err(e)=>reply(StatusCode::CONFLICT,json!({"error":e})),
     }
 }
+pub async fn wifi_confirm(State(app): State<App>,Path(id):Path<u64>)->Response {
+    match app.wifi_setup.wifi_manager.decide(id,true){Ok(op)=>reply(StatusCode::OK,json!({"ok":true,"operation":op})),Err(e)=>bad(e)}
+}
+pub async fn wifi_cancel(State(app): State<App>,Path(id):Path<u64>)->Response {
+    match app.wifi_setup.wifi_manager.decide(id,false){Ok(op)=>reply(StatusCode::OK,json!({"ok":true,"operation":op})),Err(e)=>bad(e)}
+}
 
-pub async fn wifi_delete(Path(id): Path<u32>) -> Response {
-    match tokio::task::spawn_blocking(move || crate::wifi::remove(id)).await {
+// Direct provisioning is deliberately staged: the older endpoint placed PSK in
+// subprocess argv and saved unchecked flags. Use the existing protected setup AP.
+pub async fn wifi_connect() -> Response {
+    reply(StatusCode::CONFLICT,json!({"error":"Добавьте новую сеть через точку доступа YaJarvis-Setup"}))
+}
+
+pub async fn wifi_delete(State(app):State<App>,Path(id): Path<u32>,Json(v):Json<WifiForget>) -> Response {
+    let guard=match app.wifi_setup.reserve_wifi(){Ok(x)=>x,Err(e)=>return reply(StatusCode::CONFLICT,json!({"error":e}))};
+    match tokio::task::spawn_blocking(move || {let _guard=guard;crate::wifi_manager::forget(id,&v.revision,v.confirm)}).await {
         Ok(Ok(())) => ok(),
         Ok(Err(e)) => bad(e),
         Err(e) => bad(e.to_string()),
@@ -1036,21 +1049,12 @@ pub async fn wifi_setup_start(State(app): State<App>) -> Response {
         return bad("Точка доступа Wi-Fi доступна только на колонке");
     }
     if app.wifi_setup.is_active() {
-        return reply(
-            StatusCode::OK,
-            json!({"ok": true, "ssid": crate::wifi_ap::AP_SSID, "already_active": true}),
-        );
+        return reply(StatusCode::OK,json!({"ok":true,"ssid":crate::wifi_ap::AP_SSID,"already_active":true}));
     }
-    let mgr = app.wifi_setup.clone();
-    let eng = app.engine.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        if let Err(e) = mgr.start_ap(true).await {
-            log::warn!("wifi_ap: не удалось запустить точку доступа из панели: {e}");
-            eng.leds.flash_error();
-        }
-    });
-    reply(StatusCode::OK, json!({"ok": true, "ssid": crate::wifi_ap::AP_SSID}))
+    match app.wifi_setup.start_ap_from_panel(){
+        Ok(())=>reply(StatusCode::OK,json!({"ok":true,"ssid":crate::wifi_ap::AP_SSID})),
+        Err(e)=>reply(StatusCode::CONFLICT,json!({"error":e})),
+    }
 }
 
 pub async fn wifi_setup_stop(State(app): State<App>) -> Response {

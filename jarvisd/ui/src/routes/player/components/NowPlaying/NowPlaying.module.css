@@ -257,29 +257,18 @@
   gap: 6px;
 }
 
-.volume {
+.volumeStack {
   grid-area: volume;
   justify-self: end;
   display: grid;
-  grid-template-columns: 18px minmax(0, 140px) 34px;
-  align-items: center;
   gap: 8px;
   width: min(100%, 210px);
-  color: var(--fg2);
+  min-width: 0;
 }
 
-.volume :global(.ic) {
-  width: 17px;
-  height: 17px;
-}
-
-.volume :global(.vol-big) {
-  color: var(--fg2);
-  font-size: 12px;
-  font-weight: 700;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
+.volume {
+  min-width: 0;
+  width: 100%;
 }
 
 .videoWrap {
@@ -444,13 +433,15 @@
     height: 15px;
   }
 
-  .volume {
+  .volumeStack {
     grid-area: volume;
     justify-self: end;
     width: 100%;
     max-width: 196px;
-    grid-template-columns: 16px minmax(72px, 1fr) 34px;
-    gap: 8px;
+  }
+
+  .volume {
+    width: 100%;
   }
 
   .card:global(#plh):is([data-state="idle"], [data-state="loading"]) {
@@ -474,7 +465,7 @@
     font-size: 16px;
   }
 
-  .card:is([data-state="idle"], [data-state="loading"]) .volume {
+  .card:is([data-state="idle"], [data-state="loading"]) .volumeStack {
     max-width: 196px;
   }
 }
@@ -494,7 +485,7 @@
     justify-self: start;
   }
 
-  .card:global(#plh):not([data-state="idle"]):not([data-state="loading"]) .volume {
+  .card:global(#plh):not([data-state="idle"]):not([data-state="loading"]) .volumeStack {
     max-width: 220px;
   }
 }
@@ -613,7 +604,7 @@
   .card .bottom :global(#pl-next) { grid-column: 4; }
   .card .bottom :global(#pl-repeat) { grid-column: 5; }
 
-  .card .volume {
+  .card .volumeStack {
     grid-area: 3 / 1 / 4 / -1;
     width: 100%;
     max-width: none;
@@ -621,13 +612,10 @@
     gap: 8px;
     margin: 0;
     padding: 0 2px;
-    grid-template-columns: 18px minmax(0, 1fr) 34px;
   }
 
-  .card .volume :global(.vol-big) {
-    font-size: 11.5px;
-    font-weight: 600;
-    color: var(--fg2);
+  .card .volume {
+    width: 100%;
   }
 
   .card .actions {
@@ -699,10 +687,9 @@
     height: 18px;
   }
 
-  .card:is([data-state="idle"], [data-state="loading"]) .volume {
+  .card:is([data-state="idle"], [data-state="loading"]) .volumeStack {
     grid-area: 1 / 1;
     padding-right: 4px;
-    grid-template-columns: 18px minmax(0, 1fr) 34px;
   }
 }
 
@@ -722,7 +709,7 @@
   }
 }
 
-.card:has(img:global(.ok)) :is(.artist, .seek, .kicker, .volume, .vol-big) {
+.card:has(img:global(.ok)) :is(.artist, .seek, .kicker, .volume) {
   color: #f0edf0;
 }
 

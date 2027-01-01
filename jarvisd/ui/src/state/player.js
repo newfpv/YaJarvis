@@ -277,32 +277,10 @@ function volumeLevel() {
   return typeof level === "number" && level >= 0 ? level : null;
 }
 
-export function mountVolume(element, onLevel) {
-  let previewing = false;
-  const slider = jelly(element, { label: "Громкость колонки", min: 0, max: 100, step: 5, value: volumeLevel() ?? 50,
-    format: (value) => value + "%",
-    onInput(level) {
-      previewing = true;
-      onLevel(level);
-      setVolume(level);
-    },
-    onChange(level) {
-      previewing = false;
-      setVolume(level);
-      refreshVolume();
-    },
-  });
-  function update(level) {
-    if (previewing || slider.dragging) return;
-    onLevel(level);
-    if (level !== null) slider.set(level, true);
-  }
-  update(volumeLevel());
-  volumeListeners.add(update);
-  return () => {
-    volumeListeners.delete(update);
-    slider.destroy();
-  };
+export function subscribeVolume(listener) {
+  listener(volumeLevel());
+  volumeListeners.add(listener);
+  return () => { volumeListeners.delete(listener); };
 }
 
 export function refreshVolume() {

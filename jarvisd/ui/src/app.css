@@ -537,8 +537,6 @@ details .inner { display: grid; gap: 16px; }
 .j-label { position: absolute; left: 0; top: 0; width: 32px; height: 32px; display: grid; place-items: center; font-size: 10px; font-weight: 600; color: var(--bg); pointer-events: none; font-variant-numeric: tabular-nums; will-change: transform, opacity; opacity: 0; }
 .jelly:focus-visible .j-track { outline: 2px solid var(--acc); outline-offset: 4px; }
 .np-seek { margin: -6px 0 -4px; }
-.np-vol { display: grid; grid-template-columns: 18px 1fr 18px; gap: 10px; align-items: center; color: var(--fg3); margin-top: auto; }
-.np-vol .ic { width: 18px; height: 18px; }
 
 /* ====================================================================================================
    Оформление в духе yapanel (MIT, © 2026 dimap): тёмный фон с тёплыми пятнами акцента, карточки 18px,
@@ -972,14 +970,12 @@ h1 { font-size: 34px; line-height: 40px; }
 @media (prefers-reduced-motion: reduce) { .modal-card { animation: none !important; opacity: 1; transform: none; } }
 
 .cover img:not([src]) { display: none; }
-.np .np-vol { display: grid; grid-template-columns: auto minmax(0, 1fr) 2ch; align-items: center; gap: 14px; padding-top: 14px; border-top: 1px solid var(--soft-line); margin-top: 2px; color: var(--fg2); }
 .np .vol-k { display: inline-flex; align-items: center; gap: 8px; font-weight: 700; font-size: 13.5px; }
 .np .vol-k .ic { width: 18px; height: 18px; }
 .np .vol-big { font-size: 22px; letter-spacing: -.02em; color: var(--fg); text-align: right; min-width: 0; }
 @media (min-width: 1200px) { .rail { max-height: max(480px, calc(100vh - 340px)); overflow: auto; scrollbar-width: none; } }
 
 .np { gap: 12px; padding: 20px 22px; }
-.np .np-vol { padding-top: 12px; }
 
 /* ---------- 0.9.15: кнопки плеера под ползунком, громкость — своя карточка ---------- */
 .np .controls { justify-content: center; gap: 10px; margin: -2px 0 0; }

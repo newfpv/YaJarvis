@@ -2,6 +2,7 @@
   import CoverBackground from "#components/CoverBackground.svelte";
   import OutputPicker from "#components/OutputPicker.svelte";
   import PluginVolume from "#components/PluginVolume.svelte";
+  import VolumeControl from "#components/VolumeControl.svelte";
   import { onMount } from "svelte";
   import { icon, toast } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
@@ -10,7 +11,7 @@
     clockStr,
     idleMusicLabel,
     mountPlayback,
-    mountVolume,
+    subscribeVolume,
     music,
     musicAct,
     musicLink,
@@ -18,6 +19,8 @@
     setArt,
     setYoutubeLike,
     subscribeLikes,
+    setVolume,
+    refreshVolume,
   } from "#state/player.js";
   import VideoView from "../VideoView/VideoView.svelte";
   import styles from "./NowPlaying.module.css";
@@ -28,7 +31,6 @@
   let cover = $state();
   let time = $state();
   let seek = $state();
-  let volume = $state();
   let level = $state(null);
   let titleWidth = $state(0);
   let textWidth = $state(0);
@@ -79,7 +81,7 @@
 
   onMount(() => {
     const releasePlayback = mountPlayback(seek, time, null, (snapshot) => { state = snapshot; });
-    const releaseVolume = mountVolume(volume, (value) => { level = value; });
+    const releaseVolume = subscribeVolume((value) => { level = value; });
     const releaseLikes = subscribeLikes((ids) => { likedSet = new Set(ids); });
     return () => {
       releasePlayback();
@@ -311,10 +313,19 @@
         </button>
         {/if}
       </div>
-      <div class={styles.volume} class:hidden={level === null} id="np-vol" title="Громкость колонки">
-        {@html icon("speaker")}<div bind:this={volume}></div><b class="vol-big" id="vol-big" data-v={level ?? undefined}>{level ?? "–"}%</b>
+      <div class={styles.volumeStack}>
+        <div class={styles.volume} class:hidden={level === null} id="np-vol">
+          <VolumeControl
+            variant="player"
+            value={level}
+            label="Громкость колонки"
+            title="Громкость колонки"
+            onInput={(v) => { level = v; setVolume(v); }}
+            onChange={(v) => { level = v; setVolume(v); refreshVolume(); }}
+          />
+        </div>
+        <PluginVolume />
       </div>
-      <PluginVolume />
     </div>
   </div>
 </section>

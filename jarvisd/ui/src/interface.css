@@ -257,17 +257,7 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
 @media(min-width:861px) and (max-width:1450px) {
   .dashboard .kpi .spark {height:34%;opacity:.8}
 }
-/* One slim volume control on the dashboard, speaker and player pages. */
-#np-vol .jelly {min-width:0;touch-action:pan-y;height:32px}
-#np-vol .j-track {top:calc(50% - 1.5px);height:3px;background:color-mix(in srgb,var(--fg) 22%,transparent)}
-#np-vol .j-goo {top:calc(50% - 80px);filter:none;clip-path:inset(0 26px)}
-#np-vol .j-thumb {width:10px;height:10px;margin:6px;box-shadow:0 1px 3px #0004}
-#np-vol .j-fill,#np-vol .j-thumb {background:var(--fg)}
-#np-vol .j-drop,#np-vol .j-label {display:none}
-@media(max-width:860px) {
-  #np-vol .jelly {height:44px}
-  #np-vol .j-thumb {width:12px;height:12px;margin:5px}
-}
+/* Volume control jelly styles live in components/VolumeControl.svelte (single source). */
 
 /* Compact media widget, fixed to its contents rather than the chat height. */
 .dashboard .music-panel .np {
@@ -301,8 +291,7 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
 .music-panel .progress .jelly:is(:hover,:focus-visible,:active) .j-goo {opacity:1}
 .music-panel .progress .j-thumb {width:12px;height:12px;margin:5px}
 .music-panel .progress :is(.j-drop,.j-label) {display:none}
-.music-panel #np-vol .j-fill {opacity:.72}
-#np-vol .jelly,.music-panel .progress .jelly {overflow:clip}
+.music-panel .progress .jelly {overflow:clip}
 .music-panel .np .np-form {gap:8px;margin-block:3px}
 .music-panel .np .np-form input {height:42px;padding-inline:14px;border-radius:14px}
 .music-panel .np .np-form .cbtn.big {width:42px;height:42px;box-shadow:none}
@@ -492,9 +481,6 @@ dialog:is(.schedule-sheet,.schedule-dialog)::-webkit-scrollbar {display:none}
   .dashboard .kpis .kpi .value b{font-size:25px;line-height:30px;font-weight:750}
   .dashboard .kpis .kpi .value span{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   .dashboard .kpis .kpi .spark{height:35px;opacity:.75}
-  .music-panel #np-vol .j-track{height:3px;background:color-mix(in srgb,var(--fg) 22%,transparent);border-radius:3px}
-  .music-panel #np-vol .j-thumb{width:10px;height:10px;margin:6px}
-  .music-panel #np-vol .meter{grid-template-columns:25px minmax(0,1fr) 33px;gap:7px}
 }
 
 /* Shared settings list for modal and mobile; pinned/profile desktop routes keep Main-Menu surfaces. */

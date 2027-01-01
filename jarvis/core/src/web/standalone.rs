@@ -990,11 +990,25 @@ pub async fn bt_post(State(app): State<App>, Json(v): Json<Value>) -> Response {
 }
 
 pub async fn wifi_get(State(app): State<App>) -> Json<Value> {
-    let result=tokio::task::spawn_blocking(crate::wifi_manager::snapshot).await;
+    let result=tokio::task::spawn_blocking(||{
+        let s=crate::wifi_manager::snapshot()?;
+        let add_supported=crate::wifi_manager::add_supported(&s);
+        let policy=crate::wifi_manager::policy_view(&s);
+        Ok::<_,String>((s,add_supported,policy))
+    }).await;
     let operation=app.wifi_setup.wifi_manager.operation();
     match result {
-        Ok(Ok(s))=>Json(json!({"status":s.status,"networks":s.networks,"revision":s.revision(),"manager_supported":true,"add_supported":crate::wifi_manager::add_supported(&s),"operation":operation})),
-        _=>Json(json!({"status":crate::wifi::WifiStatus::default(),"networks":[],"revision":"","manager_supported":false,"add_supported":false,"operation":operation})),
+        Ok(Ok((s,add_supported,policy)))=>Json(json!({"status":s.status,"networks":s.networks,"revision":s.revision(),"manager_supported":true,"add_supported":add_supported,"policy":policy,"operation":operation})),
+        _=>Json(json!({"status":crate::wifi::WifiStatus::default(),"networks":[],"revision":"","manager_supported":false,"add_supported":false,"policy":crate::wifi_manager::PolicyView::unsupported(),"operation":operation})),
+    }
+}
+
+pub async fn wifi_policy_reconcile(State(app):State<App>,Json(v):Json<crate::wifi_manager::PolicyRequest>)->Response {
+    let guard=match app.wifi_setup.reserve_wifi(){Ok(x)=>x,Err(e)=>return reply(StatusCode::CONFLICT,json!({"error":e}))};
+    match tokio::task::spawn_blocking(move || {let _guard=guard;crate::wifi_manager::reconcile_policy(&v)}).await {
+        Ok(Ok(()))=>ok(),
+        Ok(Err(e))=>reply(StatusCode::CONFLICT,json!({"error":e})),
+        Err(_)=>bad("Не удалось подтвердить изменение автоподключения"),
     }
 }
 

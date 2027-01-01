@@ -209,6 +209,30 @@ pub(super) fn verify_saved_forget(before: &str, after: &str, removed: &wifi::Sav
         && old_profiles == new_profiles
 }
 
+pub(super) fn verify_saved_policy(
+    before: &str,
+    after: &str,
+    desired: &std::collections::BTreeMap<(String, String), bool>,
+) -> bool {
+    let Some((old_globals, mut old_profiles)) = semantic_config(before) else {
+        return false;
+    };
+    let Some((new_globals, new_profiles)) = semantic_config(after) else {
+        return false;
+    };
+    if old_profiles.len() != desired.len() || old_profiles.keys().ne(desired.keys()) {
+        return false;
+    }
+    for (identity, fields) in &mut old_profiles {
+        if desired[identity] {
+            fields.insert("disabled".into(), "1".into());
+        } else {
+            fields.remove("disabled");
+        }
+    }
+    old_globals == new_globals && old_profiles == new_profiles
+}
+
 pub(super) fn read_config(path: &std::path::Path) -> Result<String, String> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(|_| "Не удалось проверить сохранённые сети")?;

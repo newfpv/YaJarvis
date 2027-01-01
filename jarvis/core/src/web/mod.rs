@@ -428,6 +428,7 @@ pub fn router(app: App) -> Router {
         .route("/api/wifi/scan", post(standalone::wifi_scan))
         .route("/api/wifi/connect", post(standalone::wifi_connect))
         .route("/api/wifi/select", post(standalone::wifi_select))
+        .route("/api/wifi/policy/reconcile", post(standalone::wifi_policy_reconcile))
         .route("/api/wifi/operation/{id}/confirm", post(standalone::wifi_confirm))
         .route("/api/wifi/operation/{id}/cancel", post(standalone::wifi_cancel))
         .route("/api/wifi/setup", get(standalone::wifi_setup_get))

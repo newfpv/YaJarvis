@@ -3,6 +3,9 @@ use crate::wifi;
 #[path = "wifi_add.rs"]
 mod add;
 pub(crate) use add::{AddRequest, add_supported};
+#[path = "wifi_policy.rs"]
+mod policy;
+pub(crate) use policy::{PolicyRequest, PolicyView, policy_view, reconcile_policy};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{

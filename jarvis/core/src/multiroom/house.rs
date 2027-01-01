@@ -1568,6 +1568,7 @@ async fn duplex(app: App, mut link: Link, line: Line) -> io::Result<()> {
         return Ok(());
     }
     let e = &app.engine;
+    let _source_call = app.plugins.source_interruption(None);
     chime(&app, &line, CONNECTED).await;
     if line.phase() != LIVE || e.timers.is_ringing() {
         return Ok(());

@@ -793,6 +793,7 @@ impl Music {
         {
             return None;
         }
+        if !host.source_allows_pause(&provider_id) { return None; }
         let track = {
             let st = self.state.lock().unwrap();
             if !st.playing { return None; }

@@ -16,6 +16,7 @@ pub mod install;
 mod builtin;
 pub mod bridge;
 mod system;
+mod sources;
 mod process;
 mod llm_stream;
 mod ring;
@@ -1013,6 +1014,7 @@ pub struct Hooks {
     pub tap_media: Box<dyn Fn(&str) + Send + Sync>,
     pub system_volume: Box<dyn Fn(crate::speakervol::plugin::Request) -> Result<crate::speakervol::plugin::State, String> + Send + Sync>,
     pub share_volume: Box<dyn Fn(i64) + Send + Sync>,
+    pub source_status: Box<dyn Fn() -> Value + Send + Sync>,
 }
 
 impl Default for Hooks {
@@ -1042,6 +1044,7 @@ impl Default for Hooks {
             tap_media: Box::new(|_| {}),
             system_volume: Box::new(|_| Err("Громкость колонки недоступна".into())),
             share_volume: Box::new(|_| {}),
+            source_status: Box::new(|| json!({})),
         }
     }
 }
@@ -1368,6 +1371,7 @@ pub struct Host {
     pub data_dir: PathBuf,
     pub hooks: Hooks,
     system: system::System,
+    sources: sources::Registry,
     pub inner: Mutex<Inner>,
     install_lock: tokio::sync::Mutex<()>,
     /// Архив, который ждёт согласия владельца: его SHA-256, чей он и статус проверки целостности.
@@ -1452,6 +1456,7 @@ impl Host {
             data_dir,
             hooks,
             system: Default::default(),
+            sources: Default::default(),
             inner: Mutex::default(),
             install_lock: tokio::sync::Mutex::new(()),
             waiting: Mutex::default(),

@@ -206,6 +206,11 @@ fn valid_tools(init: &Value) -> Vec<Value> {
         .collect()
 }
 
+struct Resources {
+    ring: super::ring::Lifetime,
+    sources: Option<super::sources::Lifetime>,
+}
+
 /// Запуск плагина api 2: процесс, двусторонний канал и рукопожатие `init`.
 async fn launch_rpc(
     exe: &Path,
@@ -214,7 +219,7 @@ async fn launch_rpc(
     host: std::sync::Weak<super::Host>,
     info: Value,
     settings: Map<String, Value>,
-) -> Result<(Child, Group, Connection, Value, super::ring::Lifetime), String> {
+) -> Result<(Child, Group, Connection, Value, Resources), String> {
     let (mut child, group) = Group::spawn(
         Command::new(exe)
             .current_dir(data)
@@ -231,6 +236,8 @@ async fn launch_rpc(
     let output_stream = Arc::new(tokio::sync::Mutex::new(None));
     let ring = super::ring::Lifetime::new(manifest.permissions.iter().any(|p| p == super::ring::PERMISSION));
     let ring_client = ring.0.clone();
+    let sources = super::sources::Lifetime::new(manifest, host.clone());
+    let session = sources.as_ref().map(|s| s.session.clone());
     let tap_session = Arc::new(tokio::sync::Mutex::new(None));
     let port = manifest.permissions.iter().any(|p| p == "dialog.complete")
         .then(|| Arc::new(crate::deferred::Port::default()));
@@ -246,10 +253,15 @@ async fn launch_rpc(
                     .and_then(|streams| streams.delta(&params));
                 return Box::pin(async move { result });
             }
+            let session = session.clone();
             let callback = callback.clone();
             let (host, m, output_stream, ring, tap_session) = (host.clone(), m.clone(), output_stream.clone(), ring_client.clone(), tap_session.clone());
             Box::pin(async move {
                 let host = host.upgrade().ok_or("Ядро завершилось")?;
+                if method.starts_with("system.source.") {
+                    let session = session.ok_or("Нет права system.source")?;
+                    return host.source_rpc(&m, &session, &method, params).await;
+                }
                 if method == "dialog.complete" {
                     let port = callback.and_then(|w| w.upgrade()).ok_or("permission_denied")?;
                     return port.complete(&params).inspect_err(|reason| {
@@ -276,7 +288,8 @@ async fn launch_rpc(
     match init {
         Ok(init) if init["api"] == RPC_API => {
             let connection = Connection { peer, streams, stream_lock: Arc::default(), ring: ring.0.clone(), port };
-            Ok((child, group, connection, init, ring))
+            if let Some(s) = &sources { s.bind(connection.peer.clone()); }
+            Ok((child, group, connection, init, Resources { ring, sources }))
         }
         other => {
             ring.0.close();
@@ -469,7 +482,7 @@ impl Process {
         info: Value,
         settings: Map<String, Value>,
     ) -> Result<Arc<Self>, String> {
-        let (mut child, mut group, connection, init, mut ring) = launch_rpc(&exe, &data, manifest, host.clone(), info, settings).await?;
+        let (mut child, mut group, connection, init, mut resources) = launch_rpc(&exe, &data, manifest, host.clone(), info, settings).await?;
         let tools = valid_tools(&init);
         let peer = connection.peer.clone();
         let link: Link = Arc::new(std::sync::Mutex::new(Some(connection)));
@@ -497,7 +510,8 @@ impl Process {
                         false
                     }
                 };
-                ring.0.close();
+                resources.ring.0.close();
+                resources.sources.take();
                 *supervised.lock().unwrap() = None;
                 if stop_requested {
                     let _ = peer.call("shutdown", Value::Null, Duration::from_millis(600)).await;
@@ -541,11 +555,11 @@ impl Process {
                         _ = stopped.changed() => break 'supervise,
                         result = launch_rpc(&exe, &data, &m, host.clone(), info, settings.clone()) => result,
                     } {
-                        Ok((next_child, next_group, next_link, _, next_ring)) => {
+                        Ok((next_child, next_group, next_link, _, next_resources)) => {
                             child = next_child;
                             group = next_group;
                             peer = next_link.peer.clone();
-                            ring = next_ring;
+                            resources = next_resources;
                             let Some(owner) = host.upgrade() else {
                                 peer.close();
                                 let _ = child.kill().await;
@@ -942,6 +956,17 @@ fn main() -> io::Result<()> {
             write(&mut out, &format!(r#"{{"id":{id},"result":true}}"#))?;
         } else if req.contains("\"method\":\"probe.changes\"") {
             write(&mut out, &format!(r#"{{"id":{id},"result":{changes}}}"#))?;
+        } else if req.contains("\"method\":\"probe.source\"") {
+            write(&mut out, r#"{"id":909,"method":"system.source.register","params":{"kind":"dlna","state":"playing","capabilities":["pause"]}}"#)?;
+            let registered = read(&mut input)?;
+            if registered.contains("\"error\"") {
+                write(&mut out, &format!(r#"{{"id":{id},"result":false}}"#))?;
+            } else {
+                write(&mut out, r#"{"id":910,"method":"system.source.claim","params":null}"#)?;
+                let claimed = read(&mut input)?;
+                let ok = claimed.contains("\"granted\":true");
+                write(&mut out, &format!(r#"{{"id":{id},"result":{ok}}}"#))?;
+            }
         } else if req.contains("\"method\":\"probe.open\"") {
             write(&mut out, r#"{"id":907,"method":"audio.tap.open","params":null}"#)?;
             let reply = read(&mut input)?;
@@ -1027,6 +1052,7 @@ fn main() -> io::Result<()> {
             .await
             .unwrap();
         assert!(process.running());
+        assert_eq!(process.request("probe.source", Value::Null, Duration::from_secs(3)).await.unwrap(), false);
         assert_eq!(process.tools()[0]["name"], "ask_core");
         let reply = process
             .request("tool", json!({"name": "ask_core", "arguments": {}, "caller": "x"}), Duration::from_secs(5))
@@ -1077,6 +1103,7 @@ fn main() -> io::Result<()> {
 
         #[cfg(unix)]
         audio_bridge_lifetime(&dir, manifest.clone()).await;
+        source_lifetime(&dir, manifest.clone()).await;
         volume_event_delivery(&dir, manifest.clone()).await;
         subscription_routing(&dir, manifest.clone()).await;
         // Reuse the fixture for the first start of a deferred network provider.
@@ -1120,6 +1147,31 @@ fn main() -> io::Result<()> {
         assert_eq!(tap::voice_route(AudioRole::Voice), tap::ChannelRoute::default());
         process.stop().await;
         assert!(host.audio_outputs_peer().is_none());
+    }
+
+    async fn source_lifetime(dir: &Path, mut manifest: Manifest) {
+        use super::super::{Hooks, Host};
+        let host = Host::new(dir.into(), Hooks::default());
+        manifest.kind = "rust".into();
+        manifest.permissions = vec!["system.source".into()];
+        let wait = Duration::from_secs(3);
+        for crash in [true, false] {
+            let process = Process::start(&manifest, dir, Arc::downgrade(&host), Value::Null, Map::new()).await.unwrap();
+            assert_eq!(process.request("probe.source", Value::Null, wait).await.unwrap(), true);
+            assert_eq!(host.source_status()["claimed"], manifest.id);
+            if crash {
+                assert!(process.request("probe.exit", Value::Null, wait).await.is_err());
+            } else {
+                process.stop().await;
+            }
+            tokio::time::timeout(wait, async {
+                while host.source_status()["claimed"].is_string() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+            assert_eq!(host.source_status()["sources"], json!([]));
+            if crash { process.stop().await; }
+        }
     }
 
     async fn volume_event_delivery(dir: &Path, mut manifest: Manifest) {

@@ -78,6 +78,8 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "speaker.volume.sync" => ("speaker.volume.sync", Warn, "Управление громкостью колонки",
             "Может читать и менять общую громкость колонки, включая голос ассистента, с внешнего пульта"),
         "speaker.volume" => ("speaker.volume", Info, "Громкость колонки", "Узнаёт, когда вы меняете громкость"),
+        "system.source" => ("system.source", Warn, "Внешние плееры",
+            "Видит названия треков, состояние разговора и звонка. Может переключать воспроизведение между внешними плеерами"),
         "system.volume" => ("system.volume", Warn, "Управление звуком колонки",
             "Видит и меняет общую громкость колонки, может выключить и снова включить звук"),
         "led.rgb" => ("led.rgb", Info, "Подсветка колонки", "Может зажигать кольцо своим цветом"),
@@ -508,6 +510,16 @@ mod tests {
         }
         assert!(checked.len() > 15, "{checked:?}");
         for right in checked { assert!(describe(&right, false).is_some(), "нет описания для {right}"); }
+    }
+
+    #[test]
+    fn external_sources_require_separate_consent() {
+        let before = scan(&manifest("rust", &["music.pcm", "system.volume"]), &[]);
+        let after = scan(&manifest("rust", &["music.pcm", "system.volume", "system.source"]), &[]);
+        let extra = wider(&before, &after);
+        assert_eq!(ids(&extra.access), ["system.source"]);
+        assert_eq!(extra.access[0].level, Warn);
+        assert!(wider(&after, &after).is_empty());
     }
 
     #[test]

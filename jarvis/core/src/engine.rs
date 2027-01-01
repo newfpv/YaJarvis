@@ -4385,6 +4385,7 @@ impl Engine {
                 let pause = if opening.is_none() && !e.timers.is_ringing() {
                     e.rt.block_on(e.music.pause_for_voice(&e.host))
                 } else { None };
+                let _source_pause = pause.as_ref().and_then(|token| e.host.source_interruption(Some(&token.provider)));
                 let failure = if e.mic.is_muted() || e.st.lock().unwrap().aborted {
                     None
                 } else if let Some(target) = target {

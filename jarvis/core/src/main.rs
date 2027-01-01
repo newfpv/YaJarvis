@@ -696,6 +696,23 @@ async fn run(f: Flags, store: settings::Store) {
                     station_diagnostics::inspect(&engine, section, source, limit)
                 })
             },
+            source_status: {
+                let cell = engine_cell.clone();
+                let music = music.clone();
+                Box::new(move || {
+                    let engine = cell.get().and_then(std::sync::Weak::upgrade);
+                    let call = multiroom::house::in_call();
+                    serde_json::json!({
+                        "in_call": call,
+                        "house_call": call,
+                        "multiroom_active": multiroom::group_output_active(),
+                        "dialog": engine.as_ref().is_some_and(|e| e.dialog_active()),
+                        "timers_ringing": engine.as_ref().is_some_and(|e| e.timers.is_ringing()),
+                        "alarm": engine.as_ref().is_some_and(|e| e.is_alarm_streaming()),
+                        "local_music": music.state().playing,
+                    })
+                })
+            },
             system_volume: Box::new(speakervol::plugin::apply),
             share_volume: Box::new(speakervol::share_volume),
             feed_mic: {

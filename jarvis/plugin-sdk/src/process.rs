@@ -157,6 +157,28 @@ impl HostLink {
             .await.map(|_| ())
     }
 
+    /// Зарегистрировать внешний источник (право `system.source`).
+    pub async fn source_register(&self, source: Value) -> Result<Value, String> {
+        self.call("system.source.register", source, std::time::Duration::from_secs(5)).await
+    }
+    /// Обновить зарегистрированный источник (право `system.source`).
+    pub async fn source_update(&self, source: Value) -> Result<Value, String> {
+        self.call("system.source.update", source, std::time::Duration::from_secs(5)).await
+    }
+    /// Захватить эксклюзивное владение источником (право `system.source`).
+    pub async fn source_claim(&self, id: Option<&str>) -> Result<Value, String> {
+        let params = id.map_or(Value::Null, |id| json!({"id": id}));
+        self.call("system.source.claim", params, std::time::Duration::from_secs(5)).await
+    }
+    /// Освободить источник и снять его из реестра (право `system.source`).
+    pub async fn source_release(&self, id: Option<&str>) -> Result<Value, String> {
+        let params = id.map_or(Value::Null, |id| json!({"id": id}));
+        self.call("system.source.release", params, std::time::Duration::from_secs(5)).await
+    }
+    /// Состояние источников/preemption (право `system.source`).
+    pub async fn source_status(&self) -> Result<Value, String> {
+        self.call("system.source.status", Value::Null, std::time::Duration::from_secs(3)).await
+    }
     /// Системная громкость (право `system.volume`): `{percent, muted, ducked}`.
     pub async fn volume_get(&self) -> Result<Value, String> {
         self.call("system.volume.get", Value::Null, std::time::Duration::from_secs(3)).await
@@ -264,6 +286,35 @@ pub async fn serve_rpc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn source_commands_keep_the_id_and_propagate_refusals() {
+        let (client, server) = tokio::io::duplex(1024);
+        let (rx, tx) = tokio::io::split(client);
+        let host = HostLink(rpc::Peer::open(
+            rx, tx, Box::new(|_, _, _| Box::pin(async { Err("unexpected event".into()) })),
+        ));
+        let (rx, tx) = tokio::io::split(server);
+        let core = rpc::Peer::open(
+            rx, tx,
+            Box::new(|_, method, params| Box::pin(async move {
+                match method.as_str() {
+                    "system.source.register" if params == json!({"kind":"dlna","id":"room"}) => Ok(json!("room")),
+                    "system.source.update" if params == json!({"state":"playing"}) => Ok(json!(true)),
+                    "system.source.claim" if params == json!({"id":"room"}) => Err("Занято".into()),
+                    "system.source.release" if params.is_null() => Ok(json!({"released":true})),
+                    "system.source.status" if params.is_null() => Ok(json!({"sources":[]})),
+                    _ => Err("unexpected source command".into()),
+                }
+            })),
+        );
+        assert_eq!(host.source_register(json!({"kind":"dlna","id":"room"})).await.unwrap(), "room");
+        assert_eq!(host.source_update(json!({"state":"playing"})).await.unwrap(), true);
+        assert_eq!(host.source_claim(Some("room")).await.unwrap_err(), "Занято");
+        assert_eq!(host.source_release(None).await.unwrap()["released"], true);
+        assert_eq!(host.source_status().await.unwrap()["sources"], json!([]));
+        core.close();
+    }
 
     #[tokio::test]
     async fn volume_commands_keep_the_remote_tag_and_report_a_refusal() {

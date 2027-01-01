@@ -2760,6 +2760,7 @@ mod tests {
             memory: true,
             auto_assistant: false,
             character: String::new(),
+            child: 0,
         };
         // По умолчанию — старое поведение: общая память.
         assert_eq!(memory_scope(&store, &s, "p1"), None);

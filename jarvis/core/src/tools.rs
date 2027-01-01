@@ -20,6 +20,20 @@ pub(crate) fn ha_starts_cleaning(name: &str, args: &str) -> bool {
     name == "home_assistant" && serde_json::from_str(args).is_ok_and(|v| vacuum::starts_cleaning(&v))
 }
 
+/// Детский разговор: только эти инструменты. Остального, в том числе инструментов плагинов, у модели нет.
+const CHILD_TOOLS: &[&str] = &[
+    "set_speaker_volume", "get_speaker_volume", "get_battery_status", "music_control", "play_music", "schedule",
+    "set_lamp", "show_mood", "end_conversation", "not_for_me", "get_context", "get_time",
+];
+const CHILD_DENIED: &str = "Это нельзя по детскому режиму. Ничего не выполняй, предложи позвать взрослого.";
+const CHILD_NOTE: &str = "\n\nС тобой говорит ребёнок. Говори простыми словами, без страшного и взрослых тем. Про покупки, адреса, пароли и деньги отвечай: «спроси у взрослых». Сказку рассказывай охотно.";
+const CHILD_NIGHT: &str = " Сейчас ночь: мягко предложи спать, музыку не включай.";
+
+/// Можно ли ребёнку этот инструмент. Ночью музыку не включаем.
+fn child_allows(name: &str, night: bool) -> bool {
+    CHILD_TOOLS.contains(&name) && !(night && name == "play_music")
+}
+
 static DEFS: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(include_str!("tooldefs.json")).unwrap());
 
 fn def(name: &str) -> Value {
@@ -461,6 +475,15 @@ impl Tools {
 
     pub fn has_voice_session(&self) -> bool {
         self.session_ctx.lock().unwrap().is_some()
+    }
+
+    /// Предел громкости, если голосовой разговор начал уверенно узнанный ребёнок.
+    /// Просьбы из чата и Telegram (и любые вне голосового разговора) не ограничиваются.
+    pub(crate) fn child_limit(&self) -> Option<i64> {
+        if ASKED.try_with(|_| ()).is_ok() || !self.has_voice_session() {
+            return None;
+        }
+        self.store.dialog_speaker().and_then(|m| m.child_limit())
     }
 
     pub async fn wait_session_speaker(&self, timeout: Duration) -> Option<crate::bio::SpeakerMatch> {
@@ -952,9 +975,14 @@ impl Tools {
 
     /// Текст для инструкций бэкенда: время, устройства с возможностями, сценарии с фразами.
     pub async fn context(&self) -> String {
+        let child = match self.child_limit() {
+            Some(_) if self.store.is_night() => format!("{CHILD_NOTE}{CHILD_NIGHT}"),
+            Some(_) => CHILD_NOTE.to_string(),
+            None => String::new(),
+        };
         let ctx_cfg = self.store.with(|s| s.context.clone());
         if ctx_cfg.dynamic_via_tool {
-            return self.static_meta_context(true).await;
+            return self.static_meta_context(true).await + &child;
         }
         let mut b = String::new();
         if ctx_cfg.include_time {
@@ -965,7 +993,7 @@ impl Tools {
             b += &self.smart_home_context().await;
         }
         b += &self.static_meta_context(!ctx_cfg.include_smart_home).await;
-        b
+        b + &child
     }
 
     pub async fn definitions(&self) -> Vec<Value> {
@@ -1170,6 +1198,10 @@ impl Tools {
         if self.has_token() && self.use_ch("yandex") && self.has_catalog().await {
             defs.push(def("smart_home"));
         }
+        if self.child_limit().is_some() {
+            let night = self.store.is_night();
+            defs.retain(|d| d["name"].as_str().is_some_and(|n| child_allows(n, night)));
+        }
         defs
     }
 
@@ -1279,6 +1311,10 @@ impl Tools {
                 return "Команду обрабатывает колонка. Не повторяй действие, не переспрашивай и не озвучивай подтверждение.".into();
             }
         }
+        let child = self.child_limit();
+        if child.is_some() && !child_allows(name, self.store.is_night()) {
+            return CHILD_DENIED.into();
+        }
         if name.ends_with("telegram_send") && crate::multiroom::house::linked() {
             let ctx = self.session_ctx.lock().unwrap().clone();
             if let Some(c) = ctx {
@@ -1333,7 +1369,10 @@ impl Tools {
             let Some(level) = a["level"].as_i64().filter(|n| (0..=10).contains(n)) else {
                 return "Выберите целый уровень громкости от 0 до 10.".into();
             };
+            let capped = child.is_some_and(|max| level > max);
+            let level = child.map_or(level, |max| level.min(max));
             return match tokio::task::spawn_blocking(move || crate::speakervol::set_volume_verified(level)).await {
+                Ok(Ok(applied)) if capped => format!("Громкость колонки {applied} из 10, больше в детском режиме нельзя."),
                 Ok(Ok(applied)) => format!("Громкость колонки {applied} из 10."),
                 Ok(Err(err)) => format!("Не удалось изменить громкость: {err}"),
                 Err(_) => "Не удалось изменить громкость.".into(),
@@ -3179,6 +3218,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn child_talk_offers_only_safe_tools() {
+        let dir = std::env::temp_dir().join(format!("jarvis-child-tools-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        // Без Алисы у модели есть Bluetooth: ребёнку его не дают.
+        store.update(|s| -> Result<(), std::io::Error> { s.standalone_no_alice = true; Ok(()) }).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let tools = Tools::new(host, store.clone());
+        let names = |defs: Vec<Value>| defs.iter().filter_map(|d| d["name"].as_str().map(str::to_owned)).collect::<Vec<_>>();
+        let kid = crate::bio::SpeakerMatch { id: "vp1".into(), name: "Маша".into(), score: 0.95, confident: true, child: 5, ..Default::default() };
+        // Вне голосового разговора ребёнок как все.
+        store.set_dialog_speaker(Some(kid.clone()));
+        assert!(names(tools.definitions().await).contains(&"bluetooth".to_string()));
+        assert!(!tools.context().await.contains("ребёнок"));
+
+        let _guard = tools.enter_voice_session(VoiceSessionContext {
+            wake_phrase: String::new(),
+            close_after_reply: Arc::new(|| {}),
+            stop_session: Arc::new(|| {}),
+            stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            user_turn: Arc::new(|| crate::session::UserTurnSnapshot {
+                recent: Vec::new(),
+                turn_id: 1,
+                text: "включи блютус".into(),
+                user_turns: 1,
+                turn_complete: false,
+                user_finalized: true,
+                since_last_user_chunk: Duration::ZERO,
+                has_recent_input: true,
+            }),
+            claim_schedule: Arc::new(|_| true),
+            verify_stop_intent: None,
+            not_called: None,
+            called: None,
+            wake: None,
+            speaker: None,
+        });
+        store.set_dialog_speaker(None);
+        let all = names(tools.definitions().await);
+        assert!(all.contains(&"bluetooth".to_string()), "{all:?}");
+        // Взрослый, гость и неуверенно узнанный ребёнок видят всё, как раньше.
+        for other in [None, Some(crate::bio::SpeakerMatch { child: 0, ..kid.clone() }), Some(crate::bio::SpeakerMatch { confident: false, ..kid.clone() })] {
+            store.set_dialog_speaker(other.clone());
+            assert_eq!(names(tools.definitions().await), all, "{other:?}");
+            assert!(!tools.context().await.contains("ребёнок"));
+        }
+        store.set_dialog_speaker(Some(kid.clone()));
+        let child = names(tools.definitions().await);
+        assert!(child.contains(&"set_speaker_volume".to_string()) && child.contains(&"end_conversation".to_string()), "{child:?}");
+        assert!(child.iter().all(|n| CHILD_TOOLS.contains(&n.as_str())), "{child:?}");
+        assert!(!child.contains(&"bluetooth".to_string()));
+        assert!(tools.context().await.contains("С тобой говорит ребёнок"));
+        // Инструмент из старой истории модель всё равно может позвать — отказ.
+        assert_eq!(tools.call("bluetooth", r#"{"enable":true}"#).await, CHILD_DENIED);
+        assert_eq!(tools.call("alice_command", r#"{"command":"купи слона"}"#).await, CHILD_DENIED);
+        assert_eq!(tools.call("telegram_send", r#"{"text":"привет"}"#).await, CHILD_DENIED);
+        // Просьба из чата или Telegram во время детского разговора не ограничена.
+        let chat = ASKED.scope(String::new(), async { names(tools.definitions().await) }).await;
+        assert_eq!(chat, all);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn child_tools_follow_the_night() {
+        assert!(child_allows("play_music", false) && !child_allows("play_music", true));
+        assert!(child_allows("music_control", true) && child_allows("set_speaker_volume", true));
+        for name in ["alice_command", "smart_home", "home_assistant", "xiaomi_home", "smart_life", "home_control",
+            "speaker_scenario", "bluetooth", "delayed_action", "edit_memory", "recall_conversation", "ask_gemini_agent", "review_current_wake"] {
+            assert!(!child_allows(name, false), "{name}");
+        }
+    }
+
+    #[tokio::test]
     async fn play_music_forwards_explicit_account_and_speaker_fallback() {
         let dir = std::env::temp_dir().join(format!("jarvis-ym-tool-{}", crate::settings::rand_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3206,6 +3318,7 @@ mod tests {
             memory: true,
             auto_assistant: false,
             character: String::new(),
+            child: 0,
         }));
         let _guard = tools.enter_voice_session(VoiceSessionContext {
             wake_phrase: String::new(),
@@ -3297,7 +3410,7 @@ mod tests {
         store.set_dialog_voice_active(true);
         let speaker = crate::bio::SpeakerMatch {
             id: "a".into(), name: "А".into(), profile_id: "main".into(), score: 0.95,
-            confident: true, memory: true, auto_assistant: false, character: String::new(),
+            confident: true, memory: true, auto_assistant: false, character: String::new(), child: 0,
         };
         for (who, expected) in [
             (None, None),

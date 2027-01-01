@@ -121,6 +121,19 @@ pub struct Voiceprint {
     /// Начинать первый ответ ИИ с имени, когда голос узнан уверенно.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub say_name: bool,
+    /// Это ребёнок: в разговоре, который он начал, только безопасные инструменты и громкость не выше предела.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub child: bool,
+    /// Предел громкости ребёнка, 1..10. 0 — по умолчанию (CHILD_VOLUME).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub child_volume: u8,
+}
+
+/// Громкость ребёнка, если предел не выбран.
+pub const CHILD_VOLUME: u8 = 5;
+
+fn is_zero(n: &u8) -> bool {
+    *n == 0
 }
 
 impl Default for Voiceprint {
@@ -137,11 +150,18 @@ impl Default for Voiceprint {
             auto_assistant: false,
             character: String::new(),
             say_name: false,
+            child: false,
+            child_volume: 0,
         }
     }
 }
 
 impl Voiceprint {
+    /// Выбранный предел громкости ребёнка, 1..10.
+    fn child_volume(&self) -> u8 {
+        if self.child_volume == 0 { CHILD_VOLUME } else { self.child_volume.min(10) }
+    }
+
     /// Слепки разных моделей сравнивать нельзя: числа значат разное.
     fn fits(&self, voice: &BioAnalysis) -> bool {
         // До меток программа знала только модель прошивки.
@@ -219,6 +239,16 @@ pub struct SpeakerMatch {
     /// Характер человека (id): плагинам не отдаём.
     #[serde(skip)]
     pub character: String,
+    /// Предел громкости, если человек отмечен ребёнком; 0 — не ребёнок. Плагинам не отдаём.
+    #[serde(skip)]
+    pub child: u8,
+}
+
+impl SpeakerMatch {
+    /// Предел громкости детского разговора: только когда ребёнок узнан уверенно.
+    pub fn child_limit(&self) -> Option<i64> {
+        (self.confident && self.child > 0).then_some(self.child as i64)
+    }
 }
 
 #[derive(Debug)]
@@ -368,6 +398,11 @@ impl BioStore {
         self.prints.lock().unwrap().iter().any(|p| !p.disabled && !p.embeddings.is_empty() && !p.character.is_empty())
     }
 
+    /// Есть ли ребёнок, которого узнаём по голосу.
+    pub fn picks_child(&self) -> bool {
+        self.prints.lock().unwrap().iter().any(|p| p.child && !p.disabled && !p.embeddings.is_empty())
+    }
+
     /// Выбран ли этот характер у кого-то из людей.
     pub fn uses_character(&self, prompt_id: &str) -> bool {
         self.prints.lock().unwrap().iter().any(|p| p.character == prompt_id)
@@ -412,6 +447,8 @@ impl BioStore {
                 "character": p.character,
                 "say_name": p.say_name,
                 "other_model": self.outdated(p),
+                "child": p.child,
+                "child_volume": p.child_volume(),
             }))
             .collect();
         let error = self.failure.lock().unwrap().as_ref().map(|(f, _)| f.text.clone());
@@ -509,6 +546,18 @@ impl BioStore {
     /// Называть ли человека по имени в начале ответа.
     pub fn set_say_name(&self, id: &str, enabled: bool) -> Result<(), String> {
         self.update_person(id, |p| p.say_name = enabled)
+    }
+
+    /// Отметка «ребёнок» и предел его громкости (1..10). `None` — не менять.
+    pub fn set_child(&self, id: &str, child: Option<bool>, volume: Option<u8>) -> Result<(), String> {
+        self.update_person(id, |p| {
+            if let Some(child) = child {
+                p.child = child;
+            }
+            if let Some(v) = volume {
+                p.child_volume = v.clamp(1, 10);
+            }
+        })
     }
 
     fn update_person(&self, id: &str, f: impl FnOnce(&mut Voiceprint)) -> Result<(), String> {
@@ -818,6 +867,7 @@ pub fn match_embedding(prints: &[Voiceprint], emb: &[f32], threshold: f32) -> Op
         memory: best_vp.memory,
         auto_assistant: best_vp.auto_assistant,
         character: best_vp.character.clone(),
+        child: if best_vp.child { best_vp.child_volume() } else { 0 },
     })
 }
 
@@ -1148,6 +1198,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn child_mark_is_off_by_default_and_needs_a_confident_voice() {
+        let old: Voiceprint = serde_json::from_str(r#"{"id":"1","name":"Маша","profile_id":"","embeddings":[]}"#).unwrap();
+        assert!(!old.child && old.child_volume == 0);
+        let text = serde_json::to_string(&old).unwrap();
+        assert!(!text.contains("child"), "{text}");
+        let (dir, st) = store();
+        st.enroll("Иван", "", voice(&[1.0, 0.0, 0.0]), None).unwrap();
+        st.enroll("Маша", "", voice(&[0.0, 1.0, 0.0]), None).unwrap();
+        assert!(!st.picks_child());
+        let id = st.list_view()["voiceprints"][1]["id"].as_str().unwrap().to_owned();
+        st.set_child(&id, Some(true), None).unwrap();
+        assert!(st.picks_child());
+        let masha = [0.1, 0.8, 0.591_6];
+        assert_eq!(st.hear(&voice(&masha), 0.75).0.unwrap().child_limit(), Some(CHILD_VOLUME as i64));
+        st.set_child(&id, Some(true), Some(30)).unwrap();
+        let view = BioStore::open(&dir).list_view();
+        assert_eq!((&view["voiceprints"][1]["child"], &view["voiceprints"][1]["child_volume"]), (&json!(true), &json!(10)));
+        st.set_child(&id, Some(true), Some(3)).unwrap();
+        assert_eq!(st.hear(&voice(&masha), 0.75).0.unwrap().child_limit(), Some(3));
+        // Неуверенное узнавание и взрослый ограничений не дают.
+        assert_eq!(st.hear(&voice(&masha), 0.9).0.unwrap().child_limit(), None);
+        assert_eq!(st.hear(&voice(&[1.0, 0.0, 0.0]), 0.75).0.unwrap().child_limit(), None);
+        // Предел остаётся, если отметку сняли и вернули.
+        st.set_child(&id, Some(false), None).unwrap();
+        assert_eq!(st.hear(&voice(&masha), 0.75).0.unwrap().child_limit(), None);
+        st.set_child(&id, Some(true), None).unwrap();
+        assert_eq!(st.hear(&voice(&masha), 0.75).0.unwrap().child_limit(), Some(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn speaker_note_never_blocks_the_dialog() {
         assert!(speaker_note(None, true).await.is_empty());
@@ -1182,6 +1263,7 @@ mod tests {
             memory: true,
             auto_assistant: true,
             character: String::new(),
+            child: 0,
         };
         assert_eq!(voice_profile_target(&s, "main", Some(&matched)).map(|p| p.id.as_str()), Some("p1"));
         // Выключенный у человека выбор ассистента по голосу не переключает профиль.

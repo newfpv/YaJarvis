@@ -204,7 +204,7 @@ fn person_character<'a>(s: &Settings, m: &'a crate::bio::SpeakerMatch, assistant
 
 /// Нужен ли новый разговор после повторного оклика. С личной памятью важен сам человек,
 /// без неё — только то, что ему отвечают иначе: `applied` — характер человека, который действует
-/// в разговоре, `wanted` — который нужен тому, кто окликнул сейчас.
+/// в разговоре, `wanted` — который нужен тому, кто окликнул сейчас. Смена ребёнка на взрослого и обратно — тоже.
 fn repeat_wake_restarts(
     found: Option<&crate::bio::SpeakerMatch>,
     current: Option<&crate::bio::SpeakerMatch>,
@@ -214,6 +214,7 @@ fn repeat_wake_restarts(
 ) -> bool {
     let Some(m) = found.filter(|m| m.confident) else { return false };
     (people_memory && current.is_none_or(|c| c.id != m.id)) || wanted != applied
+        || m.child_limit() != current.and_then(|c| c.child_limit())
 }
 
 /// Разрешать ли биометрии сменить ассистента в начале разговора.
@@ -3315,7 +3316,7 @@ impl Engine {
             };
             let s = e.store.get();
             // Кто говорит, важно памяти «у каждого человека своя» и характеру человека.
-            if !(s.memory.people || e.bio.picks_character()) || !e.bio.available() || !e.bio.has_recognizable() || e.bio.resting() {
+            if !(s.memory.people || e.bio.picks_character() || e.bio.picks_child()) || !e.bio.available() || !e.bio.has_recognizable() || e.bio.resting() {
                 quiet_resume(&e, &live, &phrase);
                 return;
             }
@@ -3634,7 +3635,7 @@ impl Engine {
             return true;
         }
         if alarm {return false;}
-        if !text.trim_end().ends_with('?') && let Some(v)=self.music.volume_action(&cmd) {
+        if !text.trim_end().ends_with('?') && let Some(v)=self.music.volume_action(&cmd).map(|v| v.capped_with_store(self.child_volume(), &self.store)) {
             use crate::speakervol::{self as vol,VolumeAction};
             match v {
                 VolumeAction::Channel(change)=>{self.channel_volume_feedback(change.spoken(&self.store));}
@@ -3902,10 +3903,15 @@ impl Engine {
                 }
                 if !crate::speakervol::claim_spot_step(dir) { return; }
                 log::info!("Джарвис: «{phrase}» — громкость (встроенный распознаватель)");
+                let limit = self.child_volume();
                 if !timer_ringing && let Some(channel) = self.music.step_channel() {
-                    self.channel_volume_feedback(crate::speakervol::ChannelVolume::Step(channel, dir).apply(&self.store));
+                    let change = crate::speakervol::ChannelVolume::Step(channel, dir).capped(limit, &self.store);
+                    self.channel_volume_feedback(change.apply(&self.store));
                 } else {
-                    self.apply_volume_step(dir);
+                    match crate::speakervol::VolumeAction::Step(dir).capped(limit) {
+                        crate::speakervol::VolumeAction::Set(n) => if crate::speakervol::set_alice_volume(n).is_ok() { self.leds.flash_volume(n) },
+                        _ => self.apply_volume_step(dir),
+                    }
                 }
             }
             SpotAction::HomeCommand(cmd) => {
@@ -4059,6 +4065,11 @@ impl Engine {
             Ok(level) => { self.leds.flash_volume((level + 5) / 10); true }
             Err(e) => { log::warn!("громкость: {e}"); false }
         }
+    }
+
+    /// Предел громкости ребёнка, который начал этот разговор. После разговора «громче» говорит уже кто угодно.
+    fn child_volume(&self) -> Option<i64> {
+        self.tools.child_limit()
     }
 
     /// Шаг телефона или самой колонки.
@@ -5876,8 +5887,8 @@ impl Engine {
             crate::bio::SpeakerSlot::ready(None)
         };
         // Голос узнаём один раз, в начале разговора. Ждём, только когда от него зависит ассистент,
-        // характер или личная память: остальным эта задержка ни к чему.
-        let matched = if recognize && (s.memory.people || allow_voice_switch && self.bio.picks_assistant() || self.bio.picks_character()) {
+        // характер, детский режим или личная память: остальным эта задержка ни к чему.
+        let matched = if recognize && (s.memory.people || allow_voice_switch && self.bio.picks_assistant() || self.bio.picks_character() || self.bio.picks_child()) {
             let wait = crate::bio::NAME_WAIT;
             self.rt.block_on(speaker_slot.wait(if s.memory.people { wait.max(Duration::from_millis(800)) } else { wait }))
         } else {
@@ -7413,7 +7424,7 @@ impl Engine {
         }
         // Запрос уровня не должен попасть в поиск трека или в ответ на предложение плеера.
         let rt = &self.rt;
-        if !text.trim_end().ends_with('?') && let Some(va) = self.music.volume_action(&cmd) {
+        if !text.trim_end().ends_with('?') && let Some(va) = self.music.volume_action(&cmd).map(|v| v.capped_with_store(self.child_volume(), &self.store)) {
             use crate::speakervol::{self as vol, VolumeAction};
             quiet();
             let cue = crate::sounds::Sound::for_volume_action(va);
@@ -9412,7 +9423,7 @@ mod tests {
         let main = s.profiles[0].clone();
         let matched = crate::bio::SpeakerMatch {
             id: "vp1".into(), name: "Иван".into(), profile_id: "p1".into(), score: 0.95, confident: true,
-            memory: true, auto_assistant: true, character: String::new(),
+            memory: true, auto_assistant: true, character: String::new(), child: 0,
         };
         // Человеку выключили выбор ассистента по голосу — профиль не меняется.
         let mut dialog = ConversationProfile::new(main.clone());
@@ -9496,6 +9507,23 @@ mod tests {
         assert!(repeat_wake_restarts(Some(&dad), Some(&twin), true, "", wanted(&s, &dad)));
         assert!(repeat_wake_restarts(Some(&dad), None, true, "", wanted(&s, &dad)));
         assert!(!repeat_wake_restarts(Some(&kid), Some(&kid), true, "c0000kid1", wanted(&s, &kid)));
+    }
+
+    #[test]
+    fn repeat_wake_restarts_when_a_child_and_an_adult_swap() {
+        use super::repeat_wake_restarts;
+        let kid = crate::bio::SpeakerMatch { id: "vp1".into(), name: "Маша".into(), score: 0.95, confident: true, child: 5, ..Default::default() };
+        let dad = crate::bio::SpeakerMatch { id: "vp2".into(), name: "Папа".into(), child: 0, ..kid.clone() };
+        let unsure = crate::bio::SpeakerMatch { confident: false, ..kid.clone() };
+        // Разговор ребёнка подхватил взрослый и наоборот — новый разговор, даже без памяти и характеров.
+        assert!(repeat_wake_restarts(Some(&dad), Some(&kid), false, "", ""));
+        assert!(repeat_wake_restarts(Some(&kid), Some(&dad), false, "", ""));
+        // В начале ребёнка узнали неуверенно, ограничений не было; теперь узнали уверенно.
+        assert!(repeat_wake_restarts(Some(&kid), Some(&unsure), false, "", ""));
+        assert!(!repeat_wake_restarts(Some(&kid), Some(&kid), false, "", ""));
+        // Неуверенный голос и гость ничего не меняют.
+        assert!(!repeat_wake_restarts(Some(&unsure), Some(&kid), false, "", ""));
+        assert!(!repeat_wake_restarts(None, Some(&kid), false, "", ""));
     }
 
     #[test]

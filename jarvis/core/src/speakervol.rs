@@ -2102,6 +2102,35 @@ pub enum VolumeAction {
     Mute(bool),
 }
 
+impl VolumeAction {
+    /// Детский разговор: громкость не выше `limit`. «Громче» у предела выставляет сам предел,
+    /// а если взрослый уже сделал громче, оставляет как есть.
+    pub fn capped(self, limit: Option<i64>) -> Self {
+        match limit {
+            Some(limit) => self.capped_at(limit, speaker_volume),
+            None => self,
+        }
+    }
+
+    pub fn capped_with_store(self, limit: Option<i64>, store: &Store) -> Self {
+        match self {
+            Self::Channel(change) => Self::Channel(change.capped(limit, store)),
+            other => other.capped(limit),
+        }
+    }
+
+    fn capped_at(self, limit: i64, now: impl FnOnce() -> Option<i64>) -> Self {
+        match self {
+            Self::Set(n) => Self::Set(n.min(limit)),
+            Self::Step(d) | Self::StationStep(d) if d > 0 => {
+                let now = now().unwrap_or(limit);
+                if now + d > limit { Self::Set(now.max(limit)) } else { self }
+            }
+            other => other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Channel {
     Music,
@@ -2115,6 +2144,28 @@ pub enum ChannelVolume {
 }
 
 impl ChannelVolume {
+    /// Детский разговор: отдельный канал музыки/голоса не поднимается выше `limit * 10%`.
+    pub fn capped(self, limit: Option<i64>, store: &Store) -> Self {
+        let Some(limit) = limit else { return self };
+        let max_pct = (limit * 10).clamp(10, 100);
+        match self {
+            Self::Set(channel, percent) => Self::Set(channel, percent.min(max_pct)),
+            Self::Step(channel, dir) if dir > 0 => {
+                let dialog = store.dialog_profile_id();
+                let current = store.with(|s| match channel {
+                    Channel::Music => s.music_volume,
+                    Channel::Voice => s.voice_volume_target(dialog.as_deref()).1,
+                });
+                if current + 5 * dir > max_pct {
+                    Self::Set(channel, current.max(max_pct))
+                } else {
+                    self
+                }
+            }
+            other => other,
+        }
+    }
+
     /// Меняем обычный уровень, даже когда плеер приглушён на время ответа.
     pub fn apply(self, store: &Store) -> std::io::Result<i64> {
         self.apply_for(store, None)
@@ -2791,6 +2842,23 @@ impl LampWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_volume_never_goes_above_the_limit() {
+        use VolumeAction::{Mute, Set, StationStep, Step};
+        assert_eq!(Set(9).capped_at(5, || Some(3)), Set(5));
+        assert_eq!(Set(4).capped_at(5, || Some(3)), Set(4));
+        assert_eq!(Step(1).capped_at(5, || Some(3)), Step(1));
+        assert_eq!(Step(3).capped_at(5, || Some(3)), Set(5));
+        assert_eq!(StationStep(1).capped_at(5, || Some(5)), Set(5));
+        assert_eq!(Step(1).capped_at(5, || Some(8)), Set(8), "«громче» не должно делать тише");
+        // Громкость не узнать — шаг вверх всё равно не выше предела.
+        assert_eq!(Step(1).capped_at(5, || None), Set(5));
+        // Тише и выключение звука не трогаем.
+        assert_eq!(Step(-2).capped_at(5, || Some(9)), Step(-2));
+        assert_eq!(Mute(false).capped_at(5, || Some(9)), Mute(false));
+        assert_eq!(Set(9).capped(None), Set(9));
+    }
 
     #[test]
     fn lamp_schedule_acts_only_at_the_edges() {

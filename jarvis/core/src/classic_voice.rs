@@ -869,7 +869,7 @@ impl Classic {
                     } else {
                         crate::bluetooth::disable().unwrap_or_else(|e| format!("Bluetooth: {e}"))
                     }
-                } else if !volume_question && let Some(va) = crate::speakervol::parse_volume_command(command) {
+                } else if !volume_question && let Some(va) = crate::speakervol::parse_volume_command(command).map(|v| v.capped_with_store(context.tools.child_limit(), &context.tools.store)) {
                     let cue = crate::sounds::Sound::for_volume_action(va);
                     let answer = match va {
                         crate::speakervol::VolumeAction::Channel(change) => change.reply(change.spoken(&context.tools.store)),

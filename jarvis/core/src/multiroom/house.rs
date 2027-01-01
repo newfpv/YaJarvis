@@ -1621,6 +1621,18 @@ async fn duplex(app: App, mut link: Link, line: Line) -> io::Result<()> {
     tokio::select! {r=send=>r,r=recv=>r,_=sleep(Duration::from_secs(600))=>Ok(())}
 }
 
+// A group chosen explicitly stays together across pause/resume. A one-off
+// transfer to another speaker must not become the next local destination.
+fn pair_output(op: &str) -> (Output, bool) {
+    let output = match op {
+        "move" => Output::Remote,
+        "left" => Output::Shared(Side::Left),
+        "right" => Output::Shared(Side::Right),
+        _ => Output::Shared(Side::Both),
+    };
+    (output, matches!(output, Output::Shared(_)))
+}
+
 async fn route(app: &App, p: &Peer, op: &str) -> ResultMsg<String> {
     let _guard = EDIT.lock().await;
     if call().is_some() || app.timers.is_ringing() {
@@ -1630,18 +1642,13 @@ async fn route(app: &App, p: &Peer, op: &str) -> ResultMsg<String> {
         && !(op == "move" && app.engine.music.state().playing && g.cfg.partner.as_ref() == Some(&p.who.id))) {
         return Err("Сначала выйдите из группы".into());
     }
-    let side = match op {
-        "left" => Side::Left,
-        "right" => Side::Right,
-        _ => Side::Both,
-    };
+    let (output, sticky) = pair_output(op);
     if let Some(g) = current().filter(|g| {
         g.cfg.host.is_none() && g.active_partners().iter().any(|id| id == &p.who.id)
             && g.active_partners().len() == 1
             && g.peers.load(Acquire) > 0
     }) {
-        let output = if op == "move" { Output::Remote } else { Output::Shared(side) };
-        if op != "move" {
+        if sticky {
             g.sticky.store(true, Release);
         }
         g.set_output(app, output).map_err(|_| LOST)?;
@@ -1656,13 +1663,13 @@ async fn route(app: &App, p: &Peer, op: &str) -> ResultMsg<String> {
     let cfg = Config {
         host: None,
         key,
-        side,
+        side: output.side(),
         delay: old.as_ref().map_or(0, |g| g.delay),
-        remote_only: op == "move",
+        remote_only: output == Output::Remote,
         local_only: false,
         partner: Some(p.who.id.clone()),
         partners: Vec::new(),
-        sticky: op != "move",
+        sticky,
         sync_volume: home().is_some_and(|h| h.sync_volume),
     };
     request(p, Request::Ping, &[]).await?;
@@ -3694,6 +3701,21 @@ mod tests {
         assert!(should_return_local(Output::Shared(Side::Both), false));
         assert!(!should_return_local(Output::Local, true));
         assert!(!should_return_local(Output::Local, false));
+    }
+
+    #[test]
+    fn pause_resume_and_next_preserve_the_selected_pair() {
+        for (op, side) in [("both", Side::Both), ("left", Side::Left), ("right", Side::Right)] {
+            let (mut out, sticky) = pair_output(op);
+            for action in ["pause", "resume", "next", "pause", "resume"] {
+                if starts_local_session(action, false) && should_return_local(out, sticky) {
+                    out = Output::Local;
+                }
+                assert_eq!(out, Output::Shared(side), "{op} / {action}");
+            }
+        }
+        let (out, sticky) = pair_output("move");
+        assert!(should_return_local(out, sticky));
     }
 
     #[test]

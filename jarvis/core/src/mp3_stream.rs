@@ -802,7 +802,13 @@ impl Mp3StreamPlayer {
     }
 }
 
-// Short, low-level left and right notes through the same decoder, resampler
+// The embedded clip peaks at -41 dBFS. Raise only these notes to about
+// -20 dBFS before the channels split, leaving user volume and music alone.
+fn check_note(l: f32, r: f32) -> (f32, f32) {
+    (l * 12.0, r * 12.0)
+}
+
+// Short left and right notes through the same decoder, resampler
 // and output path as jarvis.audio.play. No change to music gain or queue.
 pub async fn check_channels(data_dir: &Path) -> Result<(), String> {
     stream_mp3(None, 0., 2.1, mini1_helper(data_dir).as_deref(),
@@ -996,7 +1002,11 @@ async fn stream_mp3(
             }
         } else {
             for pair in pcm_f32[..sample_count].chunks_exact(2) {
-                stereo_buf.push((pair[0], pair[1]));
+                stereo_buf.push(if source.is_none() {
+                    check_note(pair[0], pair[1])
+                } else {
+                    (pair[0], pair[1])
+                });
             }
         }
         resampler.push_stereo(info.sample_rate, &stereo_buf, &mut resampled);
@@ -1256,7 +1266,7 @@ rmdir busy
     }
 
     #[test]
-    fn channel_check_has_separate_quiet_left_then_right_notes() {
+    fn channel_check_has_separate_audible_left_then_right_notes() {
         let mut bytes = &include_bytes!("../assets/stereo-check.mp3")[..];
         bytes = &bytes[nanomp3::id3v2_len(bytes)..];
         let mut decoder = Box::new(nanomp3::Decoder::new());
@@ -1271,6 +1281,8 @@ rmdir busy
             assert_eq!(frame.sample_rate, 44100);
             assert_eq!(frame.channels.num(), 2);
             for pair in pcm[..2 * frame.samples_produced].chunks_exact(2) {
+                let (l, r) = check_note(pair[0], pair[1]);
+                let pair = [l, r];
                 let half = usize::from(n >= 44100);
                 for i in 0..2 {
                     peaks[half][i] = peaks[half][i].max(pair[i].abs());
@@ -1280,8 +1292,8 @@ rmdir busy
         }
         assert!((90_000..100_000).contains(&n));
         for (i, peak) in peaks.iter().enumerate() {
-            assert!((0.005..0.012).contains(&peak[i]), "{peaks:?}");
-            assert!(peak[1-i] < 0.0005, "{peaks:?}");
+            assert!((0.08..0.13).contains(&peak[i]), "{peaks:?}");
+            assert!(peak[1-i] < 0.006, "{peaks:?}");
         }
     }
 

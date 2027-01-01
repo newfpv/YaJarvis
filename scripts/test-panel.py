@@ -326,7 +326,9 @@ def check_wifi_manager(browser, width):
                   dict(id=5, ssid="Дом", current=False, disabled=True, bssid="02:00:00:00:00:05"),
                   dict(id=6, ssid="Дом", current=False, disabled=False, bssid="02:00:00:00:00:06"),
                   dict(id=7, ssid="Дом", current=False, disabled=False, bssid="02:00:00:00:00:07"),
-                  dict(id=9, ssid="Гости", current=False, disabled=False, bssid="any")],
+                  dict(id=9, ssid="Гости", current=False, disabled=False, bssid="any"),
+                  dict(id=11, ssid="", current=False, disabled=False, bssid="any"),
+                  dict(id=12, ssid="", current=False, disabled=True, bssid="02:00:00:00:00:AB")],
         manager_supported=True, revision="r1", operation=None,
     )
     fixture.routes["/api/state"]["speaker"].update(local_domain="speaker.local", panel_port=8080)
@@ -384,10 +386,17 @@ def check_wifi_manager(browser, width):
     page.goto(ORIGIN + "/speaker#bluetooth")
     manager = page.locator(".wifi-manager")
     expect(manager.locator("#wifi-current")).to_contain_text("IPv4: 192.0.2.10")
-    expect(manager.locator(".profile")).to_have_count(5)
+    expect(manager.locator(".profile")).to_have_count(7)
     group = manager.locator('[data-network-group="Дом"]')
     expect(group.locator("summary")).to_contain_text("Профилей: 4")
     expect(manager.locator('[data-network-id="9"]')).to_be_visible()  # singleton stays simple
+    hidden_group = manager.locator('[data-network-group=""]')
+    expect(hidden_group.locator("summary")).to_contain_text("Скрытая сеть")
+    expect(hidden_group.locator("summary")).to_contain_text("Профилей: 2")
+    hidden_group.locator("summary").click()
+    expect(hidden_group.locator('[data-network-id="11"]')).to_be_visible()
+    expect(hidden_group.locator('[data-network-id="12"]')).to_contain_text("02:00:00:00:00:AB")
+    hidden_group.locator("summary").click()
     expect(group.locator("summary")).to_contain_text("Текущая")
     expect(group).not_to_have_attribute("open", "")
     expect(group.locator('[data-network-id="4"]')).not_to_be_visible()
@@ -404,6 +413,21 @@ def check_wifi_manager(browser, width):
     expect(current.get_by_role("button", name="Забыть", exact=False)).to_be_disabled()
     expect(manager.locator('input[type="password"]')).to_have_count(0)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
+
+    # Malformed profile data fails closed instead of silently grouping non-string SSIDs/BSSIDs.
+    for key, invalid in (("ssid", 42), ("bssid", "not-a-bssid")):
+        previous = wifi["networks"][1][key]
+        wifi["networks"][1][key] = invalid
+        manager.locator("#wifi-refresh").click()
+        expect(manager.locator("#wifi-current")).to_contain_text("Не удалось проверить сохранённые профили")
+        expect(group.locator("summary")).to_contain_text("Была текущей")
+        expect(current).to_contain_text("Была текущей")
+        expect(target.get_by_role("button", name="Подключить сейчас", exact=False)).to_be_disabled()
+        expect(target.get_by_role("button", name="Забыть", exact=False)).to_be_disabled()
+        assert not mutations
+        wifi["networks"][1][key] = previous
+        manager.locator("#wifi-refresh").click()
+        expect(group.locator("summary")).to_contain_text("Текущая")
 
     # Duplicate SSID uses stable profile ID and the explicitly disabled target
     # requires a user acknowledgement before any mutation.
@@ -507,8 +531,14 @@ def check_wifi_manager(browser, width):
     expect(manager.locator("#wifi-current")).to_contain_text("Не подключено")
     expect(other.get_by_role("button", name="Подключить сейчас", exact=False)).to_be_disabled()
     expect(other.get_by_role("button", name="Забыть", exact=False)).to_be_disabled()
+    # Old read-only snapshots can omit BSSID; the new manager must not.
+    wifi.update(manager_supported=False, operation=None,
+                networks=[dict(id=20, ssid="Старый профиль", current=False, disabled=False)])
+    manager.locator("#wifi-refresh").click()
+    expect(manager.locator('[data-network-id="20"]')).to_contain_text("Старый профиль")
+    expect(manager.get_by_role("button", name="Подключить сейчас", exact=False)).to_have_count(0)
     # Legacy/unsupported manager and empty list do not offer unsafe mutations.
-    wifi.update(manager_supported=False, operation=None, networks=[])
+    wifi["networks"] = []
     manager.locator("#wifi-refresh").click()
     expect(manager).to_contain_text("На этой версии доступен просмотр")
     expect(manager).to_contain_text("Сохранённых сетей нет")
@@ -556,7 +586,7 @@ def check_wifi_add(browser, width):
             if offline:
                 return route.abort()
             if url.scheme == "http" and "add_supported" in wifi:
-                return route.fulfill(json=dict(wifi, add_supported=inconsistent_http, add_https_required=True))
+                return route.fulfill(json=dict(wifi, add_supported=inconsistent_http, add_https_required=not inconsistent_http))
             return route.fulfill(json=wifi)
         body = req.post_data_json if req.post_data else None
         if path == "/api/wifi/scan" and req.method == "POST":
@@ -611,6 +641,9 @@ def check_wifi_add(browser, width):
     manager.locator("#wifi-refresh").click()
     expect(add).to_have_count(0)
     expect(manager.locator("#wifi-add-submit")).to_have_count(0)
+    expect(manager.locator("#wifi-https-link")).to_have_count(0)
+    expect(manager.locator("#wifi-scan")).to_be_enabled()
+    expect(manager.locator("#wifi-ap")).to_be_enabled()
     assert calls == [("/api/wifi/scan", None)]
     calls.clear()
     page.goto("https://panel.test/speaker#bluetooth")

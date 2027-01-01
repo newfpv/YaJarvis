@@ -100,6 +100,7 @@
   function targetCurrent(network) {
     return network.current || (validId(status?.id) && network.id === status.id);
   }
+  function currentBadge() { return error || uncertain ? "Была текущей" : policy?.current_only ? "Основная" : "Текущая"; }
   function safeSnapshot(value) {
     // Older cores still have the read-only status endpoint; don't enable new
     // mutations unless the manager contract is present and coherent.
@@ -108,7 +109,12 @@
     }
     const ids = new Set();
     for (const n of value.networks) {
-      if (!n || !validId(n.id) || ids.has(n.id)) throw new Error("Не удалось проверить сохранённые профили.");
+      const validBssid = n?.bssid === "any" || (typeof n?.bssid === "string" && /^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(n.bssid));
+      // Older read-only snapshots did not include BSSID; current manager snapshots must.
+      if (!n || !validId(n.id) || ids.has(n.id) || typeof n.ssid !== "string"
+        || (!validBssid && !(value.manager_supported !== true && n.bssid == null))) {
+        throw new Error("Не удалось проверить сохранённые профили.");
+      }
       ids.add(n.id);
     }
     if (value.operation != null && !validOperation(value.operation)) {
@@ -304,7 +310,7 @@
   <li class="profile" data-network-id={network.id}>
     <div class="profile-info">
       <strong>{displayName(network)}</strong>
-      <small>Профиль {network.id} · BSSID: {network.bssid && network.bssid !== "any" ? network.bssid : "автоматически"}{#if targetCurrent(network)} · Текущая{:else if network.disabled} · {policy?.current_only && !error && !uncertain ? "Только вручную" : "Отключена"}{:else} · Сохранена{/if}</small>
+      <small>Профиль {network.id} · BSSID: {network.bssid && network.bssid !== "any" ? network.bssid : "автоматически"}{#if targetCurrent(network)} · {currentBadge()}{:else if network.disabled} · {policy?.current_only && !error && !uncertain ? "Только вручную" : "Отключена"}{:else} · Сохранена{/if}</small>
     </div>
     {#if supported}
       <div class="row profile-actions">
@@ -426,7 +432,7 @@
               <details data-network-group={group.ssid}>
                 <summary>
                   <strong>{group.ssid || "Скрытая сеть"}</strong>
-                  <small>Профилей: {group.profiles.length}{#if group.profiles.some(targetCurrent)} · {error || uncertain ? "Была текущей" : policy?.current_only ? "Основная" : "Текущая"}{/if}</small>
+                  <small>Профилей: {group.profiles.length}{#if group.profiles.some(targetCurrent)} · {currentBadge()}{/if}</small>
                 </summary>
                 <ul class="profiles group-profiles" aria-label={`Профили сети ${group.ssid || "Скрытая сеть"}`}>
                   {#each group.profiles as network (network.id)}{@render profileRow(network)}{/each}
@@ -470,8 +476,8 @@
         </form>
       {/if}
     {:else if supported}
-      {#if !usesHttps && (snapshot?.add_https_required === true || addSupported)}
-        <small id="wifi-https-required" role="status">Добавление через панель доступно только по HTTPS с действительным сертификатом. По HTTP можно посмотреть сети, но нельзя отправить пароль или создать профиль.</small>
+      {#if !usesHttps && snapshot?.add_https_required === true}
+        <small id="wifi-https-required" role="status">Добавление через панель доступно только по HTTPS; убедитесь, что сертификат проверен браузером. По HTTP можно посмотреть сети, но нельзя отправить пароль или создать профиль.</small>
         {#if httpsUrl}<a id="wifi-https-link" class="btn" href={httpsUrl}>Открыть панель по HTTPS</a>{/if}
       {/if}
       {@render scanFields(false)}

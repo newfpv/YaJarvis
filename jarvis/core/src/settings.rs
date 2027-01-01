@@ -413,6 +413,11 @@ pub fn hhmm(v: &str) -> Option<i64> {
     ((0..=23).contains(&h) && (0..=59).contains(&m)).then_some(h * 60 + m)
 }
 
+/// Время ночной смены характера по умолчанию: глубоко за ночью, до будильников.
+pub fn default_character_rotation_time() -> String {
+    "04:00".into()
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
@@ -1056,6 +1061,14 @@ pub struct Settings {
     #[serde(deserialize_with = "nd")]
     pub live_voices: Vec<CustomVoice>,
 
+    /// Ночная смена характера: раз в сутки в заданное время активному ассистенту назначается
+    /// случайный сохранённый характер, кроме текущего. Выключено по умолчанию.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub character_rotation: bool,
+    /// Время ночной смены, «ЧЧ:ММ» по часовому поясу профиля.
+    #[serde(default = "default_character_rotation_time")]
+    pub character_rotation_time: String,
+
     pub wake_enabled: bool,
     #[serde(default = "default_true")]
     pub wake_interrupt: bool,
@@ -1327,6 +1340,8 @@ impl Default for Settings {
                 Prompt { id: "bro".into(), name: "Братишка".into(), text: BRO_PROMPT.into() },
             ],
             live_voices: vec![],
+            character_rotation: false,
+            character_rotation_time: default_character_rotation_time(),
             wake_enabled: true,
             wake_interrupt: true,
             voice_barge_in: true,

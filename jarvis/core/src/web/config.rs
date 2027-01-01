@@ -54,6 +54,8 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "ignore_mentions",
         "keep_assistant",
         "whisper_reply",
+        "character_rotation",
+        "character_rotation_time",
         "end_chime",
         "wake_reply_enabled",
         "wake_reply_instant",
@@ -388,6 +390,10 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         if !time.is_empty() && crate::settings::hhmm(time).is_none() {
             return Err(invalid("Время ночного режима — HH:MM"));
         }
+    }
+    // кривое время ночной смены характера не откатывает весь патч: возвращаем дефолт
+    if crate::settings::hhmm(&next.character_rotation_time).is_none() {
+        next.character_rotation_time = crate::settings::default_character_rotation_time();
     }
     if crate::settings::hhmm(&next.modes.from).is_none() || crate::settings::hhmm(&next.modes.to).is_none()
         || next.modes.brightness > 100
@@ -877,6 +883,20 @@ mod tests {
         assert!(s.modes.dnd && s.night.enabled && s.memory.separate);
         assert_eq!((s.modes.brightness, s.night.bright), (40, 20));
         assert!(patch_settings(&mut s, &json!({"modes": 5})).is_err());
+    }
+
+    /// Ночная смена характера: тумблер сохраняется, кривое время не откатывает патч, а возвращается к дефолту.
+    #[test]
+    fn character_rotation_takes_bool_and_heals_its_time() {
+        let mut s = Settings::default();
+        assert!(!s.character_rotation, "по умолчанию выключено");
+        assert_eq!(s.character_rotation_time, "04:00");
+        patch_settings(&mut s, &json!({"character_rotation": true, "character_rotation_time": "25:99"})).unwrap();
+        assert!(s.character_rotation);
+        assert_eq!(s.character_rotation_time, "04:00", "кривое время вернулось к дефолту");
+        patch_settings(&mut s, &json!({"character_rotation_time": "02:30"})).unwrap();
+        assert_eq!(s.character_rotation_time, "02:30");
+        assert!(patch_settings(&mut s, &json!({"character_rotation": "да"})).is_err());
     }
 
     #[test]

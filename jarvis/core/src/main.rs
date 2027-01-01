@@ -19,6 +19,7 @@ mod buttons;
 mod sounds;
 mod speech_parts;
 mod speakervol;
+mod character_rotation;
 mod cmdspot;
 mod counter;
 mod deferred;
@@ -1575,6 +1576,7 @@ async fn run(f: Flags, store: settings::Store) {
         });
     }
     tokio::spawn(counter::run(store.clone(), f.data.clone()));
+    tokio::spawn(character_rotation::run(store.clone(), f.data.clone()));
     if let Err(e) = web::serve(app, &f.listen, f.listen_explicit).await {
         log::info!("веб-настройки: {e}");
         host.stop_all().await;

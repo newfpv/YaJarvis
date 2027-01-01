@@ -125,6 +125,13 @@ fn collect_plugin_files(data_dir: &Path, out: &mut BTreeSet<String>) {
     }
 }
 
+// Внутренний формат приватных данных определяет плагин. Даже в JSON
+// чувствительные поля могут называться иначе, чем ожидает ядро.
+fn private_plugin_file(rel: &str) -> bool {
+    rel.strip_prefix("plugins/").and_then(|path| path.split_once('/'))
+        .is_some_and(|(_, path)| path == "data/private" || path.starts_with("data/private/"))
+}
+
 /// Данные плагина, где лежат входы и ключи, но это не JSON: вычистить их нельзя, поэтому копия без ключей их пропускает.
 fn is_plugin_payload(rel: &str) -> bool {
     rel.starts_with("plugins/") && !rel.ends_with(".json") && !rel.ends_with(".lua") && crate::secrets::is_secret_payload(rel)
@@ -210,7 +217,7 @@ fn prepare_restore_file(
     bytes: &[u8],
     import_secrets: bool,
 ) -> Result<Option<Vec<u8>>, String> {
-    if is_plugin_payload(rel) {
+    if private_plugin_file(rel) || is_plugin_payload(rel) {
         return Ok(if import_secrets { Some(bytes.to_vec()) } else { None });
     }
     if !rel.ends_with(".json") || is_manifest(rel) {
@@ -270,6 +277,9 @@ pub(crate) fn build_backup_archive(
     let mut contents = Vec::new();
     let mut total = 0u64;
     for rel in paths {
+        if !include_secrets && private_plugin_file(&rel) {
+            continue;
+        }
         let full = data_dir.join(&rel);
         let meta = fs::symlink_metadata(&full).map_err(|e| format!("{rel}: {e}"))?;
         if meta.len() > MAX_SINGLE_FILE as u64 {
@@ -279,7 +289,9 @@ pub(crate) fn build_backup_archive(
         if bytes.len() > MAX_SINGLE_FILE {
             return Err(format!("Файл {rel} слишком большой для бэкапа"));
         }
-        let prepared = if include_secrets {
+        let prepared = if private_plugin_file(&rel) {
+            Some(bytes)
+        } else if include_secrets {
             include_for_backup(data_dir, &rel, bytes)?
         } else {
             redact_for_backup(&rel, bytes)
@@ -562,6 +574,95 @@ mod tests {
     use super::*;
     use crate::settings::rand_hex;
     use jarvis_station::backup::BackupPlugin;
+
+    #[test]
+    fn backup_without_secrets_omits_private_tree_and_preserves_local_files_from_old_archives() {
+        let root = std::env::temp_dir().join(format!("jarvis-bk-privacy-{}", rand_hex(6)));
+        let private = "plugins/demo/data/private";
+        fs::create_dir_all(root.join(private).join("nested")).unwrap();
+        fs::write(root.join("settings.json"), b"{}").unwrap();
+        let paths = ["state.enc", "nested/blob.dat", "auth.json", "custom.lua"];
+        for path in paths {
+            fs::write(root.join(private).join(path), b"local-only").unwrap();
+        }
+        let archive = build_backup_archive(&root, vec![], "1", "lite", "arm64", "2026-12-29T00:00:00Z", false).unwrap();
+        let (manifest, mut files) = parse_and_verify_backup(&archive).unwrap();
+        assert!(!files.iter().any(|(path, _)| private_plugin_file(path)));
+        assert!(!private_plugin_file("plugins/demo/data/private2/state.enc"));
+        for path in paths {
+            files.push((format!("{private}/{path}"), b"old-backup".to_vec()));
+        }
+        apply_verified_backup(&root, &manifest, &files).unwrap();
+        for path in paths {
+            assert_eq!(fs::read(root.join(private).join(path)).unwrap(), b"local-only");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_restore_keeps_private_plugin_subtree_owner_only_and_rejects_invalid_paths() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = std::env::temp_dir().join(format!("jarvis-bk-private-{}", rand_hex(6)));
+        let src=root.join("src");
+        let dst=root.join("dst");
+        let data="plugins/fixture-local/data";
+        fs::create_dir_all(src.join(data).join("private/nested")).unwrap();
+        fs::create_dir_all(src.join(data).join("private2")).unwrap();
+        fs::write(src.join("settings.json"),r#"{"active":"default"}"#).unwrap();
+        fs::write(src.join("plugins/fixture-local/plugin.json"),r#"{"kind":"rust"}"#).unwrap();
+        fs::write(src.join(data).join("private/state.enc"),b"synthetic-ciphertext").unwrap();
+        fs::write(src.join(data).join("private/nested/state.bin"),b"synthetic-nested").unwrap();
+        fs::write(src.join(data).join("private2/cache.bin"),b"ordinary-data").unwrap();
+        fs::create_dir_all(src.join(data).join("private/local-only.write")).unwrap();
+        fs::write(src.join(data).join("private/local-only.write/key"), b"not-portable").unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        for include_secrets in [false, true] {
+            let archive = build_backup_archive(&src, vec![], "0.11.9", "lite", "arm64", "2026-12-29T00:00:00Z", include_secrets).unwrap();
+            let (manifest, files) = parse_and_verify_backup(&archive).unwrap();
+            assert_eq!(manifest.secrets_included, include_secrets);
+            assert!(!files.iter().any(|(path, _)| path.contains("local-only.write")));
+            assert_eq!(files.iter().any(|(path, bytes)| path.ends_with("/private/state.enc")
+                && bytes == b"synthetic-ciphertext"), include_secrets);
+            assert!(files.iter().any(|(path, _)| path.ends_with("/private2/cache.bin")));
+            apply_backup_archive(&dst, &archive).unwrap();
+            assert!(!dst.join(data).join("private/local-only.write").exists());
+        }
+        let archive=build_backup_archive(&src,vec![],"0.11.9","lite","arm64","2026-12-29T00:00:00Z",true).unwrap();
+        let mode=|p:&Path|fs::symlink_metadata(p).unwrap().permissions().mode() & 0o777;
+        fs::create_dir_all(&dst).unwrap();
+        fs::create_dir(root.join("ordinary-mode")).unwrap();
+        apply_backup_archive(&dst,&archive).unwrap();
+        assert_eq!(mode(&dst.join(data).join("private")),0o700);
+        assert_eq!(mode(&dst.join(data).join("private/nested")),0o700);
+        assert_eq!(mode(&dst.join(data).join("private/state.enc")),0o600);
+        assert_eq!(mode(&dst.join(data).join("private/nested/state.bin")),0o600);
+        assert_eq!(mode(&dst.join(data).join("private2")),mode(&root.join("ordinary-mode")));
+        assert_eq!(fs::read(dst.join(data).join("private/state.enc")).unwrap(),b"synthetic-ciphertext");
+        // Repeat restore keeps an existing valid private boundary; an existing nested
+        // directory's mode is not rewritten just because it is inside that boundary.
+        fs::set_permissions(dst.join(data).join("private/nested"),fs::Permissions::from_mode(0o755)).unwrap();
+        apply_backup_archive(&dst,&archive).unwrap();
+        assert_eq!(mode(&dst.join(data).join("private")),0o700);
+        assert_eq!(mode(&dst.join(data).join("private/nested")),0o755);
+        let invalid=root.join("invalid");
+        fs::create_dir_all(invalid.join(data).join("private")).unwrap();
+        fs::set_permissions(invalid.join(data).join("private"),fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(invalid.join(data).join("private/state.enc"),b"existing").unwrap();
+        let err=apply_backup_archive(&invalid,&archive).unwrap_err();
+        assert!(err.contains("private") && err.contains("0700"),"{err}");
+        assert_eq!(mode(&invalid.join(data).join("private")),0o755);
+        assert_eq!(fs::read(invalid.join(data).join("private/state.enc")).unwrap(),b"existing");
+        let outside=root.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("state.enc"),b"outside").unwrap();
+        let linked=root.join("linked");
+        fs::create_dir_all(linked.join(data)).unwrap();
+        symlink(&outside,linked.join(data).join("private")).unwrap();
+        assert!(apply_backup_archive(&linked,&archive).is_err());
+        assert_eq!(fs::read(outside.join("state.enc")).unwrap(),b"outside");
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn backup_and_restore_roundtrip_filters_wav_and_tracks_pending_rust_plugins() {

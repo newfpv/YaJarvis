@@ -1,5 +1,5 @@
 //! Before the first rename, persist a rollback plan on the same filesystem.
-use super::{RESTORE_PLUGINS_FILE, allowed_backup_path, sync_dir};
+use super::{RESTORE_PLUGINS_FILE, allowed_backup_path, private_plugin_file, sync_dir};
 #[cfg(unix)]
 use super::is_secret_path;
 use serde::{Deserialize, Serialize};
@@ -34,16 +34,75 @@ fn retire(root: &Path) -> io::Result<()> {
     sync_dir(root)
 }
 
+#[cfg(unix)]
+fn check_private_owner_ids(owner: u32, expected: u32) -> io::Result<()> {
+    if owner != expected {
+        return Err(io::Error::other(
+            "Владелец data/private отличается от пользователя ядра. Восстановление остановлено",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_private_owner(meta: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    check_private_owner_ids(meta.uid(), unsafe { libc::geteuid() })
+}
+
+#[cfg(unix)]
+fn check_private_root(meta: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if meta.permissions().mode() & 0o7777 != 0o700 {
+        return Err(io::Error::other(
+            "У существующей папки data/private должны быть права 0700. Восстановление остановлено",
+        ));
+    }
+    Ok(())
+}
+
+fn create_directory(path: &Path, private: bool) -> io::Result<()> {
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        // Restrictive at creation, then normalize the new directory's mode
+        // through a no-follow descriptor (never chmod an existing directory).
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+        let dir = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)?;
+        check_private_owner(&dir.metadata()?)?;
+        dir.set_permissions(fs::Permissions::from_mode(0o700))?;
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    fs::create_dir(path)
+}
+
 // Validate each existing directory separately, including during crash recovery.
 fn prepare_parent(root: &Path, rel: &str, create: bool) -> io::Result<()> {
     let mut dir = root.to_path_buf();
-    for component in Path::new(rel).parent().unwrap().components() {
+    let private_tree = private_plugin_file(rel);
+    for (depth, component) in Path::new(rel).parent().unwrap().components().enumerate() {
         let child = dir.join(component);
+        let private = private_tree && depth >= 3;
         match fs::symlink_metadata(&child) {
-            Ok(m) if m.is_dir() => (),
+            Ok(m) if m.is_dir() => {
+                // Older interrupted restore journals must still recover;
+                // enforce the private root policy on new restore only.
+                #[cfg(unix)]
+                if create && private {
+                    check_private_owner(&m)?;
+                    if depth == 3 {
+                        check_private_root(&m)?;
+                    }
+                }
+            },
             Ok(_) => return Err(io::Error::other("invalid restore directory")),
             Err(e) if create && e.kind() == ErrorKind::NotFound => {
-                fs::create_dir(&child)?;
+                create_directory(&child, private)?;
                 sync_dir(&dir)?;
             }
             Err(e) => return Err(e),
@@ -94,7 +153,8 @@ pub(crate) fn recover(root: &Path) -> io::Result<()> {
 pub(super) fn apply(root: &Path, changes: &[(&str, Option<&[u8]>)]) -> io::Result<()> {
     recover(root)?;
     let tx = root.join(TX);
-    fs::create_dir(&tx)?;
+    // В журнал попадают в том числе ссылки на прежние приватные файлы.
+    create_directory(&tx, true)?;
     let result = (|| {
         let mut plan = Vec::with_capacity(changes.len());
         for (i, &(path, bytes)) in changes.iter().enumerate() {
@@ -129,6 +189,14 @@ pub(super) fn apply(root: &Path, changes: &[(&str, Option<&[u8]>)]) -> io::Resul
                     opts.mode(if is_secret_path(path) { 0o600 } else { 0o644 });
                 }
                 let mut file = opts.open(tx.join(format!("new-{i}")))?;
+                #[cfg(unix)]
+                if private_plugin_file(path) {
+                    use std::os::unix::fs::PermissionsExt;
+                    // Files are new, private at creation, and opened without following links.
+                    // Enforce the exact contract even with restrictive umask.
+                    check_private_owner(&file.metadata()?)?;
+                    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                }
                 file.write_all(bytes)?;
                 file.sync_all()?;
             }
@@ -157,6 +225,14 @@ pub(super) fn apply(root: &Path, changes: &[(&str, Option<&[u8]>)]) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn private_plugin_owner_validation_rejects_foreign_uid() {
+        assert!(check_private_owner_ids(1000, 1000).is_ok());
+        let err=check_private_owner_ids(1001, 1000).unwrap_err();
+        assert!(err.to_string().contains("data/private"));
+        assert!(check_private_owner_ids(1000, 0).is_err());
+    }
     #[test]
     fn interrupted_install_restores_replaced_files_and_removes_new_ones() {
         let root = std::env::temp_dir().join(crate::settings::rand_hex(12));

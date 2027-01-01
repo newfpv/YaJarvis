@@ -3703,6 +3703,26 @@ impl Engine {
         Some(answer)
     }
 
+    /// Алиса, бывает, слышит «стоп» на несколько секунд раньше нас и уже показывает паузу. Заканчиваем разговор сразу.
+    fn alice_heard_stop(self: &Arc<Self>, line: &str) {
+        let Some((prefix, said)) = line.split_once("] Command phrase spotted: ") else { return };
+        let Some((_, number)) = prefix.rsplit_once("[command_spotter_capability.cpp:") else { return };
+        if number.parse::<u32>().is_err() || fastcmd::norm_text(said) != "стоп" || is_jarvis_alice_log(line) {
+            return;
+        }
+        // Это подсказка для текущего диалога. Другие сигналы обрабатывает свой распознаватель.
+        if !self.actively_talking() || self.timers.is_ringing() {
+            return;
+        }
+        // «Стоп» мог прозвучать и в самом ответе.
+        let live = self.st.lock().unwrap().live.clone();
+        if live.is_some_and(|live| says_stop(&live.dialog().spoken().1)) {
+            return;
+        }
+        log::info!("команды: «стоп» услышала Алиса");
+        self.on_command("стоп", None, Ear::Factory);
+    }
+
     /// Короткие команды встроенного распознавателя без слова активации.
     fn on_command(self: &Arc<Self>, phrase: &str, conf: Option<f32>, ear: Ear) {
         if self.mic.is_muted() { return; }
@@ -8959,6 +8979,7 @@ impl Engine {
                     *last_jarvis_req.lock().unwrap() = Some(Instant::now());
                 }
                 e.observe_alice_interaction(line, Instant::now());
+                e.alice_heard_stop(line);
                 if let Some((volume, button)) = parse_alice_volume(line) {
                     e.leds.lend_lamp(Some(ALICE_RING_VOLUME));
                     let before = last_volume.lock().unwrap().replace(volume);
@@ -12859,6 +12880,67 @@ return {
         assert!(!stopped());
         engine.on_command("стоп", Some(0.32), super::Ear::Keen);
         assert!(stopped());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn alice_stop_never_dismisses_a_timer() {
+        let dir = std::env::temp_dir().join(format!("jarvis-stop-clock-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        engine.st.lock().unwrap().busy = true;
+        let now = engine.store.with(|st| st.now());
+        engine.timers.add(crate::timers::Kind::Timer, now.timestamp().as_second() - 1, 5, "".into(), vec![]);
+        assert!(engine.timers.check_due(now.timestamp().as_second(), &now).is_some());
+        let event = "[sdk] [info] [command_spotter_capability.cpp:312] Command phrase spotted: стоп";
+        engine.alice_heard_stop(event);
+        assert!(engine.timers.is_ringing(), "событие Алисы не должно выключать сигнал таймера");
+        assert!(engine.actively_talking());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn alice_stop_ignores_logged_text_and_own_requests() {
+        let dir = std::env::temp_dir().join(format!("jarvis-stop-log-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        engine.st.lock().unwrap().busy = true;
+        for line in [
+            "[sdk] [info] [other.cpp:309] Command phrase spotted: стоп",
+            "Command phrase spotted: стоп",
+            "[sdk] [info] [command_spotter_capability.cpp:309] Command phrase spotted: стоп музыка",
+            "requestId=jarvis-test [command_spotter_capability.cpp:309] Command phrase spotted: стоп",
+        ] {
+            engine.alice_heard_stop(line);
+            assert!(engine.actively_talking(), "{line}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Мини 2, 29.12: «стоп» первой услышала Алиса и нарисовала паузу, а разговор шёл ещё шесть секунд.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stop_heard_by_alice_ends_our_talk() {
+        use crate::session::Session;
+        let dir = std::env::temp_dir().join(format!("jarvis-stop2-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |said: &str| format!("[sdk] [info] [command_spotter_capability.cpp:309] Command phrase spotted: {said}");
+        for (reply, said, stops) in [
+            ("Сегодня в Москве снег", "стоп", true),
+            ("Сегодня в Москве снег", "громче", false),
+            ("Скажите «стоп», и я замолчу", "стоп", false),
+        ] {
+            let engine = new_test_engine(&dir);
+            let spy = SpySession::new(std::time::Instant::now());
+            {
+                let mut st = engine.st.lock().unwrap();
+                st.live = Some(spy.clone());
+                st.busy = true;
+            }
+            spy.dialog().on_bot(reply);
+            engine.alice_heard_stop(&line(said));
+            let stopped = { let st = engine.st.lock().unwrap(); st.aborted || st.live.is_none() || spy.dialog().stop_requested() };
+            assert_eq!(stopped, stops, "{reply} / {said}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

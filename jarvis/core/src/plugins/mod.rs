@@ -20,6 +20,7 @@ mod sources;
 mod process;
 mod llm_stream;
 mod ring;
+mod volume;
 mod official;
 pub(crate) mod modules;
 #[cfg(feature = "native-plugins")]
@@ -590,6 +591,9 @@ pub struct Manifest {
     /// самому ядру он не доверяется.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tls_roots: Vec<String>,
+    /// Плагин показывает собственные слайдеры громкости в плеере панели.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub volume_controls: bool,
 }
 
 /// Сколько удаление ждёт, пока плагин приберёт за собой: зависший плагин всё равно удалится.
@@ -841,6 +845,9 @@ impl Manifest {
             && !self.supports_streaming_stt()
         {
             return Err("Для stt_stream нужен Rust-плагин с API 2 и поддержкой stt".into());
+        }
+        if self.volume_controls && (self.kind != "rust" || self.api != 2) {
+            return Err("volume_controls допустим только для Rust-плагина с api: 2".into());
         }
         if self.provides("realtime")
             && (self.kind != "rust" || self.api != 2 || crate::plugin_voice::RESERVED.contains(&self.id.as_str()))
@@ -1395,6 +1402,7 @@ pub struct Host {
     yandex_accounts: Mutex<Option<Value>>,
     /// Плагин VPN запустился или остановился: адрес туннеля уже другой.
     pub(crate) vpn_changed: tokio::sync::Notify,
+    volume_cache: tokio::sync::Mutex<volume::Cache>,
 }
 
 /// Открытый потоковый HTTP-ответ TTS-плагина (PCM или WAV).
@@ -1478,6 +1486,7 @@ impl Host {
             tts_stream_plugins: Mutex::default(),
             yandex_accounts: Mutex::default(),
             vpn_changed: tokio::sync::Notify::new(),
+            volume_cache: tokio::sync::Mutex::default(),
         });
         let _ = host.self_weak.set(Arc::downgrade(&host));
         host
@@ -3266,6 +3275,43 @@ mod tests {
     }
 
     #[test]
+    fn manifest_volume_controls_requires_rust_api2() {
+        let mut m = Manifest {
+            id: "bt".into(),
+            name: "BT".into(),
+            kind: "lua".into(),
+            main: "main.lua".into(),
+            arch: String::new(),
+            api: 0,
+            category: "media".into(),
+            ..Default::default()
+        };
+        // volume_controls=true -> lua/api0 rejected
+        m.volume_controls = true;
+        let err = m.validate().unwrap_err();
+        assert!(err.contains("volume_controls"), "{err}");
+        assert!(err.contains("api: 2"), "{err}");
+
+        // Вне Linux проверка платформы отклоняет любой Rust-пакет раньше проверки флага.
+        m.kind = "rust".into();
+        m.arch = arch().into();
+        m.main = "bt".into();
+        m.api = 1;
+        let err = m.validate().unwrap_err();
+        m.api = 2;
+        if cfg!(target_os = "linux") {
+            assert!(err.contains("volume_controls"), "{err}");
+            m.validate().unwrap();
+        } else {
+            assert!(err.contains("архитектура"), "{err}");
+            assert_eq!(m.validate().unwrap_err(), err);
+        }
+        assert_eq!(serde_json::to_value(&m).unwrap()["volume_controls"], true);
+        m.volume_controls = false;
+        assert!(serde_json::to_value(&m).unwrap().get("volume_controls").is_none());
+    }
+
+    #[test]
     fn ids_and_versions() {
         assert!(valid_id("vpn") && valid_id("my-plugin2") && !valid_id("A") && !valid_id("-x") && !valid_id("x"));
         assert!(newer("0.9.10", "0.9.9") && !newer("0.9.71", "0.9.71-rs") && newer("v1.0.0", "0.9.99"));
@@ -3698,6 +3744,65 @@ fn row_joins_only_neighbouring_simple_fields() {
     let nested = json!([{"key": "rows", "type": "table", "fields": [{"key": "a", "type": "text", "row": "r"}]}]);
     assert!(ok(nested).is_err());
     assert!(serde_json::to_value(&serde_json::from_value::<Setting>(json!({"key": "a"})).unwrap()).unwrap().get("row").is_none());
+}
+
+#[tokio::test]
+async fn volume_controls_skip_plugins_without_flag_or_stopped() {
+    let host = Host::new(std::env::temp_dir().join("jarvis-test-volume"), Hooks::default());
+    {
+        let mut g = host.inner.lock().unwrap();
+        g.plugins.insert(
+            "plain".into(),
+            Plugin {
+                manifest: Manifest {
+                    id: "plain".into(),
+                    name: "Plain".into(),
+                    kind: "rust".into(),
+                    main: "plain".into(),
+                    arch: arch().into(),
+                    api: 2,
+                    category: "media".into(),
+                    ..Default::default()
+                },
+                dir: std::path::PathBuf::from("/tmp/plain"),
+                rt: None,
+                err: String::new(),
+            },
+        );
+        g.plugins.insert(
+            "bt".into(),
+            Plugin {
+                manifest: Manifest {
+                    id: "bt".into(),
+                    name: "BT".into(),
+                    kind: "rust".into(),
+                    main: "bt".into(),
+                    arch: arch().into(),
+                    api: 2,
+                    category: "media".into(),
+                    volume_controls: true,
+                    ..Default::default()
+                },
+                dir: std::path::PathBuf::from("/tmp/bt"),
+                rt: None,
+                err: String::new(),
+            },
+        );
+    }
+    let controls = host.player_volume_controls().await;
+    assert!(controls.is_empty());
+    // no volume_controls flag -> set_player_volume rejects
+    let err = host.set_player_volume("plain", "x", 10.0).await.unwrap_err();
+    assert!(err.contains("no volume controls"), "{err}");
+    // has flag but not running -> rejects
+    let err = host.set_player_volume("bt", "x", 10.0).await.unwrap_err();
+    assert!(err.contains("not running"), "{err}");
+    // missing plugin
+    let err = host.set_player_volume("missing", "x", 10.0).await.unwrap_err();
+    assert!(err.contains("not found"), "{err}");
+    // non-finite
+    let err = host.set_player_volume("bt", "x", f64::NAN).await.unwrap_err();
+    assert!(err.contains("finite"), "{err}");
 }
 
 #[tokio::test]

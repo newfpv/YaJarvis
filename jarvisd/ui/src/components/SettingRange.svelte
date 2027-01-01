@@ -2,7 +2,7 @@
   // Ползунок строки настроек: справа, значение сразу за ним. Один вид на всех страницах.
   import { jelly } from "#helpers/core.js";
 
-  let { id = undefined, label, min = 0, max = 100, step = 1, value, format = String, disabled = false, oninput = undefined, onchange } = $props();
+  let { id = undefined, label, min = 0, max = 100, step = 1, snapFromMin = false, value, format = String, disabled = false, oninput = undefined, onchange } = $props();
   let shown = $state(null);
   let control;
 
@@ -13,7 +13,7 @@
 
   function mount(node) {
     control = jelly(node, {
-      label, min, max, step, format, value,
+      label, min, max, step, snapFromMin, format, value,
       disabled: () => disabled,
       onInput: (next) => { shown = next; oninput?.(next); },
       async onChange(next) {

@@ -139,6 +139,10 @@ impl Official {
         self.peer.running()
     }
 
+    pub(super) fn peer(&self) -> Peer {
+        self.peer.clone()
+    }
+
     pub async fn request(
         &self,
         method: &str,

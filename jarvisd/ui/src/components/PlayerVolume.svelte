@@ -3,6 +3,7 @@
   import { icon, tip, toast } from "#helpers/core.js";
   import { speaker, savePlayerVolume } from "#state/panelState.js";
   import { mountVolume } from "#state/player.js";
+  import { refreshPluginVolume, setPluginVolume, subscribePluginVolume } from "#state/pluginVolume.js";
   import SettingRange from "./SettingRange.svelte";
 
   let { state: playback, class: className = "" } = $props();
@@ -10,13 +11,19 @@
   let level = $state(null);
   let saving = $state({ music: false, voice: false });
   let selected = $state("music");
+  let controls = $state.raw([]);
+  let pluginChoice = $state("");
+  const controlKey = (c) => JSON.stringify([c.plugin, c.id]);
+  let extra = $derived(controls.find((c) => controlKey(c) === pluginChoice) ?? controls[0]);
+  let pending = $state(false);
   let voice = $derived($speaker?.voice_volume_set != null);
   let music = $derived(playback?.source !== "yandex" && playback?.sources?.length > 0 && $speaker?.settings?.music_volume != null);
-  let channels = $derived(voice || music);
+  let channels = $derived(voice || music || !!extra);
   let current = $derived.by(() => {
+    if (extra && selected === controlKey(extra)) return selected;
     if (selected === "station" && level !== null) return "station";
     if (selected === "voice" && voice) return "voice";
-    return music ? "music" : voice ? "voice" : "station";
+    return music ? "music" : voice ? "voice" : level === null && extra ? controlKey(extra) : "station";
   });
   const hints = {
     music: "Громкость треков в плеере. Если музыка заглушает ответы, убавьте её здесь.",
@@ -25,6 +32,22 @@
   };
 
   onMount(() => mountVolume(volume, (value) => { level = value; }));
+  onMount(() => {
+    const unsubscribe = subscribePluginVolume((next) => { controls = next; });
+    void refreshPluginVolume();
+    return unsubscribe;
+  });
+
+  function choose(key) {
+    selected = key;
+    if (controls.some((c) => controlKey(c) === key)) pluginChoice = key;
+  }
+
+  async function changePlugin(c, value) {
+    pending = true;
+    try { await setPluginVolume(c.plugin, c.id, value); }
+    finally { pending = false; }
+  }
 
   async function save(target, percent) {
     saving[target] = true;
@@ -41,12 +64,15 @@
 <div id="np-vol" class={className} class:channels class:hidden={level === null && !channels}>
   {#if channels}
     <div class="picker">
-      <select aria-label="Канал громкости" value={current} onchange={(e) => { selected = e.currentTarget.value; }}>
+      <select aria-label="Канал громкости" value={current} onchange={(e) => choose(e.currentTarget.value)}>
         {#if music}<option value="music">Музыка</option>{/if}
         {#if voice}<option value="voice">Голос</option>{/if}
         {#if level !== null}<option value="station">Колонка</option>{/if}
+        {#each controls as c (controlKey(c))}
+          <option value={controlKey(c)}>{c.label} · {c.plugin}</option>
+        {/each}
       </select>
-      {@html tip(hints[current])}
+      {@html tip(hints[current] ?? extra?.hint ?? extra?.label ?? "")}
     </div>
   {/if}
   {#if music}
@@ -69,6 +95,24 @@
     {#if channels}<span>Колонка {@html tip(hints.station)}</span>{:else}{@html icon("speaker")}{/if}
     <div bind:this={volume}></div><b class="vol-big" id="vol-big" data-v={level ?? undefined}>{level ?? "–"}%</b>
   </div>
+  {#if extra}
+    {@const c = extra}
+    <div class="channel" class:current={current === controlKey(c)}>
+      <span class="plugin-label">
+        <select aria-label="Регулятор плагина" value={controlKey(c)} onchange={(e) => choose(e.currentTarget.value)}>
+          {#each controls as item (controlKey(item))}
+            <option value={controlKey(item)}>{item.label} · {item.plugin}</option>
+          {/each}
+        </select>
+        {@html tip(c.hint || c.label + " · " + c.plugin)}
+      </span>
+      {#key JSON.stringify([c.plugin, c.id, c.min, c.max, c.step, c.label, c.unit])}
+        <SettingRange label={c.label + " · " + c.plugin} min={c.min} max={c.max} step={c.step} snapFromMin
+          value={c.value} format={(v) => Number(v.toPrecision(8)) + c.unit}
+          disabled={pending} onchange={(v) => changePlugin(c, v)} />
+      {/key}
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -95,18 +139,21 @@
   }
   .channel > span, .picker { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
   .picker { display: none; }
+  .plugin-label select, .picker select {
+    max-width: 76px;
+    font: inherit;
+    color: inherit;
+    background: transparent;
+    border: 0;
+    padding: 0;
+    height: 32px;
+    appearance: auto;
+    text-overflow: ellipsis;
+  }
+  .channel :global(.val) { overflow: hidden; text-overflow: ellipsis; }
   /* В низком виджете настраиваемой сетки есть место только для одной шкалы. */
   @container hw (max-height: 470px) {
     .picker { display: flex; }
-    .picker select {
-      font: inherit;
-      color: inherit;
-      background: transparent;
-      border: 0;
-      padding: 0;
-      height: 32px;
-      appearance: auto;
-    }
     .channels .channel:not(.current), .channels .channel > span { display: none; }
   }
 </style>

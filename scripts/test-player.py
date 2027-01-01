@@ -114,6 +114,45 @@ def check_volume(browser, width):
     print(f"Player volume {width}px OK", flush=True)
 
 
+def check_plugin_volume(browser, width):
+    fixture = Player()
+    fixture.settings["music_volume"] = 40
+    fixture.routes["/api/state"].update(voice_volume_set=30, voice_volume_profile="demo")
+    fixture.music.update(source="demo", sources=[dict(id="demo", name="Плеер")])
+    controls = [dict(plugin=f"p{i}", id="level", label="Дополнительный выход", min=1, max=91,
+                     step=5, value=21, unit="%") for i in range(8)]
+    edits = []
+    def volume(route):
+        if route.request.method == "POST":
+            edit = route.request.post_data_json
+            edits.append(edit)
+            for c in controls:
+                if (c["plugin"], c["id"]) == (edit["plugin"], edit["id"]):
+                    c["value"] = edit["value"]
+        route.fulfill(json=dict(controls=controls))
+    for path in ("/", "/player"):
+        page = browser.new_page(viewport=dict(width=width, height=800), service_workers="block")
+        page.route("**/*", fixture.intercept)
+        page.route("**/api/panel/volume", volume)
+        page.goto(panel.ORIGIN + path)
+        picker = page.locator('#np-vol select:visible')
+        expect(picker.locator("option").filter(has_text="· p7")).to_have_count(1)
+        picker.select_option(label="Дополнительный выход · p7")
+        slider = page.get_by_role("slider", name="Дополнительный выход · p7")
+        expect(slider).to_be_visible()
+        expect(slider).to_have_attribute("aria-valuenow", "21")
+        with page.expect_request(lambda r: r.url.endswith("/api/panel/volume") and r.method == "POST"):
+            slider.press("ArrowRight")
+        expect(slider).to_have_attribute("aria-valuenow", "26")
+        assert edits == [dict(plugin="p7", id="level", value=26)], edits
+        assert controls[0]["value"] == 21
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.close()
+        controls[7]["value"] = 21
+        edits.clear()
+    print(f"Plugin volume {width}px OK", flush=True)
+
+
 def check(browser, width):
     fixture = Player()
     errors = []
@@ -149,7 +188,8 @@ def check(browser, width):
         toggle.click()
         expect(page.locator("#plh")).to_have_attribute("data-state", state)
         assert fixture.commands[-1] == dict(action=action)
-    assert not page.locator('#plh [aria-expanded], #plh [href="/speaker#house"], #plh #pl-radio').count()
+    # Подсказки громкости и меню «Не рекомендовать» закрыты при старте.
+    assert not page.locator('#plh [aria-expanded="true"], #plh [href="/speaker#house"], #plh #pl-radio').count()
     fixture.music.update(uncensored_enabled=True, censor_target="abcdefghijk")
     page.reload()
     page.get_by_role("button", name="Пометить как зацензурированный").click()
@@ -582,6 +622,7 @@ if __name__ == "__main__":
             check(browser, width)
         for width in (390, 1440):
             check_volume(browser, width)
+            check_plugin_volume(browser, width)
             check_library(browser, width)
             check_main_source(browser, width)
             check_big_liked(browser, width)

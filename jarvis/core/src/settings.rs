@@ -229,6 +229,42 @@ impl MusicDisplayStyle {
     }
 
 }
+/// Калибровка автояркости по окружению именно этой колонки: сырое показание
+/// датчика в самой тёмной обстановке соответствует 1 %, в самой светлой — 100 %.
+/// Точки можно сохранять по одной; шкала включается, когда заданы обе.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BrightnessCalibration {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dark: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bright: Option<f64>,
+}
+
+impl BrightnessCalibration {
+    pub fn is_empty(&self) -> bool {
+        self.dark.is_none() && self.bright.is_none()
+    }
+
+    /// Отдельная точка допустима как промежуточное состояние мастера калибровки.
+    /// Пара должна давать широкий диапазон: иначе шум датчика превратится
+    /// в скачки яркости, а светлая точка почти не отличится от тёмной.
+    pub fn valid(self) -> bool {
+        let point = |v: Option<f64>| v.is_none_or(|v| v.is_finite() && v >= 0.0);
+        point(self.dark) && point(self.bright) && match (self.dark, self.bright) {
+            (Some(dark), Some(bright)) => bright >= dark * 4.0 + 0.5,
+            _ => true,
+        }
+    }
+
+    pub fn complete(self) -> Option<(f64, f64)> {
+        match (self.dark, self.bright) {
+            (Some(dark), Some(bright)) if self.valid() => Some((dark, bright)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LedSettings {
@@ -272,6 +308,9 @@ pub struct LedSettings {
     /// Яркость часов и кольца по освещённости комнаты (датчик света Миди).
     #[serde(default = "default_true")]
     pub auto_brightness: bool,
+    /// Двухточечная калибровка автояркости; пустая — стандартная шкала 0–150 лк.
+    #[serde(default, skip_serializing_if = "BrightnessCalibration::is_empty")]
+    pub brightness_calibration: BrightnessCalibration,
     /// Пока работает Алиса, кольцо под её музыку, громкость и смену трека рисует она сама,
     /// а Джарвис показывает свой разговор и сигналы, на Миди ещё часы и эквалайзер. Иначе оба рисуют поверх друг друга.
     #[serde(default = "default_true")]
@@ -309,6 +348,7 @@ pub fn default_led() -> LedSettings {
         mini2_eyes: false,
         moods: true,
         auto_brightness: true,
+        brightness_calibration: BrightnessCalibration::default(),
         alice_animations: true,
     }
 }
@@ -2283,6 +2323,23 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brightness_calibration_settings_roundtrip() {
+        let mut led = default_led();
+        // Без калибровки поле не пишется: старые настройки не меняются.
+        assert!(!serde_json::to_string(&led).unwrap().contains("brightness_calibration"));
+        led.brightness_calibration = BrightnessCalibration { dark: Some(0.0), bright: Some(1.7) };
+        let json = serde_json::to_string(&led).unwrap();
+        let back: LedSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.brightness_calibration, led.brightness_calibration);
+        // Одна точка сохраняется как промежуточное состояние.
+        let partial: LedSettings = serde_json::from_str(
+            r#"{"brightness_calibration":{"dark":0.5}}"#,
+        ).unwrap();
+        assert_eq!(partial.brightness_calibration.dark, Some(0.5));
+        assert_eq!(partial.brightness_calibration.bright, None);
+    }
 
     #[test]
     fn seed_survives_parse_and_write_errors_and_replays_idempotently() {

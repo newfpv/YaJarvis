@@ -2814,11 +2814,16 @@ impl St {
 
     fn ambient_dim(&mut self, now: Instant) -> f64 {
         if !self.auto_dim { return 1.0; }
-        if let Some(panel) = &self.station2 {
-            // Датчик видит свет самой панели. Берём замер до первого кадра
-            // и сохраняем коэффициент до конца диалога. Яркость профиля
-            // и ночной предел уже учтены в палитре до гамма-коррекции.
-            if panel.active() { return self.dim; }
+        // Во время показа датчик видит собственный свет панели Станции 2.
+        if self.station2.as_ref().is_some_and(|panel| panel.active()) { return self.dim; }
+        if self.ambient.calibrated() {
+            // Пользователь сам задал 1 % и 100 % по своей комнате: платформенные
+            // нижние пороги (Миди, панель Станции 2) калибровку не перекрывают.
+            // Разговор и громкость в темноте всё же остаются видимыми.
+            let k = self.ambient.factor(now);
+            return if self.active() { k.max(ACTIVE_CLOCK_DIM) } else { k };
+        }
+        if self.station2.is_some() {
             return self.ambient.factor(now).max(0.70);
         }
         let k = self.ambient.factor(now);
@@ -3250,6 +3255,8 @@ impl Leds {
         let matrix = load_color_matrix();
         let initial = source();
         let catalog = crate::led_pattern::LedCatalog::discover_default();
+        let mut ambient = crate::led_scene::Ambient::discover();
+        ambient.set_calibration(initial.brightness_calibration);
         let now = Instant::now();
         let inner = Arc::new(Inner {
             st: Mutex::new(St {
@@ -3291,7 +3298,7 @@ impl Leds {
                 firmware_music: false,
                 redraw_until: None,
                 mood: None,
-                ambient: crate::led_scene::Ambient::discover(),
+                ambient,
                 auto_dim: initial.auto_brightness,
                 lamp: None,
                 backlight: false,
@@ -3927,6 +3934,17 @@ impl Leds {
         Some((st.ambient.lux()?, (st.dim * 100.).round() as u8))
     }
 
+    /// Свежее сырое показание датчика для панели и мастера калибровки.
+    /// Работает и при выключенной автояркости: калибровать можно заранее.
+    pub fn light_reading(&self) -> Option<(f64, Option<u8>)> {
+        let mut st = self.inner.st.lock().unwrap();
+        if !st.ambient.available() || st.station2.as_ref().is_some_and(|p| p.active()) {
+            return None;
+        }
+        st.ambient.factor(Instant::now());
+        Some((st.ambient.lux()?, st.auto_dim.then(|| (st.dim * 100.).round() as u8)))
+    }
+
     /// Цвета и яркость из настроек.
     pub fn configure(&self, s: &LedSettings) {
         {
@@ -3944,6 +3962,7 @@ impl Leds {
             st.midi.face.small = s.eye_style != "big";
             st.midi.mini2_eyes = s.mini2_eyes;
             st.auto_dim = s.auto_brightness;
+            st.ambient.set_calibration(s.brightness_calibration);
             let global_display: crate::music::PluginDisplayMode = s.music_display.into();
             if st.midi.playback.style != global_display {
                 st.midi.playback.last_drawn = None;
@@ -4524,6 +4543,7 @@ impl Inner {
             st.midi.face.small = s.eye_style != "big";
             st.midi.mini2_eyes = s.mini2_eyes;
             st.auto_dim = s.auto_brightness;
+            st.ambient.set_calibration(s.brightness_calibration);
         }
         if force && mode == Mode::Off && st.mode == Mode::Off {
             if let Some(panel) = &mut st.station2 { panel.release(); }
@@ -6163,6 +6183,40 @@ mod tests {
         st.mode = Mode::Off;
         st.ambient_dim(now + Duration::from_secs(6));
         assert_eq!(st.ambient_dim(now + Duration::from_secs(10)), 1.0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn calibrated_station2_ignores_its_own_panel_even_when_polled() {
+        let (dir, fb) = station2_fixture();
+        let sensor = dir.join("iio:device0");
+        std::fs::create_dir(&sensor).unwrap();
+        let lux = sensor.join("in_illuminance_input");
+        std::fs::write(&lux, "2").unwrap();
+        let mut st = state_with_clock(vec![]);
+        st.station2 = station2::Panel::open("station2", &dir, &fb);
+        st.ambient = crate::led_scene::Ambient::discover_in(&dir);
+        st.ambient.set_calibration(crate::settings::BrightnessCalibration {
+            dark: Some(2.0), bright: Some(60.0),
+        });
+        st.auto_dim = true;
+        st.mode = Mode::Listening;
+        st.frame();
+        let held = st.dim;
+        assert!(held < 0.70);
+        std::fs::write(&lux, "160").unwrap();
+        let now = Instant::now();
+        assert_eq!(st.ambient_dim(now + Duration::from_secs(3)), held);
+        let leds = Leds { inner: Arc::new(inner_of(st)) };
+        assert_eq!(leds.light_reading(), None);
+        let mut st = leds.inner.st.lock().unwrap();
+        assert_eq!(st.ambient.lux(), Some(2.0));
+        st.station2.as_mut().unwrap().release();
+        st.mode = Mode::Off;
+        st.ambient_dim(now + Duration::from_secs(4));
+        assert_eq!(st.ambient_dim(now + Duration::from_secs(8)), 1.0);
+        drop(st);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

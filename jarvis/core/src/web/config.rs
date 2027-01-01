@@ -287,6 +287,19 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
                 out[k]["alice_preset"] = json!(preset);
                 updated = true;
             }
+            if let Some(value) = obj.get("brightness_calibration") {
+                let calibration: crate::settings::BrightnessCalibration = if value.is_null() {
+                    Default::default()
+                } else {
+                    serde_json::from_value(value.clone())
+                        .map_err(|_| invalid("Калибровка яркости — объект {dark, bright} или null"))?
+                };
+                if !calibration.valid() {
+                    return Err(invalid("Светлая точка калибровки должна быть заметно выше тёмной: включите самое яркое обычное освещение комнаты и повторите замер"));
+                }
+                out[k]["brightness_calibration"] = json!(calibration);
+                updated = true;
+            }
             if let Some(value) = obj.get("music_display") {
                 let value: crate::settings::MusicDisplayStyle = serde_json::from_value(value.clone())
                     .map_err(|_| invalid("Неизвестный режим дисплея"))?;
@@ -1027,6 +1040,18 @@ mod tests {
         let mut old = serde_json::to_value(s).unwrap();
         old.as_object_mut().unwrap().remove("log_stt_text");
         assert!(!serde_json::from_value::<Settings>(old).unwrap().log_stt_text);
+    }
+
+    #[test]
+    fn calibration_can_be_saved_and_reset_but_invalid_pairs_are_rejected() {
+        let mut s = Settings::default();
+        for bad in [json!({"dark":-1}), json!({"dark":20,"bright":10}), json!("bad")] {
+            assert!(patch_settings(&mut s, &json!({"led":{"brightness_calibration":bad}})).is_err());
+        }
+        patch_settings(&mut s, &json!({"led":{"brightness_calibration":{"dark":1,"bright":100}}})).unwrap();
+        assert_eq!(s.led.brightness_calibration.complete(), Some((1.0, 100.0)));
+        patch_settings(&mut s, &json!({"led":{"brightness_calibration":null}})).unwrap();
+        assert!(s.led.brightness_calibration.is_empty());
     }
 
     #[test]

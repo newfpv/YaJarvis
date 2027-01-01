@@ -397,21 +397,23 @@ export function jelly(root, o) {
     W = root.clientWidth || W;
     return (e.clientX - rect.left) * W / (rect.width || W || 1);
   };
-  let dragging = false, hover = false, lifted = false, lastSent = null;
+  let dragging = false, hover = false, lifted = false, lastSent = null, destroyed = false;
+  const off = [];
+  const on = (t, f) => { root.addEventListener(t, f); off.push([t, f]); };
   const sync = () => { const up = dragging || lifted; DY.t = up ? CY + RISE : CY; DS.t = up ? 1 : REST; PS.t = dragging ? 1.18 : hover ? 1.1 : 1; Motion.add(anim); };
   const value = () => snap(toV(Motion.clamp(X.t, R, W - R)));
 
-  root.addEventListener("pointerdown", (e) => {
+  const onDown = (e) => {
     if (o.disabled?.() || !e.isPrimary || e.button !== 0 || !root.clientWidth) return;
     lastSent = null;
     dragging = true; try { root.setPointerCapture(e.pointerId); } catch { /* */ }
     tune(X, 900, 50); X.t = rubber(localX(e), R, W - R); sync();
-  });
-  root.addEventListener("pointermove", (e) => {
+  };
+  const onMove = (e) => {
     if (!dragging) return;
     X.t = rubber(localX(e), R, W - R);
     const v = value(); if (v !== lastSent) { lastSent = v; o.onInput?.(v); }
-  });
+  };
   const end = (e) => {
     if (!dragging || !e.isPrimary) return;
     // A playback tick can replace X.t as soon as the handle is released.
@@ -423,10 +425,9 @@ export function jelly(root, o) {
     else o.onChange?.(v);
     sync();
   };
-  root.addEventListener("pointerup", end); root.addEventListener("pointercancel", end);
-  root.addEventListener("pointerenter", (e) => { if (e.pointerType === "mouse") { hover = true; sync(); } });
-  root.addEventListener("pointerleave", () => { hover = false; sync(); });
-  root.addEventListener("keydown", (e) => {
+  const onEnter = (e) => { if (e.pointerType === "mouse") { hover = true; sync(); } };
+  const onLeave = () => { hover = false; sync(); };
+  const onKey = (e) => {
     const k = o.keyStep || o.step || (max - min) / 20;
     const d = { ArrowRight: k, ArrowUp: k, ArrowLeft: -k, ArrowDown: -k }[e.key];
     if (d === undefined || o.disabled?.()) return;
@@ -434,8 +435,16 @@ export function jelly(root, o) {
     const v = snap(Motion.clamp(value() + d, min, max));
     tune(X, 420, 34); X.t = toX(v); lifted = true; sync();
     o.onInput?.(v); clearTimeout(root.kt); root.kt = setTimeout(() => o.onChange?.(v), 350);
-  });
-  root.addEventListener("blur", () => { lifted = false; sync(); });
+  };
+  const onBlur = () => { lifted = false; sync(); };
+  on("pointerdown", onDown);
+  on("pointermove", onMove);
+  on("pointerup", end);
+  on("pointercancel", end);
+  on("pointerenter", onEnter);
+  on("pointerleave", onLeave);
+  on("keydown", onKey);
+  on("blur", onBlur);
   const resize = new ResizeObserver(() => { const w = root.clientWidth; if (!w || w === W) return; const v = toV(X.t); W = w; X.x = X.t = DX.x = DX.t = toX(v); X.v = DX.v = 0; Motion.add(anim); });
   resize.observe(root);
 
@@ -453,17 +462,22 @@ export function jelly(root, o) {
       fill.style.width = Math.max(0, x).toFixed(2) + "px";
       root.setAttribute("aria-valuenow", String(snap(toV(x))));
     },
-    done() { return !root.isConnected || (!dragging && !lifted && [X, DX, DY, DS, PS].every(Motion.settled)); },
+    done() { return destroyed || !root.isConnected || (!dragging && !lifted && [X, DX, DY, DS, PS].every(Motion.settled)); },
   };
   Motion.add(anim);
   return {
     destroy() {
+      if (destroyed) return;
+      destroyed = true;
       resize.disconnect();
       clearTimeout(root.kt);
+      for (const [t, f] of off) root.removeEventListener(t, f);
+      off.length = 0;
+      Motion.remove(anim);
     },
     // значение снаружи (например, ход трека): пока человек тянет — не мешаем
     set(v, glide = false) {
-      if (dragging) return;
+      if (destroyed || dragging) return;
       v = Motion.clamp(v, min, max);
       if (glide) { tune(X, 420, 34); X.t = toX(v); } else { X.x = X.t = toX(v); X.v = 0; }
       Motion.add(anim);

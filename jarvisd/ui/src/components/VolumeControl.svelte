@@ -69,13 +69,13 @@
           curStep = next.step;
           curLabel = next.label;
           create(next.value);
-          if (next.value != null) slider.set(next.value);
           return;
         }
         if (next.min !== curMin || next.max !== curMax) {
           curMin = next.min;
           curMax = next.max;
           slider.range(next.min, next.max);
+          if (next.value == null) slider.set(Math.round((next.min + next.max) / 2));
         }
         if (!dragging && !slider.dragging && next.value != null) slider.set(next.value, true);
       },

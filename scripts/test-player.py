@@ -374,6 +374,35 @@ def check(browser, width):
     print(f"Player {width}px OK", flush=True)
 
 
+def check_independent_search_scroll(browser):
+    fixture = Player()
+    rows = [dict(ID=str(n), Title=f"Запись {n}", Author="Исполнитель") for n in range(50)]
+    fixture.music.update(next=rows, queue=len(rows), track=rows[-1])
+    fixture.routes["/api/music/search"] = dict(items=rows)
+    page = browser.new_page(viewport=dict(width=1280, height=900), service_workers="block")
+    page.route("**/*", fixture.intercept)
+    page.goto(panel.ORIGIN + "/player")
+    search = page.locator(".dj-tree .dj-item", has_text="Поиск музыки")
+    search.click()
+    page.locator(".sources button", has_text="YouTube").click()
+    page.locator(".dj-pane:not([hidden]) input[placeholder]").first.fill("Тест")
+    page.get_by_role("button", name="Найти", exact=True).click()
+    results = page.locator(".dj-pane:not([hidden])").filter(has_text="Запись 49")
+    expect(results).to_be_visible()
+    results.evaluate("list => list.scrollTop = 520")
+    assert results.evaluate("list => list.scrollTop") == 520
+    page.get_by_role("button", name="Очередь", exact=True).click()
+    queue = page.locator('#player-queue ul[aria-label="Дальше"]')
+    queue.evaluate("list => list.scrollTop = 240")
+    assert queue.evaluate("list => list.scrollTop") == 240
+    search.click()
+    expect(results).to_be_visible()
+    assert results.evaluate("list => list.scrollTop") == 520
+    page.get_by_role("button", name="Очередь", exact=True).click()
+    assert queue.evaluate("list => list.scrollTop") == 240
+    page.close()
+
+
 def check_library(browser, width):
     fixture = Player()
     rows = [dict(ID=str(n), Title=f"Трек {n}", Author="Исполнитель") for n in range(4)]
@@ -618,6 +647,7 @@ if __name__ == "__main__":
     panel.PANEL = args.panel.resolve()
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel=args.channel)
+        check_independent_search_scroll(browser)
         for width in (320, 390, 861, 1280):
             check(browser, width)
         for width in (390, 1440):

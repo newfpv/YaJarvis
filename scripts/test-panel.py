@@ -943,6 +943,87 @@ def check_wake_training(browser, width):
     page.close()
 
 
+def check_calibration(browser):
+    fixture = Fixture()
+    fixture.settings["led"]["auto_brightness"] = False
+    page = browser.new_page(viewport=dict(width=320, height=840), service_workers="block")
+    page.route("**/*", fixture.intercept)
+    page.goto(ORIGIN + "/speaker#light")
+    dark = page.locator("#led-calibration-dark")
+    expect(dark).to_be_visible()
+    # Ten readings over 4.5s, with no background polling mixed into the sample.
+    page.evaluate("Object.defineProperty(document, 'hidden', { value: true, configurable: true })")
+    samples = [1, 3] * 5
+    def read_sensor(route):
+        route.fulfill(json=dict(light_sensor=True, ambient=dict(lux=samples.pop(), percent=None)))
+    page.route("**/api/leds/lamp", read_sensor)
+    def saves(req):
+        return req.url.endswith("/api/settings") and req.method == "PUT"
+    with page.expect_request(saves, timeout=10000) as captured:
+        dark.click()
+    assert not samples
+    assert captured.value.post_data_json == {"led": {"brightness_calibration": {"dark": 2}}}
+    expect(dark).to_be_enabled()
+    with page.expect_request(saves) as reset:
+        page.get_by_role("button", name="Сброс", exact=True).click()
+    assert reset.value.post_data_json == {"led": {"brightness_calibration": None}}
+    page.close()
+
+
+def check_lite2_display(browser, width):
+    fixture = Fixture()
+    state = fixture.routes["/api/state"]["speaker"]
+    state.update(model_id="lite2", display_animation=False, clock_display=True)
+    fixture.settings["led"].update(eyes=True, eye_style="small")
+    page = browser.new_page(viewport=dict(width=width, height=840), service_workers="block")
+    page.route("**/*", fixture.intercept)
+    page.goto(ORIGIN + "/speaker#light")
+    style = page.locator("#lite2-eye-style")
+    expect(style).to_be_visible()
+    with page.expect_request(lambda r: r.url.endswith("/api/settings") and r.method == "PUT") as change:
+        style.select_option("big")
+    assert change.value.post_data_json == {"led": {"eye_style": "big"}}
+    expect(style).to_have_value("big")
+    state.update(model_id="mini3")
+    page.reload()
+    expect(page.locator("#led-auto-brightness")).to_be_visible()
+    expect(style).to_have_count(0)
+    page.close()
+
+
+def check_review_layout(browser, width):
+    import io
+    import wave
+
+    fixture = Fixture()
+    fixture.settings["training_records"] = True
+    fixture.routes["/api/train/wake/profiles"]["training"] = True
+    data = io.BytesIO()
+    with wave.open(data, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(bytes(4 * 32000))
+    clip = dict(kind="near", name="test_t3000.wav", trigger_ms=3000, time="2026-01-01T12:00:00Z", size=len(data.getvalue()))
+    fixture.routes["/api/train/records"] = dict(clips=[clip], counts={"near": 1}, mode=False,
+        voice_review=False, limit_mb=5, max_limit_mb=100, used_kb=125)
+    page = browser.new_page(viewport=dict(width=width, height=840), service_workers="block")
+    page.route("**/*", fixture.intercept)
+    page.route("**/api/train/records/clip?*", lambda r: r.fulfill(body=data.getvalue(), content_type="audio/wav"))
+    page.goto(ORIGIN + "/plugins/training")
+    for item in (page.get_by_role("button", name=re.compile("^Награды ")), page.get_by_text("Старт с 1.5 с", exact=False)):
+        expect(item).to_be_visible()
+        assert item.evaluate("""el => {
+            const b = el.getBoundingClientRect();
+            if (b.left < 0 || b.right > innerWidth || el.scrollWidth > el.clientWidth + 1) return false;
+            for (let p = el.parentElement; p; p = p.parentElement) {
+                if (getComputedStyle(p).overflowX === 'visible') continue;
+                const r = p.getBoundingClientRect();
+                if (b.left < r.left - 1 || b.right > r.right + 1) return false;
+            }
+            return true;
+        }"""), (width, item.inner_text())
+    page.close()
+
+
 def check_vpn(browser, width):
     fixture = Fixture()
     fixture.routes["/api/plugins"]["installed"].append(dict(id="vpn", name="VPN", kind="rust", version="0.4.0",
@@ -960,7 +1041,7 @@ def check_vpn(browser, width):
         route.fulfill(json={"ok": True})
     page.route("**/api/vless", save)
     page.goto(ORIGIN + "/plugins/vpn")
-    page.locator(".vpn-choices").get_by_text("WireGuard", exact=True).click()
+    page.locator(".vpn-choices").get_by_text("WireGuard / AmneziaWG", exact=True).click()
     field = page.locator("#wg-file")
     def select(raw):
         field.set_input_files(dict(name="local.conf", mimeType="text/plain", buffer=raw))
@@ -977,6 +1058,17 @@ def check_vpn(browser, width):
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.locator(".vpn-choices").get_by_text("Подписки", exact=True).click()
     expect(page.locator("main")).to_contain_text("Серверы VPN")
+    label = page.locator(".vpn-subs").get_by_text("Добавить", exact=True)
+    for name in ("Ссылки VLESS", "Подписка"):
+        page.get_by_role("tab", name=name, exact=True).click()
+        expect(label).to_be_visible()
+        assert label.evaluate("""el => {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            const rects = range.getClientRects();
+            return rects.length === 1 && rects[0].left >= 0 && rects[0].right <= innerWidth
+                && document.documentElement.scrollWidth <= innerWidth;
+        }"""), (width, name)
     page.locator(".vpn-choices").get_by_text("Ссылка", exact=True).click()
     expect(page.locator("#vless")).to_have_value("")
     assert not errors, errors
@@ -1147,7 +1239,8 @@ def check_reports_0118(browser, width):
         page.locator(".profile-tabs").get_by_text("Модель", exact=True).click()
         select = page.locator("#p-gemini-text")
         expect(select.locator("option")).to_have_text(
-            ["Автоматически", "Gemini 3.8 Flash", "Gemini 3.5 Flash-Lite", "Gemini 3.1 Flash-Lite", "Gemini 2.5 Flash"])
+            ["Автоматически", "Gemini 3.8 Flash", "Gemini 3.6 Flash", "Gemini 3.5 Flash",
+             "Gemini 3.5 Flash-Lite", "Gemini 3.1 Flash-Lite", "Gemini 2.5 Flash"])
         expect(select).to_have_value("")
         select.select_option("gemini-3.5-flash-lite")
         with page.expect_request("**/api/profile") as save:
@@ -1379,6 +1472,10 @@ def check(browser, width):
     check_wifi_add(browser, width)
     check_wifi_policy(browser, width)
     check_wake_training(browser, width)
+    check_review_layout(browser, width)
+    check_lite2_display(browser, width)
+    if width == 320:
+        check_calibration(browser)
     check_vpn(browser, width)
     fixture = Fixture()
     errors = []
@@ -1423,7 +1520,8 @@ def check(browser, width):
     overview["name"] = "Миди"
     del fixture.routes["/api/state"]["sys"]["uptime_s"]
     check_volume()
-    expect(page.locator("#np-vol .meter > span")).to_have_text("0%")
+    expect(page.get_by_role("slider", name="Громкость колонки")).to_have_attribute("aria-valuenow", "55")
+    expect(page.locator("#np-vol #vol-big")).to_have_text("55%")
     expect(page.locator("#kpis .kpi")).to_have_count(5)
     expect(page.locator("#kpis svg.spark:visible")).to_have_count(5)
     assert page.locator("#kpis svg.spark").evaluate_all("""charts => charts.every(chart => {
@@ -1460,7 +1558,7 @@ def check(browser, width):
     if os.environ.get("PANEL_SHOTS"):
         page.locator(".agenda").screenshot(path=os.path.join(os.environ["PANEL_SHOTS"], f"agenda-empty-{width}.png"))
     if mobile:
-        slider = page.locator("#vol")
+        slider = page.get_by_role("slider", name="Громкость колонки")
         slider.scroll_into_view_if_needed()
         box = slider.bounding_box()
         for level, dy in [(20, 4), (85, 40)]:
@@ -1472,7 +1570,7 @@ def check(browser, width):
             page.set_viewport_size(dict(width=w, height=h))
             layout()
             assert page.evaluate("document.documentElement.scrollHeight <= innerHeight"), (w, h)
-            for sel in ("#vol", "#np-toggle", ".add-timer", "#hlogs", "#k-wifi", ".agenda"):
+            for sel in ("#np-vol .jelly", "#np-toggle", ".add-timer", "#hlogs", "#k-wifi", ".agenda"):
                 assert page.locator(sel).evaluate("el => el.getBoundingClientRect().bottom <= innerHeight"), sel
     def open_editor(selector):
         click(selector)
@@ -1782,7 +1880,7 @@ def check(browser, width):
                 click('#house-check-audio')
             assert check_request.value.post_data_json["op"] == "check_audio"
             action = page.get_by_label("Действие",exact=True)
-            assert action.locator("option").all_text_contents() == ["Сообщение", "Таймер", "Напоминание"]
+            assert action.locator("option").all_text_contents() == ["Сообщение", "Сообщение всем", "Таймер", "Напоминание"]
             assert action.evaluate("e => e.offsetWidth <= e.parentElement.clientWidth + 1")
             action.select_option("timer")
             action.select_option("note")

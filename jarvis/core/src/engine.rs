@@ -257,6 +257,8 @@ struct St {
     aborted: bool,   // «Стоп» или «Алиса», пока разговор ещё не открыт
     ring: VecDeque<i16>,  // последние ~3 с микрофона: само слово и начало фразы
     last_wake: Option<Instant>,
+    /// Только локальное слово, без кнопки, плагина или явно выбранной Алисы.
+    local_word_ms: Option<i64>,
     own_word_at: Option<Instant>,
     last_loud: Option<Instant>,
     pending_wake: Option<PendingWake>,
@@ -2251,6 +2253,17 @@ impl Engine {
             *until = Some(Instant::now() + Duration::from_secs(4));
         } else if event.contains("finished") {
             *until = Some(Instant::now() + Duration::from_millis(300));
+        } else {
+            return;
+        }
+        drop(until);
+        if let Ok(st) = self.st.try_lock() && let Some(live) = &st.live {
+            let started = event.contains("started");
+            let dialog = live.dialog();
+            if let Some(trace) = &dialog.trace {
+                trace.vad(started);
+            }
+            dialog.flow.hit(if started { crate::flow::Event::Speech } else { crate::flow::Event::VadEnd });
         }
     }
 
@@ -2658,7 +2671,7 @@ impl Engine {
                         }
                     }
                     if let Some(c) = e.cmds.get() {
-                        let offline_home = e.store.with(|s| s.offline_home_commands || s.standalone_no_alice);
+                        let offline_home = e.store.with(listen_for_home_commands);
                         if busy
                             || live.is_some()
                             || e.music_playing()
@@ -3566,7 +3579,7 @@ impl Engine {
             return true;
         }
         if !alarm && let Some(phrase) = self.match_ha_phrase(&cmd) {
-            log::info!("Джарвис: «{text}» → сценарий HA, распознано на колонке");
+            log::info!("Джарвис: сценарий HA, распознано на колонке");
             self.execute_ha_phrase(&phrase, epoch);
             return true;
         }
@@ -3744,7 +3757,7 @@ impl Engine {
         if self.stopwatch_short_command(phrase, None).is_some() {
             return;
         }
-        let allow_home = self.store.with(|s| s.offline_home_commands || s.standalone_no_alice);
+        let allow_home = self.store.with(listen_for_home_commands);
         match classify_spot_command_with(
             phrase,
             talking || self.player.playing(),
@@ -3888,7 +3901,7 @@ impl Engine {
                         self.say_text(&answer);
                     }
                 } else if let Some(r) = self.rt.block_on(self.tools.fast_smart_home(cmd)) {
-                    log::info!("Джарвис: «{phrase}» → {}: {} (встроенный распознаватель)", r.route, r.answer);
+                    log::info!("Джарвис: {} (встроенный распознаватель)", r.route);
                     self.journal.note(r.route, phrase, &r.answer);
                     if r.ok && r.silent {
                         self.iot_earcon(cmd, true);
@@ -4071,12 +4084,23 @@ impl Engine {
             (wake, guard.until)
         };
         self.leds.set_alice_active(until);
-        // Old maind log lines can arrive after the local detector has won.
-        let local_just_started = self.st.lock().unwrap().last_wake
-            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(650));
-        if wake && !local_just_started && self.talking() && !self.timers.is_ringing() && !self.is_alarm_streaming() {
-            self.end_chat("позвали Алису");
+        if !wake || !self.talking() || self.timers.is_ringing() || self.is_alarm_streaming() {
+            return;
         }
+        let (last_wake, local_word_ms) = {
+            let st = self.st.lock().unwrap();
+            (st.last_wake, st.local_word_ms)
+        };
+        // A buffered maind event may predate this conversation. Only a timestamped
+        // native wake can interrupt the first 650 ms of a local keyword activation.
+        if last_wake.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(650)) {
+            let Some(local) = local_word_ms else { return };
+            let Some(native) = crate::speakervol::line_ms(line, &jiff::tz::TimeZone::system()) else { return };
+            if local.abs_diff(native) > 900 {
+                return;
+            }
+        }
+        self.end_chat("позвали Алису");
     }
 
     /// Начать разговор (по слову, по кнопке в настройках).
@@ -4236,6 +4260,8 @@ impl Engine {
             st.playback_ends_at = None;
             st.end_reason = None;
             st.last_wake = Some(now);
+            st.local_word_ms = (source == "слово" && target.is_none() && opening.is_none())
+                .then(|| jiff::Timestamp::now().as_millisecond());
             st.aborted = false;
             st.phrase_claimed = false;
             st.local_turn = LocalTurn::Idle;
@@ -4428,6 +4454,7 @@ impl Engine {
                     st.replay = None;
                     if q.is_some() {
                         st.last_wake = None;
+                        st.local_word_ms = None;
                     }
                     st.busy = false;
                     st.live = None;
@@ -5768,6 +5795,7 @@ impl Engine {
         let mut speaker = None;
         // Сравнивать не с чем или программа недавно не смогла — не запускаем её на каждое имя.
         let recognize = by_word && self.bio.available() && self.bio.has_recognizable() && !self.bio.resting();
+        let before_wake_ms = if by_word { crate::flow::onset_ms(&clip) } else { None };
         let speaker_slot = if recognize && clip.len() >= 16000 {
             let slot = crate::bio::SpeakerSlot::pending();
             let slot_tx = slot.clone();
@@ -6084,7 +6112,16 @@ impl Engine {
             if cancelled() { return Err(None); }
             let session_from = opening_at.elapsed();
             let x = self.new_session_with_wake(&s, &p, &wake_phrase, speaker.clone(), opening.map(|(o, _)| o), recipient.is_some());
+            if opening.is_none() && recipient.is_none() {
+                let _ = x.dialog().log_settings.set(self.store.clone());
+                x.dialog().flow.begin(&p, opening_at, by_word, before_wake_ms);
+            }
             let session_done = opening_at.elapsed();
+            if let Some(trace) = &x.dialog().trace {
+                if by_word { trace.activated(opening_at); }
+                trace.emit("состояние при вызове", format_args!("alice={} plugin={} whisper={}",
+                    self.music.alice_playing(), self.music.plugin_playing(), whispered));
+            }
             *active_session.lock().unwrap() = Some(Arc::downgrade(&x));
             // Отклик («Угу», «Да?») играет сразу, как только после слова короткая тишина, а не после
             // окна быстрых фраз Vosk (раньше это стоило 0.7 с). Слитную фразу не перебиваем.
@@ -6138,6 +6175,10 @@ impl Engine {
                     &x,
                 )
             };
+            if let Some(trace) = &x.dialog().trace {
+                trace.emit("начальный буфер передан", format_args!("buffer_ms={} cue={}",
+                    samples_to_ms(init_stats.fed_samples as u64), init_stats.has_wake_reply));
+            }
             self.initial_audio.lock().unwrap().record(init_stats);
             log::debug!(
                 "начальный буфер: preroll={}ms (в feed {}ms), hold={}ms, передано={}ms, отброшено preroll={}ms hold={}ms, отклик={}, речь={}",
@@ -6161,6 +6202,8 @@ impl Engine {
                 if self.st.lock().unwrap().aborted {
                     return Err(None);
                 }
+                x.dialog().flow.hit(crate::flow::Event::Error);
+                if let Some(trace) = &x.dialog().trace { trace.mark("сессия не открылась"); }
                 log::info!("разговор не открылся: {e}");
                 x.dialog().finish_turn(&format!("разговор не открылся: {}", short(&e)));
                 let vpn_blocked = matches!(self.proxy.route(provider_id), crate::vpn::Route::Blocked(_));
@@ -6181,6 +6224,7 @@ impl Engine {
             }
             *out = x.take_audio();
             *ready_at = Instant::now();
+            if let Some(trace) = &x.dialog().trace { trace.mark("плеер готов"); }
             if p.engine == "gemini" {
                 log::info!("Gemini: разговор готов за {:.2} с", opening_at.elapsed().as_secs_f64());
             } else if p.engine == "eleven_realtime" {
@@ -6211,6 +6255,7 @@ impl Engine {
             events.listening("ready", None, if sure { None } else { activation });
         }
         let x = sess.clone().unwrap();
+        x.dialog().flow.hit(crate::flow::Event::Ready);
         let _active = (!p.single_reply).then(|| x.dialog().deferred.activate());
         let out = out.unwrap();
         let mut tick = Instant::now();
@@ -6221,10 +6266,15 @@ impl Engine {
                 match name.look(Instant::now(), &heard, &wake_phrase, x.dialog().delegations() > 0, p.engine == "gemini") {
                     Some(true) => {
                         let waited = name.answer.map_or(0.0, |at| at.elapsed().as_secs_f64());
+                        if let Some(trace) = &x.dialog().trace {
+                            trace.emit("имя подтверждено", format_args!("held_ms={}", (waited * 1000.0) as u64));
+                        }
                         log::info!("Джарвис: имя есть в расшифровке, ответ ждал {waited:.1} с");
                         x.dialog().touch();
                     }
                     Some(false) => {
+                        x.dialog().flow.hit(crate::flow::Event::Rejected);
+                        if let Some(trace) = &x.dialog().trace { trace.mark("имя не подтверждено"); }
                         log::info!("Джарвис: ложное срабатывание (имени нет в расшифровке) — молчу");
                         x.dialog().mute();
                         self.player.stop(true);
@@ -6419,6 +6469,10 @@ impl Engine {
                             output_error = false;
                             let now = Instant::now();
                             let delay = self.player.delay();
+                            if let Some(trace) = &x.dialog().trace {
+                                trace.player(pcm.len(), is_loud, delay);
+                            }
+                            if is_loud { x.dialog().flow.hit_at(crate::flow::Event::Audio, now); }
                             let mut st = self.st.lock().unwrap();
                             st.echo.delay = delay;
                             st.echo.played(now, &pcm, x.rate());
@@ -6470,6 +6524,7 @@ impl Engine {
                                 }
                                 speaking = false;
                                 x.dialog().touch();
+                                x.dialog().flow.hit(crate::flow::Event::Drained);
                                 x.playback("drained_est");
                                 events.speaking_end(false);
                                 if !x.dialog().followups_blocked() {
@@ -6593,6 +6648,7 @@ impl Engine {
                 drop(st);
                 speaking = false;
                 x.dialog().touch();
+                x.dialog().flow.hit(crate::flow::Event::Drained);
                 x.playback("drained_est");
                 events.speaking_end(false);
                 if !x.dialog().followups_blocked() {
@@ -6701,6 +6757,8 @@ impl Engine {
                 ready_at.elapsed(),
                 last_voice.map(|t| t.elapsed()),
             ) {
+                x.dialog().flow.hit(crate::flow::Event::Timeout);
+                if let Some(trace) = &x.dialog().trace { trace.mark("таймаут без ответа"); }
                 log::info!("разговор: нет ответа модели — закрываю сессию");
                 self.player.stop(true);
                 self.player.wait_released(Duration::from_millis(1500));
@@ -6868,7 +6926,7 @@ impl Engine {
                     checked_text.clone_from(&text);
                     let local = self.tools.speaker_handles(&command);
                     if voice_prefix {
-                        log::info!("Джарвис: «{text}» — голосовая команда плагина (перехват до модели)");
+                        log::info!("Джарвис: голосовая команда плагина (перехват до модели)");
                     }
                     if !is_stop && !local && !voice_prefix && x.dialog().tool_called_on_turn(id) {
                         if pre_muted {
@@ -7192,7 +7250,7 @@ impl Engine {
             }
             if let Some(answer) = crate::delayed::handle(&cmd, &now) {
                 quiet();
-                log::info!("Джарвис: «{text}» → отложенные действия ({from})");
+                log::info!("Джарвис: отложенные действия ({from})");
                 note("отложенное", &answer);
                 return HandleResult::DoneSay(answer);
             }
@@ -7200,7 +7258,7 @@ impl Engine {
         if fastcmd::is_stop(&cmd) {
             if self.alarm_requires_button() {
                 x.dialog().mute();
-                log::info!("Джарвис: «{text}» — будильник выключается только кнопкой паузы на колонке");
+                log::info!("Джарвис: будильник выключается только кнопкой паузы на колонке");
                 note("таймер", crate::timers::ALARM_BUTTON_ONLY_REPLY);
                 return HandleResult::Done;
             }
@@ -7220,7 +7278,7 @@ impl Engine {
                     return HandleResult::Done;
                 }
             }
-            log::info!("Джарвис: «{text}» — остановка ({from})");
+            log::info!("Джарвис: остановка ({from})");
             x.dialog().request_stop();
             note("стоп", "");
             return HandleResult::Done;
@@ -7239,7 +7297,7 @@ impl Engine {
         // «включи ночник», «включи лава-лампу», «зажги свечу» — до умного дома, иначе «лампу» уйдёт туда
         if let Some(answer) = crate::led::lamp_voice(&cmd) {
             quiet();
-            log::info!("Джарвис: «{text}» → подсветка ({from})");
+            log::info!("Джарвис: подсветка ({from})");
             note("подсветка", &answer);
             if x.dialog().user_turns() == 1 {
                 self.iot_earcon(&cmd, true);
@@ -7255,7 +7313,7 @@ impl Engine {
                 &self.data,
             ));
             quiet();
-            log::info!("Джарвис: «{text}» → будильник по умолчанию ({from})");
+            log::info!("Джарвис: будильник по умолчанию ({from})");
             note("будильник", &answer);
             return HandleResult::DoneSay(answer);
         }
@@ -7281,7 +7339,7 @@ impl Engine {
                 && let Some(answer) = self.timers.handle_voice_with(&cmd, &now, default_dismiss) {
                 if was_ringing && self.alarm_blocks_voice() {
                     x.dialog().mute();
-                    log::info!("Джарвис: «{text}» → таймеры ({from})");
+                    log::info!("Джарвис: таймеры ({from})");
                     note("таймер", &answer);
                     return HandleResult::Done;
                 }
@@ -7291,7 +7349,7 @@ impl Engine {
                     self.player.interrupt_now();
                     self.leds.set(Mode::Off);
                 }
-                log::info!("Джарвис: «{text}» → таймеры ({from})");
+                log::info!("Джарвис: таймеры ({from})");
                 note("таймер", &answer);
                 if was_ringing && !self.timers.is_ringing() && !answer.starts_with("Продлил") && !answer.starts_with("Отложил") {
                     return HandleResult::Done;
@@ -7349,7 +7407,7 @@ impl Engine {
                     rt.spawn(async move { music.adopt_from_command(&host, &id, state).await });
                 }
                 quiet();
-                log::info!("Джарвис: «{text}» → плагин ({from})");
+                log::info!("Джарвис: плагин ({from})");
                 note("плагин", &answer);
                 if !answer.trim().is_empty() {
                     return HandleResult::DoneSay(answer);
@@ -7358,7 +7416,7 @@ impl Engine {
                 return HandleResult::Done;
             }
             crate::plugins::CommandOutcome::Passthrough => {
-                log::info!("Джарвис: «{text}» → passthrough к модели ({from})");
+                log::info!("Джарвис: passthrough к модели ({from})");
                 return HandleResult::Pass;
             }
             crate::plugins::CommandOutcome::None => {}
@@ -7428,7 +7486,7 @@ impl Engine {
                     }
                 }
                 Err(err) => {
-                    log::info!("Джарвис: «{text}» — сценарий HA не сработал ({err})");
+                    log::info!("Джарвис: сценарий HA не сработал ({err})");
                     self.leds.flash_error();
                     self.iot_earcon(&cmd, false);
                     note("Home Assistant", &err);
@@ -7471,7 +7529,7 @@ impl Engine {
         }) };
         if let Some(r) = local_home {
             quiet();
-            log::info!("Джарвис: «{text}» → {} ({:.2} с, {from})", r.route, t0.elapsed().as_secs_f64());
+            log::info!("Джарвис: {} ({:.2} с, {from})", r.route, t0.elapsed().as_secs_f64());
             note(r.route, &r.answer);
             if !r.ok {
                 self.leds.flash_error();
@@ -7529,7 +7587,7 @@ impl Engine {
             && let Some(r) = rt.block_on(self.tools.fast(&cmd))
         {
             quiet();
-            log::info!("Джарвис: быстрая команда «{text}» → {} (Яндекс {:.2} с, {from})", r.answer, t0.elapsed().as_secs_f64());
+            log::info!("Джарвис: быстрая команда (Яндекс {:.2} с, {from})", t0.elapsed().as_secs_f64());
             note("умный дом (быстро)", &r.answer);
             if !r.ok {
                 self.leds.flash_error();
@@ -8631,7 +8689,7 @@ impl Engine {
                     }
                     let phrase = crate::phrasespot::without_name(&phrase, &name, &merged);
                     if !crate::phrasespot::is_ours(&phrase, &merged) {
-                        log::info!("Джарвис: «{phrase}» нет среди быстрых фраз, решит ассистент");
+                        log::info!("Джарвис: команды нет среди быстрых фраз, решит ассистент");
                         return;
                     }
                     // «Выключи будильник» и «выключи блютуз» похожи: пока он звонит, решает полная расшифровка.
@@ -8664,7 +8722,7 @@ impl Engine {
         let key = crate::phrasespot::norm(phrase);
         let in_scenario = self.phrases.list.lock().unwrap().iter().any(|p| crate::phrasespot::norm(p) == key);
         if !in_scenario && BLUETOOTH_PHRASES.contains(&key.as_str()) {
-            log::info!("Джарвис: «{phrase}» — Bluetooth, быстрая фраза");
+            log::info!("Джарвис: Bluetooth, быстрая фраза");
             let answer = self.switch_bluetooth(crate::bluetooth::parse_bt_command(&key) == Some(true));
             self.journal.note("Bluetooth", phrase, &answer);
             // Сказать можно, когда закрывающийся разговор отпустит динамик.
@@ -8679,7 +8737,7 @@ impl Engine {
             // встроенная фраза: тот же быстрый путь умного дома, что и без слова, комната — колонки
             match self.rt.block_on(self.tools.fast_smart_home(&key)) {
                 Some(r) => {
-                    log::info!("Джарвис: «{phrase}» → {}, быстрая фраза ({:.2} с): {}", r.route, t0.elapsed().as_secs_f64(), r.answer);
+                    log::info!("Джарвис: {}, быстрая фраза ({:.2} с)", r.route, t0.elapsed().as_secs_f64());
                     self.journal.note(r.route, phrase, &r.answer);
                     if !r.ok {
                         self.leds.flash_error();
@@ -8687,7 +8745,7 @@ impl Engine {
                     self.iot_earcon(&key, r.ok);
                 }
                 None => {
-                    log::info!("Джарвис: «{phrase}» — умный дом не разобрал команду");
+                    log::info!("Джарвис: умный дом не разобрал команду");
                     self.iot_earcon(&key, false);
                 }
             }
@@ -8709,7 +8767,7 @@ impl Engine {
                 }
             }
             Err(err) => {
-                log::info!("Джарвис: «{phrase}» — фраза-активатор не сработала: {err}");
+                log::info!("Джарвис: фраза-активатор не сработала: {err}");
                 self.leds.flash_error();
                 self.iot_earcon(phrase, false);
             }
@@ -9067,6 +9125,12 @@ fn spot_feed_input(raw: &[i16], gain_db: i64, remove_gain: bool) -> Option<Vec<i
     }
     let k = 10f32.powf(-(gain_db as f32) / 20.0);
     Some(raw.iter().map(|&v| (f32::from(v) * k).round() as i16).collect())
+}
+
+// Одно правило для подачи звука и обработки распознанной команды, в том числе
+// во время музыки. Старые настройки сохраняют поведение режима без Алисы.
+fn listen_for_home_commands(s: &crate::settings::Settings) -> bool {
+    s.offline_home_commands || (s.standalone_no_alice && !s.standalone_idle_save)
 }
 
 fn cmd_spot_input<'a>(
@@ -12382,6 +12446,38 @@ return {
     }
 
     #[tokio::test]
+    async fn simultaneous_alice_requires_fresh_evidence_and_a_local_keyword() {
+        let dir = std::env::temp_dir().join(format!("jarvis-simultaneous-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        let now = std::time::Instant::now();
+        let stamp = "2026-06-15 12:00:00.000";
+        let line = format!("[test] [{stamp}] [alice_capability] onPhraseSpotted");
+        let at = stamp.parse::<jiff::civil::DateTime>().unwrap()
+            .to_zoned(jiff::tz::TimeZone::system()).unwrap().timestamp().as_millisecond();
+        for (local, event, yields) in [
+            (None, line.as_str(), false),
+            (Some(at), "[alice_capability] onPhraseSpotted", false),
+            (Some(at), "[x] [2026-13-34 25:00:00.000] [alice_capability] onPhraseSpotted", false),
+            (Some(at + 60_000), &line, false),
+            (Some(at - 901), &line, false),
+            (Some(at + 900), &line, true),
+            (Some(at), &line, true),
+        ] {
+            {
+                let mut st = engine.st.lock().unwrap();
+                st.busy = true;
+                st.last_wake = Some(now);
+                st.local_word_ms = local;
+                st.aborted = false;
+            }
+            engine.observe_alice_interaction(event, now);
+            assert_eq!(engine.st.lock().unwrap().aborted, yields, "{event}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn alice_smart_home_yields_chat_without_stopping_or_restarting_music() {
         let dir = std::env::temp_dir().join(format!("jarvis-alice-{}", crate::settings::rand_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
@@ -12592,6 +12688,26 @@ return {
         // Разговор, нет музыки или нет усиления — звук не трогаем.
         assert!(super::spot_feed_input(&raw, 15, false).is_none());
         assert!(super::spot_feed_input(&raw, 0, true).is_none());
+    }
+
+    #[test]
+    fn idle_saving_preserves_controls_and_explicit_home_commands() {
+        use super::{classify_spot_command_with as classify, listen_for_home_commands, SpotAction::*};
+        let mut s = crate::settings::Settings::default();
+        assert!(!listen_for_home_commands(&s));
+        s.standalone_no_alice = true;
+        assert!(listen_for_home_commands(&s));
+        s.standalone_idle_save = true;
+        let home = listen_for_home_commands(&s);
+        assert!(!home);
+        assert_eq!(classify("включи свет", false, false, true, false, home), Ignore);
+        assert_eq!(classify("пауза", false, false, true, false, home), MusicTransport("pause"));
+        assert_eq!(classify("продолжи", false, false, false, true, home), MusicTransport("resume"));
+        assert_eq!(classify("стоп", false, true, true, false, home), DismissTimer);
+        assert_eq!(classify("тише", true, false, false, false, home), SpeakerVolume(-1));
+        s.offline_home_commands = true;
+        assert!(listen_for_home_commands(&s));
+        assert_eq!(classify("включи свет", false, false, false, false, listen_for_home_commands(&s)), HomeCommand("включи свет"));
     }
 
     #[test]

@@ -471,6 +471,13 @@
   {#if state.standalone?.offline_commands_available === false}
     <p class="muted">Офлайн-команды умного дома недоступны на этой прошивке.</p>
   {:else}
+    {#if settings.standalone_no_alice}
+      {@render toggle("Экономить процессор в тишине", "standalone_idle_save", !!settings.standalone_idle_save,
+        (value) => saveToggle("standalone_idle_save", value, "Экономия включена", "Экономия выключена"),
+        settings.offline_home_commands
+          ? "Пока включены офлайн-команды умного дома, распознаватель продолжает слушать."
+          : "В тишине для коротких команд понадобится имя. При музыке, недавней паузе, разговоре и звонке таймера команды работают как обычно.")}
+    {/if}
     {@render toggle("Офлайн-команды умного дома", "offline_home_commands", !!settings.offline_home_commands,
       (value) => saveToggle("offline_home_commands", value, "Офлайн-команды умного дома включены", "Офлайн-команды умного дома выключены"),
       "«Включи свет», «закрой шторы» — без слова активации и без интернета.")}
@@ -674,6 +681,9 @@
 {/snippet}
 
 {#snippet diagnosticsFields()}
+  {@render toggle("Текст распознанных фраз в логах", "log_stt_text", !!settings.log_stt_text,
+    (value) => saveToggle("log_stt_text", value, "Запись распознанных фраз включена", "Запись распознанных фраз выключена"),
+    "В «Логи → Джарвис» по фильтру STT будут видны слова, которые услышал ассистент, в том числе случайные разговоры. В отчёт для баг-репорта эти строки не попадут. Выключение не удаляет старые записи из текущего журнала.")}
   {@render toggle("Защита от ложных срабатываний", "counteractivation_enabled", !!settings.counteractivation_enabled,
     (value) => saveToggle("counteractivation_enabled", value, "Защита от ложных срабатываний включена", "Защита от ложных срабатываний выключена"),
     "Отличает живой голос от телевизора. Нужен модуль jarvis-bio.")}

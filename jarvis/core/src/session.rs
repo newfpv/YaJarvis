@@ -161,6 +161,8 @@ pub struct UserTurnSnapshot {
 
 /// Учёт хода разговора; есть в сессии каждого движка.
 pub struct Dialog {
+    pub(crate) trace: Option<crate::lat::LiveTrace>,
+    pub(crate) flow: crate::flow::Flow,
     pub(crate) deferred: crate::deferred::Inbox,
     journal: Arc<Journal>,
     route: String,
@@ -171,6 +173,7 @@ pub struct Dialog {
     followups_blocked: AtomicBool,
     stop_requested: AtomicBool,
     stop_all_requested: AtomicBool,
+    pub(crate) log_settings: std::sync::OnceLock<crate::settings::Store>,
     /// Запись отправленного в облако звука (0 — ещё ничего не отправляли).
     tape: std::sync::atomic::AtomicU64,
 }
@@ -199,6 +202,8 @@ pub fn last_sentence(s: &str) -> &str {
 impl Dialog {
     pub fn new(journal: Arc<Journal>, route: &str, model: &str) -> Dialog {
         Dialog {
+            trace: None,
+            flow: Default::default(),
             deferred: Default::default(),
             journal,
             route: route.into(),
@@ -209,6 +214,7 @@ impl Dialog {
             followups_blocked: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
             stop_all_requested: AtomicBool::new(false),
+            log_settings: Default::default(),
             tape: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -426,6 +432,7 @@ impl Dialog {
 
     /// Отметить, что живая модель уже вызвала инструмент в текущем ходе.
     pub fn note_tool_call(&self) {
+        self.flow.hit(crate::flow::Event::Tool);
         let mut st = self.st.lock().unwrap();
         if st.turn == 0 || (st.turn_complete && !st.dictation) {
             self.next_turn(&mut st);
@@ -445,6 +452,9 @@ impl Dialog {
 
     fn finish_turn_locked(&self, st: &mut DState) {
         if st.turn != 0 {
+            if let Some(trace) = &self.trace {
+                trace.finish_turn(st.turn_user.chars().count(), st.turn_bot.chars().count());
+            }
             if let Some(row) = st.addressed.back_mut().filter(|row| row.journal == st.turn) {
                 row.seal(&st.turn_bot);
             }
@@ -471,6 +481,7 @@ impl Dialog {
         } else if st.turn == 0 || st.turn_complete || st.turn_bot_t0.is_some_and(|t| now - t > Duration::from_millis(1500)) {
             self.next_turn(st);
         }
+        if let Some(trace) = &self.trace { trace.transcript(); }
         if st.turn_user.is_empty() {
             st.user_turns += 1;
         }
@@ -503,6 +514,7 @@ impl Dialog {
 
     /// Очередной кусочек расшифровки речи человека.
     pub fn on_user(&self, d: &str) {
+        if !d.is_empty() { self.flow.hit(crate::flow::Event::LiveInput); }
         let mut st = self.st.lock().unwrap();
         if st.reading_saved_answer && self.followups_blocked() {
             return;
@@ -533,7 +545,20 @@ impl Dialog {
         self.finish_transcript(d, true);
     }
 
+    fn diagnostic_text(&self, d: &str) -> Option<String> {
+        let text = d.trim();
+        if text.is_empty() || !self.log_settings.get()?.with(|s| s.log_stt_text) {
+            return None;
+        }
+        // One bounded, quoted line even if the transcript contains control characters.
+        let mut chars = text.chars();
+        let mut line: String = chars.by_ref().take(512).collect();
+        if chars.next().is_some() { line.push('…'); }
+        Some(format!("{line:?}"))
+    }
+
     fn finish_transcript(&self, d: &str, streamed: bool) {
+        let diagnostic = self.diagnostic_text(d);
         let mut st = self.st.lock().unwrap();
         if st.reading_saved_answer && self.followups_blocked() {
             return;
@@ -549,6 +574,9 @@ impl Dialog {
         let correcting = streamed && st.turn != 0 && !st.user_finalized && !st.turn_user.is_empty();
         if !correcting {
             self.begin_user_fragment(&mut st, now);
+        }
+        if let Some(line) = diagnostic {
+            log::info!("{} turn={} {}", crate::logkeep::TRANSCRIPT, st.turn, line);
         }
         let d_trim = d.trim();
         if !d_trim.is_empty() {
@@ -579,6 +607,7 @@ impl Dialog {
     }
 
     pub fn provider_turn_complete(&self) {
+        self.flow.hit(crate::flow::Event::LiveDone);
         // Keep the text visible to the command handler until the next input arrives.
         let mut st = self.st.lock().unwrap();
         st.turn_complete = true;
@@ -598,6 +627,7 @@ impl Dialog {
 
     /// Очередной кусочек текста ответа модели.
     pub fn on_bot(&self, d: &str) {
+        if !d.is_empty() { self.flow.hit(crate::flow::Event::LiveText); }
         let mut st = self.st.lock().unwrap();
         if self.plugin_opening && st.last_mic.is_none() { return; }
         st.last_activity = Some(Instant::now());
@@ -606,6 +636,7 @@ impl Dialog {
             self.next_turn(&mut st);
         }
         if st.turn_bot_t0.is_none() {
+            if let Some(trace) = &self.trace { trace.output_text(); }
             st.turn_bot_t0 = Some(Instant::now());
             // модель начала отвечать: дальше в записи — уже следующая реплика человека
             if let Some((_, pos)) = self.heard_pos() {
@@ -766,6 +797,7 @@ impl Dialog {
 
     /// Закрыть текущую реплику; err — что пошло не так (покажется в переписке).
     pub fn finish_turn(&self, err: &str) {
+        if !err.is_empty() { self.flow.hit(crate::flow::Event::Error); }
         let mut st = self.st.lock().unwrap();
         if !err.is_empty() {
             if st.turn == 0 {
@@ -904,6 +936,22 @@ fn turn_answer(st: &DState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_toggle_applies_to_open_dialog() {
+        let dir = std::env::temp_dir().join(format!("voice-log-{}-{}", std::process::id(), crate::settings::rand_hex(8)));
+        std::fs::create_dir(&dir).unwrap();
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let d = Dialog::new(Arc::new(Journal::default()), "test", "test");
+        assert!(d.log_settings.set(store.clone()).is_ok());
+        assert_eq!(d.diagnostic_text("тест"), None);
+        for on in [true, false] {
+            store.update::<std::io::Error>(|s| { s.log_stt_text = on; Ok(()) }).unwrap();
+            assert_eq!(d.diagnostic_text("раз\nдва").as_deref(), on.then_some("\"раз\\nдва\""));
+            assert_eq!(d.diagnostic_text("  "), None);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn explicit_stop_is_a_clean_end_even_before_first_audio() {

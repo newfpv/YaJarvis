@@ -3,6 +3,7 @@
 #![recursion_limit = "512"]
 
 mod alice;
+mod flow;
 mod alice_music;
 mod phrasespot;
 mod launchpatch;

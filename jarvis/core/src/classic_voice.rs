@@ -505,6 +505,7 @@ impl Classic {
                                 vad.preroll.drain(..vad.preroll.len() - keep);
                             }
                             if stream.should_open(started, confirmed, pending_phrase.is_some()) {
+                                actor.dialog.flow.hit(crate::flow::Event::Stream);
                                 if pending_phrase.take().is_some() {
                                     hearing.abort_all();
                                 }
@@ -548,6 +549,7 @@ impl Classic {
                             actor.interrupted.store(true,Ordering::SeqCst);
                         }
                         for utt in finished {
+                            actor.dialog.flow.hit(crate::flow::Event::Pause);
                             crate::lat::mark("конец фразы (VAD)");
                             if single_reply {
                                 actor.dialog.block_followups();
@@ -628,6 +630,7 @@ impl Classic {
     }
     #[cfg(test)]
     async fn turn(&self,context:&Context,pcm:Vec<i16>,generation:u64)->Result<(),String>{
+        self.dialog.flow.hit(crate::flow::Event::Batch);
         let text=self.recognize(context,pcm).await?;
         if text.is_empty() { return Ok(()); }
         self.answer(context,&text,generation).await
@@ -670,6 +673,7 @@ impl Classic {
                 }
             },
         };
+        self.dialog.flow.hit(crate::flow::Event::Recognized);
         crate::lat::mark("STT готов");
         let text=without_sound_tags(response.as_str().or_else(||response["text"].as_str()).unwrap_or(""));
         if text.is_empty(){log::debug!("классический STT ({stt}): пустой результат");}
@@ -811,12 +815,14 @@ impl Classic {
             }
         }
         let mut close_after = false;
+        self.dialog.flow.hit(crate::flow::Event::Plugins);
         crate::lat::mark("быстрые проверки пройдены, плагины");
         let speaker = context.tools.wait_session_speaker(Duration::from_millis(600)).await;
         let (outcome, _) = context
             .host
             .command_outcome_detail_with_speaker(command, None, speaker.as_ref())
             .await;
+        self.dialog.flow.hit(crate::flow::Event::Checked);
         crate::lat::mark("плагины ответили");
         let answer = match outcome {
             crate::plugins::CommandOutcome::Handled(answer) => answer,
@@ -832,11 +838,13 @@ impl Classic {
                         let e = context.profile.effective_llm_engine();
                         if e.is_empty() { "classic" } else { e }
                     };
+                    self.dialog.flow.hit(crate::flow::Event::Think);
                     crate::lat::mark("LLM: старт");
                     let reply=match crate::llm::ask_with_history_detail_pool(&context.host,&context.settings,&context.profile,&format!("{}{}\n{}\n{extra}",context.instructions,crate::bio::speaker_note(context.speaker.clone(), first_turn).await,crate::rules::BACKEND_RULES),&history,text,&context.tools,defs,context.gemini_pool.as_deref()).await {
                         Ok(r) => r,
                         Err(e) => return Err(self.record_failure(context, llm_provider, crate::voice_error::Stage::Connect, &e)),
                     };
+                    self.dialog.flow.hit(crate::flow::Event::Answer);
                     crate::lat::mark("LLM: ответ получен");
                     if self.dialog.stop_requested() || self.dialog.close_requested() {
                         self.dialog.finish_turn("");
@@ -941,6 +949,7 @@ impl Classic {
                     let spoken_text = Mutex::new(String::new());
 
                     let llm_fut = async {
+                        self.dialog.flow.hit(crate::flow::Event::Think);
                         let reply = match crate::llm::ask_with_history_detail_pool_stream(
                             &context.host,
                             &context.settings,
@@ -967,6 +976,7 @@ impl Classic {
                                 return Err(StreamTurnErr::Llm(e));
                             }
                         };
+                        self.dialog.flow.hit(crate::flow::Event::Answer);
                         if self.generation.load(Ordering::SeqCst) == generation
                             && !self.dialog.stop_requested()
                             && !self.dialog.close_requested()
@@ -992,7 +1002,7 @@ impl Classic {
                             if !first && !self.wait_for_player_room(generation, &mut delta_rx, &mut chunker, &mut closed, &mut saw_first_delta).await {
                                 return Ok(());
                             }
-                            let parts = chunker.next_batch(&mut delta_rx).await;
+                            let parts = chunker.next_batch_traced(&mut delta_rx, || { self.dialog.flow.hit(crate::flow::Event::Token); }).await;
                             if parts.is_empty() || self.silenced(generation) {
                                 return Ok(());
                             }
@@ -1111,6 +1121,7 @@ impl Classic {
         let instructions = if extra.is_empty() { context.instructions.clone() } else {
             format!("{}\n\n{}", context.instructions, extra)
         };
+        self.dialog.flow.hit(crate::flow::Event::Think);
         let reply=crate::llm::ask_with_prompt_history_detail_pool(
             &context.host,&context.settings,&context.profile,&instructions,&history,text,
             access.options().tools.then_some(context.tools.as_ref()),defs,context.gemini_pool.as_deref(),access,
@@ -1217,7 +1228,7 @@ impl Classic {
                     delta = delta_rx.recv() => match delta {
                         Some(d) => {
                             if !*saw_first_delta {
-                                *saw_first_delta = true;
+                                *saw_first_delta = true; self.dialog.flow.hit(crate::flow::Event::Token);
                                 crate::lat::mark("LLM: первый токен");
                             }
                             chunker.push(&d);
@@ -1446,6 +1457,7 @@ impl Classic {
             }
         }
         if provider == "none" {
+            self.dialog.flow.hit(crate::flow::Event::Synthesis);
             crate::lat::mark("TTS: старт");
             let ok = !text.starts_with("Не ")
                 && !text.starts_with("Локальный режим")
@@ -1480,6 +1492,7 @@ impl Classic {
         // Плагин озвучки, чья поддержка `stream` ещё не подтверждена (или буферный плагин):
         // первую часть запрашиваем с `stream = true`. Если плагин вернул поток — запоминаем это
         // и склеиваем остаток в один потоковый запрос; иначе идём конвейером `speech_parts`.
+        self.dialog.flow.hit(crate::flow::Event::Synthesis);
         crate::lat::mark("TTS: старт");
         let voice = tts_voice(context);
         let first_req = json!({"text": &parts[0], "voice": voice, "model": context.profile.tts_model, "language": context.settings.language, "stream": true});
@@ -2055,12 +2068,22 @@ impl Capture {
         self.quiet = 0;
     }
 
+    /// Тихая речь ловится по абсолютному пику, но только пока фон заметно ниже
+    /// этого порога. При большом mic_gain_db/усилении сам ровный фон превышает
+    /// ±VOICE_PEAK, и такой признак держал бы VAD вечно в состоянии речи.
+    fn peak_fallback(&self, chunk: &[i16]) -> bool {
+        self.use_peak
+            && !self.barge_confirmed
+            && self.activity.background() * 2.0 < f32::from(crate::engine::VOICE_PEAK)
+            && crate::engine::loud(chunk)
+    }
+
     pub(crate) fn feed_chunks(&mut self, pcm: &[i16]) -> (bool, Vec<Vec<i16>>) {
         let mut started = false;
         let mut finished = Vec::new();
         for chunk in pcm.chunks(320) {
             let voiced = (chunk.len() >= 64 && self.activity.observe(chunk, true, self.boost_db))
-                || (self.use_peak && !self.barge_confirmed && crate::engine::loud(chunk));
+                || self.peak_fallback(chunk);
             let steady = if self.barge_confirmed {
                 // На Миди пакеты могут быть короче кадра в 20 мс.
                 let offset = self.speech.len() % 320;
@@ -2419,6 +2442,19 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         assert!(capture.feed_chunks(&noise).1.is_empty());
         assert!(!capture.speaking);
         assert!(capture.feed_chunks(&vec![0; 16000]).1.is_empty());
+    }
+
+    #[test]
+    fn loud_background_above_peak_threshold_is_not_speech() {
+        // mic_gain_db + mic_boost_db подняли и речь, и фон: ровный шум громче ±VOICE_PEAK.
+        let noise = sine_wave(32000, 1500);
+        let mut capture = Capture::new(0.7, 1500.0, 0);
+        assert!(capture.feed_chunks(&noise).1.is_empty());
+        assert!(!capture.speaking);
+        // А речь поверх такого фона всё равно ловится относительным порогом.
+        let voice = sine_wave(16000, 4500);
+        assert!(capture.feed_chunks(&voice).0);
+        assert_eq!(capture.feed_chunks(&vec![0; 11200]).1.len(), 1);
     }
 
     #[test]

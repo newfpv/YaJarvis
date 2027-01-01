@@ -312,9 +312,13 @@ impl Voice {
         let (tx, rx) = sync_channel(128);
         let (ready, ready_rx) = sync_channel(1);
         let (commands, command_rx) = tokio::sync::mpsc::channel(16);
+        let mut dialog = Dialog::new(journal, &id, &profile.live_model).with_plugin_opening(opts.plugin_started);
+        if id == "openai" && tools.is_some() && !isolated {
+            dialog.trace = Some(crate::lat::LiveTrace::new());
+        }
         let me = Arc::new(Self {
             id: id.clone(),
-            dialog: Arc::new(Dialog::new(journal, &id, &profile.live_model).with_plugin_opening(opts.plugin_started)),
+            dialog: Arc::new(dialog),
             rt: rt.clone(),
             pending: Mutex::default(),
             output: Mutex::new(Some(tx)),
@@ -443,8 +447,17 @@ impl Voice {
             }
         };
         let ((context, defs), socket) = match tokio::try_join!(
-            async { Ok::<_, String>(prepare.await) },
-            Link::open(provider, &key, Value::Null)
+            async {
+                let result = prepare.await;
+                if let Some(trace) = &self.dialog.trace { trace.mark("контекст готов"); }
+                Ok::<_, String>(result)
+            },
+            async {
+                if let Some(trace) = &self.dialog.trace { trace.mark("начало подключения"); }
+                let link = Link::open(provider, &key, Value::Null).await?;
+                if let Some(trace) = &self.dialog.trace { trace.mark("соединение открыто"); }
+                Ok::<_, String>(link)
+            }
         ) {
             Ok(pair) => pair,
             Err(err) => {
@@ -879,6 +892,8 @@ impl Voice {
                 return Err(err);
             }
         }
+        let trace = self.dialog.trace.as_ref();
+        if let Some(t) = trace { t.mark("запрос сессии отправлен"); }
         let gemini = self.id == "gemini";
         // Send the real-time stream every 40 ms. Drain up to 160 ms per tick
         // while catching up with speech captured during setup.
@@ -918,6 +933,7 @@ impl Voice {
             tokio::select! {
                 biased;
                 result = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Some(t) = trace { t.mark("завершение инструмента"); }
                     self.dialog.working(-1);
                     let (name, args, outcome, value) = match result.ok_or("Вызов инструмента завершился")? {
                         Ok(item) => item,
@@ -1007,10 +1023,12 @@ impl Voice {
                 _ = interval.tick(), if started && (!gemini || tools.is_some() || self.prompt_access.is_some()) => {
                     self.check_prompt_access()?;
                     let mut pcm = take_mic(&mut self.pending.lock().unwrap(), max_samples_per_tick);
-                    if pcm.is_empty() {
+                    let padding = pcm.is_empty();
+                    if padding {
                         pcm.resize(SAMPLES_PER_TICK, 0);
                     }
                     let has_signal = pcm.iter().any(|&s| s != 0);
+                    let mic_samples = pcm.len();
                     self.dialog.sent_audio(&pcm);
                     if diag.input_rate == 24_000 {
                         let input = up.run(&pcm);
@@ -1029,6 +1047,7 @@ impl Voice {
                         self.set_failure(classify(&self.id, Stage::Stream, &err, None, vpn_blocked()));
                         return Err(err);
                     }
+                    if let Some(t) = trace { t.sent(mic_samples, padding); }
                 },
                 message = socket.events.recv() => {
                     let Some(message) = message else { return Ok(()); };
@@ -1089,9 +1108,14 @@ impl Voice {
                         }
                         if !started {
                             started = true;
+                            if let Some(t) = trace { t.mark("сессия готова"); }
                             if self.id == "openai" {
                                 let max_buf = 4 * crate::audio::MIC_RATE as usize;
                                 let mut pending = self.pending.lock().unwrap();
+                                if let Some(t) = trace {
+                                    t.emit("очередь микрофона", format_args!("buffer_ms={} dropped_ms={}",
+                                        pending.len()/16, pending.len().saturating_sub(max_buf)/16));
+                                }
                                 if pending.len() > max_buf {
                                     let drop_n = pending.len() - max_buf;
                                     pending.drain(..drop_n);
@@ -1131,6 +1155,15 @@ impl Voice {
                         gemini_turn_id = cur_turn;
                         gemini_turn_grounded = false;
                         gemini_turn_interrupted = false;
+                    }
+                    if let Some(t) = trace {
+                        match kind {
+                            "input_audio_buffer.speech_started" => t.mark("провайдер заметил начало речи"),
+                            "input_audio_buffer.speech_stopped" => t.mark("провайдер заметил конец речи"),
+                            "response.created" => t.mark("провайдер начал ответ"),
+                            "session.output_audio.done" => t.mark("конец аудио от модели"),
+                            _ => {}
+                        }
                     }
                     if kind == "input_audio_buffer.speech_started" {
                         diag.speech_started += 1;
@@ -1249,7 +1282,7 @@ impl Voice {
                                 )
                                 .await?;
                             } else {
-                                self.dialog.provider_turn_complete();
+                                self.finish_gemini_turn(has_wire_tool_calls);
                             }
                         }
                     }
@@ -1257,6 +1290,7 @@ impl Voice {
                         self.dialog.note_tool_call();
                     }
                     if (self.prompt_access.is_none() || tools.is_some()) && let Some(delta) = backend.step(&event) {
+                        if let Some(t) = trace { t.mark(if delta > 0 { "старт запроса к основной модели" } else { "запрос к основной модели завершён" }); }
                         self.dialog.working(delta);
                     }
                     let mut calls = vec![];
@@ -1310,6 +1344,7 @@ impl Voice {
                         if mark_call && can_delegate {
                             self.dialog.note_tool_call();
                         }
+                        if let Some(t) = trace { t.mark("вызов инструмента"); }
                         self.dialog.working(1);
                         let music_loading = music_loading.clone();
                         let response_id = call["response_id"].as_str().unwrap_or_default().to_owned();
@@ -1413,6 +1448,14 @@ impl Voice {
         }
     }
 
+    fn finish_gemini_turn(&self, has_wire_tool_calls: bool) {
+        // В том же сообщении следом идут вызовы. Пока они не обработаны,
+        // single_reply не должен закрыть разговор между обещанием и результатом.
+        if !has_wire_tool_calls {
+            self.dialog.provider_turn_complete();
+        }
+    }
+
     fn finish_gemini_audio(&self) -> bool {
         std::mem::take(&mut *self.gemini_audio.lock().unwrap()) == GeminiAudio::Discarding
     }
@@ -1430,6 +1473,10 @@ impl Voice {
         }
         if bytes.is_empty() {
             return Ok(());
+        }
+        if let Some(trace) = &self.dialog.trace {
+            let audible = bytes.chunks_exact(2).any(|v| !(-600..=600).contains(&i16::from_le_bytes([v[0], v[1]])));
+            trace.received(bytes.len()/2, audible);
         }
         // A GPT-Live connection keeps sending PCM during silence. Only speech
         // should extend the idle timeout. Still forward every sample to the player.
@@ -2214,6 +2261,25 @@ mod tests {
             mic_level: Default::default(),
             prompt_access: None,
         }
+    }
+
+    #[tokio::test]
+    async fn gemini_single_reply_waits_for_the_result_of_calls_in_the_same_message() {
+        let v = test_voice("gemini");
+        v.dialog.on_user("Который час?");
+        v.dialog.on_bot("Сейчас проверю");
+        v.finish_gemini_turn(true);
+        assert!(!v.dialog.is_turn_complete());
+        v.dialog.working(1);
+        v.dialog.working(-1);
+        assert!(v.dialog.awaiting_tool_reply());
+        v.finish_gemini_turn(true);
+        assert!(v.dialog.awaiting_tool_reply());
+        assert!(!v.dialog.is_turn_complete());
+        v.dialog.on_bot("Уже восемь");
+        v.finish_gemini_turn(false);
+        assert!(v.dialog.is_turn_complete());
+        assert!(!v.dialog.awaiting_tool_reply());
     }
 
     #[tokio::test]

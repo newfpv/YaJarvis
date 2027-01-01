@@ -661,6 +661,17 @@ mod tests {
             let page = q.get("page").map_or("1", String::as_str);
             let mut items = vec![json!({"full_name":"one/demo", "name":"demo"})];
             match (case.as_str(), page) {
+                // Полная выдача на каждой странице. После фильтрации с первой
+                // по четвёртую нет кандидатов, на пятой остаётся один.
+                ("limit", "1" | "2" | "3" | "4" | "5") => {
+                    let mut items = vec![
+                        json!({"full_name":"old/repo", "name":"repo", "archived":true}); 100
+                    ];
+                    if page == "5" {
+                        items[99] = json!({"full_name":"last/demo", "name":"demo"});
+                    }
+                    return Ok(Json(json!({"total_count":501, "items":items})));
+                }
                 (_, "1") => items.resize(
                     100,
                     json!({"full_name":"old/repo", "name":"repo", "archived":true}),
@@ -684,6 +695,11 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let exact = fetch_community_from(&format!("{base}/exact"), &base, "armv7").await;
         assert_eq!(exact.unwrap().len(), 1);
+
+        // Преждевременная остановка потеряет last/demo, шестой запрос вернёт 503.
+        let limit = fetch_community_from(&format!("{base}/limit"), &base, "armv7").await.unwrap();
+        assert_eq!(limit.len(), 1);
+        assert_eq!(limit[0]["repo"], "last/demo");
 
         let source = Source::default();
         let api = format!("{base}/ok");

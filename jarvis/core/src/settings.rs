@@ -1062,6 +1062,8 @@ pub struct Settings {
     /// Перебивать ответ голосом: пока Джарвис говорит, в облако идёт настоящий микрофон, а не тишина.
     #[serde(default = "default_true")]
     pub voice_barge_in: bool,
+    #[serde(default)]
+    pub log_stt_text: bool,
     /// Молчать, когда имя прозвучало в чужом разговоре: говорят об ассистенте, а не с ним.
     #[serde(default = "default_true")]
     pub ignore_mentions: bool,
@@ -1212,6 +1214,9 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub alarm_stream_url: String,
     pub offline_home_commands: bool,
+    /// Без Алисы можно не слушать короткие команды в тишине. Явная настройка дома важнее.
+    #[serde(default)]
+    pub standalone_idle_save: bool,
     /// Устаревшее поле (до переноса в профиль человека): читается только для миграции.
     #[serde(default, skip_serializing)]
     pub bio_enabled: bool,
@@ -1322,6 +1327,7 @@ impl Default for Settings {
             wake_enabled: true,
             wake_interrupt: true,
             voice_barge_in: true,
+            log_stt_text: false,
             ignore_mentions: true,
             keep_assistant: true,
             whisper_reply: true,
@@ -1394,6 +1400,7 @@ impl Default for Settings {
             music_source: String::new(),
             alarm_stream_url: String::new(),
             offline_home_commands: false,
+            standalone_idle_save: false,
             bio_enabled: false,
             bio_auto_profile: false,
             people_auto_assistant: Vec::new(),

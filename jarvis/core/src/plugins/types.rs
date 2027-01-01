@@ -161,6 +161,15 @@ mod tests {
         assert_eq!(community(&json!({"types": ["нет"], "provides": ["stt"]})), ["stt"]);
     }
 
+    #[test]
+    fn depends_is_optional_and_kept_from_manifest() {
+        let old: Manifest = serde_json::from_value(json!({"id": "old", "kind": "lua"})).unwrap();
+        assert!(old.depends.is_empty());
+        let manifest: Manifest = serde_json::from_value(json!({"id": "soulbeet", "kind": "rust", "depends": ["soulbeet-navidrome"]})).unwrap();
+        assert_eq!(manifest.depends, ["soulbeet-navidrome"]);
+        assert!(serde_json::to_value(old).unwrap().get("depends").is_none());
+    }
+
     /// Каждая запись каталога и каждый пример называют тип явно: так же, как требуем от авторов.
     #[test]
     fn index_and_examples_name_every_type() {

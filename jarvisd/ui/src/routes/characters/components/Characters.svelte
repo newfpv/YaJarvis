@@ -15,6 +15,7 @@
 
   let prompts = $state.raw(S.prompts);
   let query = $state("");
+  let queryInput = $state(null);
   let filtered = $derived(prompts.filter(item => (item.name+" "+item.text).toLowerCase().includes(query.trim().toLowerCase())));
   let profiles = $state.raw(S.profiles);
   let editing = $state.raw(null);
@@ -113,7 +114,7 @@
 <header class="ph"><h1>Характеры</h1><p class="sub">Стиль общения. Выбирается в профиле ассистента или у человека в разделе «Люди».</p></header>
 
 {#if prompts.length > 4 || query}
-  <label class="service-search">{@html icon("search")}<input type="search" aria-label="Поиск по характерам" placeholder="Найти характер" bind:value={query}/></label>
+  <div class="service-search">{@html icon("search")}<input type="search" aria-label="Поиск по характерам" placeholder="Найти характер" bind:value={query} bind:this={queryInput}/>{#if query}<button type="button" class="pref-clear" aria-label="Очистить поиск" title="Очистить поиск" onclick={()=>{query="";queryInput?.focus()}}>{@html icon("x")}</button>{/if}</div>
 {/if}
 
 <section class="sec">

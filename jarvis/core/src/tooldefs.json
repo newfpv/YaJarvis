@@ -559,7 +559,7 @@
   "type": "function"
  },
  "smart_life": {
-  "description": "Устройства Smart Life (Tuya): узнать состояние или изменить функции — включить/выключить (switch_led, switch_1…), яркость, цвет, режим, температуру.",
+  "description": "Устройства Smart Life (Tuya): узнать состояние или изменить функции — включить/выключить (switch_led, switch_1…), яркость, цвет, режим, температуру. ИК-устройства (ТВ, кондиционеры) тоже управляются этим инструментом: у них строковые функции Power/PowerOn/PowerOff и др.",
   "name": "smart_life",
   "parameters": {
    "properties": {
@@ -571,7 +571,7 @@
      "type": "string"
     },
     "commands": {
-     "description": "для set: {код функции: значение}, например {\"switch_led\": true, \"bright_value_v2\": 500}",
+     "description": "для set: {код функции: значение}, например {\"switch_led\": true, \"bright_value_v2\": 500}; для ИК-ТВ — {\"Power\": \"Power\"}; для ИК-кондиционера — {\"PowerOn\": \"PowerOn\"} / {\"PowerOff\": \"PowerOff\"}, температура — {\"T\": 24}. Для STRING-функций значение обычно равно коду.",
      "type": "object"
     },
     "id": {

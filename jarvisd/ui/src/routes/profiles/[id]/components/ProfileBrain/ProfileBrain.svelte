@@ -1,4 +1,6 @@
 <script>
+  import VoiceFlow from "./VoiceFlow.svelte";
+  let flowOpen = $state(false);
   import SettingSelect from "#components/SettingSelect.svelte";
   import { untrack } from "svelte";
   import { api, tip } from "#helpers/core.js";
@@ -524,4 +526,13 @@
       </div>
     {/if}
   </div>
+  {#if profile.id}
+    <details bind:open={flowOpen}>
+      <summary>Как быстро отвечает ассистент</summary>
+      {#if flowOpen}
+        <p class="muted">Последние 12 сеансов на этой колонке. Для текущего профиля показано первое прохождение каждого этапа. Замеры хранятся до перезапуска, без текста и звука.</p>
+        {#key profile.id}<VoiceFlow {profile} />{/key}
+      {/if}
+    </details>
+  {/if}
 </section>

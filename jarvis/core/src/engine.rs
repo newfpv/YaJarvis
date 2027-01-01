@@ -2658,7 +2658,7 @@ impl Engine {
                         }
                     }
                     if let Some(c) = e.cmds.get() {
-                        let offline_home = e.store.with(|s| s.offline_home_commands || s.standalone_no_alice);
+                        let offline_home = e.store.with(listen_for_home_commands);
                         if busy
                             || live.is_some()
                             || e.music_playing()
@@ -3744,7 +3744,7 @@ impl Engine {
         if self.stopwatch_short_command(phrase, None).is_some() {
             return;
         }
-        let allow_home = self.store.with(|s| s.offline_home_commands || s.standalone_no_alice);
+        let allow_home = self.store.with(listen_for_home_commands);
         match classify_spot_command_with(
             phrase,
             talking || self.player.playing(),
@@ -9069,6 +9069,12 @@ fn spot_feed_input(raw: &[i16], gain_db: i64, remove_gain: bool) -> Option<Vec<i
     Some(raw.iter().map(|&v| (f32::from(v) * k).round() as i16).collect())
 }
 
+// Одно правило для подачи звука и обработки распознанной команды, в том числе
+// во время музыки. Старые настройки сохраняют поведение режима без Алисы.
+fn listen_for_home_commands(s: &crate::settings::Settings) -> bool {
+    s.offline_home_commands || (s.standalone_no_alice && !s.standalone_idle_save)
+}
+
 fn cmd_spot_input<'a>(
     raw: &'a [i16],
     clean: &'a [i16],
@@ -12592,6 +12598,26 @@ return {
         // Разговор, нет музыки или нет усиления — звук не трогаем.
         assert!(super::spot_feed_input(&raw, 15, false).is_none());
         assert!(super::spot_feed_input(&raw, 0, true).is_none());
+    }
+
+    #[test]
+    fn idle_saving_preserves_controls_and_explicit_home_commands() {
+        use super::{classify_spot_command_with as classify, listen_for_home_commands, SpotAction::*};
+        let mut s = crate::settings::Settings::default();
+        assert!(!listen_for_home_commands(&s));
+        s.standalone_no_alice = true;
+        assert!(listen_for_home_commands(&s));
+        s.standalone_idle_save = true;
+        let home = listen_for_home_commands(&s);
+        assert!(!home);
+        assert_eq!(classify("включи свет", false, false, true, false, home), Ignore);
+        assert_eq!(classify("пауза", false, false, true, false, home), MusicTransport("pause"));
+        assert_eq!(classify("продолжи", false, false, false, true, home), MusicTransport("resume"));
+        assert_eq!(classify("стоп", false, true, true, false, home), DismissTimer);
+        assert_eq!(classify("тише", true, false, false, false, home), SpeakerVolume(-1));
+        s.offline_home_commands = true;
+        assert!(listen_for_home_commands(&s));
+        assert_eq!(classify("включи свет", false, false, false, false, listen_for_home_commands(&s)), HomeCommand("включи свет"));
     }
 
     #[test]

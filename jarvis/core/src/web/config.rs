@@ -112,6 +112,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "backup_include_sensitive",
         "music_source",
         "offline_home_commands",
+        "standalone_idle_save",
         "bio_thresholds",
         "counteractivation_enabled",
         "gemini_voice_likes",

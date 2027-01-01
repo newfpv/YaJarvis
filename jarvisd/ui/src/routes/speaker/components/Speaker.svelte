@@ -471,6 +471,13 @@
   {#if state.standalone?.offline_commands_available === false}
     <p class="muted">Офлайн-команды умного дома недоступны на этой прошивке.</p>
   {:else}
+    {#if settings.standalone_no_alice}
+      {@render toggle("Экономить процессор в тишине", "standalone_idle_save", !!settings.standalone_idle_save,
+        (value) => saveToggle("standalone_idle_save", value, "Экономия включена", "Экономия выключена"),
+        settings.offline_home_commands
+          ? "Пока включены офлайн-команды умного дома, распознаватель продолжает слушать."
+          : "В тишине для коротких команд понадобится имя. При музыке, недавней паузе, разговоре и звонке таймера команды работают как обычно.")}
+    {/if}
     {@render toggle("Офлайн-команды умного дома", "offline_home_commands", !!settings.offline_home_commands,
       (value) => saveToggle("offline_home_commands", value, "Офлайн-команды умного дома включены", "Офлайн-команды умного дома выключены"),
       "«Включи свет», «закрой шторы» — без слова активации и без интернета.")}

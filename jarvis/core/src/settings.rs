@@ -1212,6 +1212,9 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub alarm_stream_url: String,
     pub offline_home_commands: bool,
+    /// Без Алисы можно не слушать короткие команды в тишине. Явная настройка дома важнее.
+    #[serde(default)]
+    pub standalone_idle_save: bool,
     /// Устаревшее поле (до переноса в профиль человека): читается только для миграции.
     #[serde(default, skip_serializing)]
     pub bio_enabled: bool,
@@ -1394,6 +1397,7 @@ impl Default for Settings {
             music_source: String::new(),
             alarm_stream_url: String::new(),
             offline_home_commands: false,
+            standalone_idle_save: false,
             bio_enabled: false,
             bio_auto_profile: false,
             people_auto_assistant: Vec::new(),

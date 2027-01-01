@@ -1523,7 +1523,12 @@ async fn portal_status_handler(State(mgr): State<Arc<WifiSetupManager>>) -> Json
 
 async fn portal_rescan_handler(State(mgr): State<Arc<WifiSetupManager>>) -> Json<Value> {
     let _guard=match reserve_ap_active(&mgr.op_lock,||mgr.inner.lock().unwrap().phase){
-        Ok(guard)=>guard,Err(e)=>return Json(json!({"phase":mgr.inner.lock().unwrap().phase,"error":e,"rescanned":false})),
+        Ok(guard)=>guard,
+        Err(e)=>{
+            let st=mgr.inner.lock().unwrap();
+            // Keep the existing cached list readable, but never start a late rescan.
+            return Json(json!({"phase":st.phase,"networks":st.cached_scan,"error":e,"rescanned":false}));
+        }
     };
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut rescanned = false;

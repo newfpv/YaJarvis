@@ -1249,7 +1249,7 @@ impl Voice {
                                 )
                                 .await?;
                             } else {
-                                self.dialog.provider_turn_complete();
+                                self.finish_gemini_turn(has_wire_tool_calls);
                             }
                         }
                     }
@@ -1410,6 +1410,14 @@ impl Voice {
                     gemini_calls.flush(&socket).await?;
                 }
             }
+        }
+    }
+
+    fn finish_gemini_turn(&self, has_wire_tool_calls: bool) {
+        // В том же сообщении следом идут вызовы. Пока они не обработаны,
+        // single_reply не должен закрыть разговор между обещанием и результатом.
+        if !has_wire_tool_calls {
+            self.dialog.provider_turn_complete();
         }
     }
 
@@ -2214,6 +2222,25 @@ mod tests {
             mic_level: Default::default(),
             prompt_access: None,
         }
+    }
+
+    #[tokio::test]
+    async fn gemini_single_reply_waits_for_the_result_of_calls_in_the_same_message() {
+        let v = test_voice("gemini");
+        v.dialog.on_user("Который час?");
+        v.dialog.on_bot("Сейчас проверю");
+        v.finish_gemini_turn(true);
+        assert!(!v.dialog.is_turn_complete());
+        v.dialog.working(1);
+        v.dialog.working(-1);
+        assert!(v.dialog.awaiting_tool_reply());
+        v.finish_gemini_turn(true);
+        assert!(v.dialog.awaiting_tool_reply());
+        assert!(!v.dialog.is_turn_complete());
+        v.dialog.on_bot("Уже восемь");
+        v.finish_gemini_turn(false);
+        assert!(v.dialog.is_turn_complete());
+        assert!(!v.dialog.awaiting_tool_reply());
     }
 
     #[tokio::test]

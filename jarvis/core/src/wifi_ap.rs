@@ -314,6 +314,16 @@ impl WifiSetupManager {
         Ok(op)
     }
 
+    pub(crate) async fn add_saved(self:&Arc<Self>, request:crate::wifi_manager::AddRequest)->Result<crate::wifi_manager::Operation,String>{
+        let guard=self.reserve_wifi()?;
+        let original=tokio::task::spawn_blocking(crate::wifi_manager::snapshot).await.map_err(|_|"Не удалось прочитать Wi-Fi")??;
+        if !crate::wifi_manager::add_supported(&original){return Err("Добавление через панель недоступно; используйте YaJarvis-Setup".into());}
+        let op=self.wifi_manager.begin_add(&original,&request)?;
+        let mgr=self.clone();
+        tokio::task::spawn_blocking(move || {let _guard=guard;mgr.wifi_manager.run_add(original,request,|_ip|mgr.mdns.notify_network_change());});
+        Ok(op)
+    }
+
     pub(crate) fn start_ap_from_panel(self:&Arc<Self>)->Result<(),String> {
         let guard=self.reserve_wifi()?;
         let mgr=self.clone();

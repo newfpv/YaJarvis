@@ -1,5 +1,8 @@
 //! Guarded saved-profile management. Never handles credentials from the web panel.
 use crate::wifi;
+#[path = "wifi_add.rs"]
+mod add;
+pub(crate) use add::{AddRequest, add_supported};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -204,7 +207,7 @@ pub(crate) enum Phase {
 pub(crate) struct Operation {
     pub id: u64,
     pub kind: &'static str,
-    pub target_id: u32,
+    pub target_id: Option<u32>,
     pub target_ssid: String,
     pub phase: Phase,
     pub ip: String,
@@ -259,7 +262,7 @@ impl Manager {
         let op = Operation {
             id: self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             kind: "select",
-            target_id: selected.target,
+            target_id: Some(selected.target),
             target_ssid: original
                 .networks
                 .iter()
@@ -631,7 +634,7 @@ pub(crate) fn forget(id: u32, revision: &str, confirm: bool) -> Result<(), Strin
 mod tests {
     use super::*;
 
-    fn snap() -> Snapshot {
+    pub(super) fn snap() -> Snapshot {
         let status = wifi::WifiStatus {
             supported: true,
             connected: true,

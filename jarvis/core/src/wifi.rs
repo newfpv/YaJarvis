@@ -525,7 +525,13 @@ pub fn list_networks() -> Result<Vec<SavedNetwork>, String> {
 pub(crate) fn manager_list_networks() -> Result<Vec<SavedNetwork>,String>{
     parse_manager_list_networks(&run_wpa(&["list_networks"])?)
 }
+pub(crate) fn manager_list_networks_allow_blank()->Result<Vec<SavedNetwork>,String>{
+    parse_manager_list_networks_inner(&run_wpa(&["list_networks"])?,true)
+}
 fn parse_manager_list_networks(raw:&str)->Result<Vec<SavedNetwork>,String>{
+    parse_manager_list_networks_inner(raw,false)
+}
+fn parse_manager_list_networks_inner(raw:&str,allow_blank:bool)->Result<Vec<SavedNetwork>,String>{
     let mut lines=raw.lines();
     if !lines.next().is_some_and(|s|s.starts_with("network id / ssid")) {return Err("Нет списка сохранённых сетей".into());}
     for line in lines {
@@ -538,7 +544,7 @@ fn parse_manager_list_networks(raw:&str)->Result<Vec<SavedNetwork>,String>{
         let valid_bssid=bssid=="any" || {
             let parts:Vec<_>=bssid.split(':').collect();parts.len()==6 && parts.iter().all(|p|p.len()==2 && p.bytes().all(|c|c.is_ascii_hexdigit()))
         };
-        if ssid.is_empty() || ssid.contains('\u{fffd}') || ssid.chars().any(|c| c.is_control()) || !valid_bssid{return Err("Неподдерживаемый профиль сети".into());}
+        if (ssid.is_empty() && (!allow_blank || !cols[3].contains("[DISABLED]"))) || ssid.contains('\u{fffd}') || ssid.chars().any(|c| c.is_control()) || !valid_bssid{return Err("Неподдерживаемый профиль сети".into());}
     }
     let result=parse_list_networks(raw);
     let mut ids=std::collections::BTreeSet::new();

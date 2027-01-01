@@ -993,8 +993,8 @@ pub async fn wifi_get(State(app): State<App>) -> Json<Value> {
     let result=tokio::task::spawn_blocking(crate::wifi_manager::snapshot).await;
     let operation=app.wifi_setup.wifi_manager.operation();
     match result {
-        Ok(Ok(s))=>Json(json!({"status":s.status,"networks":s.networks,"revision":s.revision(),"manager_supported":true,"operation":operation})),
-        _=>Json(json!({"status":crate::wifi::WifiStatus::default(),"networks":[],"revision":"","manager_supported":false,"operation":operation})),
+        Ok(Ok(s))=>Json(json!({"status":s.status,"networks":s.networks,"revision":s.revision(),"manager_supported":true,"add_supported":crate::wifi_manager::add_supported(&s),"operation":operation})),
+        _=>Json(json!({"status":crate::wifi::WifiStatus::default(),"networks":[],"revision":"","manager_supported":false,"add_supported":false,"operation":operation})),
     }
 }
 
@@ -1025,10 +1025,11 @@ pub async fn wifi_cancel(State(app): State<App>,Path(id):Path<u64>)->Response {
     match app.wifi_setup.wifi_manager.decide(id,false){Ok(op)=>reply(StatusCode::OK,json!({"ok":true,"operation":op})),Err(e)=>bad(e)}
 }
 
-// Direct provisioning is deliberately staged: the older endpoint placed PSK in
-// subprocess argv and saved unchecked flags. Use the existing protected setup AP.
-pub async fn wifi_connect() -> Response {
-    reply(StatusCode::CONFLICT,json!({"error":"Добавьте новую сеть через точку доступа YaJarvis-Setup"}))
+pub async fn wifi_connect(State(app):State<App>,Json(v):Json<crate::wifi_manager::AddRequest>)->Response {
+    match app.wifi_setup.add_saved(v).await {
+        Ok(op)=>reply(StatusCode::ACCEPTED,json!({"ok":true,"operation":op})),
+        Err(e)=>reply(StatusCode::CONFLICT,json!({"error":e})),
+    }
 }
 
 pub async fn wifi_delete(State(app):State<App>,Path(id): Path<u32>,Json(v):Json<WifiForget>) -> Response {

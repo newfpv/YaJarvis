@@ -258,6 +258,9 @@ struct MoodShow {
 
 #[derive(Default)]
 struct Midi {
+    /// Сегментные часы Мини 3. Во время диалога число Алисы занимает только часы, без кольца.
+    mini3: bool,
+    mini3_volume: Option<VolumeFlash>,
     ring: Option<crate::led_midi::Strip<{ crate::led_midi::RING }>>,
     logo: Option<crate::led_midi::Strip<{ crate::led_midi::LOGO }>>,
     display: Option<crate::led_midi::Display>,
@@ -2528,6 +2531,17 @@ impl St {
 
     /// Старая анимация состояний на часах — когда глазки выключены.
     fn draw_clock_mode(&mut self, t: f64, minute_edge: bool) {
+        if let Some(flash) = self.midi.mini3_volume {
+            if let Some((level, opacity)) = flash.sample(Instant::now()) {
+                let pct = (60.0 * opacity).round() as u8;
+                let frame = crate::led_midi::number_frame((level * 10.0).round() as u32, self.vol_dir >= 0, pct);
+                self.draw_segment_clock_frame(&frame);
+                return;
+            }
+            self.midi.mini3_volume = None;
+            // После числа прошивка могла вернуть время поверх нашей последней записи.
+            for c in &mut self.clock { c.last = -1; }
+        }
         if self.mini2_display() && let Some(anim) = crate::led_mini2::mode_clock(self.mode) {
             // Будильник виден, даже если подсветка почти погашена.
             let bright = if self.mode == Mode::Alarm { self.bright_k.max(0.6) } else { self.bright_k };
@@ -2989,8 +3003,15 @@ impl St {
             let pixels = Self::mini1_mode_pixels(&pal, mode, lvl_elapsed, level, doa, t, self.dim);
             mini1.paint(pixels);
         }
+        // На Мини 3 штатное кольцо в режиме речи почти не видно после гамма-коррекции.
+        let pulse = (self.midi.mini3 && mode == Mode::Speaking).then(|| {
+            let amplitude = if lvl_elapsed > Duration::from_millis(400) {
+                (2.0 * PI * t * 1.7).sin().powi(2)
+            } else { level };
+            0.45 + 1.15 * amplitude
+        });
         for c in self.chans.iter_mut() {
-            let s = Self::shape_at(mode, groups, lvl_elapsed, level, doa, c.group, t);
+            let s = pulse.unwrap_or_else(|| Self::shape_at(mode, groups, lvl_elapsed, level, doa, c.group, t));
             let v = gamma_brightness(pal[c.color_idx] * s * self.dim, c.max);
             if v != c.last {
                 write(&c.path, v);
@@ -3136,6 +3157,7 @@ impl Leds {
                 dim: 1.0,
                 alice_active_until: None,
                 midi: Midi {
+                    mini3: crate::hardware::station_model().id == "mini3",
                     ring,
                     logo,
                     face: {
@@ -3614,10 +3636,18 @@ impl Leds {
             st.drop_plugin_ring();
             st.midi.plugin_ring.volume_until = Some(now + ALICE_VOLUME_END);
         }
-        if !st.firmware || st.midi.display.is_none() || st.clock_fn.as_ref().and_then(|f| f()).is_none() { return; }
+        if !st.firmware { return; }
+        let mini3_dialogue = st.midi.mini3 && st.segment_clock_display()
+            && matches!(st.mode, Mode::Listening | Mode::Thinking | Mode::Speaking);
+        if !mini3_dialogue && (st.midi.display.is_none() || st.clock_fn.as_ref().and_then(|f| f()).is_none()) { return; }
         let mut flash = VolumeFlash::new(level, None, now);
         flash.fade = (ALICE_VOLUME_FADE_START, ALICE_VOLUME_END);
-        st.vol_flash = Some(flash);
+        if mini3_dialogue {
+            st.midi.mini3_volume = Some(flash);
+            for c in &mut st.clock { c.last = -1; }
+        } else {
+            st.vol_flash = Some(flash);
+        }
         st.vol_dir = dir;
         st.redraw_until = Some(now + ALICE_VOLUME_REDRAW);
         st.frame();
@@ -3864,6 +3894,10 @@ impl Leds {
             return;
         }
         if st.firmware != draws {
+            if st.midi.mini3 {
+                st.midi.mini3_volume = None;
+                for c in &mut st.clock { c.last = -1; }
+            }
             log::info!("подсветка: кольцо под музыку, громкость и смену трека рисует {}", if draws { "Алиса" } else { "Джарвис" });
             if draws {
                 st.vol_flash = None;
@@ -4226,6 +4260,13 @@ impl Inner {
             return;
         }
         let previous = st.mode;
+        if st.midi.mini3 && st.firmware {
+            // Прошивка могла зажечь цифры, которые в кеше по-прежнему погашены.
+            for c in &mut st.clock { c.last = -1; }
+            if !matches!(mode, Mode::Listening | Mode::Thinking | Mode::Speaking) {
+                st.midi.mini3_volume = None;
+            }
+        }
         if st.effective_style()=="native" && st.midi.ring.is_some() {
             if previous == Mode::Listening && matches!(mode,Mode::Thinking|Mode::Off) && st.ring_clip.is_none() && st.lamp.is_none() {
                 st.ring_clip = crate::led_scene::event_clip("alice_listening_out");
@@ -5962,6 +6003,79 @@ mod tests {
         assert!(lit("a1") && lit("f1") && !lit("g1"));
         assert!(!lit("a2") && !lit("a3"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mini3_replaces_firmware_digits_with_a_wave_and_restores_the_clock() {
+        let (dir, mut clock) = file_clock("bergamot");
+        for (i, c) in clock.iter_mut().enumerate() {
+            c.color = format!("{}{}", c.color.as_bytes()[0] as char, i / 7);
+        }
+        let mut st = state_with_clock(clock);
+        st.clock_one_based = false;
+        st.midi.mini3 = true;
+        let leds = Leds { inner: Arc::new(inner_of(st)) };
+        let firmware = |st: &St| {
+            for c in &st.clock { std::fs::write(&c.path, "111").unwrap(); }
+        };
+        let wave = |st: &St| {
+            assert!(st.clock.iter().all(|c| c.color.starts_with('g') || read_int(&c.path) == 0));
+            assert!(st.clock.iter().any(|c| c.color.starts_with('g') && read_int(&c.path) > 0));
+        };
+        leds.set_firmware(true, false);
+        leds.alice_volume(7.0, 1);
+        assert!(leds.inner.st.lock().unwrap().midi.mini3_volume.is_none());
+        for mode in [Mode::Listening, Mode::Thinking, Mode::Speaking] {
+            firmware(&leds.inner.st.lock().unwrap());
+            leds.set(mode);
+            let mut st = leds.inner.st.lock().unwrap();
+            st.draw_clock_mode(0.5, false);
+            wave(&st);
+        }
+        leds.alice_volume(7.0, 1);
+        {
+            let mut st = leds.inner.st.lock().unwrap();
+            assert!(st.vol_flash.is_none(), "громкость не должна захватывать кольцо");
+            let lit = |part: &str| st.clock.iter().any(|c| c.color == part && read_int(&c.path) > 0);
+            assert!(lit("a2") && lit("b2") && lit("c2") && !lit("d2") && !lit("g2"));
+            assert!(lit("a3") && lit("f3") && !lit("g3") && !lit("a0"));
+            firmware(&st);
+            st.midi.mini3_volume.as_mut().unwrap().started = Instant::now() - ALICE_VOLUME_END;
+            st.draw_clock_mode(0.6, false);
+            wave(&st);
+        }
+        for mode in [Mode::Alarm, Mode::Error, Mode::Bluetooth] {
+            leds.set(Mode::Listening);
+            leds.alice_volume(5.0, -1);
+            leds.set(mode);
+            leds.alice_volume(3.0, 1);
+            let st = leds.inner.st.lock().unwrap();
+            assert!(st.midi.mini3_volume.is_none());
+            wave(&st);
+        }
+        leds.set(Mode::Off);
+        assert_eq!(shown(&leds.inner.st.lock().unwrap()), vec![111; 28]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mini3_speaking_pulse_does_not_change_other_rings() {
+        let dir = std::env::temp_dir().join(format!("ring-pulse-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("blue");
+        let mut st = state_with_clock(vec![]);
+        st.mode = Mode::Speaking;
+        st.groups = 1;
+        st.chans.push(Chan { path: path.clone(), color: "blue".into(), color_idx: 2, max: 255, group: 0, last: -1, trig: String::new() });
+        for (mini3, peak) in [(false, 1.0), (true, 1.6)] {
+            st.midi.mini3 = mini3;
+            st.level = 1.0;
+            st.target = 1.0;
+            st.lvl_at = Instant::now();
+            st.frame();
+            assert_eq!(read_int(&path), gamma_brightness(st.palette.speaking[2] * peak, 255));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

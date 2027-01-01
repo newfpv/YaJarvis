@@ -20,13 +20,22 @@ const EVERY: u64 = 300;
 const EVERY_URGENT: u64 = 60;
 pub(crate) const TRANSCRIPT: &str = "STT [transcript]";
 
+/// Форматы текущего ядра и старых журналов, где команда ещё не помечалась как STT.
+pub(crate) fn contains_transcript(line: &str) -> bool {
+    line.contains(TRANSCRIPT) || [
+        "Джарвис: «", "Джарвис: быстрая команда «", "распознаватель услышал «",
+        "инструмент: «", "пользователь сказал «", "реплике пользователя: «",
+        "реплика пользователя «", "set_alarm (фраза: «", "end_conversation отклонён (turn=",
+    ].iter().any(|marker| line.contains(marker))
+}
+
 /// Скрываем и старые записи из ротированных журналов. В тексте фразы
 /// переводы строк экранированы при записи, одна фраза занимает одну строку.
 pub(crate) fn without_transcripts(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.contains(TRANSCRIPT) {
+    if !contains_transcript(text) {
         return text.into();
     }
-    text.split_inclusive('\n').filter(|line| !line.contains(TRANSCRIPT)).collect::<String>().into()
+    text.split_inclusive('\n').filter(|line| !contains_transcript(line)).collect::<String>().into()
 }
 
 const DIR: &str = "journal";
@@ -288,6 +297,12 @@ pub fn export(data_dir: &Path, runtime_log: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_plugin_commands_are_filtered_without_losing_timings() {
+        let lines = "STT elapsed_ms=98\nДжарвис: «контрольная фраза» — голосовая команда плагина (перехват до модели)\nинструмент: «проверка» → Алисе\nвремя ответа 200 мс\n";
+        assert_eq!(without_transcripts(lines), "STT elapsed_ms=98\nвремя ответа 200 мс\n");
+    }
 
     #[test]
     fn transcript_is_absent_from_export_including_rotated_and_previous_logs() {

@@ -1299,7 +1299,7 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
         match lines {
             Ok(items) if !items.is_empty() => {
                 for line in items {
-                    if !line.contains(crate::logkeep::TRANSCRIPT) {
+                    if !crate::logkeep::contains_transcript(line) {
                         let _ = writeln!(out, "{}", redact_secrets(line, extra_secrets));
                     }
                 }
@@ -1947,7 +1947,7 @@ openai: [REDACTED]"));
         );
         let app = super::super::Web::new(store, host, proxy, dir.clone(), engine, timers, bio);
 
-        let transcript = "STT elapsed_ms=233\ninfo STT [transcript] turn=2 test-transcript-19\n";
+        let transcript = "STT elapsed_ms=233\ninfo STT [transcript] turn=2 test-transcript-19\nДжарвис: «test-legacy-42» — голосовая команда плагина (перехват до модели)\n";
         std::fs::create_dir_all(dir.join("journal")).unwrap();
         std::fs::write(dir.join("journal/jarvis.log"), transcript).unwrap();
         std::fs::write(dir.join("jarvisd.log"), transcript).unwrap();
@@ -1960,6 +1960,7 @@ openai: [REDACTED]"));
         assert!(text.contains("[keys]"));
         assert!(text.contains("[settings_all]"));
         assert!(!text.contains("test-transcript-19"));
+        assert!(!text.contains("test-legacy-42"));
         assert!(text.contains("elapsed_ms=233"));
         for marker in markers {
             assert!(

@@ -15,11 +15,13 @@ use jarvis_station::{
     backup::{
         BackupFile, BackupManifest, BackupPlugin, DATA_PREFIX, FORMAT, MANIFEST_NAME, MAX_FILES,
         MAX_SINGLE_FILE, MAX_UNPACKED, MAX_ZIP, RESTORE_PLUGINS_FILE, SCHEMA_VERSION,
-        allowed_backup_path, is_embedded_voice_id, is_secret_path, is_valid_plugin_id,
+        allowed_backup_path, is_embedded_voice_id, is_valid_plugin_id,
         pending_rust_plugins, sha256_bytes, validate_manifest, verify_and_prepare_file,
     },
     sync_dir,
 };
+#[cfg(unix)]
+use jarvis_station::backup::is_secret_path;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{

@@ -3899,7 +3899,7 @@ impl Engine {
                         self.say_text(&answer);
                     }
                 } else if let Some(r) = self.rt.block_on(self.tools.fast_smart_home(cmd)) {
-                    log::info!("Джарвис: «{phrase}» → {}: {} (встроенный распознаватель)", r.route, r.answer);
+                    log::info!("Джарвис: {} (встроенный распознаватель)", r.route);
                     self.journal.note(r.route, phrase, &r.answer);
                     if r.ok && r.silent {
                         self.iot_earcon(cmd, true);
@@ -6910,7 +6910,7 @@ impl Engine {
                     checked_text.clone_from(&text);
                     let local = self.tools.speaker_handles(&command);
                     if voice_prefix {
-                        log::info!("Джарвис: «{text}» — голосовая команда плагина (перехват до модели)");
+                        log::info!("Джарвис: голосовая команда плагина (перехват до модели)");
                     }
                     if !is_stop && !local && !voice_prefix && x.dialog().tool_called_on_turn(id) {
                         if pre_muted {
@@ -8673,7 +8673,7 @@ impl Engine {
                     }
                     let phrase = crate::phrasespot::without_name(&phrase, &name, &merged);
                     if !crate::phrasespot::is_ours(&phrase, &merged) {
-                        log::info!("Джарвис: «{phrase}» нет среди быстрых фраз, решит ассистент");
+                        log::info!("Джарвис: команды нет среди быстрых фраз, решит ассистент");
                         return;
                     }
                     // «Выключи будильник» и «выключи блютуз» похожи: пока он звонит, решает полная расшифровка.
@@ -8706,7 +8706,7 @@ impl Engine {
         let key = crate::phrasespot::norm(phrase);
         let in_scenario = self.phrases.list.lock().unwrap().iter().any(|p| crate::phrasespot::norm(p) == key);
         if !in_scenario && BLUETOOTH_PHRASES.contains(&key.as_str()) {
-            log::info!("Джарвис: «{phrase}» — Bluetooth, быстрая фраза");
+            log::info!("Джарвис: Bluetooth, быстрая фраза");
             let answer = self.switch_bluetooth(crate::bluetooth::parse_bt_command(&key) == Some(true));
             self.journal.note("Bluetooth", phrase, &answer);
             // Сказать можно, когда закрывающийся разговор отпустит динамик.
@@ -8721,7 +8721,7 @@ impl Engine {
             // встроенная фраза: тот же быстрый путь умного дома, что и без слова, комната — колонки
             match self.rt.block_on(self.tools.fast_smart_home(&key)) {
                 Some(r) => {
-                    log::info!("Джарвис: «{phrase}» → {}, быстрая фраза ({:.2} с): {}", r.route, t0.elapsed().as_secs_f64(), r.answer);
+                    log::info!("Джарвис: {}, быстрая фраза ({:.2} с)", r.route, t0.elapsed().as_secs_f64());
                     self.journal.note(r.route, phrase, &r.answer);
                     if !r.ok {
                         self.leds.flash_error();
@@ -8729,7 +8729,7 @@ impl Engine {
                     self.iot_earcon(&key, r.ok);
                 }
                 None => {
-                    log::info!("Джарвис: «{phrase}» — умный дом не разобрал команду");
+                    log::info!("Джарвис: умный дом не разобрал команду");
                     self.iot_earcon(&key, false);
                 }
             }
@@ -8751,7 +8751,7 @@ impl Engine {
                 }
             }
             Err(err) => {
-                log::info!("Джарвис: «{phrase}» — фраза-активатор не сработала: {err}");
+                log::info!("Джарвис: фраза-активатор не сработала: {err}");
                 self.leds.flash_error();
                 self.iot_earcon(phrase, false);
             }

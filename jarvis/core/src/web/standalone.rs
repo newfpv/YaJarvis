@@ -8,7 +8,7 @@ use crate::timers::{
 };
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{FromRequest, Path, Query, Request, State},
     http::StatusCode,
     response::Response,
 };
@@ -989,17 +989,17 @@ pub async fn bt_post(State(app): State<App>, Json(v): Json<Value>) -> Response {
     }
 }
 
-pub async fn wifi_get(State(app): State<App>) -> Json<Value> {
-    let result=tokio::task::spawn_blocking(||{
-        let s=crate::wifi_manager::snapshot()?;
-        let add_supported=crate::wifi_manager::add_supported(&s);
-        let policy=crate::wifi_manager::policy_view(&s);
-        Ok::<_,String>((s,add_supported,policy))
+pub async fn wifi_get(State(app): State<App>, req: Request) -> Json<Value> {
+    let https = super::tls::is_https(&req);
+    let result = tokio::task::spawn_blocking(|| {
+        let s = crate::wifi_manager::snapshot()?;
+        let (add_supported, policy) = crate::wifi_manager::view_features(&s);
+        Ok::<_, String>((s, add_supported, policy))
     }).await;
-    let operation=app.wifi_setup.wifi_manager.operation();
+    let operation = app.wifi_setup.wifi_manager.operation();
     match result {
-        Ok(Ok((s,add_supported,policy)))=>Json(json!({"status":s.status,"networks":s.networks,"revision":s.revision(),"manager_supported":true,"add_supported":add_supported,"policy":policy,"operation":operation})),
-        _=>Json(json!({"status":crate::wifi::WifiStatus::default(),"networks":[],"revision":"","manager_supported":false,"add_supported":false,"policy":crate::wifi_manager::PolicyView::unsupported(),"operation":operation})),
+        Ok(Ok((s, add_supported, policy))) => Json(json!({"status":s.status,"networks":s.networks,"revision":s.revision(),"manager_supported":true,"add_supported":add_supported && https,"add_https_required":add_supported && !https,"policy":policy,"operation":operation})),
+        _ => Json(json!({"status":crate::wifi::WifiStatus::default(),"networks":[],"revision":"","manager_supported":false,"add_supported":false,"add_https_required":false,"policy":crate::wifi_manager::PolicyView::unsupported(),"operation":operation})),
     }
 }
 
@@ -1039,10 +1039,64 @@ pub async fn wifi_cancel(State(app): State<App>,Path(id):Path<u64>)->Response {
     match app.wifi_setup.wifi_manager.decide(id,false){Ok(op)=>reply(StatusCode::OK,json!({"ok":true,"operation":op})),Err(e)=>bad(e)}
 }
 
-pub async fn wifi_connect(State(app):State<App>,Json(v):Json<crate::wifi_manager::AddRequest>)->Response {
+// Only the actual TLS listener can set this request extension. Deny before
+// reading or deserializing a password-bearing body; forwarded headers are not TLS.
+async fn decode_direct_wifi_request(req: Request) -> Result<crate::wifi_manager::AddRequest, Response> {
+    if !super::tls::is_https(&req) {
+        return Err(reply(StatusCode::UPGRADE_REQUIRED, json!({"error":"Для добавления Wi-Fi откройте панель по HTTPS или используйте YaJarvis-Setup"})));
+    }
+    match Json::<crate::wifi_manager::AddRequest>::from_request(req, &()).await {
+        Ok(Json(v)) => Ok(v),
+        Err(e) => Err(reply(e.status(), json!({"error":"Некорректный запрос добавления Wi-Fi"}))),
+    }
+}
+
+pub async fn wifi_connect(State(app): State<App>, req: Request) -> Response {
+    let v = match decode_direct_wifi_request(req).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     match app.wifi_setup.add_saved(v).await {
-        Ok(op)=>reply(StatusCode::ACCEPTED,json!({"ok":true,"operation":op})),
-        Err(e)=>reply(StatusCode::CONFLICT,json!({"error":e})),
+        Ok(op) => reply(StatusCode::ACCEPTED, json!({"ok":true,"operation":op})),
+        Err(e) => reply(StatusCode::CONFLICT, json!({"error":e})),
+    }
+}
+
+#[cfg(test)]
+mod wifi_transport_tests {
+    use super::*;
+    use axum::body::Body;
+
+    fn request(tls: Option<bool>, body: &'static str) -> Request {
+        let mut req = Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .header("x-forwarded-proto", "https")
+            .header("forwarded", "proto=https")
+            .body(Body::from(body)).unwrap();
+        if let Some(tls) = tls {
+            req.extensions_mut().insert(super::super::tls::IsHttps(tls));
+        }
+        req
+    }
+
+    #[tokio::test]
+    async fn direct_wifi_refuses_plain_transport_before_json() {
+        for tls in [None, Some(false)] {
+            let response = decode_direct_wifi_request(request(tls, "not-json")).await.err().unwrap();
+            assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+            let response = decode_direct_wifi_request(request(tls, r#"{"ssid":"fixture","psk":"fixture-secret","revision":"x","security":"wpa-psk"}"#)).await.err().unwrap();
+            assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_wifi_real_tls_marker_reaches_typed_json_without_hardware() {
+        let good = decode_direct_wifi_request(request(Some(true), r#"{"ssid":"fixture","psk":"","revision":"x","security":"open"}"#)).await;
+        assert!(good.is_ok());
+        let malformed = decode_direct_wifi_request(request(Some(true), "not-json")).await.err().unwrap();
+        assert_ne!(malformed.status(), StatusCode::UPGRADE_REQUIRED);
+        assert!(malformed.status().is_client_error());
     }
 }
 

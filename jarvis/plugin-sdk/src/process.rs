@@ -169,6 +169,21 @@ impl HostLink {
     pub async fn volume_mute(&self, muted: bool, origin: &str) -> Result<Value, String> {
         self.call("system.volume.mute", json!({"muted": muted, "origin": origin}), std::time::Duration::from_secs(8)).await
     }
+
+    /// Опубликовать сервис в общем mDNS-ответчике (право `system.mdns`).
+    pub async fn mdns_advertise(&self, service: &str, instance: &str, port: u16, txt: Value, host: Option<&str>) -> Result<Value, String> {
+        self.call("mdns.advertise", json!({
+            "service": service, "instance": instance, "port": port, "txt": txt, "host": host,
+        }), std::time::Duration::from_secs(5)).await
+    }
+    /// Снять сервис из mDNS-ответчика (право `system.mdns`).
+    pub async fn mdns_withdraw(&self, service: &str, instance: &str) -> Result<Value, String> {
+        self.call("mdns.withdraw", json!({"service": service, "instance": instance}), std::time::Duration::from_secs(5)).await
+    }
+    /// Текущий адрес/подсеть (право `network` или `system.mdns`).
+    pub async fn net_status(&self) -> Result<Value, String> {
+        self.call("net.status", Value::Null, std::time::Duration::from_secs(3)).await
+    }
     /// Событие Realtime-разговора (`provides: ["realtime"]`).
     pub async fn realtime_event(&self, id: &str, kind: &str, value: Value, last: bool) -> Result<(), String> {
         self.call("realtime.event", json!({"id": id, "kind": kind, "value": value, "final": last}), std::time::Duration::from_secs(5))

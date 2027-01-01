@@ -1,8 +1,10 @@
 //! Системные события Rust API 2. Список получателей фиксируется без ожидания RPC.
 use super::{Host, Manifest, Runtime};
 use crate::speakervol::plugin::{Request, State};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{Mutex, watch};
 
 const VOLUME: &str = "system.volume";
@@ -420,5 +422,154 @@ mod tests {
         host.system.record(25, false, None);
         assert_eq!(latest().payload("cast")["origin"], "system");
         assert_eq!(latest().seq, 5);
+    }
+}
+
+// --- mDNS/net system API (#726), merged on top of volume system (#732) ---
+
+pub const PERM_MDNS: &str = "system.mdns";
+
+#[derive(Default)]
+pub(crate) struct NetState {
+    pub last_net: Option<Value>,
+}
+
+impl Host {
+    /// Записать событие сети (при смене IP/интерфейса) и разослать `net.changed`.
+    pub fn publish_net_changed(&self, info: Value) -> bool {
+        let info = crate::mdns::normalize_net_info(&info);
+        let changed = {
+            let mut st = self.net_state.lock().unwrap();
+            if st.last_net.as_ref() == Some(&info) {
+                false
+            } else {
+                st.last_net = Some(info.clone());
+                true
+            }
+        };
+        if changed {
+            let payload = info;
+            self.push_event(None, "net.changed", &["network", PERM_MDNS], move |_| payload.clone());
+        }
+        changed
+    }
+
+    /// Остановка/выгрузка плагина: снять его mDNS-записи.
+    pub fn cleanup_plugin(&self, id: &str) {
+        (self.hooks.mdns_clear)(id);
+    }
+
+    pub(crate) fn mdns_advertise(&self, m: &Manifest, params: &Value) -> Result<Value, String> {
+        let req = crate::mdns::AdvertiseRequest::parse(params)?;
+        (self.hooks.mdns_advertise)(&m.id, req)
+    }
+
+    pub(crate) fn mdns_withdraw(&self, m: &Manifest, params: &Value) -> Result<Value, String> {
+        let service = params
+            .get("service")
+            .and_then(Value::as_str)
+            .ok_or("Нужно поле service")?;
+        let instance = params
+            .get("instance")
+            .and_then(Value::as_str)
+            .ok_or("Нужно поле instance")?;
+        crate::mdns::validate_service(service)?;
+        crate::mdns::validate_instance(instance)?;
+        (self.hooks.mdns_withdraw)(&m.id, service, instance)
+    }
+
+    pub(crate) fn net_status(&self) -> Value {
+        crate::mdns::normalize_net_info(&(self.hooks.net_status)())
+    }
+}
+
+#[cfg(test)]
+mod net_tests {
+    use super::*;
+    use crate::plugins::Hooks;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Mock {
+        mdns: Arc<Mutex<Vec<(String, String)>>>,
+        net: Arc<Mutex<Value>>,
+    }
+
+    impl Mock {
+        fn new() -> Self {
+            Self {
+                mdns: Arc::new(Mutex::new(Vec::new())),
+                net: Arc::new(Mutex::new(json!({
+                    "iface": "wlan0", "ipv4": "192.168.2.72", "subnet": "192.168.2.0/24"
+                }))),
+            }
+        }
+
+        fn hooks(&self) -> Hooks {
+            let mdns = self.mdns.clone();
+            let mdns_withdraw_log = self.mdns.clone();
+            let mdns_clear = self.mdns.clone();
+            let net = self.net.clone();
+            Hooks {
+                mdns_advertise: Box::new(move |owner, req| {
+                    mdns.lock().unwrap().push(("advertise".into(), format!("{owner}:{}:{}:{}", req.service, req.instance, req.port)));
+                    Ok(json!({"ok": true, "service": req.service, "instance": req.instance, "port": req.port}))
+                }),
+                mdns_withdraw: Box::new(move |owner, service, instance| {
+                    mdns_withdraw_log.lock().unwrap().push(("withdraw".into(), format!("{owner}:{service}:{instance}")));
+                    Ok(json!({"ok": true, "withdrawn": true}))
+                }),
+                mdns_clear: Box::new(move |owner| {
+                    mdns_clear.lock().unwrap().push(("clear".into(), owner.to_owned()));
+                }),
+                net_status: Box::new(move || net.lock().unwrap().clone()),
+                ..Default::default()
+            }
+        }
+    }
+
+    fn manifest(id: &str, api: i64, permissions: &[&str]) -> Manifest {
+        Manifest {
+            id: id.into(),
+            name: format!("Plugin {id}"),
+            kind: "rust".into(),
+            api,
+            provides: vec!["music".into()],
+            permissions: permissions.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn host(mock: &Mock) -> (Arc<Host>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("jarvis-system-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        (Host::new(dir.clone(), mock.hooks()), dir)
+    }
+
+    #[tokio::test]
+    async fn mdns_and_net_rpc_require_permission_and_validate() {
+        let mock = Mock::new();
+        let (host, dir) = host(&mock);
+        let no = manifest("noperm", 2, &[]);
+        let mdns_ok = manifest("cast-a", 2, &[PERM_MDNS]);
+        let net_ok = manifest("cast-a", 2, &["network"]);
+        assert!(host.plugin_rpc(&no, "mdns.advertise", json!({"service": "_airplay._tcp", "instance": "Y", "port": 7000})).await.is_err());
+        assert!(host.plugin_rpc(&no, "net.status", Value::Null).await.is_err());
+        assert!(host.plugin_rpc(&mdns_ok, "mdns.advertise", json!({"service": "_bad", "instance": "Y", "port": 7000})).await.is_err());
+        assert!(host.plugin_rpc(&mdns_ok, "mdns.advertise", json!({"service": "_airplay._tcp", "instance": "Y.room", "port": 7000})).await.is_err());
+        assert!(host.plugin_rpc(&mdns_ok, "mdns.advertise", json!({"service": "_airplay._tcp", "instance": "Y", "port": 0})).await.is_err());
+        let adv = host.plugin_rpc(&mdns_ok, "mdns.advertise", json!({"service": "_airplay._tcp", "instance": "YaJarvis", "port": 7000, "txt": {"pk": "secret"}, "host": "yajarvis"})).await.unwrap();
+        assert_eq!(adv["ok"], true);
+        assert!(host.plugin_rpc(&mdns_ok, "mdns.withdraw", json!({"service": "_raop._tcp", "instance": "YaJarvis"})).await.is_ok());
+        assert!(host.plugin_rpc(&mdns_ok, "mdns.withdraw", json!({"service": "bad", "instance": "YaJarvis"})).await.is_err());
+        let net = host.plugin_rpc(&net_ok, "net.status", Value::Null).await.unwrap();
+        assert_eq!(net["ipv4"], "192.168.2.72");
+        assert_eq!(net["subnet"], "192.168.2.0/24");
+        assert!(host.publish_net_changed(json!({"iface": "wlan0", "ipv4": "192.168.2.72", "subnet": "192.168.2.0/24"})));
+        assert!(!host.publish_net_changed(json!({"iface": "wlan0", "ipv4": "192.168.2.72", "subnet": "192.168.2.0/24"})));
+        assert!(host.publish_net_changed(json!({"iface": "wlan0", "ipv4": "10.0.0.5", "subnet": "10.0.0.0/24"})));
+        host.cleanup_plugin("cast-a");
+        assert!(mock.mdns.lock().unwrap().iter().any(|(kind, owner)| kind == "clear" && owner == "cast-a"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -435,6 +435,9 @@ impl Host {
                 self.append_journal(m, text, label).map(|id| json!({"ok": true, "id": id}))
             }
             "network" if has("network") => Ok((self.hooks.network)(&m.id)),
+            "mdns.advertise" if has(super::system::PERM_MDNS) => self.mdns_advertise(m, &params),
+            "mdns.withdraw" if has(super::system::PERM_MDNS) => self.mdns_withdraw(m, &params),
+            "net.status" if has("network") || has(super::system::PERM_MDNS) => Ok(self.net_status()),
             "realtime.event" if m.provides("realtime") => {
                 crate::plugin_voice::on_event(&m.id, params);
                 Ok(Value::Null)

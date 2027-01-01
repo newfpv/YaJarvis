@@ -551,9 +551,18 @@ async fn run(f: Flags, store: settings::Store) {
             official: Box::new(move |id| cell.get().and_then(|w| w.upgrade()).is_some_and(|h| h.official(id))),
         })
     };
+    let mdns = mdns::MdnsResponder::new(store.clone());
+    let net_status = tokio::task::spawn_blocking(mdns::current_network_status)
+        .await
+        .unwrap_or_else(|_| serde_json::json!({"iface": "wlan0", "ipv4": null, "subnet": null}));
+    let net_state = Arc::new(std::sync::Mutex::new(net_status));
     let hooks = {
         let st = store.clone();
         let svc = svc.clone();
+        let mdns_clear = mdns.clone();
+        let mdns_advertise = mdns.clone();
+        let mdns_withdraw = mdns.clone();
+        let net_initial = net_state.clone();
         plugins::Hooks {
             network: {
                 let proxy = proxy.clone();
@@ -768,10 +777,26 @@ async fn run(f: Flags, store: settings::Store) {
                     }
                 })
             },
+            mdns_advertise: Box::new(move |owner, req| mdns_advertise.advertise(owner, req)),
+            mdns_withdraw: Box::new(move |owner, service, instance| mdns_withdraw.withdraw(owner, service, instance)),
+            mdns_clear: Box::new(move |owner| {
+                mdns_clear.clear_owner(owner);
+            }),
+            net_status: Box::new(move || net_initial.lock().unwrap().clone()),
             ..Default::default()
         }
     };
     let host = plugins::Host::new(f.data.clone(), hooks);
+    {
+        let weak = Arc::downgrade(&host);
+        let net_state = net_state.clone();
+        mdns.set_network_listener(move |info| {
+            *net_state.lock().unwrap() = info.clone();
+            if let Some(host) = weak.upgrade() {
+                host.publish_net_changed(info);
+            }
+        });
+    }
     let _ = host_cell.set(Arc::downgrade(&host));
     host.start_volume_events();
     {
@@ -1365,7 +1390,7 @@ async fn run(f: Flags, store: settings::Store) {
     mp3_stream::set_room(store.with(|s|s.room_eq));
     log::info!("запуск: готовлю веб-панель");
     wake_prep::start(timers.clone(), store.clone(), host.clone(), engine.clone());
-    let app = web::Web::new(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio);
+    let app = web::Web::new_with_mdns(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio, mdns.clone());
     app.wifi_setup.spawn_boot_watchdog();
     maintenance::spawn(&app);
     watchdog::spawn(&app);

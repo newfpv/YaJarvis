@@ -97,6 +97,7 @@ pub struct Web {
 pub type App = Arc<Web>;
 
 impl Web {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         store: Store,
         plugins: Arc<Host>,
@@ -106,9 +107,22 @@ impl Web {
         timers: Arc<crate::timers::Timers>,
         bio: Arc<crate::bio::BioStore>,
     ) -> App {
+        let mdns = crate::mdns::MdnsResponder::new(store.clone());
+        Self::new_with_mdns(store, plugins, proxy, data_dir, engine, timers, bio, mdns)
+    }
+
+    pub fn new_with_mdns(
+        store: Store,
+        plugins: Arc<Host>,
+        proxy: Arc<Proxy>,
+        data_dir: PathBuf,
+        engine: Arc<crate::engine::Engine>,
+        timers: Arc<crate::timers::Timers>,
+        bio: Arc<crate::bio::BioStore>,
+        mdns: Arc<crate::mdns::MdnsResponder>,
+    ) -> App {
         let telemetry = crate::telemetry::Telemetry::start(data_dir.clone());
         let updater = crate::updates::Updater::new(data_dir.clone(), store.clone(), plugins.clone());
-        let mdns = crate::mdns::MdnsResponder::new(store.clone());
         let tls = Arc::new(tls::TlsState::load_or_create(&data_dir, &mdns.active_domain()));
         let sale_prep_lock = Arc::new(tokio::sync::Mutex::new(()));
         let maintenance = sale_prep::MaintenanceCtx {

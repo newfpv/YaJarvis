@@ -1,31 +1,29 @@
-# Протокол WebSocket плагина `audio-bridge` (`v0.1.0`)
+# Протокол WebSocket виртуальных колонок (`audio-bridge` / нативный RFC ядра)
 
-Спецификация для реализации клиентов виртуальной колонки (браузер, Python, мобильное приложение, ESP32-S3 и т.д.).
+Спецификация для реализации клиентов виртуальной колонки (браузер, Android, Windows, ESP32-S3 и т.д.).
 
-## 1. Подключение и аутентификация
+## 1. Подключение и аутентификация (целевой режим ядра: `wss://` на порту панели `:8080`)
 
-- **Порт по умолчанию:** `8095` (настраивается параметром `ws_port` плагина).
+- **Защищённый транспорт:** `wss://<host>:8080/api/virtual-speakers/ws` — работает поверх существующего TLS-слоя панели (`jarvis/core/src/web/tls.rs`, самоподписанный ECDSA P-256 сертификат с SHA-256 отпечатком `fp`). Незашифрованный `ws://` отклоняется с `426 Upgrade Required`.
 - **Ограничение сети:** при `lan_only: true` (по умолчанию) принимаются только адреса loopback, RFC1918 и link-local (IPv4/IPv6).
-- **Health-check (HTTP):** `GET /health` возвращает JSON со статусом моста:
-  ```json
-  {
-    "ok": true,
-    "plugin": "audio-bridge",
-    "version": "0.6.0",
-    "port": 8095,
-    "bridge_connected": true,
-    "connected_nodes": 1,
-    "mic_mode_default": "raw",
-    "sync_buffer_ms": 260
-  }
-  ```
-- **WebSocket endpoint:** `/ws` (алиас для обратной совместимости: `/api/remote-audio/ws`).
-- **Передача ключа (токена узла):**
-  - Заголовок: `Authorization: Bearer <token>` (предпочтительно), **или**
-  - Query-параметр: `ws://<host>:8095/ws?token=<token>` (для браузеров, где заголовок недоступен).
-- **Ошибки handshake:** `404` (неверный путь), `401` (нет токена или токен неверный/отключён).
+- **Защита браузера (без постоянного ключа в URL):**
+  - Query-параметр `?token=<постоянный_ключ>` **запрещён** (`400 Bad Request`).
+  - Вариант 1 (вход в панель выполнен): используется `HttpOnly; SameSite=Strict; Secure` cookie панели `jarvis_session_s`.
+  - Вариант 2 (отдельная вкладка / гостевой браузер): владелец выпускает одноразовый тикет на `60 с` (`POST /api/virtual-speakers/nodes/{id}/ticket`), браузер один раз обменивает его **в теле POST JSON** на `POST /api/virtual-speakers/ws-session` → получает `HttpOnly; SameSite=Strict; Secure` cookie `vs_session` (`Path=/api/virtual-speakers/ws`), после чего открывает чистый `wss://<host>:8080/api/virtual-speakers/ws`.
+  - Обязательная проверка заголовка **`Origin`** при upgrade (совпадает с `https://<Host>`, защита от CSWSH → иначе `403 Forbidden`).
+- **Нативные клиенты (Android, Windows, ESP32-S3):**
+  - При первой привязке владелец создаёт одноразовый код (`POST /api/virtual-speakers/pair-code`, TTL `120 с`) в виде **QR-кода** (`{"v":1,"host":"...","fp":"...","code":"..."}`) или **строки для вставки** (`yjvs://pair?host=...&fp=...&code=...`).
+  - Клиент проверяет `SHA-256(cert_der) == fp`, делает `POST /api/virtual-speakers/pair` и получает личный `node_id` + `token` (на колонке хранится только SHA-256 хэш `token_hash` и последние 4 символа `token_hint`).
+  - Все последующие подключения: `wss://<host>:8080/api/virtual-speakers/ws` с проверкой закреплённого `fp` и заголовком `Authorization: Bearer <token>`.
+- **Отзыв доступа (мгновенно):**
+  - `POST /api/virtual-speakers/nodes/{id}/revoke` — отключает узел, удаляет его тикеты/сессии и сразу закрывает открытый WebSocket кодом **`4003` (`revoked`)**.
+  - `POST /api/virtual-speakers/nodes/{id}/rotate` — меняет `token_hash` и разрывает старые подключения (`4003`).
+  - `POST /api/virtual-speakers/revoke-all` — повышает `generation` и разрывает все активные подключения и сессии.
+- **Ошибки handshake:** `426` (не HTTPS), `403` (неверный `Origin` или не локальный IP), `400` (`?token=` в URL), `401` (нет/неверная авторизация или отозванный узел).
 - **Лимиты фреймов:** `max_message_size = 64 КБ`, `max_frame_size = 64 КБ`, `TCP_NODELAY = true`.
-- **Повторное подключение с тем же ключом** завершает предыдущее соединение этого узла (`Close`).
+- **Повторное подключение того же узла** завершает предыдущее соединение этого узла (`4003`).
+
+> *Legacy-режим плагина `audio-bridge v0.6.0`:* отдельный локальный `ws://<host>:8095/ws` (health-check `GET /health`), принимавший `Authorization: Bearer <token>` или `?token=<token>` — остаётся только для обратной совместимости плагина до нативного переноса транспорта в ядро.
 
 ---
 

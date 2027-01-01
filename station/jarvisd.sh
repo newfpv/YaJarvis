@@ -268,6 +268,38 @@ start() {
     return "$rc"
 }
 
+root_read_only() { grep -q '^[^ ]* / [^ ]* ro[, ]' /proc/mounts; }
+
+restore_root_ro() {
+    for attempt in 1 2 3; do
+        if root_read_only || mount -o remount,ro /; then
+            rmdir "$D/.uninstall-restore-ro"
+            return $?
+        fi
+        [ "$attempt" = 3 ] || sleep 1
+    done
+    return 1
+}
+
+# Не удаляем программу, пока не снят автозапуск и не восстановлен режим /.
+remove_autostart() {
+    # После сбоя повтор должен вернуть ro, даже если оба файла уже удалены.
+    if [ -d "$D/.uninstall-restore-ro" ]; then
+        restore_root_ro || return 1
+    fi
+    rm -f "$@" 2>/dev/null && return 0
+    root_read_only || return 1
+    mkdir "$D/.uninstall-restore-ro" || return 1
+    rc=0
+    if mount -o remount,rw /; then
+        rm -f "$@" || rc=1
+    else
+        rc=1
+    fi
+    restore_root_ro || return 1
+    return "$rc"
+}
+
 stop() {
     pids=""
     for f in "$LOOP" "$PID" "$VQE_PID"; do
@@ -415,13 +447,11 @@ ensure-vqe)
     ensure_vqe "$2"
     ;;
 uninstall)
+    remove_autostart "$INIT" /etc/init.d/S96jarvisd || exit 1
     stop
     [ -f "$CLOCK_BAK" ] && mv "$CLOCK_BAK" "$CLOCK_DAT" 2>/dev/null
     touch "$D/disabled"
     while mounted "$LAUNCH"; do umount "$LAUNCH" || break; done
-    mount -o remount,rw / 2>/dev/null
-    rm -f "$INIT" /etc/init.d/S96jarvisd
-    mount -o remount,ro / 2>/dev/null
     if [ -x "$D/jarvisd" ] && "$D/jarvisd" core-info 2>/dev/null | grep -q '"dns_filter":true'; then
         "$D/jarvisd" dns-restore-hook "$D" || true
     fi

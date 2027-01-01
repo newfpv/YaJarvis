@@ -429,6 +429,11 @@ impl Host {
                 self.append_journal(m, text, label).map(|id| json!({"ok": true, "id": id}))
             }
             "network" if has("network") => Ok((self.hooks.network)(&m.id)),
+            "system.source.register" if has(super::system::PERM_SOURCE) => self.system_source_register(m, params).await,
+            "system.source.update" if has(super::system::PERM_SOURCE) => self.system_source_update(m, params).await,
+            "system.source.claim" if has(super::system::PERM_SOURCE) => self.system_source_claim(m, params).await,
+            "system.source.release" if has(super::system::PERM_SOURCE) => self.system_source_release(m, params).await,
+            "system.source.status" if has(super::system::PERM_SOURCE) => Ok(self.system_source_status()),
             "realtime.event" if m.provides("realtime") => {
                 crate::plugin_voice::on_event(&m.id, params);
                 Ok(Value::Null)

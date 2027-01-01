@@ -734,6 +734,33 @@ async fn run(f: Flags, store: settings::Store) {
                     }
                 })
             },
+            system_status: {
+                let cell = engine_cell.clone();
+                let music_system = music.clone();
+                Box::new(move || {
+                    let music = &music_system;
+                    let Some(e) = cell.get().and_then(std::sync::Weak::upgrade) else {
+                        return serde_json::json!({
+                            "in_call": multiroom::house::in_call(),
+                            "dialog": false,
+                            "house_call": multiroom::house::in_call(),
+                            "multiroom_active": multiroom::active(),
+                            "timers_ringing": false,
+                            "alarm": false,
+                            "local_music": music.state().playing,
+                        });
+                    };
+                    serde_json::json!({
+                        "in_call": multiroom::house::in_call(),
+                        "dialog": e.dialog_active(),
+                        "house_call": multiroom::house::in_call(),
+                        "multiroom_active": multiroom::active(),
+                        "timers_ringing": e.timers.is_ringing(),
+                        "alarm": e.is_alarm_streaming(),
+                        "local_music": music.state().playing,
+                    })
+                })
+            },
             ..Default::default()
         }
     };

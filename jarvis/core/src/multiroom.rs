@@ -164,6 +164,11 @@ pub fn receiving() -> bool {
             && (us() as u64).saturating_sub(g.last.load(Acquire)) < 600_000
     })
 }
+/// Включена ли мультирум-группа/стереопара (для `system.source.status`).
+pub fn active() -> bool {
+    current().is_some()
+}
+
 pub fn follower_active() -> bool {
     current().is_some_and(|g| {
         g.cfg.host.is_some()

@@ -782,6 +782,11 @@ impl Music {
 
     /// Поставить активный музыкальный плагин на паузу для голосового ответа и вернуть токен автовозобновления.
     pub async fn pause_for_voice(&self, host: &Host) -> Option<VoicePauseToken> {
+        self.pause_for_reason(host, "voice").await
+    }
+
+    /// То же для внешнего приоритета (`voice`/`call`): общий автомат паузы и автовозобновления.
+    pub async fn pause_for_reason(&self, host: &Host, reason: &str) -> Option<VoicePauseToken> {
         let seq = self.transport_seq.load(Ordering::Acquire);
         let provider_id = self.active_provider_id()?;
         let target = host.music_provider(&provider_id)?;
@@ -791,6 +796,10 @@ impl Music {
         if provider_id == "youtube" || !matches!(&target.runtime, crate::plugins::Runtime::Process(_))
             || self.state.lock().unwrap().mixed
         {
+            return None;
+        }
+        // Внешний источник из реестра C-0 может не поддерживать паузу (capabilities).
+        if !host.source_allows_pause(&provider_id) {
             return None;
         }
         let track = {
@@ -827,8 +836,10 @@ impl Music {
         if self.transport_seq.load(Ordering::Acquire) != seq {
             return None;
         }
-        let token = VoicePauseToken { provider: provider_id, track_id: track, seq };
+        let token = VoicePauseToken { provider: provider_id.clone(), track_id: track, seq };
         *pause = Some(token.clone());
+        drop(pause);
+        host.source_begin_preempt(&provider_id, reason, "pause");
         Some(token)
     }
 
@@ -865,7 +876,12 @@ impl Music {
         if self.transport_seq.compare_exchange(token.seq, token.seq.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire).is_err() {
             return false;
         }
-        self.call_resolved_inner(host, target, "resume", Value::Null, false, false).await.is_ok()
+        let resumed = self.call_resolved_inner(host, target, "resume", Value::Null, false, false).await.is_ok();
+        if resumed {
+            host.source_end_preempt(&token.provider, "voice");
+            host.source_end_preempt(&token.provider, "call");
+        }
+        resumed
     }
 
     pub(crate) fn playing_cover(&self) -> Option<PlayingCover> {

@@ -157,6 +157,28 @@ impl HostLink {
             .await.map(|_| ())
     }
 
+    /// Зарегистрировать внешний источник (право `system.source`).
+    pub async fn source_register(&self, source: Value) -> Result<Value, String> {
+        self.call("system.source.register", source, std::time::Duration::from_secs(5)).await
+    }
+    /// Обновить зарегистрированный источник (право `system.source`).
+    pub async fn source_update(&self, source: Value) -> Result<Value, String> {
+        self.call("system.source.update", source, std::time::Duration::from_secs(5)).await
+    }
+    /// Захватить эксклюзивное владение источником (право `system.source`).
+    pub async fn source_claim(&self, id: Option<&str>) -> Result<Value, String> {
+        let params = id.map_or(Value::Null, |id| json!({"id": id}));
+        self.call("system.source.claim", params, std::time::Duration::from_secs(5)).await
+    }
+    /// Освободить источник и снять его из реестра (право `system.source`).
+    pub async fn source_release(&self, id: Option<&str>) -> Result<Value, String> {
+        let params = id.map_or(Value::Null, |id| json!({"id": id}));
+        self.call("system.source.release", params, std::time::Duration::from_secs(5)).await
+    }
+    /// Состояние источников/preemption (право `system.source`).
+    pub async fn source_status(&self) -> Result<Value, String> {
+        self.call("system.source.status", Value::Null, std::time::Duration::from_secs(3)).await
+    }
     /// Событие Realtime-разговора (`provides: ["realtime"]`).
     pub async fn realtime_event(&self, id: &str, kind: &str, value: Value, last: bool) -> Result<(), String> {
         self.call("realtime.event", json!({"id": id, "kind": kind, "value": value, "final": last}), std::time::Duration::from_secs(5))

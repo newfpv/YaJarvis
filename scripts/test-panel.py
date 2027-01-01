@@ -324,6 +324,8 @@ def check_wifi_manager(browser, width):
                     bssid="02:00:00:00:00:04", state="COMPLETED"),
         networks=[dict(id=4, ssid="Дом", current=True, disabled=False, bssid="02:00:00:00:00:04"),
                   dict(id=5, ssid="Дом", current=False, disabled=True, bssid="02:00:00:00:00:05"),
+                  dict(id=6, ssid="Дом", current=False, disabled=False, bssid="02:00:00:00:00:06"),
+                  dict(id=7, ssid="Дом", current=False, disabled=False, bssid="02:00:00:00:00:07"),
                   dict(id=9, ssid="Гости", current=False, disabled=False, bssid="any")],
         manager_supported=True, revision="r1", operation=None,
     )
@@ -382,7 +384,15 @@ def check_wifi_manager(browser, width):
     page.goto(ORIGIN + "/speaker#bluetooth")
     manager = page.locator(".wifi-manager")
     expect(manager.locator("#wifi-current")).to_contain_text("IPv4: 192.0.2.10")
-    expect(manager.locator(".profile")).to_have_count(3)
+    expect(manager.locator(".profile")).to_have_count(5)
+    group = manager.locator('[data-network-group="Дом"]')
+    expect(group.locator("summary")).to_contain_text("Профилей: 4")
+    expect(manager.locator('[data-network-id="9"]')).to_be_visible()  # singleton stays simple
+    expect(group.locator("summary")).to_contain_text("Текущая")
+    expect(group).not_to_have_attribute("open", "")
+    expect(group.locator('[data-network-id="4"]')).not_to_be_visible()
+    group.locator("summary").click()
+    expect(group.locator('[data-network-id="4"]')).to_be_visible()
     current = manager.locator('[data-network-id="4"]')
     target = manager.locator('[data-network-id="5"]')
     other = manager.locator('[data-network-id="9"]')
@@ -430,6 +440,8 @@ def check_wifi_manager(browser, width):
     # Reload as on a newly reached address (same mock origin, new document).
     page.reload()
     expect(manager.locator("#wifi-current")).to_contain_text("IPv4: 198.51.100.28")
+    expect(group.locator("summary")).to_contain_text("Текущая")
+    group.locator("summary").click()
     expect(manager.locator("#wifi-operation")).to_contain_text("70 с")
     expect(manager.locator("#wifi-operation")).to_contain_text("198.51.100.27")
     # A retained operation is only last-known data when GET fails. Hide the
@@ -481,6 +493,8 @@ def check_wifi_manager(browser, width):
     current.get_by_role("button", name="Забыть", exact=False).click()
     dialog.locator("[data-yes]").click()
     expect(current).to_have_count(0)
+    expect(group.locator("summary")).to_contain_text("Профилей: 3")
+    expect(target).to_be_visible()
     assert mutations[-1] == ("DELETE", "/api/wifi/4", dict(revision="r2", confirm=True))
 
     # Failed operation is not success; unknown current / no IP must block both
@@ -520,11 +534,12 @@ def check_wifi_add(browser, width):
     wifi = dict(status=dict(supported=True, connected=True, id=4, ssid="Дом", ip="192.0.2.10",
                             bssid="02:00:00:00:00:04", state="COMPLETED"),
                 networks=[dict(id=4, ssid="Дом", current=True, disabled=False, bssid="any")],
-                manager_supported=True, add_supported=True, revision="r1", operation=None)
+                manager_supported=True, add_supported=True, add_https_required=False, revision="r1", operation=None)
     calls = []
     offline = False
     lose_add_reply = False
     serial = 0
+    inconsistent_http = False
     scans = [dict(ssid="Дом", secured=True, signal=-40, freq=2412),
              dict(ssid="Новая", secured=True, signal=-50, freq=2412),
              dict(ssid="Открытая", secured=False, signal=-65, freq=2412)]
@@ -538,13 +553,19 @@ def check_wifi_add(browser, width):
         assert req.headers["x-jarvis"] == "1"
         assert not url.query
         if path == "/api/wifi" and req.method == "GET":
-            return route.abort() if offline else route.fulfill(json=wifi)
+            if offline:
+                return route.abort()
+            if url.scheme == "http" and "add_supported" in wifi:
+                return route.fulfill(json=dict(wifi, add_supported=inconsistent_http, add_https_required=True))
+            return route.fulfill(json=wifi)
         body = req.post_data_json if req.post_data else None
         if path == "/api/wifi/scan" and req.method == "POST":
             assert body is None
             calls.append((path, None))
             return route.fulfill(json=dict(networks=scans))
         if path == "/api/wifi/connect" and req.method == "POST":
+            # No direct provisioning request is permitted over HTTP, even for an open network.
+            assert url.scheme == "https"
             # Never keep the synthetic secret in test transcripts; check only its exact value here.
             assert body["revision"] == wifi["revision"]
             assert body["security"] in ("open", "wpa-psk")
@@ -575,6 +596,25 @@ def check_wifi_add(browser, width):
     manager = page.locator(".wifi-manager")
     expect(manager.locator("#wifi-current")).to_contain_text("IPv4: 192.0.2.10")
     add = manager.locator("#wifi-add-open")
+    expect(manager.locator("#wifi-https-required")).to_contain_text("только по HTTPS")
+    expect(manager.locator("#wifi-https-link")).to_have_attribute("href", "https://panel.test/speaker#bluetooth")
+    expect(add).to_have_count(0)
+    expect(manager.locator("#wifi-add-psk")).to_have_count(0)
+    expect(manager.locator("#wifi-add-submit")).to_have_count(0)
+    manager.locator("#wifi-scan").click()
+    expect(manager.locator(".scan-list")).to_contain_text("Открытая")
+    expect(manager.locator(".scan-list button")).to_have_count(0)
+    expect(manager.locator("#wifi-ap")).to_be_enabled()
+    assert calls == [("/api/wifi/scan", None)]
+    # A contradictory HTTP capability cannot bypass the actual document scheme.
+    inconsistent_http = True
+    manager.locator("#wifi-refresh").click()
+    expect(add).to_have_count(0)
+    expect(manager.locator("#wifi-add-submit")).to_have_count(0)
+    assert calls == [("/api/wifi/scan", None)]
+    calls.clear()
+    page.goto("https://panel.test/speaker#bluetooth")
+    assert page.evaluate("location.protocol") == "https:"
     expect(add).to_be_enabled()
     add.click()
     form = manager.locator("#wifi-add-form")
@@ -659,6 +699,7 @@ def check_wifi_add(browser, width):
     form.locator("#wifi-add-cancel").click()
     # Old saved-only manager must never offer direct provisioning.
     wifi.pop("add_supported")
+    wifi.pop("add_https_required")
     manager.locator("#wifi-refresh").click()
     expect(add).to_have_count(0)
     expect(manager.locator("#wifi-ap")).to_be_enabled()
@@ -680,7 +721,7 @@ def check_wifi_policy(browser, width):
                             bssid="02:00:00:00:00:04", state="COMPLETED"),
                 networks=[dict(id=4, ssid="Основная", current=True, disabled=False, bssid="any"),
                           dict(id=9, ssid="Запасная", current=False, disabled=False, bssid="any")],
-                manager_supported=True, add_supported=False, revision="r1", operation=None,
+                manager_supported=True, add_supported=False, add_https_required=False, revision="r1", operation=None,
                 policy=dict(state="runtime_flags_differ", revision="p1", can_restore_saved=True,
                             can_current_only=True, current_only=False))
     calls = []
@@ -712,7 +753,7 @@ def check_wifi_policy(browser, width):
             return route.abort()
         return route.fulfill(json=dict(ok=True))
     page.route("**/*", intercept)
-    page.goto(ORIGIN + "/speaker#bluetooth")
+    page.goto("https://panel.test/speaker#bluetooth")
     manager = page.locator(".wifi-manager")
     policy = manager.locator("#wifi-policy")
     primary = manager.locator("#wifi-policy-current-only")
@@ -750,6 +791,7 @@ def check_wifi_policy(browser, width):
     lose_reply = True
     restore.click()
     expect(dialog).to_contain_text("Восстановить сохранённые правила автоподключения")
+    expect(dialog).to_contain_text("а не предыдущая версия")
     dialog.locator("[data-yes]").click()
     expect(policy).to_contain_text("Последнее известное состояние")
     expect(manager.locator("#wifi-current")).to_contain_text("Результат сохранения правил неизвестен")
@@ -764,6 +806,19 @@ def check_wifi_policy(browser, width):
     expect(add).to_be_enabled()
     assert calls[-1] == dict(revision="p2", policy="restore_saved", confirm=True)
     assert len(calls) == 2
+    # Partial runtime removal: do not infer success or offer another mutation.
+    wifi["policy"].update(state="runtime_profiles_differ", revision=None, can_restore_saved=False,
+                          can_current_only=False, current_only=False)
+    wifi["add_supported"] = False
+    manager.locator("#wifi-refresh").click()
+    expect(policy).to_contain_text("Список сетей в памяти отличается")
+    expect(policy).to_contain_text("Не повторяйте удаление")
+    expect(primary).to_have_count(0)
+    expect(restore).to_have_count(0)
+    expect(add).to_have_count(0)
+    expect(backup.get_by_role("button", name="Забыть", exact=False)).to_be_disabled()
+    expect(backup.get_by_role("button", name="Подключить сейчас", exact=False)).to_be_disabled()
+    expect(manager.locator("#wifi-ap")).to_be_enabled()
     wifi["policy"].update(state="unsupported", revision=None, can_restore_saved=False,
                           can_current_only=False, current_only=False)
     wifi["add_supported"] = False

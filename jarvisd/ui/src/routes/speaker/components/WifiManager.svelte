@@ -18,8 +18,9 @@
   let busy = $state(false);
   let loading = $state(false);
   let error = $state("");
-  let uncertain = $state(false);
-  let policyUncertain = $state(false);
+  let uncertainKind = $state(null);
+  let uncertain = $derived(uncertainKind !== null);
+  let usesHttps = $state(false);
   let stopped = false;
   let requestController;
   let addOpen = $state(false);
@@ -33,10 +34,20 @@
 
   let status = $derived(snapshot?.status);
   let networks = $derived(Array.isArray(snapshot?.networks) ? snapshot.networks : []);
+  let networkGroups = $derived.by(() => {
+    const groups = new Map();
+    for (const network of networks) {
+      if (!groups.has(network.ssid)) groups.set(network.ssid, []);
+      groups.get(network.ssid).push(network);
+    }
+    return [...groups].map(([ssid, profiles]) => ({ ssid, profiles }));
+  });
   let operation = $derived(snapshot?.operation);
   let active = $derived(activePhases.includes(operation?.phase));
   let supported = $derived(snapshot?.manager_supported === true);
   let addSupported = $derived(snapshot?.add_supported === true);
+  let directAddAllowed = $derived(usesHttps && addSupported);
+  let httpsUrl = $derived(typeof location !== "undefined" ? `https://${location.host}${location.pathname}${location.hash}` : "");
   let policy = $derived(snapshot?.policy);
   let policyMatched = $derived(!policy || policy.state === "matched");
   let policyReady = $derived(!!policy && typeof policy.revision === "string" && !!policy.revision);
@@ -44,9 +55,11 @@
   let connected = $derived(status?.state === "COMPLETED" && status?.connected === true);
   let currentKnown = $derived(connected && validId(status?.id) && current?.current === true && !!status?.ip);
   let managerReady = $derived(supported && typeof snapshot?.revision === "string" && !!snapshot.revision);
-  let canManage = $derived(managerReady && currentKnown && !busy && !loading && !error && !active && !uncertain);
+  let canManage = $derived(managerReady && currentKnown && !busy && !loading && !error && !active && !uncertain
+    && policy?.state !== "runtime_profiles_differ");
   let canForget = $derived(canManage && policyMatched);
-  let canAdd = $derived(addSupported && canManage && policyMatched);
+  let canScan = $derived(canManage);
+  let canAdd = $derived(directAddAllowed && canManage && policyMatched);
   let canCurrentOnly = $derived(canManage && policyReady && policy.can_current_only === true);
   let canRestoreSaved = $derived(canManage && policyReady && policy.can_restore_saved === true);
   let duplicateSsid = $derived(networks.some(n => n.ssid === addSsid.trim()));
@@ -103,7 +116,7 @@
     }
     if (value.policy != null) {
       const p = value.policy;
-      if (!p || !["matched", "runtime_flags_differ", "unsupported"].includes(p.state)
+      if (!p || !["matched", "runtime_flags_differ", "runtime_profiles_differ", "unsupported"].includes(p.state)
         || typeof p.can_restore_saved !== "boolean" || typeof p.can_current_only !== "boolean"
         || typeof p.current_only !== "boolean" || !(p.revision === null || typeof p.revision === "string")) {
         throw new Error("Неизвестные правила автоподключения Wi-Fi. Обновите список.");
@@ -132,9 +145,9 @@
       const next = safeSnapshot(await request("GET", "/api/wifi"));
       if (stopped) return;
       snapshot = next;
-      if (next.add_supported !== true || (next.policy && next.policy.state !== "matched") || activePhases.includes(next.operation?.phase)) clearAdd();
-      uncertain = false;
-      policyUncertain = false;
+      if (activePhases.includes(next.operation?.phase)
+        || (addOpen && (next.add_supported !== true || (next.policy && next.policy.state !== "matched") || !usesHttps))) clearAdd();
+      uncertainKind = null;
       error = "";
     } catch (e) {
       if (!stopped) error = e.message;
@@ -148,76 +161,62 @@
     }
     snapshot = { ...snapshot, operation: reply.operation };
   }
+  function reportActionError(e) { error = e.message; toast(error, true); }
+  async function runAction(action, onFailure = reportActionError) {
+    if (busy || loading || stopped) return;
+    busy = true;
+    try { await action(); }
+    catch (e) { if (!stopped) onFailure(e); }
+    finally { if (!stopped) { busy = false; void refresh(); } }
+  }
   async function select(network) {
     if (!canManage || targetCurrent(network)) return;
     const revision = snapshot.revision;
-    busy = true;
-    try {
+    await runAction(async () => {
       const warning = network.disabled ? " Этот профиль отключён; он будет временно включён, без изменения сохранённых приоритетов." : "";
       if (!await ask({ text: `Подключиться к ${profileName(network)}? IP колонки может измениться. Если вы не подтвердите новое соединение, колонка попробует вернуться к прежней сети.${warning}`, ok: "Подключить" }) || stopped) return;
       // Do not resend if the connection drops between acceptance and HTTP reply.
-      uncertain = true;
+      uncertainKind = "switch";
       applyOperation(await request("POST", "/api/wifi/select", { id: network.id, revision }));
       toast("Запрос переключения принят. Дождитесь подтверждения соединения.");
-    } catch (e) {
-      if (!stopped) { error = e.message; toast(e.message, true); }
-    } finally {
-      if (!stopped) { busy = false; void refresh(); }
-    }
+    });
   }
   async function finish(action) {
     if (action === "confirm" ? !canConfirm : !canCancel) return;
     const id = operation.id;
-    busy = true;
-    try {
-      uncertain = true;
+    await runAction(async () => {
+      uncertainKind = "switch";
       applyOperation(await request("POST", `/api/wifi/operation/${id}/${action}`));
       // No optimistic success: show the server's reported phase, then GET.
-    } catch (e) {
-      if (!stopped) { error = e.message; toast(e.message, true); }
-    } finally {
-      if (!stopped) { busy = false; void refresh(); }
-    }
+    });
   }
   async function forget(network) {
     if (!canForget || targetCurrent(network) || networks.length < 2) return;
     const revision = snapshot.revision;
-    busy = true;
-    try {
+    await runAction(async () => {
       if (!await ask({ text: `Забыть ${profileName(network)}? Для следующего подключения потребуется заново настроить эту сеть.`, ok: "Забыть", danger: true }) || stopped) return;
-      uncertain = true;
+      uncertainKind = "forget";
       const reply = await request("DELETE", `/api/wifi/${network.id}`, { revision, confirm: true });
       if (reply?.ok !== true) throw new Error("Удаление не подтверждено. Обновите список.");
       toast("Сохранённая сеть удалена.");
-    } catch (e) {
-      if (!stopped) { error = e.message; toast(e.message, true); }
-    } finally {
-      if (!stopped) { busy = false; void refresh(); }
-    }
+    });
   }
   async function reconcilePolicy(action) {
     if (action === "current_only" ? !canCurrentOnly : !canRestoreSaved) return;
     const revision = policy.revision;
     const primary = action === "current_only";
-    const title = primary ? "Сохранить" : "Восстановить";
-    busy = true;
-    try {
+    await runAction(async () => {
       const name = status.ssid || displayName(current);
       const note = primary
-        ? `Сделать «${name}» основной сетью? Колонка будет автоматически подключаться только к ней. Остальные сети и пароли останутся сохранёнными, их можно подключать вручную. Это может изменить поведение при пропадании основной сети.`
-        : "Восстановить сохранённые правила автоподключения? Колонка снова сможет автоматически подключаться к другим ранее разрешённым сетям. Сами профили и пароли не изменятся.";
-      if (!await ask({ text: note, ok: title }) || stopped) return;
+        ? `Сделать «${name}» основной сетью? Колонка будет автоматически подключаться только к ней. Остальные сети и пароли останутся сохранёнными, их можно подключать вручную. Эти правила заменят старые без истории отмены.`
+        : "Восстановить сохранённые правила автоподключения? Будут применены правила, записанные сейчас на диске, а не предыдущая версия. Профили и пароли не изменятся.";
+      if (!await ask({ text: note, ok: primary ? "Сохранить" : "Восстановить", danger: true }) || stopped) return;
       clearAdd();
-      uncertain = true;
-      policyUncertain = true;
+      uncertainKind = "policy";
       const reply = await request("POST", "/api/wifi/policy/reconcile", { revision, policy: action, confirm: true });
       if (reply?.ok !== true) throw new Error("Сохранение правил не подтверждено. Обновите список.");
       toast(primary ? "Основная сеть и ручное подключение сохранены." : "Сохранённые правила автоподключения восстановлены.");
-    } catch (e) {
-      if (!stopped) { error = e.message; toast(e.message, true); }
-    } finally {
-      if (!stopped) { busy = false; void refresh(); }
-    }
+    });
   }
   function clearAdd() {
     addOpen = false;
@@ -238,23 +237,18 @@
     hidden = false;
   }
   async function scanNetworks() {
-    if (!canAdd || !addOpen) return;
-    busy = true;
-    scanError = "";
-    scanRows = [];
-    scanDone = false;
-    try {
+    if (!canScan) return;
+    await runAction(async () => {
+      scanError = "";
+      scanRows = [];
+      scanDone = false;
       const reply = await request("POST", "/api/wifi/scan");
       if (stopped) return;
       if (!Array.isArray(reply?.networks)) throw new Error("Нет результатов сканирования.");
       scanRows = reply.networks.filter(n => n && typeof n.ssid === "string" && validSsid(n.ssid)
         && typeof n.secured === "boolean");
       scanDone = true;
-    } catch (e) {
-      if (!stopped) scanError = e.offline ? "Нет связи с колонкой" : "Не удалось найти сети. Введите название вручную.";
-    } finally {
-      if (!stopped) { busy = false; void refresh(); }
-    }
+    }, e => { scanError = e.offline ? "Нет связи с колонкой" : "Не удалось найти сети. Введите название вручную."; });
   }
   async function addNetwork(event) {
     event.preventDefault();
@@ -265,38 +259,33 @@
     const hiddenNetwork = hidden;
     let psk = addPsk;
     addPsk = "";
-    busy = true;
     try {
-      if (!await ask({ text: `Добавить сеть «${ssid}» и переключиться на неё? IP колонки может измениться. Сеть будет сохранена только после подтверждения нового соединения.`, ok: "Подключить" }) || stopped) return;
-      clearAdd();
-      uncertain = true;
-      applyOperation(await request("POST", "/api/wifi/connect", { ssid, psk, revision, security, hidden: hiddenNetwork }));
-      toast("Запрос подключения принят. Дождитесь подтверждения соединения.");
-    } catch (e) {
-      // Do not display a server-provided error for a credential-bearing request.
-      if (!stopped) { error = e.offline ? "Нет связи с колонкой" : "Не удалось подтвердить приём запроса новой сети. Проверьте состояние подключения."; toast(error, true); }
-    } finally {
-      psk = "";
-      if (!stopped) { busy = false; void refresh(); }
-    }
+      await runAction(async () => {
+        if (!await ask({ text: `Добавить сеть «${ssid}» и переключиться на неё? IP колонки может измениться. Сеть будет сохранена только после подтверждения нового соединения.`, ok: "Подключить" }) || stopped) return;
+        clearAdd();
+        uncertainKind = "switch";
+        applyOperation(await request("POST", "/api/wifi/connect", { ssid, psk, revision, security, hidden: hiddenNetwork }));
+        toast("Запрос подключения принят. Дождитесь подтверждения соединения.");
+      }, e => {
+        // Do not display a server-provided error for a credential-bearing request.
+        error = e.offline ? "Нет связи с колонкой" : "Не удалось подтвердить приём запроса новой сети. Проверьте состояние подключения.";
+        toast(error, true);
+      });
+    } finally { psk = ""; }
   }
   async function startWifiAp() {
     if (!canStartAp) return;
-    busy = true;
-    try {
+    await runAction(async () => {
       if (!await ask("Включить точку доступа YaJarvis-Setup? Колонка временно отключится от текущего Wi-Fi (до 10 минут или до выбора новой сети).") || stopped) return;
       clearAdd();
-      uncertain = true;
+      uncertainKind = "ap";
       const res = await request("POST", "/api/wifi/setup/start");
       toast(`Точка доступа ${res?.ssid || "YaJarvis-Setup"} запускается — подключитесь с телефона к ней`);
-    } catch (e) {
-      if (!stopped) { error = e.message; toast(e.message, true); }
-    } finally {
-      if (!stopped) { busy = false; void refresh(); }
-    }
+    });
   }
 
   onMount(() => {
+    usesHttps = window.location.protocol === "https:";
     void refresh();
     let timer;
     const loop = () => {
@@ -311,6 +300,35 @@
   });
 </script>
 
+{#snippet profileRow(network)}
+  <li class="profile" data-network-id={network.id}>
+    <div class="profile-info">
+      <strong>{displayName(network)}</strong>
+      <small>Профиль {network.id} · BSSID: {network.bssid && network.bssid !== "any" ? network.bssid : "автоматически"}{#if targetCurrent(network)} · Текущая{:else if network.disabled} · {policy?.current_only && !error && !uncertain ? "Только вручную" : "Отключена"}{:else} · Сохранена{/if}</small>
+    </div>
+    {#if supported}
+      <div class="row profile-actions">
+        <button type="button" class="btn" aria-label={`Подключить сейчас ${profileName(network)}`} disabled={!canManage || targetCurrent(network)} onclick={() => select(network)}>Подключить сейчас</button>
+        <button type="button" class="btn danger" aria-label={`Забыть ${profileName(network)}`} disabled={!canForget || targetCurrent(network) || networks.length < 2} onclick={() => forget(network)}>Забыть</button>
+      </div>
+    {/if}
+  </li>
+{/snippet}
+
+{#snippet scanFields(interactive)}
+  <button id="wifi-scan" type="button" class="btn" disabled={!canScan} onclick={scanNetworks}>Найти сети поблизости</button>
+  {#if scanError}<small class="err" role="alert">{scanError}</small>{/if}
+  {#if scanDone}
+    {#if scanRows.length}
+      <ul class="scan-list" aria-label="Найденные сети">
+        {#each scanRows as row}
+          <li>{#if interactive}<button type="button" class="btn" disabled={!canAdd || networks.some(n => n.ssid === row.ssid)} onclick={() => chooseScan(row)}>{row.ssid} · {row.secured ? "защищена" : "открытая"}</button>{:else}<small>{row.ssid} · {row.secured ? "защищена" : "открытая"}</small>{/if}</li>
+        {/each}
+      </ul>
+    {:else}<small>Сети не найдены.</small>{/if}
+  {/if}
+{/snippet}
+
 <div class="wifi-manager" aria-labelledby="wifi-manager-title" aria-busy={busy || loading}>
   <div class="row">
     <h3 id="wifi-manager-title">Текущая сеть</h3>
@@ -319,7 +337,9 @@
   <div id="wifi-current" aria-live="polite">
     {#if error}
       <p class="err" role="alert">{error}</p>
-      {#if policyUncertain}<small>Результат сохранения правил неизвестен. Не повторяйте действие, пока не получите свежий статус.</small>
+      {#if uncertainKind === "policy"}<small>Результат сохранения правил неизвестен. Не повторяйте действие, пока не получите свежий статус.</small>
+      {:else if uncertainKind === "forget"}<small>Результат удаления неизвестен. Не повторяйте действие, пока не получите свежий список.</small>
+      {:else if uncertainKind === "ap"}<small>Точка доступа могла уже запуститься. Проверьте сеть YaJarvis-Setup; не повторяйте запрос.</small>
       {:else if uncertain || active}<small>Связь могла пропасть при смене сети. Повторно переключать не нужно. Подключитесь к выбранной сети и снова откройте панель{stationAddress ? ` — ${stationAddress}` : ""}.</small>{/if}
     {:else if !snapshot}
       <p>Проверяю Wi-Fi…</p>
@@ -375,6 +395,10 @@
         {#if policy.state === "runtime_flags_differ"}
           <strong>Текущие правила отличаются от сохранённых</strong>
           <small>Это может произойти после ручного переключения. Чтобы не сохранить случайные изменения, добавление и удаление сетей временно недоступны. Выберите, какие правила использовать.</small>
+          {#if !policy.can_restore_saved}<small>Применить правила с диска нельзя, если они отключили бы текущую сеть.</small>{/if}
+        {:else if policy.state === "runtime_profiles_differ"}
+          <strong>Список сетей в памяти отличается от сохранённого файла</strong>
+          <small>Так бывает, если удаление профиля не удалось сохранить. Профиль на диске может вернуться после перезапуска. Не повторяйте удаление: обновите список. Если расхождение осталось, обычная перезагрузка колонки перечитает сохранённые настройки, но временно прервёт связь. Решите, нужно ли это; доступна также настройка через точку доступа.</small>
         {:else if policy.state === "unsupported"}
           <small>Не удалось безопасно проверить сохранённые правила. Для добавления сети используйте точку доступа.</small>
         {:else if policy.current_only}
@@ -388,24 +412,28 @@
         {/if}
         {#if policy.can_restore_saved}
           <button id="wifi-policy-restore" type="button" class="btn policy-action" disabled={!canRestoreSaved} onclick={() => reconcilePolicy("restore_saved")}>Восстановить сохранённое автоподключение</button>
+          <small>Применяет правила, записанные сейчас на диске, а не отменяет предыдущие изменения.</small>
         {/if}
       </section>
     {/if}
     {#if networks.length}
       <ul class="profiles" aria-label="Сохранённые сети Wi-Fi">
-        {#each networks as network (network.id)}
-          <li class="profile" data-network-id={network.id}>
-            <div class="profile-info">
-              <strong>{displayName(network)}</strong>
-              <small>Профиль {network.id} · BSSID: {network.bssid && network.bssid !== "any" ? network.bssid : "автоматически"}{#if targetCurrent(network)} · Текущая{:else if network.disabled} · {policy?.current_only && !error && !uncertain ? "Только вручную" : "Отключена"}{:else} · Сохранена{/if}</small>
-            </div>
-            {#if supported}
-              <div class="row profile-actions">
-                <button type="button" class="btn" aria-label={`Подключить сейчас ${profileName(network)}`} disabled={!canManage || targetCurrent(network)} onclick={() => select(network)}>Подключить сейчас</button>
-                <button type="button" class="btn danger" aria-label={`Забыть ${profileName(network)}`} disabled={!canForget || targetCurrent(network) || networks.length < 2} onclick={() => forget(network)}>Забыть</button>
-              </div>
-            {/if}
-          </li>
+        {#each networkGroups as group (group.ssid)}
+          {#if group.profiles.length === 1}
+            {@render profileRow(group.profiles[0])}
+          {:else}
+            <li class="profile-group">
+              <details data-network-group={group.ssid}>
+                <summary>
+                  <strong>{group.ssid || "Скрытая сеть"}</strong>
+                  <small>Профилей: {group.profiles.length}{#if group.profiles.some(targetCurrent)} · {error || uncertain ? "Была текущей" : policy?.current_only ? "Основная" : "Текущая"}{/if}</small>
+                </summary>
+                <ul class="profiles group-profiles" aria-label={`Профили сети ${group.ssid || "Скрытая сеть"}`}>
+                  {#each group.profiles as network (network.id)}{@render profileRow(network)}{/each}
+                </ul>
+              </details>
+            </li>
+          {/if}
         {/each}
       </ul>
     {:else if !error}
@@ -415,21 +443,11 @@
 
   <div class="f">
     <h3>Добавить сеть</h3>
-    {#if addSupported && policyMatched}
+    {#if directAddAllowed && policyMatched}
       <button id="wifi-add-open" type="button" class="btn" disabled={!canAdd || addOpen} onclick={showAdd}>Добавить и подключить в панели</button>
       {#if addOpen}
         <form id="wifi-add-form" class="add-form" onsubmit={addNetwork} autocomplete="off">
-          <button id="wifi-scan" type="button" class="btn" disabled={!canAdd} onclick={scanNetworks}>Найти сети поблизости</button>
-          {#if scanError}<small class="err" role="alert">{scanError}</small>{/if}
-          {#if scanDone}
-            {#if scanRows.length}
-              <ul class="scan-list" aria-label="Найденные сети">
-                {#each scanRows as row}
-                  <li><button type="button" class="btn" disabled={!canAdd || networks.some(n => n.ssid === row.ssid)} onclick={() => chooseScan(row)}>{row.ssid} · {row.secured ? "защищена" : "открытая"}</button></li>
-                {/each}
-              </ul>
-            {:else}<small>Сети не найдены. Введите название вручную.</small>{/if}
-          {/if}
+          {@render scanFields(true)}
           <label for="wifi-add-ssid">Название сети (SSID)</label>
           <input id="wifi-add-ssid" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" bind:value={addSsid} disabled={!canAdd} />
           {#if duplicateSsid}<small role="status">Эта сеть уже сохранена. Используйте её профиль выше.</small>{/if}
@@ -448,12 +466,18 @@
             <button id="wifi-add-submit" type="submit" class="btn primary" disabled={!canAdd || !addInputValid}>Подключить новую сеть</button>
             <button id="wifi-add-cancel" type="button" class="btn" disabled={busy} onclick={clearAdd}>Отмена</button>
           </div>
-          <small>Пароль используется только для этого запроса. Для сохранения сети потребуется подтверждение после подключения.</small>
+          <small>Для сохранения сети потребуется подтверждение после подключения.{#if addSecurity === "wpa-psk"} Пароль используется только для этого запроса.{/if}</small>
         </form>
       {/if}
+    {:else if supported}
+      {#if !usesHttps && (snapshot?.add_https_required === true || addSupported)}
+        <small id="wifi-https-required" role="status">Добавление через панель доступно только по HTTPS с действительным сертификатом. По HTTP можно посмотреть сети, но нельзя отправить пароль или создать профиль.</small>
+        {#if httpsUrl}<a id="wifi-https-link" class="btn" href={httpsUrl}>Открыть панель по HTTPS</a>{/if}
+      {/if}
+      {@render scanFields(false)}
     {/if}
     <button id="wifi-ap" type="button" class="btn" disabled={!canStartAp} onclick={startWifiAp}>Настройка через точку доступа</button>
-    <small>Колонка включит сеть YaJarvis-Setup для добавления новой сети. То же — 5 нажатий кнопки микрофона.</small>
+    <small>Колонка включит сеть YaJarvis-Setup для добавления новой сети. То же — 5 нажатий кнопки микрофона. Это отдельный режим настройки, а не HTTPS-соединение с панелью.</small>
   </div>
 </div>
 
@@ -464,6 +488,10 @@
   .operation { padding:12px; border:1px solid var(--line); border-radius:12px; gap:8px; }
   .profiles { display:grid; gap:8px; margin:0; padding:0; list-style:none; }
   .profile { display:grid; gap:8px; min-width:0; padding:10px 0; border-top:1px solid var(--soft-line); }
+  .profile-group { min-width:0; border-top:1px solid var(--soft-line); padding:10px 0; }
+  .profile-group summary { cursor:pointer; overflow-wrap:anywhere; }
+  .profile-group summary small { margin-left:6px; }
+  .group-profiles { padding:8px 0 0 12px; }
   .profile-actions { min-width:0; }
   .policy-action { min-width:0; width:100%; white-space:normal; overflow-wrap:anywhere; }
   .add-form { display:grid; gap:8px; min-width:0; }

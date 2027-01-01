@@ -167,7 +167,7 @@ static USED_NATIVE: LazyLock<Mutex<VecDeque<(i64, String)>>> = LazyLock::new(Mut
 
 /// Время строки журнала quasar. На Linux-станциях он пишет его в системном часовом поясе:
 /// TZ устройства не зависит от выбранного в панели часового пояса Джарвиса.
-fn line_ms(line: &str, tz: &jiff::tz::TimeZone) -> Option<i64> {
+pub(crate) fn line_ms(line: &str, tz: &jiff::tz::TimeZone) -> Option<i64> {
     let stamp = line
         .split('[')
         .filter_map(|s| s.split_once(']').map(|p| p.0))

@@ -257,6 +257,8 @@ struct St {
     aborted: bool,   // «Стоп» или «Алиса», пока разговор ещё не открыт
     ring: VecDeque<i16>,  // последние ~3 с микрофона: само слово и начало фразы
     last_wake: Option<Instant>,
+    /// Только локальное слово, без кнопки, плагина или явно выбранной Алисы.
+    local_word_ms: Option<i64>,
     own_word_at: Option<Instant>,
     last_loud: Option<Instant>,
     pending_wake: Option<PendingWake>,
@@ -4082,12 +4084,23 @@ impl Engine {
             (wake, guard.until)
         };
         self.leds.set_alice_active(until);
-        // Old maind log lines can arrive after the local detector has won.
-        let local_just_started = self.st.lock().unwrap().last_wake
-            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(650));
-        if wake && !local_just_started && self.talking() && !self.timers.is_ringing() && !self.is_alarm_streaming() {
-            self.end_chat("позвали Алису");
+        if !wake || !self.talking() || self.timers.is_ringing() || self.is_alarm_streaming() {
+            return;
         }
+        let (last_wake, local_word_ms) = {
+            let st = self.st.lock().unwrap();
+            (st.last_wake, st.local_word_ms)
+        };
+        // A buffered maind event may predate this conversation. Only a timestamped
+        // native wake can interrupt the first 650 ms of a local keyword activation.
+        if last_wake.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(650)) {
+            let Some(local) = local_word_ms else { return };
+            let Some(native) = crate::speakervol::line_ms(line, &jiff::tz::TimeZone::system()) else { return };
+            if local.abs_diff(native) > 900 {
+                return;
+            }
+        }
+        self.end_chat("позвали Алису");
     }
 
     /// Начать разговор (по слову, по кнопке в настройках).
@@ -4247,6 +4260,8 @@ impl Engine {
             st.playback_ends_at = None;
             st.end_reason = None;
             st.last_wake = Some(now);
+            st.local_word_ms = (source == "слово" && target.is_none() && opening.is_none())
+                .then(|| jiff::Timestamp::now().as_millisecond());
             st.aborted = false;
             st.phrase_claimed = false;
             st.local_turn = LocalTurn::Idle;
@@ -4439,6 +4454,7 @@ impl Engine {
                     st.replay = None;
                     if q.is_some() {
                         st.last_wake = None;
+                        st.local_word_ms = None;
                     }
                     st.busy = false;
                     st.live = None;
@@ -12425,6 +12441,38 @@ return {
         for phrase in ["продолжи", "продолжить"] {
             engine.on_command(phrase, None, super::Ear::Keen);
             assert_eq!(claimed(), Some("resume"), "{phrase}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn simultaneous_alice_requires_fresh_evidence_and_a_local_keyword() {
+        let dir = std::env::temp_dir().join(format!("jarvis-simultaneous-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        let now = std::time::Instant::now();
+        let stamp = "2026-06-15 12:00:00.000";
+        let line = format!("[test] [{stamp}] [alice_capability] onPhraseSpotted");
+        let at = stamp.parse::<jiff::civil::DateTime>().unwrap()
+            .to_zoned(jiff::tz::TimeZone::system()).unwrap().timestamp().as_millisecond();
+        for (local, event, yields) in [
+            (None, line.as_str(), false),
+            (Some(at), "[alice_capability] onPhraseSpotted", false),
+            (Some(at), "[x] [2026-13-34 25:00:00.000] [alice_capability] onPhraseSpotted", false),
+            (Some(at + 60_000), &line, false),
+            (Some(at - 901), &line, false),
+            (Some(at + 900), &line, true),
+            (Some(at), &line, true),
+        ] {
+            {
+                let mut st = engine.st.lock().unwrap();
+                st.busy = true;
+                st.last_wake = Some(now);
+                st.local_word_ms = local;
+                st.aborted = false;
+            }
+            engine.observe_alice_interaction(event, now);
+            assert_eq!(engine.st.lock().unwrap().aborted, yields, "{event}");
         }
         let _ = std::fs::remove_dir_all(dir);
     }

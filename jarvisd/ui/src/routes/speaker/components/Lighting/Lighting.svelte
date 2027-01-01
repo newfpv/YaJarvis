@@ -45,6 +45,11 @@
     ["big", "Большие глаза"],
     ["wave", "Волна из тирешек"],
   ];
+  // Мини 2: что показывают часы, пока Джарвис слушает, думает и говорит.
+  const mini2Talk = [
+    ["alice", "Как у Алисы"],
+    ["eyes", "Глазки Джарвиса"],
+  ];
   const lamps = [["night", "Ночник"], ["lava", "Лава-лампа"], ["candle", "Свеча"]];
   const percent = (value) => value + "%";
 </script>
@@ -90,6 +95,8 @@
   let eyes = $state(led.eyes !== false);
   let eyeStyle = $state(eyeStyles.some(([id]) => id === led.eye_style) ? led.eye_style : "small");
   let moodsOn = $state(led.moods !== false);
+  let mini2Eyes = $state(led.mini2_eyes === true);
+  let mini2 = $derived(($speaker?.speaker || S.speaker).model_id === "mini2");
   let autoBrightness = $state(led.auto_brightness !== false);
   let aliceAnimations = $state(led.alice_animations !== false);
   let withAlice = $derived(!S.settings.standalone_no_alice);
@@ -277,6 +284,31 @@
               <small>Глаза появляются вместо часов, когда экраном управляет Джарвис. Громкость и таймер остаются поверх мимики.</small>
             </div>
           {/if}
+          {#if mini2 && enabled}
+            <div class="f">
+              <label for="mini2-eyes">Анимация во время разговора</label>
+              <SettingSelect id="mini2-eyes" label="Анимация во время разговора" options={mini2Talk} value={mini2Eyes ? "eyes" : "alice"} disabled={!!saving}
+                onchange={(id) => change("mini2_eyes", { mini2_eyes: id === "eyes" }, () => mini2Eyes = id === "eyes")} />
+              <small>{#if mini2Eyes}Пока Джарвис слушает, думает и говорит, на часах его глазки: моргают, смотрят по сторонам, щурятся, когда он думает. Будильник звенит как обычно. После разговора снова видно время.{:else}На часах те же анимации, что и у Алисы.{/if}</small>
+            </div>
+            {#if mini2Eyes}
+              <div class="f">
+                <label for="mini2-eye-style">Вид глазок</label>
+                <span class="ctl">
+                  <SettingSelect id="mini2-eye-style" label="Вид глазок" options={eyeStyles} value={eyeStyle} disabled={!!saving}
+                    onchange={(id) => change("eye_style", { eye_style: id }, () => eyeStyle = id)} />
+                  <button type="button" class="btn" disabled={!!saving} title="Показать на колонке" aria-label="Показать на колонке" onclick={() => preview("eyes")}>Показать</button>
+                </span>
+                <small>Глазки появятся на часах на 3 секунды, яркость — как у часов.</small>
+              </div>
+              <div class="f">
+                <label for="mini2-moods">Настроение на часах</label>
+                <SettingSelect id="mini2-moods" label="Настроение на часах" value={moodsOn} disabled={!!saving}
+                  onchange={(next) => toggle(next, "moods", (v) => moodsOn = v)} />
+                <small>{eyeStyle === "wave" ? "У волны из тирешек настроений нет: выберите глазки или человечка." : "Джарвис может на несколько секунд показать глазками радость, удивление, грусть и другие настроения, потом вернётся время."}</small>
+              </div>
+            {/if}
+          {/if}
           <div class="f">
             <label for="led-clock-music-display">Во время воспроизведения</label>
             <SettingSelect id="led-clock-music-display" label="Во время воспроизведения" options={clockOptions} value={clockMusicDisplay} disabled={!!saving}
@@ -362,7 +394,7 @@
           </div>
           {#if station2}
             {@render autoBrightnessField()}
-          {:else}
+          {:else if !mini2}
             <div class="f">
               <label for="led-moods">{S.speaker.model_id === "station3" ? "Эмоции на экране" : "Цвет по настроению ответа"}</label>
               <SettingSelect id="led-moods" label={S.speaker.model_id === "station3" ? "Эмоции на экране" : "Цвет по настроению ответа"} value={moodsOn} disabled={!!saving}

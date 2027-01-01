@@ -23,7 +23,7 @@ pub(crate) fn ha_starts_cleaning(name: &str, args: &str) -> bool {
 /// Детский разговор: только эти инструменты. Остального, в том числе инструментов плагинов, у модели нет.
 const CHILD_TOOLS: &[&str] = &[
     "set_speaker_volume", "get_speaker_volume", "get_battery_status", "music_control", "play_music", "schedule",
-    "set_lamp", "show_mood", "end_conversation", "not_for_me", "get_context", "get_time",
+    "set_lamp", "show_mood", "show_eyes", "end_conversation", "not_for_me", "get_context", "get_time",
 ];
 const CHILD_DENIED: &str = "Это нельзя по детскому режиму. Ничего не выполняй, предложи позвать взрослого.";
 const CHILD_NOTE: &str = "\n\nС тобой говорит ребёнок. Говори простыми словами, без страшного и взрослых тем. Про покупки, адреса, пароли и деньги отвечай: «спроси у взрослых». Сказку рассказывай охотно.";
@@ -1187,6 +1187,10 @@ impl Tools {
         if self.store.with(|s| s.led.enabled && s.led.moods) && crate::led::moods_available() {
             defs.push(def("show_mood"));
         }
+        // Мини 2: глазки на часах по прямой просьбе показываем и тогда, когда анимация во время разговора выключена.
+        if self.store.with(|s| s.led.enabled) && crate::led::eyes_on_request_available() {
+            defs.push(def("show_eyes"));
+        }
         defs.extend(lamp_def(crate::led::lamps()));
         if let Some(access) = self.prompt_access() {
             defs.extend(self.host.tools_excluding(skip_plugin, Some(access.plugin())));
@@ -1435,6 +1439,17 @@ impl Tools {
                     None => "Выключено. Скажи коротко.".into(),
                 },
                 Err(why) => format!("Не получилось: {why}."),
+            };
+        }
+        if name == "show_eyes" {
+            let wanted = field("mood");
+            let Some(mood) = (if wanted.trim().is_empty() { Some(crate::led_face::Mood::Kind) } else { crate::led_face::Mood::parse(&wanted) }) else {
+                return "Неизвестное настроение. Доступны: angry, kind, meh, happy, sad, surprised, love, laugh, sleepy.".into();
+            };
+            let seconds = a.get("seconds").and_then(Value::as_f64).unwrap_or(6.0).clamp(2.0, 12.0);
+            return match crate::led::show_eyes(mood, Duration::from_secs_f64(seconds)) {
+                Ok(()) => "Глазки на часах показаны. Скажи об этом одной короткой фразой.".into(),
+                Err(why) => format!("Глазки не показаны: {why}. Скажи это коротко."),
             };
         }
         if name == "show_mood" {
@@ -2709,7 +2724,7 @@ mod tests {
 
     #[test]
     fn defs_load() {
-        for n in ["get_battery_status", "home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "get_context", "get_time", "review_current_wake", "not_for_me", "end_conversation", "schedule", "bluetooth", "show_mood", "set_lamp", "delayed_action"] {
+        for n in ["get_battery_status", "home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "get_context", "get_time", "review_current_wake", "not_for_me", "end_conversation", "schedule", "bluetooth", "show_mood", "show_eyes", "set_lamp", "delayed_action"] {
             assert_eq!(super::def(n)["name"], n, "{n}");
         }
         // Вопрос о громкости не должен её менять (#417): у чтения нет параметров, у установки уровень обязателен.

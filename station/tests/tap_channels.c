@@ -1,7 +1,8 @@
 /* vqe_tap.so рядом с Алисой: основной канал не меняется, а рядом идут BNR и сырой микрофон того же кадра.
  * Один файл — и поддельная библиотека прошивки (-DFAKE_VQE -shared), и сама проверка. Проверку назвать
  * maind и запустить с LD_PRELOAD=vqe_tap.so JARVIS_MIC_SOCKET=<папка>/mic.sock и ключом --platformd:
- *   0 — прошивка отдаёт все каналы, 1 — без BNR, 2 — только основной, 3 — три канала никто не слушает. */
+ *   0 — прошивка отдаёт все каналы, 1 — без BNR, 2 — только основной, 3 — три канала никто не слушает,
+ *   4 — Алиса сама читает сырой 1:0 и главный 2:0, 5 — только 2:0 (Станция 1). */
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,8 +41,28 @@ static int listen_at(const char *name) {
 
 static int near(short got, int want) { return got >= want - 1 && got <= want + 1; }
 
+/* В raw_mic.sock идёт один канал: 1:0, а если Алиса его не читает — 2:0. */
+static int check_raw(int mode) {
+    int mic = listen_at("mic.sock"), raw = listen_at("raw_mic.sock"), want = mode == 4 ? 1 : 2, bad = mic < 0 || raw < 0;
+    for (int round = 0; round < 60 && !bad; round++) {
+        const float *data = NULL;
+        size_t n = 0;
+        for (int kind = want; kind <= 2; kind++) bad |= YandexVqeC_GetOutputChannelData(NULL, (unsigned)kind, 0, &data, &n) != NULL;
+        for (int part = 0; part < N / 160 && !bad; part++) {
+            short one[161];
+            bad |= recv(raw, one, sizeof one, 0) != 320;
+            for (int i = 0; i < 160 && !bad; i++) bad |= !near(one[i], want * 1000 + part * 160 + i);
+        }
+        short extra;
+        bad |= recv(raw, &extra, sizeof extra, 0) > 0;
+    }
+    printf("raw channel, firmware %d: %s\n", mode, bad ? "FAIL" : "ok");
+    return bad;
+}
+
 int main(int argc, char **argv) {
     int mode = argc > 2 ? atoi(argv[2]) : 0, unheard = mode == 3;
+    if (mode > 3) return check_raw(mode);
     fake_missing = unheard ? 0 : mode;
     int mic = listen_at("mic.sock"), multi = listen_at("multi.sock"), bad = mic < 0 || multi < 0;
     if (unheard) { close(multi); }

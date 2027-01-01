@@ -251,7 +251,7 @@ static void setup(void) {
         float v = strtof(g, NULL);
         if (v > 0.05f && v < 20.0f) gain = v;
     }
-    /* Опциональный сырой микрофон (kind=1, index=0) для контрактивации и акустической калибровки. */
+    /* Опциональный сырой микрофон (канал выбирает raw_channel) для контрактивации и акустической калибровки. */
     const char *raw_path = getenv("JARVIS_RAW_MIC_SOCKET");
     char buf[sizeof raw_dest.sun_path];
     if (!raw_path || !*raw_path) raw_path = beside(path, "raw_mic.sock", buf, sizeof buf);
@@ -648,6 +648,18 @@ static void capture_alsa(void *pcm, const void *interleaved, const void **nonint
     }
 }
 
+/* Сырой микрофон — канал 1:0. Прошивка Станции 1 его не просит, там берём главный микрофон 2:0.
+ * В сокете место одному: пришёл 1:0 — дальше только он, иначе два звука смешались бы. */
+static int raw_channel(unsigned int kind, unsigned int index) {
+    static int first_seen;
+    if (index != 0) return 0;
+    if (kind == 1) {
+        __atomic_store_n(&first_seen, 1, __ATOMIC_RELAXED);
+        return 1;
+    }
+    return kind == 2 && !__atomic_load_n(&first_seen, __ATOMIC_RELAXED);
+}
+
 void *YandexVqeC_GetOutputChannelData(void *engine, unsigned int kind, unsigned int index,
                                       const float **data, size_t *frames) {
     int saved = errno;
@@ -669,7 +681,7 @@ void *YandexVqeC_GetOutputChannelData(void *engine, unsigned int kind, unsigned 
                 send_multi(engine, *data, *frames);
                 send_pcm_dgram(sock, &dest, dest_len, *data, *frames, gain);
             }
-            if (raw_sock >= 0 && kind == 1 && index == 0) {
+            if (raw_sock >= 0 && raw_channel(kind, index)) {
                 send_pcm_dgram(raw_sock, &raw_dest, raw_dest_len, *data, *frames, 1.0f);
             }
         }

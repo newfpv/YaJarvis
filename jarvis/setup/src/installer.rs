@@ -1965,7 +1965,7 @@ for p in /proc/[0-9]*; do
     [ -r "$p/cmdline" ] || continue
     if tr '\0' '\n' <"$p/cmdline" 2>/dev/null | awk -F/ '
         NR == 1 { maind = ($NF == "maind"); next }
-        maind && /^--(platformd|cucumber)$/ { found = 1 }
+        maind && /^--(platformd|cucumber|yandexmicro)$/ { found = 1 }
         END { exit !found }
     '; then
         if grep -q 'vqe_tap\.so (deleted)' "$p/maps" 2>/dev/null; then echo deleted; exit 0; fi
@@ -2246,6 +2246,12 @@ mod mic_and_script_tests {
             {"path":"/system/vendor/quasar/maind","arg":["--cucumber-test"]}
         ]}"#;
         assert_eq!(detect_compat_problems("aarch64", "arm64", "arm64", "ready", bad_profile).len(), 1);
+    }
+
+    #[test]
+    fn legacy_lite_profile_passes_preflight() {
+        let profile = include_str!("../../station-runtime/tests/fixtures/legacy-lite-launch.json");
+        assert!(detect_compat_problems("aarch64", "arm64", "armhf", "ready", profile).is_empty());
     }
 
     #[test]

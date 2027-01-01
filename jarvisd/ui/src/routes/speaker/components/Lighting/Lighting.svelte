@@ -272,7 +272,7 @@
     </div>
     <div class="f">
       <label for="led-calibration-dark">Калибровка автояркости</label>
-      <span class="ctl" style="flex-wrap: wrap">
+      <span class={["ctl", styles.calibration]}>
         <button id="led-calibration-dark" type="button" class="btn" disabled={!!saving || !!calibrating}
           onclick={() => captureCalibration("dark")}>{calibrating === "dark" ? "Замеряю…" : "Темнота — 1%"}</button>
         <button type="button" class="btn" disabled={!!saving || !!calibrating}
@@ -346,6 +346,21 @@
                 onchange={(next) => toggle(next, "eyes", (v) => eyes = v)} />
               <small>Глаза появляются вместо часов, когда экраном управляет Джарвис. Громкость и таймер остаются поверх мимики.</small>
             </div>
+          {/if}
+          {#if ($speaker?.speaker || S.speaker).model_id === "lite2"}
+            <div class="f">
+              <label for="lite2-eyes">Глазки на часах во время разговора</label>
+              <SettingSelect id="lite2-eyes" label="Глазки на часах во время разговора" value={eyes} disabled={!!saving}
+                onchange={(next) => toggle(next, "eyes", (v) => eyes = v)} />
+            </div>
+            {#if eyes}
+              <div class="f">
+                <label for="lite2-eye-style">Вид глазок</label>
+                <SettingSelect id="lite2-eye-style" label="Вид глазок" options={eyeStyles} value={eyeStyle} disabled={!!saving}
+                  onchange={(id) => change("eye_style", { eye_style: id }, () => eyeStyle = id)} />
+                <small>Громкость и таймер видны поверх глазок. После разговора вернётся время.</small>
+              </div>
+            {/if}
           {/if}
           {#if mini2 && enabled}
             <div class="f">

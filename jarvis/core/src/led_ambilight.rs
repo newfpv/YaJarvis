@@ -391,6 +391,7 @@ mod tests {
         st.groups = 1;
         let leds = Leds {
             inner: Arc::new(Inner {
+                events: Default::default(),
                 st: std::sync::Mutex::new(st),
                 wake: std::sync::Condvar::new(),
                 source: Box::new(crate::settings::default_led),
@@ -482,6 +483,7 @@ mod tests {
         st.mode = Mode::Listening;
         st.frame();
         let inner = super::super::Inner {
+            events: Default::default(),
             st: std::sync::Mutex::new(st),
             wake: std::sync::Condvar::new(),
             source: Box::new(crate::settings::default_led),

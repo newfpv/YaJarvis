@@ -18,6 +18,17 @@ const FILE_MAX: u64 = 256 << 10;
 const HOUR_MAX: usize = 256 << 10;
 const EVERY: u64 = 300;
 const EVERY_URGENT: u64 = 60;
+pub(crate) const TRANSCRIPT: &str = "STT [transcript]";
+
+/// Скрываем и старые записи из ротированных журналов. В тексте фразы
+/// переводы строк экранированы при записи, одна фраза занимает одну строку.
+pub(crate) fn without_transcripts(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(TRANSCRIPT) {
+        return text.into();
+    }
+    text.split_inclusive('\n').filter(|line| !line.contains(TRANSCRIPT)).collect::<String>().into()
+}
+
 const DIR: &str = "journal";
 const FILE: &str = "jarvis.log";
 
@@ -106,11 +117,14 @@ fn append(dir: &Path, text: &str, max: u64) -> std::io::Result<()> {
 }
 
 fn clean(text: &str, secrets: &[String], words: &[String]) -> String {
-    scrub_personal(&redact_secrets(text, secrets), words)
+    scrub_personal(&redact_secrets(&without_transcripts(text), secrets), words)
 }
 
 /// Строка журнала ядра (уже со временем и переводом строки).
 pub fn push(level: log::Level, line: &str) {
+    if line.contains(TRANSCRIPT) {
+        return;
+    }
     if let Some(journal) = JOURNAL.get()
         && let Ok(mut keeper) = journal.keeper.try_lock()
     {
@@ -274,6 +288,20 @@ pub fn export(data_dir: &Path, runtime_log: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_is_absent_from_export_including_rotated_and_previous_logs() {
+        let dir = folder("transcript");
+        let text = "info STT [transcript] turn=1 test-phrase-73\nSTT elapsed_ms=240\n";
+        for name in ["jarvisd.log", "jarvisd.log.1", "jarvisd.prev.log"] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        assert_eq!(clean(text, &[], &[]), "STT elapsed_ms=240\n");
+        let report = export(&dir, &dir.join("jarvisd.log"));
+        assert!(!report.contains("test-phrase-73"));
+        assert_eq!(report.matches("elapsed_ms=240").count(), 3);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn live_log_keeps_only_its_tail() {

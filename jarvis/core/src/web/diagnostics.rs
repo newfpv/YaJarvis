@@ -1233,7 +1233,7 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
 
     for (title, body) in &data.sections {
         let _ = writeln!(out, "[{title}]");
-        let _ = writeln!(out, "{}", redact_secrets(body.trim_end(), extra_secrets));
+        let _ = writeln!(out, "{}", redact_secrets(&crate::logkeep::without_transcripts(body.trim_end()), extra_secrets));
         let _ = writeln!(out);
     }
 
@@ -1299,7 +1299,9 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
         match lines {
             Ok(items) if !items.is_empty() => {
                 for line in items {
-                    let _ = writeln!(out, "{}", redact_secrets(line, extra_secrets));
+                    if !line.contains(crate::logkeep::TRANSCRIPT) {
+                        let _ = writeln!(out, "{}", redact_secrets(line, extra_secrets));
+                    }
                 }
             }
             Ok(_) => {
@@ -1945,6 +1947,10 @@ openai: [REDACTED]"));
         );
         let app = super::super::Web::new(store, host, proxy, dir.clone(), engine, timers, bio);
 
+        let transcript = "STT elapsed_ms=233\ninfo STT [transcript] turn=2 test-transcript-19\n";
+        std::fs::create_dir_all(dir.join("journal")).unwrap();
+        std::fs::write(dir.join("journal/jarvis.log"), transcript).unwrap();
+        std::fs::write(dir.join("jarvisd.log"), transcript).unwrap();
         let resp = report(State(app)).await;
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
         let body = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
@@ -1953,6 +1959,8 @@ openai: [REDACTED]"));
         assert!(text.contains("[profiles]"));
         assert!(text.contains("[keys]"));
         assert!(text.contains("[settings_all]"));
+        assert!(!text.contains("test-transcript-19"));
+        assert!(text.contains("elapsed_ms=233"));
         for marker in markers {
             assert!(
                 !text.contains(marker),

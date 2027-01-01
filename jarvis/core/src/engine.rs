@@ -3566,7 +3566,7 @@ impl Engine {
             return true;
         }
         if !alarm && let Some(phrase) = self.match_ha_phrase(&cmd) {
-            log::info!("Джарвис: «{text}» → сценарий HA, распознано на колонке");
+            log::info!("Джарвис: сценарий HA, распознано на колонке");
             self.execute_ha_phrase(&phrase, epoch);
             return true;
         }
@@ -6084,6 +6084,7 @@ impl Engine {
             if cancelled() { return Err(None); }
             let session_from = opening_at.elapsed();
             let x = self.new_session_with_wake(&s, &p, &wake_phrase, speaker.clone(), opening.map(|(o, _)| o), recipient.is_some());
+            let _ = x.dialog().log_settings.set(self.store.clone());
             let session_done = opening_at.elapsed();
             *active_session.lock().unwrap() = Some(Arc::downgrade(&x));
             // Отклик («Угу», «Да?») играет сразу, как только после слова короткая тишина, а не после
@@ -7192,7 +7193,7 @@ impl Engine {
             }
             if let Some(answer) = crate::delayed::handle(&cmd, &now) {
                 quiet();
-                log::info!("Джарвис: «{text}» → отложенные действия ({from})");
+                log::info!("Джарвис: отложенные действия ({from})");
                 note("отложенное", &answer);
                 return HandleResult::DoneSay(answer);
             }
@@ -7200,7 +7201,7 @@ impl Engine {
         if fastcmd::is_stop(&cmd) {
             if self.alarm_requires_button() {
                 x.dialog().mute();
-                log::info!("Джарвис: «{text}» — будильник выключается только кнопкой паузы на колонке");
+                log::info!("Джарвис: будильник выключается только кнопкой паузы на колонке");
                 note("таймер", crate::timers::ALARM_BUTTON_ONLY_REPLY);
                 return HandleResult::Done;
             }
@@ -7220,7 +7221,7 @@ impl Engine {
                     return HandleResult::Done;
                 }
             }
-            log::info!("Джарвис: «{text}» — остановка ({from})");
+            log::info!("Джарвис: остановка ({from})");
             x.dialog().request_stop();
             note("стоп", "");
             return HandleResult::Done;
@@ -7239,7 +7240,7 @@ impl Engine {
         // «включи ночник», «включи лава-лампу», «зажги свечу» — до умного дома, иначе «лампу» уйдёт туда
         if let Some(answer) = crate::led::lamp_voice(&cmd) {
             quiet();
-            log::info!("Джарвис: «{text}» → подсветка ({from})");
+            log::info!("Джарвис: подсветка ({from})");
             note("подсветка", &answer);
             if x.dialog().user_turns() == 1 {
                 self.iot_earcon(&cmd, true);
@@ -7255,7 +7256,7 @@ impl Engine {
                 &self.data,
             ));
             quiet();
-            log::info!("Джарвис: «{text}» → будильник по умолчанию ({from})");
+            log::info!("Джарвис: будильник по умолчанию ({from})");
             note("будильник", &answer);
             return HandleResult::DoneSay(answer);
         }
@@ -7281,7 +7282,7 @@ impl Engine {
                 && let Some(answer) = self.timers.handle_voice_with(&cmd, &now, default_dismiss) {
                 if was_ringing && self.alarm_blocks_voice() {
                     x.dialog().mute();
-                    log::info!("Джарвис: «{text}» → таймеры ({from})");
+                    log::info!("Джарвис: таймеры ({from})");
                     note("таймер", &answer);
                     return HandleResult::Done;
                 }
@@ -7291,7 +7292,7 @@ impl Engine {
                     self.player.interrupt_now();
                     self.leds.set(Mode::Off);
                 }
-                log::info!("Джарвис: «{text}» → таймеры ({from})");
+                log::info!("Джарвис: таймеры ({from})");
                 note("таймер", &answer);
                 if was_ringing && !self.timers.is_ringing() && !answer.starts_with("Продлил") && !answer.starts_with("Отложил") {
                     return HandleResult::Done;
@@ -7349,7 +7350,7 @@ impl Engine {
                     rt.spawn(async move { music.adopt_from_command(&host, &id, state).await });
                 }
                 quiet();
-                log::info!("Джарвис: «{text}» → плагин ({from})");
+                log::info!("Джарвис: плагин ({from})");
                 note("плагин", &answer);
                 if !answer.trim().is_empty() {
                     return HandleResult::DoneSay(answer);
@@ -7358,7 +7359,7 @@ impl Engine {
                 return HandleResult::Done;
             }
             crate::plugins::CommandOutcome::Passthrough => {
-                log::info!("Джарвис: «{text}» → passthrough к модели ({from})");
+                log::info!("Джарвис: passthrough к модели ({from})");
                 return HandleResult::Pass;
             }
             crate::plugins::CommandOutcome::None => {}
@@ -7428,7 +7429,7 @@ impl Engine {
                     }
                 }
                 Err(err) => {
-                    log::info!("Джарвис: «{text}» — сценарий HA не сработал ({err})");
+                    log::info!("Джарвис: сценарий HA не сработал ({err})");
                     self.leds.flash_error();
                     self.iot_earcon(&cmd, false);
                     note("Home Assistant", &err);
@@ -7471,7 +7472,7 @@ impl Engine {
         }) };
         if let Some(r) = local_home {
             quiet();
-            log::info!("Джарвис: «{text}» → {} ({:.2} с, {from})", r.route, t0.elapsed().as_secs_f64());
+            log::info!("Джарвис: {} ({:.2} с, {from})", r.route, t0.elapsed().as_secs_f64());
             note(r.route, &r.answer);
             if !r.ok {
                 self.leds.flash_error();
@@ -7529,7 +7530,7 @@ impl Engine {
             && let Some(r) = rt.block_on(self.tools.fast(&cmd))
         {
             quiet();
-            log::info!("Джарвис: быстрая команда «{text}» → {} (Яндекс {:.2} с, {from})", r.answer, t0.elapsed().as_secs_f64());
+            log::info!("Джарвис: быстрая команда (Яндекс {:.2} с, {from})", t0.elapsed().as_secs_f64());
             note("умный дом (быстро)", &r.answer);
             if !r.ok {
                 self.leds.flash_error();

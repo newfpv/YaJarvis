@@ -3444,7 +3444,8 @@ mod voice_step_tests {
         });
         cancel_announce_vol_restore(true);
         assert!(is_announce_vol_active());
-        cancel_announce_vol_restore(false);
+        note_user_volume_change();
+        drop(AnnounceVolumeGuard { id: 11 });
         assert!(!is_announce_vol_active());
     }
 

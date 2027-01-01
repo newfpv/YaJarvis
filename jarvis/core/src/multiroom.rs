@@ -1132,6 +1132,23 @@ mod plugin_gain_tests {
     }
 
     #[tokio::test]
+    async fn independent_streams_do_not_share_gain_or_reset_each_other() {
+        let (mut a, mut b) = (None, None);
+        for (slot, gain, expected) in [
+            (&mut a, 50, "9AEM/g=="),
+            (&mut b, 0, "AAAAAA=="),
+        ] {
+            let req = json!({"first":true,"pcm":"6AMY/A==","gain_percent":gain});
+            assert_eq!(PluginOutput::route(slot, req).await.unwrap()["pcm"], expected);
+        }
+        let end = PluginOutput::route(&mut b, json!({"pcm":""})).await.unwrap();
+        assert_eq!(end["active"], false);
+        assert!(b.is_none() && a.is_some());
+        let next = PluginOutput::route(&mut a, json!({"pcm":"6AMY/A==","gain_percent":50})).await.unwrap();
+        assert_eq!(next["pcm"], "9AEM/g==");
+    }
+
+    #[tokio::test]
     async fn gain_is_local_to_one_packet() {
         let mut slot = None;
         for gain in [-1, 101, 999] {

@@ -837,7 +837,28 @@ struct Speaker {
     output: crate::mp3_stream::Output,
 }
 
+// Gain is per packet, before EQ and fan-out. Never touch the speaker mixer.
+fn attenuate_pcm(bytes: &mut [u8], percent: i32) {
+    if percent == 100 { return; }
+    for sample in bytes.chunks_exact_mut(2) {
+        let v = i16::from_le_bytes([sample[0], sample[1]]);
+        sample.copy_from_slice(&((i32::from(v) * percent / 100) as i16).to_le_bytes());
+    }
+}
+
 impl PluginOutput {
+    pub(crate) fn route_info() -> Value {
+        let multiroom = Lead::connected().is_some();
+        let eq_active = crate::mp3_stream::eq_active();
+        let device = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
+        let bt_mixer = device.as_deref().is_some_and(crate::bluetooth::mix::mixes);
+        json!({
+            "needs_core_pcm": multiroom || eq_active || bt_mixer,
+            "multiroom": multiroom, "eq_active": eq_active, "bt_mixer": bt_mixer,
+            "device": device, "pcm_gain": true,
+        })
+    }
+
     /// Play on the Bluetooth speaker together with the voice. The pipe paces the plugin.
     async fn play(&mut self, device: &str, pcm: &[u8]) -> Result<(), String> {
         if self.speaker.as_ref().is_none_or(|s| s.device != device || s.pipe.is_none()) {
@@ -854,6 +875,10 @@ impl PluginOutput {
     pub(crate) async fn route(slot: &mut Option<Self>, request: Value) -> Result<Value, String> {
         use base64::{Engine, engine::general_purpose::STANDARD as B64};
         let raw = request["pcm"].as_str().filter(|s| s.len() <= 30720).ok_or("PCM")?;
+        let gain = match request.get("gain_percent") {
+            None => 100,
+            Some(v) => v.as_u64().filter(|&n| n <= 100).ok_or("gain_percent")? as i32,
+        };
         if request["first"] == true {
             *slot = None;
         }
@@ -901,7 +926,7 @@ impl PluginOutput {
         if slot.is_none() {
             if let Some(lead) = lead_now {
                 *slot = Some(Self { lead: Some(lead), eq: MusicEq::new(), speaker: None });
-            } else if mixer.is_some() || crate::mp3_stream::eq_active() {
+            } else if gain != 100 || mixer.is_some() || crate::mp3_stream::eq_active() {
                 *slot = Some(Self { lead: None, eq: MusicEq::new(), speaker: None });
             }
         }
@@ -912,6 +937,7 @@ impl PluginOutput {
         if bytes.len() < 4 || bytes.len() % 4 != 0 {
             return Err("PCM".into());
         }
+        attenuate_pcm(&mut bytes, gain);
         let paced = if let Some(lead) = output.lead.as_mut() {
             lead.push(&bytes, &mut output.eq, false, &mut local).await.map_err(|e| e.to_string())?;
             true
@@ -1088,5 +1114,35 @@ mod tests {
         group.last.store(0, Release);
         assert!(group.is_detached());
         assert_eq!(group.peers.load(Acquire), 1);
+    }
+}
+
+#[cfg(test)]
+mod plugin_gain_tests {
+    use super::*;
+
+    #[test]
+    fn stereo_gain_preserves_sign_and_full_scale() {
+        let original = [0, 128, 255, 127];
+        for (gain, expected) in [(0, [0; 4]), (50, [0, 192, 255, 63]), (100, original)] {
+            let mut data = original;
+            attenuate_pcm(&mut data, gain);
+            assert_eq!(data, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn gain_is_local_to_one_packet() {
+        let mut slot = None;
+        for gain in [-1, 101, 999] {
+            assert!(PluginOutput::route(&mut slot, json!({"pcm":"6AMY/A==","gain_percent":gain})).await.is_err());
+            assert!(slot.is_none());
+        }
+        for (gain, expected) in [(Some(50), "9AEM/g=="), (Some(0), "AAAAAA=="), (None, "6AMY/A==")] {
+            let mut request = json!({"pcm":"6AMY/A=="});
+            if let Some(gain) = gain { request["gain_percent"] = gain.into(); }
+            let response = PluginOutput::route(&mut slot, request).await.unwrap();
+            assert_eq!(response["pcm"], expected);
+        }
     }
 }

@@ -332,6 +332,9 @@ impl Host {
             {
                 ring.ok_or("led.rgb requires a live plugin runtime")?.call(method, params)
             }
+            "music.route" if m.provides("music") && has("music.pcm") => {
+                Ok(crate::multiroom::PluginOutput::route_info())
+            }
             "music.pcm" if m.provides("music") && has("music.pcm") => {
                 let slot = output_stream.ok_or("Канал music.pcm не инициализирован")?;
                 let mut stream = slot.lock().await;
@@ -732,6 +735,12 @@ mod tests {
             permissions: vec!["music.pcm".into()],
             ..Default::default()
         };
+        for denied in [&no_perm, &no_provide] {
+            assert!(host.plugin_rpc_with_pcm(denied, Some(&slot), "music.route", Value::Null).await.is_err());
+        }
+        let info = host.plugin_rpc_with_pcm(&allowed, Some(&slot), "music.route", Value::Null).await.unwrap();
+        assert!(info["needs_core_pcm"].is_boolean());
+        assert_eq!(info["pcm_gain"], true);
         let res = host
             .plugin_rpc_with_pcm(&allowed, Some(&slot), "music.pcm", json!({"first": true, "pcm": ""}))
             .await

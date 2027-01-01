@@ -455,7 +455,7 @@ pub(crate) fn player_volume() -> Option<(i64, i64)> {
     Some((percent, if is_alice_available() { 10 } else { 20 }))
 }
 
-#[cfg(any(feature = "lua", unix))]
+#[cfg(any(feature = "lua", unix, test))]
 fn checked_player_volume(
     pct: i64,
     expected: i64,
@@ -470,7 +470,11 @@ fn checked_player_volume(
     }
     let step = if whole_steps { 10 } else { 5 };
     let target = (pct + step / 2) / step * step;
-    if current != expected || target == current || (night_limited && target > current) {
+    // После перехода с шага 5% на 10% прежние 15% нельзя превратить в 20%
+    // при команде «тише» или повторном сообщении о том же уровне.
+    if current != expected || target == current || target.cmp(&current) != pct.cmp(&current)
+        || (night_limited && target > current)
+    {
         return Ok(Some(current));
     }
     write(target).map(Some)
@@ -945,6 +949,9 @@ fn mini1_set_arg(arg: &str) -> Result<i64, String> {
 }
 
 fn amixer_bin() -> &'static str {
+    // В дочернем процессе теста Bluetooth весь аудиотракт подменён через PATH.
+    #[cfg(all(test, target_os = "linux"))]
+    if std::env::var_os("JARVIS_TEST_BLUETOOTH_DIR").is_some() { return "amixer"; }
     static BIN: OnceLock<&'static str> = OnceLock::new();
     BIN.get_or_init(|| {
         ["/system/workdir/bin/amixer", "/usr/bin/amixer", "/bin/amixer"]
@@ -2834,10 +2841,14 @@ pcm.dmix_spk {
         for station in (0..=100).step_by(5) {
             for from in 0..=100 {
                 for to in 0..=100 {
-                    let result = phone_target(station, from, to);
-                    assert!((0..=100).contains(&result));
-                    assert!(from < to || result <= station);
-                    assert!(from > to || result >= station);
+                    let requested = phone_target(station, from, to);
+                    for whole in [false, true] {
+                        let result = checked_player_volume(requested, station, Some(station), whole, false, Ok)
+                            .unwrap().unwrap();
+                        assert!((0..=100).contains(&result));
+                        assert!(from < to || result <= station);
+                        assert!(from > to || result >= station);
+                    }
                 }
             }
         }

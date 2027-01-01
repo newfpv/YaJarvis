@@ -1103,7 +1103,7 @@ mod tests {
     /// получает отказ, а колонка освобождается не сразу. Маршрут, PATH и микшер общие на весь процесс,
     /// поэтому `play` выполняется в отдельном. Возвращает, что прозвучало: отсчёты слева и справа.
     #[cfg(target_os = "linux")]
-    fn on_bluetooth_speaker(play: impl Fn(&Path)) -> Option<Vec<(i16, i16)>> {
+    fn on_bluetooth_speaker(master: &str, play: impl Fn(&Path)) -> Option<Vec<(i16, i16)>> {
         use std::{fs, os::unix::fs::PermissionsExt, process::Command};
         const DIR: &str = "JARVIS_TEST_BLUETOOTH_DIR";
         if Path::new("/usr/bin/aplay").exists() { return None; } // настоящий звук тесту не нужен
@@ -1117,7 +1117,9 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("jarvis-bt-{}", crate::settings::rand_hex(6)));
         fs::create_dir(&dir).unwrap();
+        let mixer = format!("echo 'Playback {master}'\n");
         for (name, script) in [
+            ("amixer", mixer.as_str()),
             ("dbus-send", "[ -e \"${0%/*}/gone\" ] || echo 'object path \"/org/bluealsa/hci0/dev_AA_BB_CC_DD_EE_FF/a2dpsrc/sink\"'\n"),
             ("aplay", r#"cd "${0%/*}"
 trap : INT
@@ -1169,7 +1171,7 @@ rmdir busy
     #[cfg(target_os = "linux")]
     #[test]
     fn answer_sounds_over_music_on_a_bluetooth_speaker() {
-        let Some(frames) = on_bluetooth_speaker(|dir| {
+        let Some(frames) = on_bluetooth_speaker("255 [100%] [0.00dB]", |dir| {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
             let data = dir.to_owned();
             let music = rt.spawn(async move { check_channels(&data).await });
@@ -1198,7 +1200,8 @@ rmdir busy
     #[test]
     fn answer_sounds_over_a_plugin_stream_on_a_bluetooth_speaker() {
         use base64::{Engine, engine::general_purpose::STANDARD as B64};
-        let Some(frames) = on_bluetooth_speaker(|dir| {
+        // −6,02 дБ: голос и музыка должны ослабнуть вдвое, ровно один раз.
+        let Some(frames) = on_bluetooth_speaker("225 [88%] [-6.02dB]", |dir| {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
             let music = rt.spawn(async {
                 let block = B64.encode([300i16.to_le_bytes(), 500i16.to_le_bytes()].concat().repeat(960));
@@ -1215,8 +1218,8 @@ rmdir busy
             rt.block_on(music).unwrap();
         }) else { return };
         let count = |frame| frames.iter().filter(|&&f| f == frame).count();
-        assert_eq!(count((1300, 1500)), 9_600, "голос поверх музыки");
-        assert_eq!(count((300, 500)), 75 * 960 - 9_600, "музыка без голоса");
+        assert_eq!(count((650, 750)), 9_600, "голос поверх музыки");
+        assert_eq!(count((150, 250)), 75 * 960 - 9_600, "музыка без голоса");
     }
 
     #[test]

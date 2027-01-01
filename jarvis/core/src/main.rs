@@ -82,6 +82,7 @@ mod net;
 mod plugins;
 mod quasar_state;
 mod rules;
+mod audio_tap;
 mod secrets;
 mod session;
 mod settings;
@@ -695,6 +696,37 @@ async fn run(f: Flags, store: settings::Store) {
                     station_diagnostics::inspect(&engine, section, source, limit)
                 })
             },
+            feed_mic: {
+                let cell = engine_cell.clone();
+                Box::new(move |pcm| {
+                    if let Some(e) = cell.get().and_then(std::sync::Weak::upgrade) {
+                        e.mic.feed_external(pcm);
+                    }
+                })
+            },
+            tap_media: {
+                let cell = engine_cell.clone();
+                let hcell = host_cell.clone();
+                Box::new(move |op| {
+                    let Some(e) = cell.get().and_then(std::sync::Weak::upgrade) else { return; };
+                    let Some(host) = hcell.get().and_then(std::sync::Weak::upgrade) else { return; };
+                    let op = op.to_owned();
+                    let rt = e.rt.clone();
+                    rt.spawn(async move {
+                        let cmd = if op == "play_pause" {
+                            if e.music.phone_command("toggle").await.is_some() {
+                                host.emit_event(json!({"type": "music.state", "playing": e.music.playing()}));
+                                return;
+                            }
+                            if e.music.local_playing() { "pause" } else { "resume" }
+                        } else { &op };
+                        if e.music.transport(&host, cmd, Value::Null).await.is_err() {
+                            log::info!("audio.tap: команда {cmd} не выполнена");
+                        }
+                        host.emit_event(json!({"type": "music.state", "playing": e.music.playing()}));
+                    });
+                })
+            },
             transcribe: {
                 let cell = engine_cell.clone();
                 Box::new(move |audio_b64, format, language| {
@@ -1302,6 +1334,17 @@ async fn run(f: Flags, store: settings::Store) {
             },
             move || e_scale.upgrade().map_or(1.0, |e| e.alarm_music_gain_scale()),
         );
+        #[cfg(unix)]
+        {
+            let mut music_rx = music.playback_changes();
+            let host_ev = engine.host.clone();
+            tokio::spawn(async move {
+                while music_rx.changed().await.is_ok() {
+                    let playing = *music_rx.borrow_and_update();
+                    host_ev.emit_event(json!({"type": "music.state", "playing": playing}));
+                }
+            });
+        }
         let e = Arc::downgrade(&engine);
         let duck_store = store.clone();
         music::alice_duck_loop(

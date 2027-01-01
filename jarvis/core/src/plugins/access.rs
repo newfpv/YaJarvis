@@ -93,6 +93,9 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "dialog.complete" => ("dialog.complete", Info, "Ответ с задержкой", "Может вернуться с результатом позже"),
         "journal.write" => ("journal.write", Warn, "Записи в ленту чата", "Может добавлять в чат веб-панели заметки со своим именем. Они не попадают в историю и память ассистента"),
         "music.pcm" => ("music.pcm", Info, "Звук колонки", "Играет через колонку"),
+        "music.state" => ("music.state", Info, "Состояние плеера", "Узнаёт, играет ли музыка"),
+        "audio.tap" => ("audio.tap", Danger, "Звук и микрофон колонки",
+            "Получает звук воспроизведения, управляет плеером и выбирает выходы. Для внешнего микрофона нужно отдельное разрешение начинать диалог"),
         _ => return None,
     })
 }
@@ -503,6 +506,15 @@ mod tests {
         }
         assert!(checked.len() > 15, "{checked:?}");
         for right in checked { assert!(describe(&right, false).is_some(), "нет описания для {right}"); }
+    }
+
+    #[test]
+    fn adding_an_audio_tap_requires_a_new_installation_consent() {
+        let before = scan(&manifest("rust", &["music.pcm"]), &[]);
+        let after = scan(&manifest("rust", &["music.pcm", "audio.tap", "music.state"]), &[]);
+        let extra = wider(&before, &after);
+        assert_eq!(ids(&extra.access), ["audio.tap"]);
+        assert_eq!(extra.access[0].level, Danger);
     }
 
     #[test]

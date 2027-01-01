@@ -2161,6 +2161,14 @@ pub(crate) fn physical_snapshot() -> Value {
     })
 }
 
+/// Плагин сам управляет виртуальными узлами. Обратный RPC к нему здесь
+/// заблокировал бы клиента, который ждёт ответа на outputs.set.
+pub(crate) async fn set_plugin_outputs(params: &Value) -> ResultMsg<Value> {
+    let app = app().ok_or_else(|| LOST.to_string())?;
+    crate::web::apply_output_command(&app.store, None, params).await?;
+    Ok(physical_snapshot())
+}
+
 pub(crate) async fn set_output_order(raw: &[String]) -> ResultMsg<Value> {
     let app = app().ok_or_else(|| LOST.to_string())?;
     let order = sanitize_output_order(raw);
@@ -3156,11 +3164,11 @@ fn sound_target(cmd: &str) -> bool {
 }
 
 fn intent(text: &str) -> Option<ResultMsg<(Peer, &'static str, String)>> {
-    intent_in(text, crate::bluetooth::is_source_mode())
+    intent_in(text, crate::bluetooth::is_source_mode() || crate::audio_tap::is_active())
 }
 
-/// `bluetooth` — Станция отдаёт звук Bluetooth-колонке (режим «Передача»).
-fn intent_in(text: &str, bluetooth: bool) -> Option<ResultMsg<(Peer, &'static str, String)>> {
+/// `external_outputs` — есть внешние выходы вне списка дома (Bluetooth «Передача» или `audio.tap`).
+fn intent_in(text: &str, external_outputs: bool) -> Option<ResultMsg<(Peer, &'static str, String)>> {
     let clean=voice::clean(text);
     let cmd=clean.as_str();
     let all = broadcast_request(cmd);
@@ -3195,8 +3203,8 @@ fn intent_in(text: &str, bluetooth: bool) -> Option<ResultMsg<(Peer, &'static st
     if found.is_empty() && let Some(next)=voice::resume(cmd,&list) {return Some(Ok(next));}
     if found.is_empty() && let Some(next)=voice::resume(cmd,std::slice::from_ref(&me)) {return Some(Ok(next));}
     // Станции без имени зовутся просто «Колонка», и «перенеси музыку на колонку» подходит им всем сразу.
-    // Рядом с Bluetooth-колонкой это не уточнить: кого имели в виду, решит модель.
-    if bluetooth && found.len() > 1
+    // Рядом с внешним выходом (Bluetooth / audio.tap) это не уточнить: кого имели в виду, решит модель.
+    if external_outputs && found.len() > 1
         && found.iter().all(|(p, op, _)| matches!(*op, "move" | "play_there") && norm_text(&p.who.name) == "колонка")
     {
         return None;
@@ -3287,8 +3295,8 @@ fn intent_in(text: &str, bluetooth: bool) -> Option<ResultMsg<(Peer, &'static st
             || matches!(w.as_slice(), [.., unit, name] if recipient(name) &&
                 (unit.starts_with("минут") || unit.starts_with("секунд") || unit.starts_with("час")))
     });
-    // Незнакомая колонка для музыки может быть Bluetooth-колонкой: её подключает модель.
-    if found.is_empty() && bluetooth && sound_target(cmd) {
+    // Незнакомая колонка для музыки может быть Bluetooth- или виртуальной колонкой: её подключает модель/плагин.
+    if found.is_empty() && external_outputs && sound_target(cmd) {
         return None;
     }
     if found.is_empty()
@@ -3769,6 +3777,8 @@ mod tests {
         network.peers.insert(lite.who.id.clone(), lite.clone());
         assert!(NET.lock().unwrap().replace(network).is_none());
         let _reset = Reset;
+        // Isolate from concurrent audio_tap tests toggling global ACTIVE.
+        let intent = |phrase: &str| intent_in(phrase, false);
         for (phrase, op, arg) in [
             (
                 "Джарвис, передай Лайт: иди кушать!",

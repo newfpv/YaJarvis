@@ -231,6 +231,7 @@ async fn launch_rpc(
     let output_stream = Arc::new(tokio::sync::Mutex::new(None));
     let ring = super::ring::Lifetime::new(manifest.permissions.iter().any(|p| p == super::ring::PERMISSION));
     let ring_client = ring.0.clone();
+    let tap_session = Arc::new(tokio::sync::Mutex::new(None));
     let port = manifest.permissions.iter().any(|p| p == "dialog.complete")
         .then(|| Arc::new(crate::deferred::Port::default()));
     let callback = port.as_ref().map(Arc::downgrade);
@@ -246,7 +247,7 @@ async fn launch_rpc(
                 return Box::pin(async move { result });
             }
             let callback = callback.clone();
-            let (host, m, output_stream, ring) = (host.clone(), m.clone(), output_stream.clone(), ring_client.clone());
+            let (host, m, output_stream, ring, tap_session) = (host.clone(), m.clone(), output_stream.clone(), ring_client.clone(), tap_session.clone());
             Box::pin(async move {
                 let host = host.upgrade().ok_or("Ядро завершилось")?;
                 if method == "dialog.complete" {
@@ -255,7 +256,7 @@ async fn launch_rpc(
                         log::warn!("deferred: stage=rejected reason={reason}");
                     });
                 }
-                host.plugin_rpc_with_runtime(&m, Some(&output_stream), Some(&ring), &method, params).await
+                host.plugin_rpc_with_runtime(&m, Some(&output_stream), Some(&ring), Some(&tap_session), &method, params).await
             })
         }),
     );
@@ -920,6 +921,21 @@ fn main() -> io::Result<()> {
             write(&mut out, &format!(r#"{{"id":{id},"result":{{"api":2,"tools":[{{"type":"function","name":"ask_core","description":"x","parameters":{{"type":"object"}}}}]}}}}"#))?;
         } else if req.contains("\"method\":\"llm.chat\"") && req.contains("\"model\":\"plugin-model\"") {
             write(&mut out, &format!(r#"{{"id":{id},"result":"plugin reply"}}"#))?;
+        } else if req.contains("\"method\":\"probe.open\"") {
+            write(&mut out, r#"{"id":907,"method":"audio.tap.open","params":null}"#)?;
+            let reply = read(&mut input)?;
+            write(&mut out, &format!(r#"{{"id":{id},"result":{reply}}}"#))?;
+        } else if req.contains("\"method\":\"probe.route\"") {
+            write(&mut out, r#"{"id":908,"method":"audio.tap.route","params":{"voice":{"local":false,"tap":true}}}"#)?;
+            let reply = read(&mut input)?;
+            write(&mut out, &format!(r#"{{"id":{id},"result":{reply}}}"#))?;
+        } else if req.contains("\"method\":\"probe.exit\"") {
+            return Ok(());
+        } else if req.contains("\"method\":\"audio.outputs\"") {
+            write(&mut out, &format!(r#"{{"id":{id},"result":{{"active_local":true,"active_node_ids":[],"outputs":[{{"kind":"node","id":"node:desk","node_id":"desk","online":true,"label":"Desk"}}]}}}}"#))?;
+        } else if req.contains("\"method\":\"audio.set_virtual\"") {
+            assert!(req.contains("\"node_ids\":[\"desk\"]") && req.contains("\"local\":false"));
+            write(&mut out, &format!(r#"{{"id":{id},"result":{{"active_local":false,"active_node_ids":["desk"],"outputs":[{{"kind":"node","id":"node:desk","node_id":"desk","online":true,"label":"Desk"}}]}}}}"#))?;
         } else if req.contains("\"method\":\"shutdown\"") {
             write(&mut out, &format!(r#"{{"id":{id},"result":null}}"#))?;
             return Ok(());
@@ -1038,10 +1054,50 @@ fn main() -> io::Result<()> {
         next.stop().await;
         assert_eq!(stale.call("led.rgb.capabilities", Value::Null), Err("plugin_stopped".into()));
 
+        #[cfg(unix)]
+        audio_bridge_lifetime(&dir, manifest.clone()).await;
         subscription_routing(&dir, manifest.clone()).await;
         // Reuse the fixture for the first start of a deferred network provider.
         settings_during_start(&dir, manifest).await;
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    async fn audio_bridge_lifetime(dir: &Path, mut manifest: Manifest) {
+        use super::super::{Hooks, Host, Plugin, Runtime};
+        use crate::{audio_tap as tap, bluetooth::AudioRole};
+        let _guard = tap::TEST_LOCK.lock().await;
+        let host = Host::new(dir.into(), Hooks::default());
+        manifest.kind = "rust".into();
+        manifest.provides = vec![tap::CAPABILITY_TAP.into(), tap::CAPABILITY_OUTPUTS.into()];
+        manifest.permissions = vec![tap::PERMISSION.into()];
+        let process = Process::start(&manifest, dir, Arc::downgrade(&host), Value::Null, Map::new()).await.unwrap();
+        host.inner.lock().unwrap().plugins.insert(manifest.id.clone(), Plugin {
+            manifest, dir:dir.into(),rt:Some(Runtime::Process(process.clone())),err:String::new(),
+        });
+        let wait = Duration::from_secs(3);
+        let reply = process.request("probe.open", Value::Null, wait).await.unwrap();
+        let path = Path::new(reply["result"]["socket"].as_str().unwrap());
+        let _client = std::os::unix::net::UnixStream::connect(path).unwrap();
+        let reply = process.request("probe.route", Value::Null, wait).await.unwrap();
+        assert_eq!(reply["result"]["voice"]["tap"], true);
+        tokio::time::timeout(wait, async {
+            while tap::voice_route(AudioRole::Voice).local {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        let store = crate::settings::Store::open(dir.join("bridge-settings.json")).unwrap();
+        let snap = crate::web::apply_bridge_output_command(&store, &host, &json!({"target":"node:desk"})).await.unwrap();
+        assert_eq!(snap["active_ids"], json!(["node:desk"]));
+        assert!(process.request("probe.exit", Value::Null, wait).await.is_err());
+        tokio::time::timeout(wait, async {
+            while tap::is_active() || path.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(tap::voice_route(AudioRole::Voice), tap::ChannelRoute::default());
+        process.stop().await;
+        assert!(host.audio_outputs_peer().is_none());
     }
 
     async fn subscription_routing(dir: &Path, mut manifest: Manifest) {

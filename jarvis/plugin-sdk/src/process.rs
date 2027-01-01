@@ -170,6 +170,26 @@ impl HostLink {
             .await?;
         Ok(reply["result"].as_str().unwrap_or_default().to_owned())
     }
+    /// Открыть приватный UNIX-сокет внешнего аудио (`provides: ["audio_tap"]`, `permissions: ["audio.tap"]`).
+    pub async fn audio_tap_open(&self) -> Result<String, String> {
+        let reply = self
+            .call("audio.tap.open", Value::Null, std::time::Duration::from_secs(5))
+            .await?;
+        reply["socket"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "Ядро не вернуло путь сокета audio.tap".into())
+    }
+    /// Задать маршруты каналов (`voice`, `cue`, `music`: `{local?: bool, tap?: bool}`).
+    pub async fn audio_tap_route(&self, routes: Value) -> Result<Value, String> {
+        self.call("audio.tap.route", routes, std::time::Duration::from_secs(5)).await
+    }
+    /// Закрыть сессию `audio.tap` и вернуть воспроизведение на локальный динамик.
+    pub async fn audio_tap_close(&self) -> Result<(), String> {
+        self.call("audio.tap.close", Value::Null, std::time::Duration::from_secs(5))
+            .await
+            .map(|_| ())
+    }
 }
 
 /// Как [`serve`], но по протоколу 2 (`"api": 2` в plugin.json). `start` получает [`HostLink`]

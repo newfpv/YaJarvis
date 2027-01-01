@@ -48,6 +48,7 @@ mod talk;
 pub(crate) mod tls;
 mod ui;
 mod update;
+mod virtual_outputs;
 mod vpn;
 
 use crate::{plugins::Host, settings::Store, vpn::Proxy};
@@ -1072,64 +1073,71 @@ fn set_bt_music_route(store: &crate::settings::Store, enabled: bool) -> Result<(
     Ok(())
 }
 
-async fn audio_bridge_outputs(State(_app): State<App>) -> Response {
+async fn audio_bridge_outputs(State(app): State<App>) -> Response {
+    let bridge = virtual_outputs::Outputs::load(app.plugins.audio_outputs_peer()).await.ok().flatten();
     let house = crate::multiroom::house::physical_snapshot();
-    let bt_state = crate::bluetooth::output_picker_state();
-    reply(StatusCode::OK, merge_outputs_snapshot(&house, None, Some(&bt_state)))
+    let bt = crate::bluetooth::output_picker_state();
+    reply(StatusCode::OK, merge_outputs_snapshot(&house, bridge.as_ref().map(|b| &b.state), Some(&bt)))
 }
 
 pub(crate) async fn apply_bridge_output_command(
-    store: &crate::settings::Store,
-    _plugins: &crate::plugins::Host,
-    v: &Value,
+    store: &Store, plugins: &Host, v: &Value,
 ) -> Result<Value, String> {
-    // Serialize the group change and the routing preference across panel clients.
+    apply_output_command(store, Some(plugins), v).await
+}
+
+pub(crate) async fn apply_output_command(
+    store: &Store, plugins: Option<&Host>, v: &Value,
+) -> Result<Value, String> {
+    use virtual_outputs::Outputs;
+    // Обратный вызов из плагина не должен ждать, пока он сам подтвердит выход.
     static SELECT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _select = SELECT.lock().await;
-    let virt: Option<Value> = None;
-    let bt_state = crate::bluetooth::output_picker_state();
-    let bt = bt_state.active.as_ref();
-    if v.get("leave_follower").and_then(Value::as_bool) == Some(true) {
+    let _select = if plugins.is_some() {
+        SELECT.lock().await
+    } else {
+        SELECT.try_lock().map_err(|_| "Уже идёт переключение выхода.")?
+    };
+    let bridge = Outputs::load(plugins.and_then(Host::audio_outputs_peer)).await?;
+    let virt = bridge.as_ref().map(|b| &b.state);
+    let snap = |house: &Value| {
+        let bt = crate::bluetooth::output_picker_state();
+        merge_outputs_snapshot(house, virt, Some(&bt))
+    };
+    if v["leave_follower"] == true {
         crate::multiroom::house::disconnect_current().await?;
-        let house_after = crate::multiroom::house::physical_snapshot();
-        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref(), Some(&bt_state)));
+        return Ok(snap(&crate::multiroom::house::physical_snapshot()));
     }
-    if let Some(arr) = v.get("order").and_then(Value::as_array) {
-        let ids: Vec<String> = arr
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_string)
-            .collect();
-        let house_after = crate::multiroom::house::set_output_order(&ids).await?;
-        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref(), Some(&bt_state)));
+    if let Some(arr) = v["order"].as_array() {
+        let ids: Vec<_> = arr.iter().filter_map(Value::as_str).map(str::to_string).collect();
+        return Ok(snap(&crate::multiroom::house::set_output_order(&ids).await?));
     }
-    if let Some(enabled) = v.get("sync_volume").and_then(Value::as_bool) {
+    if let Some(enabled) = v["sync_volume"].as_bool() {
         crate::multiroom::house::apply_sync_volume_current(enabled).await?;
-        let house_after = crate::multiroom::house::physical_snapshot();
-        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref(), Some(&bt_state)));
-    }
-    if let Some(stereo) = v.get("stereo").and_then(Value::as_object) {
-        let partner_id = stereo.get("partner_id").and_then(Value::as_str).unwrap_or("");
-        let side = stereo.get("side").and_then(Value::as_str).unwrap_or("");
-        let house_after = crate::multiroom::house::set_stereo_mode(partner_id, side).await?;
-        if side != "off" {
-            set_bt_music_route(store, false)?;
-        }
-        let bt_after = crate::bluetooth::output_picker_state();
-        return Ok(merge_outputs_snapshot(&house_after, virt.as_ref(), Some(&bt_after)));
+        return Ok(snap(&crate::multiroom::house::physical_snapshot()));
     }
     let house = crate::multiroom::house::physical_snapshot();
-    let (want_local, want_house_ids, _want_node_ids, want_bt) =
-        plan_merged_selection(&house, virt.as_ref(), bt, v)?;
-
+    if let Some(stereo) = v["stereo"].as_object() {
+        let partner_id = stereo.get("partner_id").and_then(Value::as_str).unwrap_or("");
+        let side = stereo.get("side").and_then(Value::as_str).unwrap_or("");
+        if side == "off" {
+            return Ok(snap(&crate::multiroom::house::set_stereo_mode(partner_id, side).await?));
+        }
+        return Outputs::switch(bridge.as_ref(), &house, true, true, &[], async {
+            let after = crate::multiroom::house::set_stereo_mode(partner_id, side).await?;
+            set_bt_music_route(store, false)?;
+            Ok(after)
+        }).await;
+    }
+    if !v["target"].is_string() && !v["targets"].is_array() && !v["toggle"].is_string() {
+        return Err("Не указан выход.".into());
+    }
+    let bt_state = crate::bluetooth::output_picker_state();
+    let bt = bt_state.active.as_ref().filter(|_| plugins.is_some());
+    let (want_local, want_house_ids, want_node_ids, want_bt) =
+        plan_merged_selection(&house, virt, bt, v)?;
     let cur_house_local = house["local_active"].as_bool().unwrap_or(true);
     let cur_house_ids: Vec<String> = house["active_peers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
+        .as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
     let stereo_active = house["stereo_side"].as_str().is_some_and(|s| s != "off");
 
     if want_bt {
@@ -1140,32 +1148,33 @@ pub(crate) async fn apply_bridge_output_command(
         {
             return Err("Bluetooth-колонка сейчас не подключена.".into());
         }
-        let house_after = if !cur_house_local || !cur_house_ids.is_empty() || stereo_active {
-            crate::multiroom::house::set_physical_outputs(true, &[]).await?
-        } else {
-            house
-        };
-        if !crate::bluetooth::output_picker_state().active.is_some_and(|target| target.mac == mac) {
-            return Err("Bluetooth-выход изменился. Выберите устройство ещё раз.".into());
-        }
-        set_bt_music_route(store, true)?;
-        let bt_after = crate::bluetooth::output_picker_state();
-        return Ok(merge_outputs_snapshot(&house_after, None, Some(&bt_after)));
+        return Outputs::switch(bridge.as_ref(), &house, true, false, &[], async {
+            if !crate::bluetooth::output_picker_state().active.is_some_and(|target| target.mac == mac) {
+                return Err("Bluetooth-выход изменился. Выберите устройство ещё раз.".into());
+            }
+            let after = if !cur_house_local || !cur_house_ids.is_empty() || stereo_active {
+                crate::multiroom::house::set_physical_outputs(true, &[]).await?
+            } else {
+                house.clone()
+            };
+            if !crate::bluetooth::output_picker_state().active.is_some_and(|target| target.mac == mac) {
+                return Err("Bluetooth-выход изменился. Выберите устройство ещё раз.".into());
+            }
+            set_bt_music_route(store, true)?;
+            Ok(after)
+        }).await;
     }
-
     let phys_changed = want_house_ids != cur_house_ids
-        || (!want_house_ids.is_empty() && want_local != cur_house_local)
-        || (want_house_ids.is_empty() && !cur_house_ids.is_empty());
-
-    let house_after = if phys_changed {
-        crate::multiroom::house::set_physical_outputs(want_local, &want_house_ids).await?
-    } else {
-        house
-    };
-
-    set_bt_music_route(store, false)?;
-    let bt_after = crate::bluetooth::output_picker_state();
-    Ok(merge_outputs_snapshot(&house_after, None, Some(&bt_after)))
+        || (!want_house_ids.is_empty() && want_local != cur_house_local);
+    Outputs::switch(bridge.as_ref(), &house, want_local, !want_house_ids.is_empty(), &want_node_ids, async {
+        let after = if phys_changed {
+            crate::multiroom::house::set_physical_outputs(want_local, &want_house_ids).await?
+        } else {
+            house.clone()
+        };
+        set_bt_music_route(store, false)?;
+        Ok(after)
+    }).await
 }
 
 async fn audio_bridge_set_output(State(app): State<App>, Json(v): Json<Value>) -> Response {

@@ -838,6 +838,12 @@ impl Manifest {
         {
             return Err("Realtime-провайдер — Rust-плагин с api: 2 и собственным id".into());
         }
+        if (self.provides(crate::audio_tap::CAPABILITY_TAP)
+            || self.provides(crate::audio_tap::CAPABILITY_OUTPUTS))
+            && (self.kind != "rust" || self.api != 2)
+        {
+            return Err("audio_tap и audio_outputs — Rust-плагин с api: 2".into());
+        }
         if self.kind == "module" && (self.id != self.main || self.provides != [self.main.clone()]) {
             return Err("Манифест встроенного модуля должен указывать его собственные id, main и provides".into());
         }
@@ -1000,6 +1006,10 @@ pub struct Hooks {
     pub profiles: Box<dyn Fn() -> Vec<Value> + Send + Sync>,
     pub ask: Box<dyn Fn(String, String, bool) -> BoxFut<Result<String, String>> + Send + Sync>,
     pub transcribe: Box<dyn Fn(String, String, Option<String>) -> BoxFut<Result<String, String>> + Send + Sync>,
+    /// Подать кадр PCM (16 кГц моно s16le) с внешнего микрофона.
+    pub feed_mic: Box<dyn Fn(Vec<i16>) + Send + Sync>,
+    /// Управление воспроизведением с пульта аудиомоста.
+    pub tap_media: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 impl Default for Hooks {
@@ -1025,6 +1035,8 @@ impl Default for Hooks {
             profiles: Box::new(Vec::new),
             ask: Box::new(|_, _, _| Box::pin(async { Err("Запросы к ассистенту недоступны".to_string()) })),
             transcribe: Box::new(|_, _, _| Box::pin(async { Err("Распознавание речи недоступно".to_string()) })),
+            feed_mic: Box::new(|_| {}),
+            tap_media: Box::new(|_| {}),
         }
     }
 }
@@ -2531,6 +2543,23 @@ impl Host {
             }
         }
         None
+    }
+
+    /// Список выходов и команду переключения обслуживает одно соединение.
+    /// После перезапуска плагина прежний список нельзя применять к новому.
+    pub(crate) fn audio_outputs_peer(&self) -> Option<jarvis_plugin_sdk::process::rpc::Peer> {
+        let g = self.inner.lock().unwrap();
+        g.plugins.values().find_map(|p| {
+            if !p.manifest.provides(crate::audio_tap::CAPABILITY_OUTPUTS)
+                || !p.manifest.permissions.iter().any(|perm| perm == crate::audio_tap::PERMISSION)
+            {
+                return None;
+            }
+            match p.rt.as_ref() {
+                Some(Runtime::Process(proc)) if proc.running() => proc.peer().map(|(peer, _)| peer),
+                _ => None,
+            }
+        })
     }
 
     /// Быстрые команды плагинов: Some(ответ) — фраза разобрана без модели.

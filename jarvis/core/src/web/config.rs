@@ -51,6 +51,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "wake_interrupt",
         "voice_barge_in",
         "log_stt_text",
+        "classic_native_vad",
         "ignore_mentions",
         "keep_assistant",
         "whisper_reply",
@@ -1026,6 +1027,17 @@ mod tests {
         let mut old = serde_json::to_value(s).unwrap();
         old.as_object_mut().unwrap().remove("log_stt_text");
         assert!(!serde_json::from_value::<Settings>(old).unwrap().log_stt_text);
+    }
+
+    #[test]
+    fn classic_vad_is_opt_in_for_new_and_existing_profiles() {
+        let mut s = Settings::default();
+        assert!(!s.classic_native_vad);
+        patch_settings(&mut s, &json!({"classic_native_vad":true})).unwrap();
+        assert!(s.classic_native_vad);
+        let mut old = serde_json::to_value(&s).unwrap();
+        old.as_object_mut().unwrap().remove("classic_native_vad");
+        assert!(!serde_json::from_value::<Settings>(old).unwrap().classic_native_vad);
     }
 
     #[test]

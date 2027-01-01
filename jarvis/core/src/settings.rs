@@ -1084,6 +1084,8 @@ pub struct Settings {
     pub voice_barge_in: bool,
     #[serde(default)]
     pub log_stt_text: bool,
+    #[serde(default)]
+    pub classic_native_vad: bool,
     /// Молчать, когда имя прозвучало в чужом разговоре: говорят об ассистенте, а не с ним.
     #[serde(default = "default_true")]
     pub ignore_mentions: bool,
@@ -1354,6 +1356,7 @@ impl Default for Settings {
             wake_interrupt: true,
             voice_barge_in: true,
             log_stt_text: false,
+            classic_native_vad: false,
             ignore_mentions: true,
             keep_assistant: true,
             whisper_reply: true,

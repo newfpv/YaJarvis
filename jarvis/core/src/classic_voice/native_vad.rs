@@ -75,7 +75,14 @@ impl Gate {
         self.helper.is_some()
     }
 
-    pub fn accepted(&self) -> bool {
+    // A late decision must still trigger the interruption, exactly once.
+    pub async fn verify(&mut self, pcm: &[i16], tail: Option<usize>) -> (bool, bool) {
+        let previous = self.accepted();
+        let accepted = self.check(pcm, tail).await;
+        (accepted, accepted && !previous)
+    }
+
+    fn accepted(&self) -> bool {
         self.decision == Some(true)
     }
 
@@ -94,7 +101,7 @@ impl Gate {
         self.prefix = prefix;
     }
 
-    pub async fn check(&mut self, pcm: &[i16], trailing_silence: Option<usize>) -> bool {
+    async fn check(&mut self, pcm: &[i16], trailing_silence: Option<usize>) -> bool {
         let Some(helper) = &self.helper else {
             return true;
         };
@@ -302,6 +309,32 @@ mod tests {
             assert_eq!(gate.accepted(), expected);
             gate.reset();
             assert!(!gate.accepted());
+            std::fs::remove_file(gate.helper.unwrap()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn late_confirmation_preserves_the_prefix_and_only_interrupts_once() {
+        for streaming in [false, true] {
+            let mut gate = mock("cat >/dev/null; echo 'HIT <speech_started>'");
+            let mut candidate = super::super::Candidate::Idle;
+            let prefix = [7; 320];
+            let mut pcm = prefix.to_vec();
+            gate.start(prefix.len());
+            if streaming {
+                assert!(!candidate.should_open(true, false, true));
+            }
+            for _ in 0..3 {
+                pcm.extend([11; 320]);
+                assert_eq!(gate.verify(&pcm, None).await, (false, false));
+            }
+            let (ok, onset) = gate.verify(&pcm, Some(0)).await;
+            assert!(ok && onset);
+            if streaming {
+                assert!(candidate.should_open(false, ok, true));
+            }
+            assert_eq!(&pcm[..prefix.len()], &prefix);
+            assert_eq!(gate.verify(&pcm, Some(0)).await, (true, false));
             std::fs::remove_file(gate.helper.unwrap()).unwrap();
         }
     }

@@ -512,13 +512,12 @@ impl Classic {
                         let mut barge_start = if actor.streaming_stt { confirmed && !was_confirmed } else { started };
                         let verified = if gate.enabled() {
                             if started { gate.start(vad.speech.len().saturating_sub(chunk.len())); }
-                            let already_accepted = gate.accepted();
-                            let accepted = confirmed && gate.check(
-                                finished.first().unwrap_or(&vad.speech),
-                                finished.first().map(|_| vad.silence_limit),
-                            ).await;
-                            barge_start = accepted && !already_accepted;
-                            if !vad.speaking {
+                            let (accepted, onset) = if confirmed {
+                                gate.verify(finished.first().unwrap_or(&vad.speech),
+                                    finished.first().map(|_| vad.silence_limit)).await
+                            } else { (false, false) };
+                            barge_start = onset;
+                            if !vad.speaking && (was_speaking || !finished.is_empty()) {
                                 gate.reset();
                                 if !accepted {
                                     stream.take();

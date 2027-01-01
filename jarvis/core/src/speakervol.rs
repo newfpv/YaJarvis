@@ -2084,11 +2084,11 @@ pub fn set_alice_volume(lvl: i64) -> Result<(), String> {
     Ok(())
 }
 
-fn set_volume_internal(lvl: i64, refuse_alarm: bool) -> Result<(), String> {
+fn set_volume_internal(lvl: i64, refuse_temporary: bool) -> Result<(), String> {
     let clamped = lvl.clamp(0, 10);
     let _write = VOLUME_WRITE.lock().unwrap();
-    if refuse_alarm && is_alarm_vol_active() {
-        return Err("громкость сейчас у будильника".into());
+    if refuse_temporary && (is_alarm_vol_active() || is_announce_vol_active()) {
+        return Err("громкость сейчас у будильника или объявления".into());
     }
     apply_volume_level(clamped)
 }

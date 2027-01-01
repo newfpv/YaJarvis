@@ -88,6 +88,7 @@
   import SystemSounds from "./SystemSounds.svelte";
   import HearingWizard from "./HearingWizard.svelte";
   import BluetoothCard from "./BluetoothCard/BluetoothCard.svelte";
+  import WifiManager from "./WifiManager.svelte";
   import { untilText } from "#helpers/clock.js";
   import { api, toast } from "#helpers/core.js";
   import { S, reload } from "#state/panelState.js";
@@ -242,22 +243,6 @@
   }
 
   let rebooting = $state(false);
-  let wifiApStarting = $state(false);
-  async function startWifiAp() {
-    if (wifiApStarting) return;
-    if (!await ask("Включить точку доступа YaJarvis-Setup? Колонка временно отключится от текущего Wi-Fi (до 10 минут или до выбора новой сети).")) {
-      return;
-    }
-    wifiApStarting = true;
-    try {
-      const res = await api("POST", "/api/wifi/setup/start");
-      toast(`Точка доступа ${res?.ssid || "YaJarvis-Setup"} запускается — подключитесь с телефона к ней`);
-    } catch (error) {
-      toast(error.message, true);
-    } finally {
-      wifiApStarting = false;
-    }
-  }
   async function saveNoAlice(value) {
     if (value && !await ask("Выключить Алису? Таймеры и громкость перейдут к Джарвису. Вместе с Алисой на колонке остановится хаб умного дома Яндекса: устройства Zigbee и Matter, подключённые через эту колонку, будут не в сети, пока режим включён. Джарвис перезапустится, это займёт около 20 секунд.")) {
       return;
@@ -479,6 +464,7 @@
 
 
 {#snippet wifiSetupFields()}
+  <WifiManager localDomain={state.speaker?.local_domain || ""} panelPort={state.speaker?.panel_port || 0} />
   <div class="f">
     <label for="s-local-domain">Локальный домен (.local)</label>
     <input id="s-local-domain" type="text" value={settings.local_domain || ""} disabled={pending.has("local_domain")}
@@ -542,13 +528,6 @@
     <label for="s-dns-servers">Свои DNS-серверы</label>
     <input id="s-dns-servers" type="text" value={settings.dns_servers || ""} disabled={pending.has("dns_servers") || dnsBackend === "none"}
       placeholder={dnsDoh ? "1.1.1.1, tls://1.1.1.1#cloudflare-dns.com или https://cloudflare-dns.com/dns-query" : dnsDot ? "1.1.1.1 или tls://1.1.1.1#cloudflare-dns.com" : "1.1.1.1, 8.8.8.8"} autocomplete="off" spellcheck="false" onchange={(event) => saveText(event, "dns_servers")}>
-  </div>
-  <div class="f">
-    <label for="wifi-ap">Другая сеть Wi-Fi</label>
-    <button id="wifi-ap" type="button" class="btn" disabled={wifiApStarting} onclick={startWifiAp}>
-      {wifiApStarting ? "Включаю…" : "Включить точку доступа"}
-    </button>
-    <small>Колонка включит сеть YaJarvis-Setup для настройки. То же — 5 нажатий кнопки микрофона.</small>
   </div>
 {/snippet}
 

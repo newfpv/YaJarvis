@@ -1198,13 +1198,18 @@ rmdir busy
         }
     }
 
-    /// 0,2 с голоса: ровно 1000 в обоих каналах.
+    // A test note now crosses 1000 on its own. Use a voice marker above
+    // either note's peak in the mixing test, without changing production gain.
     #[cfg(target_os = "linux")]
-    fn answer(dir: &Path) -> Arc<crate::audio::Player> {
+    const VOICE_MARKER: i16 = 8000;
+
+    /// 0,2 с голоса с постоянным уровнем в обоих каналах.
+    #[cfg(target_os = "linux")]
+    fn answer(dir: &Path, marker: i16) -> Arc<crate::audio::Player> {
         let player = crate::audio::Player::new(dir, Box::new(|| 50), Box::new(|| 1.0));
         player.start(48_000).unwrap();
         player.set_direct(true);
-        for _ in 0..10 { player.write(&[1000; 960]).unwrap(); }
+        for _ in 0..10 { player.write(&[marker; 960]).unwrap(); }
         assert!(!player.moved());
         assert_eq!(player.delay(), crate::bluetooth::mix::DELAY);
         player.finish_checked(Duration::from_secs(3)).unwrap();
@@ -1220,7 +1225,7 @@ rmdir busy
             let music = rt.spawn(async move { check_channels(&data).await });
             speaker_busy(dir, true);
             std::thread::sleep(Duration::from_millis(500));
-            let player = answer(dir);
+            let player = answer(dir, VOICE_MARKER);
             rt.block_on(music).unwrap().unwrap();
             // Колонку отключили посреди разговора: следующая реплика должна открыть другой выход.
             player.start(48_000).unwrap();
@@ -1230,9 +1235,9 @@ rmdir busy
         }) else { return };
         // Музыка — ноты то слева, то справа.
         let near = |v: i16, level: i32| (i32::from(v) - level).abs() <= 8;
-        let voice: Vec<usize> = (0..frames.len()).filter(|&i| near(frames[i].0, 1000) || near(frames[i].1, 1000)).collect();
+        let voice: Vec<usize> = (0..frames.len()).filter(|&i| near(frames[i].0, i32::from(VOICE_MARKER)) || near(frames[i].1, i32::from(VOICE_MARKER))).collect();
         assert!((9_000..11_000).contains(&voice.len()), "голоса {} отсчётов из 9600", voice.len());
-        let mixed = voice.iter().filter(|&&i| !near(frames[i].0, 1000) || !near(frames[i].1, 1000)).count();
+        let mixed = voice.iter().filter(|&&i| !near(frames[i].0, i32::from(VOICE_MARKER)) || !near(frames[i].1, i32::from(VOICE_MARKER))).count();
         assert!(mixed > 4_000, "музыка под голосом молчит: {mixed}");
         let after = frames[voice[voice.len() - 1]..].iter().filter(|f| !near(f.0, 0) || !near(f.1, 0)).count();
         assert!(after > 10_000, "музыка не продолжилась: {after}");
@@ -1257,7 +1262,7 @@ rmdir busy
             });
             speaker_busy(dir, true);
             std::thread::sleep(Duration::from_millis(400));
-            answer(dir);
+            answer(dir, 1000);
             rt.block_on(music).unwrap();
         }) else { return };
         let count = |frame| frames.iter().filter(|&&f| f == frame).count();

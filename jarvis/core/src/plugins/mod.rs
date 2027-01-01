@@ -1012,6 +1012,7 @@ pub struct Hooks {
     pub feed_mic: Box<dyn Fn(Vec<i16>) + Send + Sync>,
     /// Управление воспроизведением с пульта аудиомоста.
     pub tap_media: Box<dyn Fn(&str) + Send + Sync>,
+    pub mdns: Option<Arc<crate::mdns::MdnsResponder>>,
     pub system_volume: Box<dyn Fn(crate::speakervol::plugin::Request) -> Result<crate::speakervol::plugin::State, String> + Send + Sync>,
     pub share_volume: Box<dyn Fn(i64) + Send + Sync>,
     pub source_status: Box<dyn Fn() -> Value + Send + Sync>,
@@ -1042,6 +1043,7 @@ impl Default for Hooks {
             transcribe: Box::new(|_, _, _| Box::pin(async { Err("Распознавание речи недоступно".to_string()) })),
             feed_mic: Box::new(|_| {}),
             tap_media: Box::new(|_| {}),
+            mdns: None,
             system_volume: Box::new(|_| Err("Громкость колонки недоступна".into())),
             share_volume: Box::new(|_| {}),
             source_status: Box::new(|| json!({})),

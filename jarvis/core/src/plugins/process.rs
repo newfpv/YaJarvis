@@ -209,6 +209,7 @@ fn valid_tools(init: &Value) -> Vec<Value> {
 struct Resources {
     ring: super::ring::Lifetime,
     sources: Option<super::sources::Lifetime>,
+    mdns: Option<Arc<crate::mdns::Registration>>,
 }
 
 /// Запуск плагина api 2: процесс, двусторонний канал и рукопожатие `init`.
@@ -238,6 +239,8 @@ async fn launch_rpc(
     let ring_client = ring.0.clone();
     let sources = super::sources::Lifetime::new(manifest, host.clone());
     let session = sources.as_ref().map(|s| s.session.clone());
+    let mdns = host.upgrade().and_then(|h| h.hooks.mdns.as_ref()?.registration(manifest));
+    let registration = mdns.as_ref().map(Arc::downgrade);
     let tap_session = Arc::new(tokio::sync::Mutex::new(None));
     let port = manifest.permissions.iter().any(|p| p == "dialog.complete")
         .then(|| Arc::new(crate::deferred::Port::default()));
@@ -252,6 +255,13 @@ async fn launch_rpc(
                 let result = deltas.as_ref().ok_or_else(|| "permission_denied".to_owned())
                     .and_then(|streams| streams.delta(&params));
                 return Box::pin(async move { result });
+            }
+            if matches!(method.as_str(), "mdns.advertise" | "mdns.withdraw") {
+                let registration = registration.clone();
+                return Box::pin(async move {
+                    let owner = registration.and_then(|w| w.upgrade()).ok_or("Нет доступа к mDNS")?;
+                    owner.call(&method, &params)
+                });
             }
             let session = session.clone();
             let callback = callback.clone();
@@ -289,7 +299,7 @@ async fn launch_rpc(
         Ok(init) if init["api"] == RPC_API => {
             let connection = Connection { peer, streams, stream_lock: Arc::default(), ring: ring.0.clone(), port };
             if let Some(s) = &sources { s.bind(connection.peer.clone()); }
-            Ok((child, group, connection, init, Resources { ring, sources }))
+            Ok((child, group, connection, init, Resources { ring, sources, mdns }))
         }
         other => {
             ring.0.close();
@@ -512,6 +522,7 @@ impl Process {
                 };
                 resources.ring.0.close();
                 resources.sources.take();
+                resources.mdns.take();
                 *supervised.lock().unwrap() = None;
                 if stop_requested {
                     let _ = peer.call("shutdown", Value::Null, Duration::from_millis(600)).await;
@@ -956,6 +967,17 @@ fn main() -> io::Result<()> {
             write(&mut out, &format!(r#"{{"id":{id},"result":true}}"#))?;
         } else if req.contains("\"method\":\"probe.changes\"") {
             write(&mut out, &format!(r#"{{"id":{id},"result":{changes}}}"#))?;
+        } else if req.contains("\"method\":\"probe.mdns\"") {
+            write(&mut out, r#"{"id":911,"method":"net.status","params":null}"#)?;
+            let status = read(&mut input)?;
+            let network = status.contains("\"ipv4\":null") && !status.contains("\"ssid\"");
+            write(&mut out, r#"{"id":912,"method":"mdns.advertise","params":{"service":"_demo._tcp","instance":"Test","port":7000}}"#)?;
+            let published = read(&mut input)?.contains("\"ok\":true");
+            write(&mut out, &format!(r#"{{"id":{id},"result":[{network},{published}]}}"#))?;
+        } else if req.contains("\"method\":\"net.changed\"") {
+            assert!(req.contains("\"subnet\":null") && !req.contains("\"ssid\""));
+            changes += 1;
+            write(&mut out, &format!(r#"{{"id":{id},"result":true}}"#))?;
         } else if req.contains("\"method\":\"probe.source\"") {
             write(&mut out, r#"{"id":909,"method":"system.source.register","params":{"kind":"dlna","state":"playing","capabilities":["pause"]}}"#)?;
             let registered = read(&mut input)?;
@@ -1103,6 +1125,7 @@ fn main() -> io::Result<()> {
 
         #[cfg(unix)]
         audio_bridge_lifetime(&dir, manifest.clone()).await;
+        mdns_lifetime(&dir, manifest.clone()).await;
         source_lifetime(&dir, manifest.clone()).await;
         volume_event_delivery(&dir, manifest.clone()).await;
         subscription_routing(&dir, manifest.clone()).await;
@@ -1147,6 +1170,49 @@ fn main() -> io::Result<()> {
         assert_eq!(tap::voice_route(AudioRole::Voice), tap::ChannelRoute::default());
         process.stop().await;
         assert!(host.audio_outputs_peer().is_none());
+    }
+
+    async fn mdns_lifetime(dir: &Path, mut manifest: Manifest) {
+        use super::super::{Hooks, Host, Plugin, Runtime};
+        let store = crate::settings::Store::open(dir.join("mdns-test.json")).unwrap();
+        let mdns = crate::mdns::MdnsResponder::new(store);
+        let host = Host::new(dir.into(), Hooks { mdns: Some(mdns.clone()), ..Hooks::default() });
+        let wait = Duration::from_secs(3);
+        manifest.kind = "rust".into();
+        for (permission, publish, crash) in [
+            ("music.pcm", false, false), ("network", false, false),
+            ("system.mdns", true, true), ("system.mdns", true, false),
+        ] {
+            manifest.permissions = vec![permission.into()];
+            let process = Process::start(&manifest, dir, Arc::downgrade(&host), Value::Null, Map::new()).await.unwrap();
+            host.inner.lock().unwrap().plugins.insert(manifest.id.clone(), Plugin {
+                manifest: manifest.clone(), dir: dir.into(), rt: Some(Runtime::Process(process.clone())), err: String::new(),
+            });
+            let allowed = publish || permission == "network";
+            assert_eq!(process.request("probe.mdns", Value::Null, wait).await.unwrap(), json!([allowed, publish]));
+            assert_eq!(mdns.service_count(), usize::from(publish));
+            host.publish_net_changed(mdns.net_status());
+            if allowed {
+                tokio::time::timeout(wait, async {
+                    while process.request("probe.changes", Value::Null, wait).await.unwrap() != 1 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }).await.unwrap();
+            } else {
+                assert_eq!(process.request("probe.changes", Value::Null, wait).await.unwrap(), 0);
+            }
+            if crash {
+                assert!(process.request("probe.exit", Value::Null, wait).await.is_err());
+            } else {
+                process.stop().await;
+            }
+            tokio::time::timeout(wait, async {
+                while mdns.service_count() != 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+            if crash { process.stop().await; }
+        }
     }
 
     async fn source_lifetime(dir: &Path, mut manifest: Manifest) {

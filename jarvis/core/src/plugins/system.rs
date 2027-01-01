@@ -151,6 +151,10 @@ impl Host {
         }
     }
 
+    pub(crate) fn publish_net_changed(&self, info: Value) {
+        self.push_event(None, "net.changed", &["network", "system.mdns"], |_| info.clone());
+    }
+
     pub(crate) fn start_volume_events(self: &Arc<Self>) {
         // Уведомления приходят и из потоков без Tokio. Под блокировкой
         // микшера сохраняем только последнее значение, без обхода плагинов.
@@ -250,6 +254,29 @@ mod tests {
             permissions: vec![VOLUME.into()],
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn net_status_and_events_require_the_same_permissions() {
+        let dir = std::env::temp_dir().join(format!("mdns-status-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let host = Host::new(dir.clone(), Hooks {
+            mdns: Some(crate::mdns::MdnsResponder::new(store)),
+            ..Hooks::default()
+        });
+        for (kind, api, right, allowed) in [
+            ("rust", 2, "network", true), ("rust", 2, "system.mdns", true),
+            ("rust", 1, "network", false), ("lua", 2, "system.mdns", false),
+            ("rust", 2, "system.volume", false),
+        ] {
+            let m = Manifest {kind: kind.into(), api, permissions: vec![right.into()], ..manifest()};
+            assert_eq!(subscribed(&m, None, &["network", "system.mdns"]), allowed);
+            assert_eq!(host.plugin_rpc(&m, "net.status", Value::Null).await.is_ok(), allowed);
+            // Без живого процесса право само по себе не даёт опубликовать сервис.
+            assert!(host.plugin_rpc(&m, "mdns.advertise", Value::Null).await.is_err());
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

@@ -317,6 +317,9 @@ impl Host {
     ) -> Result<Value, String> {
         let has = |p: &str| m.permissions.iter().any(|x| x == p);
         match method {
+            "net.status" if m.kind == "rust" && m.api == 2 && (has("network") || has("system.mdns")) => {
+                Ok(self.hooks.mdns.as_ref().ok_or("mDNS недоступен")?.net_status())
+            }
             "system.volume.get" | "system.volume.set" | "system.volume.mute"
                 if m.kind == "rust" && m.api == 2 && has("system.volume") =>
             {

@@ -64,7 +64,7 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "events" => ("events", Warn, "Ход разговора", "Узнаёт, когда вы говорите с ассистентом, и может получить текст ваших фраз"),
         "say" => ("say", Warn, "Голос колонки", "Может говорить вслух и включать свои звуки"),
         "notify" => ("notify", Info, "Отложенные уведомления", "Может оставлять записи до вопроса «что нового». Сама колонка вслух не заговорит"),
-        "network" if rust => ("network", Warn, "Интернет", "Обменивается данными с сайтами. Адреса колонка не ограничивает"),
+        "network" if rust => ("network", Warn, "Интернет", "Обменивается данными с сайтами без ограничения адресов. Видит локальный адрес и подсеть колонки"),
         "network" => ("network", Warn, "Интернет", "Обменивается данными только с этими адресами"),
         "udp" => ("udp", Warn, "Устройства в домашней сети", "Отправляет им сообщения напрямую"),
         "storage" => ("storage", Info, "Своё хранилище", "Запоминает свои данные на колонке, до 256 КБ"),
@@ -78,6 +78,8 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "speaker.volume.sync" => ("speaker.volume.sync", Warn, "Управление громкостью колонки",
             "Может читать и менять общую громкость колонки, включая голос ассистента, с внешнего пульта"),
         "speaker.volume" => ("speaker.volume", Info, "Громкость колонки", "Узнаёт, когда вы меняете громкость"),
+        "system.mdns" => ("system.mdns", Warn, "Видимость в домашней сети",
+            "Видит адрес и подсеть колонки. Может объявлять свои сервисы другим устройствам в домашней сети"),
         "system.source" => ("system.source", Warn, "Внешние плееры",
             "Видит названия треков, состояние разговора и звонка. Может переключать воспроизведение между внешними плеерами"),
         "system.volume" => ("system.volume", Warn, "Управление звуком колонки",
@@ -510,6 +512,16 @@ mod tests {
         }
         assert!(checked.len() > 15, "{checked:?}");
         for right in checked { assert!(describe(&right, false).is_some(), "нет описания для {right}"); }
+    }
+
+    #[test]
+    fn mdns_requires_consent_even_with_network_access() {
+        let before = scan(&manifest("rust", &["network"]), &[]);
+        let after = scan(&manifest("rust", &["network", "system.mdns"]), &[]);
+        let extra = wider(&before, &after);
+        assert_eq!(ids(&extra.access), ["system.mdns"]);
+        assert_eq!(extra.access[0].level, Warn);
+        assert!(wider(&after, &after).is_empty());
     }
 
     #[test]

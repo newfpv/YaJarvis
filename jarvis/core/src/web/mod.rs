@@ -108,7 +108,7 @@ impl Web {
     ) -> App {
         let telemetry = crate::telemetry::Telemetry::start(data_dir.clone());
         let updater = crate::updates::Updater::new(data_dir.clone(), store.clone(), plugins.clone());
-        let mdns = crate::mdns::MdnsResponder::new(store.clone());
+        let mdns = plugins.hooks.mdns.clone().unwrap_or_else(|| crate::mdns::MdnsResponder::new(store.clone()));
         let tls = Arc::new(tls::TlsState::load_or_create(&data_dir, &mdns.active_domain()));
         let sale_prep_lock = Arc::new(tokio::sync::Mutex::new(()));
         let maintenance = sale_prep::MaintenanceCtx {
@@ -1212,7 +1212,7 @@ pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> 
         jarvis_station::atomic(ready_path, format!("{} {}", std::process::id(), crate::version()).as_bytes())?;
     }
     update::automatic(app.clone());
-    app.mdns.start(port);
+    app.mdns.start(port, Arc::downgrade(&app.plugins));
     let domain = app.mdns.active_domain();
     if fallback && kept == Some(port) {
         log::info!("веб-настройки: панель на прежнем запасном порту, http(s)://<ip колонки>:{port} и http(s)://{domain}:{port}");

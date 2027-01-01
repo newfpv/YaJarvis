@@ -713,6 +713,7 @@ async fn run(f: Flags, store: settings::Store) {
                     })
                 })
             },
+            mdns: Some(mdns::MdnsResponder::for_plugins(store.clone()).await),
             system_volume: Box::new(speakervol::plugin::apply),
             share_volume: Box::new(speakervol::share_volume),
             feed_mic: {

@@ -488,6 +488,9 @@ pub struct Manifest {
     /// Плагины, без которых этот работает не полностью: только подсказка и предупреждение в логе.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub depends: Vec<String>,
+    /// Плагин принимает поток и не умеет искать музыку.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub music_receiver: bool,
     /// Что добавляет плагин (`types.rs`): по этому полю фильтрует каталог.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub types: Vec<String>,
@@ -1266,6 +1269,9 @@ pub struct MusicProvider {
     pub pushes_state: bool,
     /// Обязательные настройки (вход, токен) заполнены.
     pub ready: bool,
+    /// Пассивный приёмник (`music_receiver: true`):
+    /// не показывается в списке плееров и не выбирается по умолчанию, но работает при активном потоке.
+    pub hidden: bool,
 }
 
 pub struct Plugin {
@@ -2059,8 +2065,8 @@ impl Host {
             .map(|plugin| json!({"id": plugin.manifest.id, "name": plugin.manifest.name})).collect()
     }
 
-    /// Запущенные музыкальные провайдеры (с `provides: ["music"]` или `["youtube"]`).
-    pub fn music_providers(&self) -> Vec<MusicProvider> {
+    /// Все запущенные музыкальные провайдеры, включая пассивные приёмники (`hidden: true`).
+    pub fn all_music_providers(&self) -> Vec<MusicProvider> {
         let installed = self.inner.lock().unwrap();
         let mut out: Vec<MusicProvider> = installed
             .plugins
@@ -2078,12 +2084,14 @@ impl Host {
                         _ => true,
                     })
                 });
+                let hidden = plugin.manifest.music_receiver;
                 Some(MusicProvider {
                     id: plugin.manifest.id.clone(),
                     name: plugin.manifest.name.clone(),
                     runtime: runtime.clone(),
                     pushes_state: runtime.pushes_music_state(),
                     ready,
+                    hidden,
                 })
             })
             .collect();
@@ -2091,16 +2099,20 @@ impl Host {
         out
     }
 
+    /// Видимые музыкальные провайдеры для списка плееров, поиска и выбора по умолчанию.
+    pub fn music_providers(&self) -> Vec<MusicProvider> {
+        self.all_music_providers().into_iter().filter(|p| !p.hidden).collect()
+    }
+
     pub fn has_music_provider(&self) -> bool {
         let installed = self.inner.lock().unwrap();
-        installed
-            .plugins
-            .values()
-            .any(|plugin| plugin.rt.as_ref().is_some_and(|rt| rt.supports_music(&plugin.manifest)))
+        installed.plugins.values().any(|p| {
+            !p.manifest.music_receiver && p.rt.as_ref().is_some_and(|rt| rt.supports_music(&p.manifest))
+        })
     }
 
     pub fn music_provider(&self, id: &str) -> Option<MusicProvider> {
-        self.music_providers().into_iter().find(|p| p.id == id)
+        self.all_music_providers().into_iter().find(|p| p.id == id)
     }
 
     pub async fn plugin_chat(

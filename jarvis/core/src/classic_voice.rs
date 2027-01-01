@@ -801,7 +801,8 @@ impl Classic {
         if let Some(question)=crate::fastcmd::clarification(command) {
             self.dialog.annotate("уточнение",question);self.speak(context,question,generation).await?;self.dialog.finish_turn("");return Ok(());
         }
-        if let Some(control)=&context.tools.music_fast {
+        let volume_question = text.trim_end().ends_with('?') && crate::speakervol::parse_volume_command(command).is_some();
+        if !volume_question && let Some(control)=&context.tools.music_fast {
             let answer=control(command.to_string()).await;
             if let Some(answer) = answer {
                 if !answer.is_empty() {
@@ -868,9 +869,10 @@ impl Classic {
                     } else {
                         crate::bluetooth::disable().unwrap_or_else(|e| format!("Bluetooth: {e}"))
                     }
-                } else if let Some(va) = crate::speakervol::parse_volume_command(command) {
+                } else if !volume_question && let Some(va) = crate::speakervol::parse_volume_command(command) {
                     let cue = crate::sounds::Sound::for_volume_action(va);
                     let answer = match va {
+                        crate::speakervol::VolumeAction::Channel(change) => change.reply(change.spoken(&context.tools.store)),
                         crate::speakervol::VolumeAction::Mute(m) => {
                             if crate::speakervol::set_mute(m).is_err() {
                                 "Не удалось переключить звук.".to_string()

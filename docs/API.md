@@ -131,7 +131,12 @@ curl -b jarvis.cookie -X PUT -H 'X-Jarvis: 1' -H 'Content-Type: application/json
 
 Ночник по расписанию (`0.11.10+`): `{"lamp_schedule": {"enabled": true, "lamp": "night", "from": "22:00", "to": "07:00"}}`. `lamp` — `night`, `lava` или `candle` (какие есть на колонке, видно в `GET /api/leds/lamp`). Как и у `night`, меняются только переданные поля. Лампа загорается в `from` и гаснет в `to`; если её выключить или сменить посреди окна, расписание до следующей границы её не трогает. После перезапуска ядра внутри окна лампа загорится снова.
 
-`POST /api/speaker/volume` ставит громкость: `{"percent": 40}`.
+`POST /api/speaker/volume` без `target` меняет общую громкость колонки: `{"percent": 40}`.
+Для музыки плагинов передайте `{"target": "music", "percent": 40}`, для ответов ассистента —
+`{"target": "voice", "percent": 30, "profile": "p1"}`. Уровни этих двух каналов ограничены 10–100%.
+Передавайте в `profile` значение `voice_volume_profile` из `GET /api/state` или `GET /api/journal`:
+при смене профиля сервер вернёт 400 и оставит настройки прежними. `voice_volume_set` — сохранённый
+уровень до ночного ограничения. Громкость музыки доступна в `settings.music_volume` состояния и `music_volume` журнала.
 
 ### Разговор и музыка
 

@@ -156,9 +156,12 @@ async fn phone_start_pauses_youtube_without_losing_position_or_auto_resuming() {
     status(&player(DEVICE, "paused"));
     m.pause_for_phone(&host).await;
     assert!(m.local_playing());
+    assert_eq!(m.step_channel(), Some(crate::speakervol::Channel::Music));
     status(&player(DEVICE, "playing"));
     m.pause_for_phone(&host).await;
     assert!(!m.local_playing() && m.playing() && m.state().paused);
+    assert_eq!(m.volume_action("тише"), Some(crate::speakervol::VolumeAction::Step(-1)));
+    assert_eq!(m.volume_action("громче на колонке"), Some(crate::speakervol::VolumeAction::StationStep(1)));
     assert_eq!(m.state().pos, 42.);
     assert_eq!(m.active_provider_id().as_deref(), Some("youtube"));
     assert_eq!(
@@ -176,6 +179,7 @@ async fn phone_start_pauses_youtube_without_losing_position_or_auto_resuming() {
     assert_eq!(m.state().pos, 42.);
     status("");
     assert!(!m.playing() && m.state().paused);
+    assert_eq!(m.step_channel(), Some(crate::speakervol::Channel::Voice));
     assert_eq!(
         m.control(&host, "продолжи").await.as_deref(),
         Some("Продолжаю.")

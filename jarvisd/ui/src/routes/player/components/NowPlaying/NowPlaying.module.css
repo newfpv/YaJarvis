@@ -260,26 +260,7 @@
 .volume {
   grid-area: volume;
   justify-self: end;
-  display: grid;
-  grid-template-columns: 18px minmax(0, 140px) 34px;
-  align-items: center;
-  gap: 8px;
   width: min(100%, 210px);
-  color: var(--fg2);
-}
-
-.volume :global(.ic) {
-  width: 17px;
-  height: 17px;
-}
-
-.volume :global(.vol-big) {
-  color: var(--fg2);
-  font-size: 12px;
-  font-weight: 700;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
 }
 
 .videoWrap {
@@ -496,6 +477,7 @@
 
   .card:global(#plh):not([data-state="idle"]):not([data-state="loading"]) .volume {
     max-width: 220px;
+    min-width: 180px;
   }
 }
 

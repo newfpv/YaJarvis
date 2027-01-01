@@ -1340,7 +1340,9 @@ impl Voice {
                         let can_delegate = dialog.can_delegate();
                         let turn = dialog.user_turn_snapshot();
                         let turn_id = turn.turn_id;
-                        let mark_call = declared && !matches!(call["name"].as_str(),Some("schedule" | "set_lamp" | "delayed_action"));
+                        let arguments = call["arguments"].as_str().map(str::to_string).unwrap_or_else(|| call["args"].to_string());
+                        let volume = declared && crate::tools::volume_tool(call["name"].as_str().unwrap_or_default(), &arguments);
+                        let mark_call = declared && !volume && !matches!(call["name"].as_str(),Some("schedule" | "set_lamp" | "delayed_action"));
                         if mark_call && can_delegate {
                             self.dialog.note_tool_call();
                         }
@@ -1360,7 +1362,6 @@ impl Voice {
                                 return (name, String::new(), result, payload);
                             }
                             if !can_delegate && mark_call { dialog.note_tool_call(); }
-                            let arguments = call["arguments"].as_str().map(str::to_string).unwrap_or_else(|| call["args"].to_string());
                             let vacuum = crate::tools::ha_starts_cleaning(&name, &arguments);
                             if tools.prompt_access().is_none() {
                                 log::info!("{id}: модель вызвала инструмент {name} {}", arguments.chars().take(160).collect::<String>());
@@ -1374,6 +1375,11 @@ impl Voice {
                             // Taking the cloud claim before this point could create a second timer
                             // here while the full request is being delivered to the named speaker.
                             let mut missing_vacuum_request = false;
+                            let volume_reply = if volume {
+                                let reply = tools.taken_by_speaker(&name, &arguments).await;
+                                if reply.is_none() { dialog.note_tool_call(); }
+                                reply
+                            } else { None };
                             let local = if declared && (vacuum || matches!(name.as_str(), "schedule" | "set_lamp" | "delayed_action")) {
                                 let mut turn = dialog.user_turn_snapshot();
                                 for _ in 0..32 {
@@ -1398,8 +1404,10 @@ impl Voice {
                             } else { false };
                             let result = if missing_vacuum_request {
                                 "Не удалось расслышать команду целиком. Уборка не запущена. Уточни, где убрать.".to_owned()
-                            } else if local {
+                            } else if local || (volume && turn_id != 0 && dialog.user_turn_snapshot().turn_id != turn_id) {
                                 "Команду обрабатывает колонка. Не повторяй действие и не озвучивай подтверждение.".to_string()
+                            } else if let Some(reply) = volume_reply {
+                                reply
                             } else if declared {
                                 match dialog.deferred.native_until(
                                     tokio::time::timeout(Duration::from_secs(limit), tools.call(&name, &arguments)),

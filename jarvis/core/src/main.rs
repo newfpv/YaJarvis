@@ -1083,17 +1083,21 @@ async fn run(f: Flags, store: settings::Store) {
         })
     });
     tools.music_fast = Some({
-        let (music, host) = (music.clone(), host.clone());
+        let (music, host, store) = (music.clone(), host.clone(), store.clone());
         Arc::new(move |text| {
-            let (music, host) = (music.clone(), host.clone());
+            let (music, host, store) = (music.clone(), host.clone(), store.clone());
             Box::pin(async move {
-                if music.phone.playing()
-                    && let Some(speakervol::VolumeAction::Step(d)) = speakervol::parse_volume_command(&text)
-                {
-                    if !speakervol::claim_step(d) { return Some(String::new()); }
-                    if let Some(step) = music.phone.volume_step(d).await {
-                        return Some(step.reply());
+                match music.volume_action(&text) {
+                    Some(speakervol::VolumeAction::Channel(change)) => {
+                        return Some(change.reply(change.spoken(&store)));
                     }
+                    Some(speakervol::VolumeAction::Step(d)) if music.phone.playing() => {
+                        if !speakervol::claim_step(d) { return Some(String::new()); }
+                        if let Some(step) = music.phone.volume_step(d).await {
+                            return Some(step.reply());
+                        }
+                    }
+                    _ => {}
                 }
                 music.control(&host, &text).await
             })

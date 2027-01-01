@@ -1612,6 +1612,30 @@ impl Settings {
         self.led_for_profile_in(self.active_profile_ref(), &tz)
     }
 
+    /// Настройка голоса до ночного ограничения и усиления конкретного движка.
+    /// Если у ассистента нет своего уровня, меняем общий, сохраняя наследование.
+    pub fn voice_volume_target(&self, dialog: Option<&str>) -> (&str, i64) {
+        let profile = dialog.and_then(|id| self.profiles.iter().find(|p| p.id == id))
+            .or_else(|| self.active_profile_ref());
+        let level = profile.filter(|p| p.volume > 0).map_or(self.volume, |p| p.volume);
+        (profile.map_or("", |p| p.id.as_str()), level)
+    }
+
+    pub fn change_voice_volume(&mut self, dialog: Option<&str>, expected: Option<&str>,
+                               change: impl FnOnce(i64) -> i64) -> io::Result<i64> {
+        let (id, current) = self.voice_volume_target(dialog);
+        if expected.is_some_and(|shown| shown != id) {
+            return Err(io::Error::other("Профиль сменился. Повторите настройку громкости."));
+        }
+        let idx = self.profiles.iter().position(|p| p.id == id && p.volume > 0);
+        let value = change(current).clamp(10, 100);
+        match idx {
+            Some(i) => self.profiles[i].volume = value,
+            None => self.volume = value,
+        }
+        Ok(value)
+    }
+
     pub fn voice_volume_for_in(&self, p: Option<&Profile>, tz: &jiff::tz::TimeZone) -> i64 {
         let mut v = self.volume;
         let pv = p.map_or(0, |p| p.volume);

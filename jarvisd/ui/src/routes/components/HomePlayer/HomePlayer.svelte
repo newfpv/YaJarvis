@@ -1,5 +1,5 @@
 <script>
-  import HomeVolume from "../HomeVolume/HomeVolume.svelte";
+  import PlayerVolume from "#components/PlayerVolume.svelte";
   import CoverBackground from "#components/CoverBackground.svelte";
   import OutputPicker from "#components/OutputPicker.svelte";
   import { onMount } from "svelte";
@@ -159,7 +159,7 @@
       aria-busy={playback === "loading"} disabled={playback === "loading"}>{@html icon("play", "solid")}</button>
   </form>
   <OutputPicker compact />
-  <HomeVolume embedded />
+  <PlayerVolume {state} />
 </section>
 
 <style>

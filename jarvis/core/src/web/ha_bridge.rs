@@ -18,24 +18,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-/// Границы ползунка «Громкость голоса» в панели.
-const VOICE_MIN: i64 = 10;
-const VOICE_MAX: i64 = 100;
-
-/// Где хранится громкость голоса, которую сейчас слышно: у активного ассистента своя
-/// (если задана) или общая. Возвращает индекс профиля (None — общая) и значение без ночного режима.
-fn voice_volume_target(s: &crate::settings::Settings) -> (Option<usize>, i64) {
-    let idx = s
-        .profiles
-        .iter()
-        .position(|p| p.id == s.active)
-        .or(if s.profiles.is_empty() { None } else { Some(0) });
-    match idx {
-        Some(i) if s.profiles[i].volume > 0 => (Some(i), s.profiles[i].volume),
-        _ => (None, s.volume),
-    }
-}
-
 pub async fn status(State(app): State<App>) -> Json<Value> {
     let (vol, music, sys) = tokio::join!(
         async { tokio::task::spawn_blocking(super::vol).await.unwrap_or(-1) },
@@ -68,7 +50,7 @@ pub async fn status(State(app): State<App>) -> Json<Value> {
         "muted": e.mic.is_muted(),
         "volume": vol,
         "voice_volume": s.voice_volume_in(&tz),
-        "voice_volume_set": voice_volume_target(&s).1,
+        "voice_volume_set": s.voice_volume_target(None).1,
         "night_mode": s.is_night_in(&tz),
         "wake_enabled": s.wake_enabled,
         "active_profile": active_prof.id,
@@ -496,12 +478,7 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
             }
             let mut set = 0;
             if let Err(e) = app.store.update(|s| -> Result<(), std::io::Error> {
-                let (idx, cur) = voice_volume_target(s);
-                set = level.unwrap_or(cur + delta.unwrap_or(0)).clamp(VOICE_MIN, VOICE_MAX);
-                match idx {
-                    Some(i) => s.profiles[i].volume = set,
-                    None => s.volume = set,
-                }
+                set = s.change_voice_volume(None, None, |cur| level.unwrap_or_else(|| cur.saturating_add(delta.unwrap_or(0))))?;
                 Ok(())
             }) {
                 return bad(e.to_string());
@@ -1334,6 +1311,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn panel_channel_volume_roundtrip_and_stale_dialog() {
+        let (app, dir) = test_app();
+        app.store.update::<std::io::Error>(|s| {
+            s.profiles.push(Profile { id: "guest".into(), volume: 35, ..Default::default() });
+            Ok(())
+        }).unwrap();
+        let active = app.store.with(|s| s.voice_volume_target(None).1);
+        app.store.set_dialog_profile(Some("guest".into()));
+        let router = super::super::router(app.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await.unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let setup = client.post(format!("{base}/api/setup")).header("X-Jarvis", "1")
+            .json(&json!({"password": rand_hex(16)})).send().await.unwrap();
+        let cookie = setup.headers()[reqwest::header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap();
+        let set = |target, percent: i64| client.post(format!("{base}/api/speaker/volume"))
+            .header("X-Jarvis", "1").header(reqwest::header::COOKIE, cookie)
+            .json(&json!({"target":target, "percent":percent, "profile":"guest"})).send();
+        for (target, percent) in [("music", 25), ("voice", 45)] {
+            let res = set(target, percent).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.json::<Value>().await.unwrap()["percent"], percent);
+        }
+        assert_eq!(set("unknown", 80).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        for route in ["state", "journal"] {
+            let res = client.get(format!("{base}/api/{route}")).header("X-Jarvis", "1")
+                .header(reqwest::header::COOKIE, cookie).send().await.unwrap();
+            let body = res.json::<Value>().await.unwrap();
+            assert_eq!(body["voice_volume_profile"], "guest");
+            assert_eq!(body["voice_volume_set"], 45);
+            assert_eq!(if route == "state" { &body["settings"] } else { &body }["music_volume"], 25);
+        }
+        app.store.set_dialog_profile(None);
+        assert_eq!(set("voice", 30).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert_eq!(app.store.with(|s| s.voice_volume_target(None).1), active);
+        assert_eq!(app.store.with(|s| s.voice_volume_target(Some("guest")).1), 45);
+        server.abort();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn bridge_requires_bearer_enforces_lan_and_handles_status_and_night() {
         let (app, dir) = test_app();
         let router = super::super::router(app.clone());
@@ -1460,7 +1481,7 @@ mod tests {
         assert_eq!(body["voice_volume_set"], 10);
         let (code, _) = set_voice(json!({"action": "voice_volume"})).await;
         assert_eq!(code, reqwest::StatusCode::BAD_REQUEST);
-        assert_eq!(app.store.with(|s| voice_volume_target(s).1), 10);
+        assert_eq!(app.store.with(|s| s.voice_volume_target(None).1), 10);
         let st: Value = client
             .get(format!("{base}/api/ha/status"))
             .bearer_auth("bridge-secret-token-1234")

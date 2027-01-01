@@ -1015,22 +1015,22 @@
     .hw-body > :global(.agenda .event .sw) { padding: 0; }
   }
   @container hw (max-height: 195px) {
-    .hw-body > :global(.music-panel .np) { gap: 6px !important; }
+    .hw-body > :global(.music-panel .np) { gap: 2px !important; padding-block: 6px !important; }
     .hw-body > :global(.music-panel .np .op-pill),
-    .hw-body > :global(.music-panel .np #np-vol),
     .hw-body > :global(.music-panel .np .np-quick) { display: none !important; }
     .hw-body > :global(.music-panel .np .mu-top) { margin-bottom: 0 !important; gap: 10px !important; }
     .hw-body > :global(.music-panel .np .cover) { width: 38px !important; border-radius: 10px !important; }
     .hw-body > :global(.music-panel .np .np-form) { margin: 0 !important; }
     .hw-body > :global(.music-panel .np .np-form input) { height: 34px !important; }
     .hw-body > :global(.music-panel .np .np-form .cbtn.big) { width: 34px !important; height: 34px !important; }
-  }
-  @container hw (max-height: 152px) {
-    .hw-body > :global(.music-panel .np) { gap: 3px !important; }
     .hw-body > :global(.music-panel .np .controls),
     .hw-body > :global(.music-panel .np .controls .cbtn) { height: 36px !important; min-height: 0 !important; }
+    .hw-body > :global(.music-panel .np #np-vol .jelly) { height: 32px; }
     .hw-body > :global(.music-panel .np .progress),
     .hw-body > :global(.music-panel .np .progress .jelly) { height: 24px !important; min-height: 0 !important; }
+  }
+  @container hw (max-height: 154px) {
+    .hw-body > :global(.music-panel .np .progress) { display: none !important; }
   }
   @container hw (min-height: 255px) {
     .hw-body > :global(.music-panel .np[data-state="idle"] .np-quick) { display: flex !important; }

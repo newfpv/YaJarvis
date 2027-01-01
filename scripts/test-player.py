@@ -84,6 +84,36 @@ class Player(panel.Fixture):
         return super().intercept(route)
 
 
+def check_volume(browser, width):
+    fixture = Player()
+    fixture.settings["music_volume"] = 40
+    fixture.routes["/api/state"].update(voice_volume_set=30, voice_volume_profile="demo")
+    page = browser.new_page(viewport=dict(width=width, height=800), service_workers="block")
+    page.route("**/*", fixture.intercept)
+    page.route("**/api/speaker/volume", lambda route: route.fulfill(json=dict(percent=route.request.post_data_json["percent"])))
+    music = page.get_by_role("slider", name="Громкость музыки")
+    voice = page.get_by_role("slider", name="Громкость голоса")
+    station = page.get_by_role("slider", name="Громкость колонки")
+    for path in ("/", "/player"):
+        for source, sources in (("youtube", [dict(id="youtube", name="YouTube")]), ("yandex", []), ("", [])):
+            fixture.music.update(source=source, sources=sources)
+            page.goto(panel.ORIGIN + path)
+            expect(voice).to_be_visible()
+            expect(station).to_be_visible()
+            if sources:
+                expect(music).to_be_visible()
+                with page.expect_request("**/api/speaker/volume") as sent:
+                    voice.press("ArrowRight")
+                assert sent.value.post_data_json == dict(target="voice", percent=35, profile="demo")
+                expect(voice).to_have_attribute("aria-valuenow", "35")
+                expect(music).to_have_attribute("aria-valuenow", "40")
+                expect(station).to_have_attribute("aria-valuenow", "55")
+            else:
+                expect(music).to_have_count(0)
+    page.close()
+    print(f"Player volume {width}px OK", flush=True)
+
+
 def check(browser, width):
     fixture = Player()
     errors = []
@@ -551,6 +581,7 @@ if __name__ == "__main__":
         for width in (320, 390, 861, 1280):
             check(browser, width)
         for width in (390, 1440):
+            check_volume(browser, width)
             check_library(browser, width)
             check_main_source(browser, width)
             check_big_liked(browser, width)

@@ -3636,9 +3636,10 @@ impl Engine {
             return true;
         }
         if alarm {return false;}
-        if let Some(v)=crate::speakervol::parse_volume_command(&cmd) {
+        if !text.trim_end().ends_with('?') && let Some(v)=self.music.volume_action(&cmd) {
             use crate::speakervol::{self as vol,VolumeAction};
             match v {
+                VolumeAction::Channel(change)=>{self.channel_volume_feedback(change.spoken(&self.store));}
                 VolumeAction::Step(d)=>if vol::claim_step(d){self.apply_volume_step(d)},
                 VolumeAction::StationStep(d)=>if vol::claim_step(d){self.apply_station_step(d)},
                 VolumeAction::Set(n)=>if vol::set_alice_volume(n).is_ok(){self.leds.flash_volume(n)},
@@ -3881,10 +3882,13 @@ impl Engine {
                     log::info!("команды: пропускаю «{phrase}» во время ответа модели (защита от ложного срабатывания на перебивании)");
                     return;
                 }
-                // колонка услышала — делаем, без проверок
-                log::info!("Джарвис: «{phrase}» — громкость колонки (встроенный распознаватель)");
-                crate::speakervol::note_step(dir);
-                self.apply_volume_step(dir);
+                if !crate::speakervol::claim_spot_step(dir) { return; }
+                log::info!("Джарвис: «{phrase}» — громкость (встроенный распознаватель)");
+                if !timer_ringing && let Some(channel) = self.music.step_channel() {
+                    self.channel_volume_feedback(crate::speakervol::ChannelVolume::Step(channel, dir).apply(&self.store));
+                } else {
+                    self.apply_volume_step(dir);
+                }
             }
             SpotAction::HomeCommand(cmd) => {
                 if let Some(matched) = self.match_ha_phrase(cmd) {
@@ -4032,7 +4036,14 @@ impl Engine {
         (st.busy && !st.aborted) || st.live.is_some()
     }
 
-    /// Шаг громкости колонки голосом: через Алису, если она есть, иначе напрямую, со щелчком.
+    fn channel_volume_feedback(&self, result: std::io::Result<i64>) -> bool {
+        match result {
+            Ok(level) => { self.leds.flash_volume((level + 5) / 10); true }
+            Err(e) => { log::warn!("громкость: {e}"); false }
+        }
+    }
+
+    /// Шаг телефона или самой колонки.
     fn apply_volume_step(&self, delta: i64) {
         if self.music.phone.playing()
             && let Some(step) = self.rt.block_on(self.music.phone.volume_step(delta)) {
@@ -6008,6 +6019,7 @@ impl Engine {
             prob: wake_prob,
         });
         let _session_guard = self.tools.enter_voice_session(crate::tools::VoiceSessionContext {
+            wake_phrase: wake_phrase.clone(),
             close_after_reply: {
                 let flag = close_after_flag.clone();
                 let active = active_session.clone();
@@ -6860,7 +6872,7 @@ impl Engine {
                 if id != pre_checked || text != pre_checked_text {
                     pre_checked = id;
                     pre_checked_text.clone_from(&text);
-                    let is_local_vol = crate::speakervol::parse_volume_command(&command).is_some();
+                    let is_local_vol = !text.trim_end().ends_with('?') && crate::speakervol::parse_volume_command(&command).is_some();
                     let should_pre_mute = voice_prefix
                         || self.timers.stopwatch.command(&command).is_some()
                         || crate::multiroom::house::matches(&command)
@@ -6926,7 +6938,7 @@ impl Engine {
                 if settled && (recipient.is_none() || is_stop) {
                     checked = id;
                     checked_text.clone_from(&text);
-                    let local = self.tools.speaker_handles(&command);
+                    let local = self.tools.speaker_handles_transcript(&text, &command);
                     if voice_prefix {
                         log::info!("Джарвис: голосовая команда плагина (перехват до модели)");
                     }
@@ -7368,6 +7380,49 @@ impl Engine {
                 return HandleResult::DoneSay(answer);
             }
         }
+        // Запрос уровня не должен попасть в поиск трека или в ответ на предложение плеера.
+        let rt = &self.rt;
+        if !text.trim_end().ends_with('?') && let Some(va) = self.music.volume_action(&cmd) {
+            use crate::speakervol::{self as vol, VolumeAction};
+            quiet();
+            let cue = crate::sounds::Sound::for_volume_action(va);
+            match va {
+                VolumeAction::Channel(change) => {
+                    if !self.channel_volume_feedback(change.spoken(&self.store)) {
+                        return HandleResult::DoneSay("Не удалось изменить громкость.".into());
+                    }
+                }
+                VolumeAction::Mute(m) => {
+                    if let Err(error) = vol::set_mute(m) {
+                        log::warn!("громкость: не удалось переключить звук: {error}");
+                        return HandleResult::DoneSay("Не удалось переключить звук.".into());
+                    }
+                }
+                VolumeAction::Set(lvl) => {
+                    if let Err(error) = vol::set_alice_volume(lvl) {
+                        log::warn!("громкость: не удалось выставить уровень {lvl}: {error}");
+                        let answer = "Не удалось изменить громкость.";
+                        note("громкость", answer);
+                        return HandleResult::DoneSay(answer.into());
+                    }
+                    log::info!("громкость: команда выставить уровень {lvl} ({from})");
+                    self.leds.flash_volume(lvl);
+                }
+                VolumeAction::Step(d) | VolumeAction::StationStep(d) => {
+                    if vol::claim_step(d) {
+                        if matches!(va, VolumeAction::Step(_))
+                            && let Some(step) = rt.block_on(self.music.phone.volume_step(d)) {
+                            step.flash(&self.leds);
+                        } else {
+                            self.leds.flash_volume(vol::step_volume(d));
+                        }
+                    }
+                }
+            }
+            note("громкость", "");
+            self.play_sound(cue);
+            return HandleResult::Done;
+        }
         if fastcmd::youtube_request(&cmd)
             || (crate::music::parse_play_intent(&cmd).is_some()
                 && self.host.has_music_provider())
@@ -7380,7 +7435,6 @@ impl Engine {
         {
             return HandleResult::Pass;
         }
-        let rt = &self.rt;
         if !(self.alarm_blocks_voice() && self.is_alarm_streaming())
             && let Some(answer) = rt.block_on(self.music.control(&self.host, &cmd))
         {
@@ -7428,42 +7482,6 @@ impl Engine {
             let answer = self.switch_bluetooth(on);
             note("Bluetooth", &answer);
             return HandleResult::DoneSay(answer);
-        }
-        if let Some(va) = crate::speakervol::parse_volume_command(&cmd) {
-            quiet();
-            let cue = crate::sounds::Sound::for_volume_action(va);
-            match va {
-                crate::speakervol::VolumeAction::Mute(m) => {
-                    if let Err(error) = crate::speakervol::set_mute(m) {
-                        log::warn!("громкость: не удалось переключить звук: {error}");
-                        return HandleResult::DoneSay("Не удалось переключить звук.".into());
-                    }
-                }
-                crate::speakervol::VolumeAction::Set(lvl) => {
-                    if let Err(error) = crate::speakervol::set_alice_volume(lvl) {
-                        log::warn!("громкость: не удалось выставить уровень {lvl}: {error}");
-                        let answer = "Не удалось изменить громкость.";
-                        note("громкость", answer);
-                        return HandleResult::DoneSay(answer.into());
-                    }
-                    log::info!("громкость: команда выставить уровень {lvl} ({from})");
-                    self.leds.flash_volume(lvl);
-                }
-                crate::speakervol::VolumeAction::Step(d) | crate::speakervol::VolumeAction::StationStep(d) => {
-                    // тот же шаг мог уже сделать встроенный распознаватель — второй раз не шагаем
-                    if crate::speakervol::claim_step(d) {
-                        if matches!(va, crate::speakervol::VolumeAction::Step(_))
-                            && let Some(step) = rt.block_on(self.music.phone.volume_step(d)) {
-                            step.flash(&self.leds);
-                        } else {
-                            self.leds.flash_volume(crate::speakervol::step_volume(d));
-                        }
-                    }
-                }
-            }
-            note("громкость", "");
-            self.play_sound(cue);
-            return HandleResult::Done;
         }
         if let Some(matched) = self.match_ha_phrase(&cmd) {
             let epoch = self.speech_epoch.load(Ordering::SeqCst);
@@ -11139,6 +11157,35 @@ end}"#).unwrap();
         assert!(e.cancel_announcement("bb", "question"));
         assert!(!e.cancel_announcement("bb", "question"));
         assert_eq!(e.speech_generation(), epoch + 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_volume_after_wake_changes_one_channel_once() {
+        let dir = std::env::temp_dir().join(format!("jarvis-volume-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        engine.store.update::<std::io::Error>(|s| {
+            s.music_volume = 40;
+            Ok(())
+        }).unwrap();
+        let voice = engine.store.voice_volume();
+        tokio::task::spawn_blocking(move || {
+            let profile = engine.store.get().active_profile();
+            let speaker = crate::bio::SpeakerSlot::ready(None);
+            for text in ["Робот, громкость музыки 25 процентов?", "Робот, музыку потише", "музыку потише"] {
+                let session: std::sync::Arc<dyn super::Session> = SpySession::new(std::time::Instant::now());
+                session.dialog().on_streamed_user_final(text);
+                let result = engine.handle_with_phrase(&session, text, "модель", "Робот", &profile, &speaker);
+                if text.ends_with('?') {
+                    assert_eq!(engine.store.with(|s| s.music_volume), 40);
+                } else {
+                    assert_eq!(result, super::HandleResult::Done);
+                    assert_eq!(engine.store.with(|s| s.music_volume), 35);
+                }
+                assert_eq!(engine.store.voice_volume(), voice);
+            }
+        }).await.unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

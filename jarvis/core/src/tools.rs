@@ -11,6 +11,11 @@ use std::{
 
 mod vacuum;
 
+pub(crate) fn volume_tool(name: &str, args: &str) -> bool {
+    name == "set_speaker_volume" || (name == "music_control" && serde_json::from_str::<Value>(args).ok()
+        .and_then(|a| crate::speakervol::parse_volume_command(a["command"].as_str()?)).is_some())
+}
+
 pub(crate) fn ha_starts_cleaning(name: &str, args: &str) -> bool {
     name == "home_assistant" && serde_json::from_str(args).is_ok_and(|v| vacuum::starts_cleaning(&v))
 }
@@ -63,6 +68,7 @@ pub type StopIntentVerifier = Arc<dyn Fn(String) -> crate::plugins::BoxFut<Resul
 
 #[derive(Clone)]
 pub struct VoiceSessionContext {
+    pub wake_phrase: String,
     pub close_after_reply: Arc<dyn Fn() + Send + Sync>,
     pub stop_session: Arc<dyn Fn() + Send + Sync>,
     pub stop_requested: Arc<std::sync::atomic::AtomicBool>,
@@ -1081,6 +1087,9 @@ impl Tools {
             let desc = if phone_controls {
                 format!("Управлять плеером телефона по Bluetooth: «пауза», «продолжи», «дальше» (следующий трек), «предыдущий». {desc}")
             } else { desc.to_owned() };
+            let desc = if has_music {
+                format!("{desc} Уровни музыки и голоса (10–100%): «музыку тише», «говори громче», «громкость музыки 25%», «громкость голоса 30%». Короткое «тише» или «громче» передавай дословно. Для самой колонки используй set_speaker_volume.")
+            } else { desc };
             defs.push(json!({"type": "function", "name": "music_control",
                 "description": desc,
                 "parameters": {"type": "object", "properties": {
@@ -1167,9 +1176,14 @@ impl Tools {
     /// Realtime models can call a tool before the destination at the end of
     /// the transcript arrives. Only the local command loop owns these actions.
     pub(crate) fn speaker_handles(&self, text: &str) -> bool {
+        self.speaker_handles_transcript(text, text)
+    }
+
+    pub(crate) fn speaker_handles_transcript(&self, original: &str, text: &str) -> bool {
         // В режиме с инструкциями локально обрабатывается только остановка.
         if self.prompt_access.is_some() { return false; }
         crate::stopwatch::parse(text, self.timers.as_ref().map(|tm| &tm.stopwatch)).is_some()
+            || (!original.trim_end().ends_with('?') && crate::speakervol::parse_volume_command(text).is_some())
             || crate::multiroom::house::matches(text)
             || self.local_vacuum_room(text)
             || crate::led::lamp_wanted(text)
@@ -1179,10 +1193,11 @@ impl Tools {
                 (s.native_timers || s.standalone_no_alice) && tm.matches_voice(text, &s.now())))
     }
 
-    /// Модель и локальный разбор слышат одну фразу. Для таймеров и ночника решаем, кто её выполняет,
-    /// иначе таймер ставится дважды. Возвращает готовый ответ модели, если команда уже у колонки.
+    /// Модель и локальный разбор слышат одну фразу. Возвращает готовый ответ модели,
+    /// если команда уже у колонки.
     pub(crate) async fn taken_by_speaker(&self, name: &str, args: &str) -> Option<String> {
-        if !matches!(name, "schedule" | "delayed_action" | "set_lamp") {
+        let volume = volume_tool(name, args);
+        if !volume && !matches!(name, "schedule" | "delayed_action" | "set_lamp") {
             return None;
         }
         let ctx = self.session_ctx.lock().unwrap().clone()?;
@@ -1197,8 +1212,12 @@ impl Tools {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             turn = (ctx.user_turn)();
         }
+        if volume && turn.text.trim_end().ends_with('?') {
+            return Some("Это вопрос. Громкость не менялась. Ответь без изменения настроек.".into());
+        }
+        let command = volume.then(|| fastcmd::command_for_phrase(&turn.text, &ctx.wake_phrase));
         let taken = (first.turn_id != 0 && turn.turn_id != first.turn_id)
-            || self.speaker_handles(&turn.text)
+            || self.speaker_handles_transcript(&turn.text, command.as_deref().unwrap_or(&turn.text))
             || (matches!(name, "schedule" | "delayed_action") && {
                 let key = serde_json::from_str::<Value>(args).unwrap_or_default().to_string();
                 !(ctx.claim_schedule)(key)
@@ -1518,6 +1537,13 @@ impl Tools {
             let c = field("command");
             if c.is_empty() {
                 return "Не понял команду для музыки.".into();
+            }
+            if let Some(control) = &self.music_fast
+                && matches!(crate::speakervol::parse_volume_command(&c),
+                    Some(crate::speakervol::VolumeAction::Channel(_) | crate::speakervol::VolumeAction::Step(_)))
+                && let Some(answer) = self.music_call(control(c.clone())).await
+            {
+                return answer;
             }
             let mut user_text = ASKED.try_with(String::clone).ok();
             let requested_stop = crate::music::command(&c).is_some_and(|(op, _, _)| op == "stop");
@@ -2268,6 +2294,7 @@ mod tests {
         wake: Option<ActiveWake>,
     ) -> VoiceSessionContext {
         VoiceSessionContext {
+            wake_phrase: String::new(),
             close_after_reply,
             stop_session: Arc::new(|| {}),
             stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2481,6 +2508,30 @@ mod tests {
         let lava = lamp_def(&[Lamp::Lava]).unwrap();
         assert_eq!(lava["parameters"]["properties"]["lamp"]["enum"], json!(["lava", "off"]));
         assert!(!lava["description"].as_str().unwrap().contains("candle"));
+    }
+
+    #[tokio::test]
+    async fn live_volume_has_one_owner_even_if_the_model_picks_the_wrong_tool() {
+        let dir = std::env::temp_dir().join(format!("jarvis-live-volume-{}", crate::settings::rand_hex(6)));
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let tools = Tools::new(Host::new(dir.clone(), crate::plugins::Hooks::default()), store);
+        let dialog = Arc::new(crate::session::Dialog::new(Arc::new(crate::journal::Journal::default()), "ChatGPT", ""));
+        let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+        ctx.wake_phrase = "Робот".into();
+        ctx.user_turn = { let d = dialog.clone(); Arc::new(move || d.user_turn_snapshot()) };
+        let _guard = tools.enter_voice_session(ctx);
+        for text in ["Робот, сделай потише", "говори громче", "громкость музыки 25 процентов"] {
+            dialog.on_streamed_user_final(text);
+            assert!(tools.taken_by_speaker("set_speaker_volume", r#"{"level":3}"#).await.is_some());
+            assert!(tools.taken_by_speaker("music_control", r#"{"command":"тише"}"#).await.is_some());
+            dialog.finish_for_readback();
+        }
+        assert!(!tools.speaker_handles("какая громкость музыки?"));
+        let question = "Робот, громкость музыки 25 процентов?";
+        dialog.on_streamed_user_final(question);
+        assert!(!tools.speaker_handles_transcript(question, &fastcmd::command_for_phrase(question, "Робот")));
+        assert!(tools.taken_by_speaker("set_speaker_volume", r#"{"level":3}"#).await.unwrap().contains("вопрос"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -2741,6 +2792,7 @@ mod tests {
         let verifier_result = Arc::new(Mutex::new(Ok(false)));
 
         let _guard = tools.enter_voice_session(VoiceSessionContext {
+            wake_phrase: String::new(),
             close_after_reply: Arc::new(|| {}),
             stop_session: {
                 let sf = stop_fired.clone();
@@ -3061,6 +3113,7 @@ mod tests {
             character: String::new(),
         }));
         let _guard = tools.enter_voice_session(VoiceSessionContext {
+            wake_phrase: String::new(),
             close_after_reply: Arc::new(|| {}),
             stop_session: Arc::new(|| {}),
             stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),

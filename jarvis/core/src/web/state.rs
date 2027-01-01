@@ -309,12 +309,14 @@ pub async fn state(
         .iter()
         .map(|sub| crate::vpn_sub::subscription_view(sub, active_link))
         .collect();
+    let (voice_profile, voice_level) = s.voice_volume_target(app.store.dialog_profile_id().as_deref());
     let mut out = json!({
         "version": version(),
         "home_plugin": match app.plugins.provider("homeassistant") {
             Ok(_) => json!({"available": true}),
             Err(e) => json!({"available": false, "error": e}),
         },
+        "voice_volume_set": voice_level, "voice_volume_profile": voice_profile,
         "profiles": s.profiles, "active": s.active, "last_profile": app.engine.last_profile(), "prompts": s.prompts, "live_voices": s.live_voices,
         "keys": {"openai": mask(&s.openai_key), "gemini": mask(&s.gemini_key), "grok": mask(&s.grok_key),
                  "elevenlabs": mask(&s.elevenlabs_key), "yandex": mask(&s.yandex_token)},

@@ -643,6 +643,28 @@ impl Music {
         self.state.lock().unwrap().playing
     }
 
+    /// У телефона и Алисы остаётся штатное управление громкостью.
+    pub(crate) fn step_channel(&self) -> Option<crate::speakervol::Channel> {
+        use crate::speakervol::Channel;
+        if self.phone.playing() || self.alice_playing() {
+            None
+        } else if self.plugin_playing() || self.voice_pause.lock().unwrap().is_some() {
+            // Пауза на время ответа сохраняет цель до остановки или смены трека.
+            Some(Channel::Music)
+        } else {
+            Some(Channel::Voice)
+        }
+    }
+
+    pub(crate) fn volume_action(&self, text: &str) -> Option<crate::speakervol::VolumeAction> {
+        use crate::speakervol::{ChannelVolume, VolumeAction, parse_volume_command};
+        let action = parse_volume_command(text)?;
+        if let VolumeAction::Step(dir) = action && let Some(channel) = self.step_channel() {
+            return Some(VolumeAction::Channel(ChannelVolume::Step(channel, dir)));
+        }
+        Some(action)
+    }
+
     pub(crate) fn alice_playing(&self) -> bool {
         self.alice.lock().unwrap().playing()
     }
@@ -4627,6 +4649,46 @@ mod tests {
     }
 
     #[test]
+    fn volume_targets_follow_playback_without_changing_the_speaker() {
+        use crate::speakervol::{Channel::{Music as Song, Voice}, ChannelVolume::{Step, Set}, VolumeAction::{Channel, StationStep, Mute}};
+        let music = Music::default();
+        let dir = std::env::temp_dir().join(format!("jarvis-volume-{}", crate::settings::rand_hex(6)));
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        assert_eq!(music.volume_action("тише"), Some(Channel(Step(Voice, -1))));
+        music.event_from("demo", "music.state", json!({"active":true,"playing":true,"mixed":true}));
+        assert_eq!(music.volume_action("сделай потише"), Some(Channel(Step(Song, -1))));
+        assert_eq!(music.volume_action("говори тише"), Some(Channel(Step(Voice, -1))));
+        assert_eq!(music.volume_action("громче на колонке"), Some(StationStep(1)));
+        assert_eq!(music.volume_action("выключи звук"), Some(Mute(true)));
+        music.event_from("demo", "music.state", json!({"active":true,"paused":true}));
+        assert_eq!(music.volume_action("тише"), Some(Channel(Step(Voice, -1))));
+        assert_eq!(music.volume_action("музыку погромче"), Some(Channel(Step(Song, 1))));
+        let voice = store.voice_volume();
+        for (action, expected) in [
+            (Set(Song, 25), 25), (Step(Song, -1), 20), (Set(Song, 10), 10),
+            (Step(Song, -1), 10), (Set(Song, 100), 100), (Step(Song, 1), 100),
+        ] {
+            assert_eq!(action.apply(&store).unwrap(), expected);
+            assert_eq!(store.with(|s| s.music_volume), expected);
+            assert_eq!(store.voice_volume(), voice);
+        }
+        store.update::<std::io::Error>(|s| {
+            s.profiles[0].volume = 0;
+            s.profiles.push(crate::settings::Profile { id: "second".into(), volume: 35, ..Default::default() });
+            Ok(())
+        }).unwrap();
+        Set(Voice, 45).apply(&store).unwrap();
+        assert_eq!(store.with(|s| (s.volume, s.profiles[0].volume)), (45, 0));
+        store.set_dialog_profile(Some("second".into()));
+        assert_eq!(Step(Voice, -1).apply(&store).unwrap(), 30);
+        assert_eq!(Step(Song, -1).apply(&store).unwrap(), 95);
+        let saved = crate::settings::Store::open(dir.join("settings.json")).unwrap().get();
+        // При загрузке штатная миграция заполняет нулевой уровень общим.
+        assert_eq!((saved.volume, saved.profiles[0].volume, saved.profiles[1].volume, saved.music_volume), (45, 45, 30, 95));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn music_gain_scales_with_user_volume_and_ducking() {
         assert!((music_gain(50, false) - 0.475).abs() < 1e-6);
         assert!((music_gain(100, false) - 0.95).abs() < 1e-6);
@@ -5433,11 +5495,14 @@ mod tests {
         let seq0 = m.transport_seq.load(Ordering::Acquire);
         let tok = VoicePauseToken { provider: "vkpymusic".into(), track_id: "trk-1".into(), seq: seq0 };
         *m.voice_pause.lock().unwrap() = Some(tok.clone());
+        m.set_remote(Remote { active: true, paused: true, cur: json!({"ID":"trk-1"}), ..Default::default() });
+        assert_eq!(m.step_channel(), Some(crate::speakervol::Channel::Music));
 
         // User stops/pauses -> seq bumps and token clears
         let seq1 = m.bump_transport_seq();
         assert!(seq1 > seq0);
         assert!(m.voice_pause.lock().unwrap().is_none());
+        assert_eq!(m.step_channel(), Some(crate::speakervol::Channel::Voice));
 
         // Re-arm token, then simulate plugin reporting another track
         *m.voice_pause.lock().unwrap() = Some(VoicePauseToken { provider: "vkpymusic".into(), track_id: "trk-1".into(), seq: seq1 });

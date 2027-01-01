@@ -37,7 +37,29 @@ export async function reload(signal) {
 /** Ядро колонки обновилось, а вкладка открыта со старым. Перезагружает её App, когда нет несохранённых правок. */
 export let coreUpdated = false;
 
+let volumeRevision = 0;
+
+function updateVolumes({ music_volume, voice_volume_set, voice_volume_profile }) {
+  if ((music_volume != null && music_volume !== S.settings.music_volume)
+      || (voice_volume_set != null && voice_volume_set !== S.voice_volume_set)
+      || (voice_volume_profile != null && voice_volume_profile !== S.voice_volume_profile)) {
+    S.settings.music_volume = music_volume ?? S.settings.music_volume;
+    S.voice_volume_set = voice_volume_set ?? S.voice_volume_set;
+    S.voice_volume_profile = voice_volume_profile ?? S.voice_volume_profile;
+    speaker.set({ ...S });
+  }
+}
+
+export async function savePlayerVolume(target, percent) {
+  const profile = target === "voice" ? S.voice_volume_profile : undefined;
+  const saved = await api("POST", "/api/speaker/volume", { target, percent, profile });
+  if (target === "voice" && profile !== S.voice_volume_profile) return;
+  volumeRevision++;
+  updateVolumes(target === "music" ? { music_volume: saved.percent } : { voice_volume_set: saved.percent });
+}
+
 export async function readJournal(signal) {
+  const revision = volumeRevision;
   const data = await api("GET", "/api/journal", undefined, { signal });
   coreUpdated = !!(data.version && S.version && data.version !== S.version);
   journal = data.items || [];
@@ -50,6 +72,7 @@ export async function readJournal(signal) {
   S.speaker.phase = data.phase || "";
   if (data.volume >= 0) S.speaker.volume = data.volume;
   if (data.volume_pct >= 0) S.speaker.volume_pct = data.volume_pct;
+  if (revision === volumeRevision) updateVolumes(data);
   if ((data.last_profile || null) !== (S.last_profile || null)) {
     S.last_profile = data.last_profile || null;
     speaker.set({ ...S });

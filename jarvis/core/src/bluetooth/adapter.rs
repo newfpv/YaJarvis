@@ -161,13 +161,9 @@ fn set_flag(name: &str, value: bool, fallback: &str) {
         // bluetoothctl без выбора устройства работает с адаптером по умолчанию.
         // Когда их несколько, используем только адресный вызов BlueZ выше.
         #[cfg(target_os = "linux")]
-        if std::fs::read_dir("/sys/class/bluetooth").is_ok_and(|entries| {
-            entries.flatten().any(|entry| {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                name.strip_prefix("hci").is_some_and(|id| id.parse::<u32>().is_ok() && id != "0")
-            })
-        }) { return; }
+        if !radio::only_hci0(std::path::Path::new("/sys/class/bluetooth")) {
+            return;
+        }
         use std::process::Stdio;
         let Ok(mut child) = Command::new("bluetoothctl")
             .args(["--timeout", "3", fallback, if value { "on" } else { "off" }])

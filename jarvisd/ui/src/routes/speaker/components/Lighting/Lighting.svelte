@@ -56,7 +56,10 @@
   import { api, toast } from "#helpers/core.js";
   import { S, reload, speaker } from "#state/panelState.js";
   import DisplayAnimation from "./DisplayAnimation.svelte";
+  import OrionAmbilight from "./OrionAmbilight.svelte";
   import styles from "./Lighting.module.css";
+
+  let ambilightRetry = $state(0);
 
   let { clockFields, clockOn, brightness } = $props();
   let available = $derived(($speaker?.speaker || S.speaker).leds);
@@ -291,8 +294,22 @@
   {#if !available && (station2 || S.speaker.model_id === "mini3pro")}
     <p class="note">Прошивка не предоставила доступ к подсветке. Для проверки откройте «Логи» и скачайте отчёт об оборудовании.</p>
   {/if}
-  {#if S.speaker.model_id === "station3" && !supportsMusic && !supportsClockDisplay}
-    <p class="note">Для Станции 3 передняя матрица и фоновая подсветка зависят от драйверов прошивки. Откройте «Логи» и скачайте отчёт об оборудовании — в нём сохранится список устройств подсветки для добавления поддержки.</p>
+  {#if ($speaker?.speaker || S.speaker).model_id === "station3"}
+    <section class="sec">
+      <div class="sec-h"><h2>Фоновая подсветка</h2></div>
+      <div class="sec-b">
+        {#key ambilightRetry}
+          {#await api("GET", "/api/ambilight", undefined, { signal })}
+            <p class="note">Загружаем настройки подсветки…</p>
+          {:then result}
+            <OrionAmbilight values={result.values} />
+          {:catch error}
+            <p role="alert">Не удалось загрузить подсветку: {error.message}</p>
+            <button type="button" class="btn" onclick={() => ambilightRetry++}>Повторить</button>
+          {/await}
+        {/key}
+      </div>
+    </section>
   {/if}
   {#if available}
     {#if withAlice && !station2}

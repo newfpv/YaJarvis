@@ -8,6 +8,8 @@
 mod station2;
 #[path = "led_station3.rs"]
 mod station3;
+#[path = "led_ambilight.rs"]
+mod rear;
 
 use crate::led_scene::Lamp;
 use crate::settings::{LedSettings, MusicLedMode};
@@ -232,6 +234,7 @@ struct St {
     lamp: Option<crate::led_scene::LampShow>,
     /// Кнопка «подсветка» Orion: тёплое свечение задних зон, пока станция молчит.
     backlight: bool,
+    rear: rear::Output,
     /// Разовая анимация кольца: смах трека, погода, отсчёт таймера.
     ring_clip: Option<crate::led_scene::RingClip>,
     /// Температура на дисплее, пока идёт анимация погоды.
@@ -991,10 +994,12 @@ impl Chan {
 #[cfg_attr(not(unix), allow(dead_code))]
 pub fn clear_boot_ring() {
     STANDALONE_RING.store(true, std::sync::atomic::Ordering::Release);
-    let n = clear_led_framebuffers(Path::new("/sys/class/graphics"), Path::new("/dev"));
-    let sys = clear_sysfs_boot_leds(Path::new("/sys/class/leds"));
-    if let Some(inner) = GLOBAL.get().and_then(std::sync::Weak::upgrade) {
-        let mut st = inner.st.lock().unwrap();
+    let inner = GLOBAL.get().and_then(std::sync::Weak::upgrade);
+    let mut guard = inner.as_ref().map(|inner| inner.st.lock().unwrap());
+    let fenced = guard.as_ref().is_some_and(|st| st.rear.fenced());
+    let n = clear_led_framebuffers(Path::new("/sys/class/graphics"), Path::new("/dev"), fenced);
+    let sys = clear_sysfs_boot_leds(Path::new("/sys/class/leds"), fenced);
+    if let Some(ref mut st) = guard {
         st.saved.clear();
         for c in &mut st.chans {
             c.last = -1;
@@ -1005,12 +1010,12 @@ pub fn clear_boot_ring() {
     }
 }
 
-fn clear_sysfs_boot_leds(sys: &Path) -> usize {
+fn clear_sysfs_boot_leds(sys: &Path, fenced: bool) -> usize {
     let Ok(dir) = std::fs::read_dir(sys) else { return 0 };
     let mut done = 0;
     for e in dir.flatten() {
         let name = e.file_name().to_string_lossy().to_lowercase();
-        if name.contains("clock") || name.contains("mute") {
+        if name.contains("clock") || name.contains("mute") || (fenced && name.contains("ambilight")) {
             continue;
         }
         if !["red", "green", "blue", "white"].iter().any(|c| name.contains(c)) {
@@ -1097,11 +1102,14 @@ pub fn release_for_exit() {
     if st.mode == Mode::Off {
         st.finish_idle_overlay();
     } else {
-        for c in &mut st.chans {
+        let St { chans, rear, .. } = &mut *st;
+        for c in chans {
+            if rear.owns(c) { continue; }
             write(&c.path, 0);
         }
         st.restore_triggers();
     }
+    if let Err(e) = st.rear.release() { log::warn!("{e}"); }
     // При остановке процесса затухание может ещё идти, хотя режим уже Off.
     if let Some(panel) = &mut st.station2 { panel.release(); }
     // Замок не отпускаем: поток подсветки не должен успеть нарисовать ещё один кадр.
@@ -1124,11 +1132,12 @@ fn ensure_midi_fb_triggers(sys: &Path) -> usize {
     restored
 }
 
-fn clear_led_framebuffers(sys: &Path, dev: &Path) -> usize {
+fn clear_led_framebuffers(sys: &Path, dev: &Path, fenced: bool) -> usize {
     let Ok(dir) = std::fs::read_dir(sys) else { return 0 };
     let mut done = 0;
     for e in dir.flatten() {
         let fb = e.file_name();
+        if fenced && fb == "fb0" { continue; }
         let base = e.path();
         let name = std::fs::read_to_string(base.join("name")).unwrap_or_default();
         if !name.to_lowercase().contains("led") || name.trim() == "YNDX LED screen" {
@@ -1206,7 +1215,7 @@ impl St {
 
     fn available(&self) -> bool {
         !self.chans.is_empty() || !self.clock.is_empty() || self.midi.ring.is_some() || self.midi.display.is_some() || self.mini1.is_some()
-            || self.station2.is_some() || self.station3.is_some()
+            || self.station2.is_some() || self.station3.is_some() || self.rear.supported()
     }
 
     fn read_clock(&self) -> Option<ClockReading> {
@@ -1227,6 +1236,7 @@ impl St {
 
     fn take_triggers(&mut self) {
         for c in &mut self.chans {
+            if self.rear.owns(c) { continue; }
             let tp = c.path.with_file_name("trigger");
             if let Ok(b) = std::fs::read_to_string(&tp) {
                 let t = current_trigger(&b);
@@ -1241,6 +1251,7 @@ impl St {
     fn restore_triggers(&mut self) {
         let keep_amb = self.backlight;
         for c in &mut self.chans {
+            if self.rear.owns(c) { continue; }
             if keep_amb && is_ambilight(&c.path) {
                 continue;
             }
@@ -1258,6 +1269,7 @@ impl St {
         }
         let k = (0.55 * self.dim).clamp(0.2, 1.0);
         for c in self.chans.iter_mut() {
+            if self.rear.owns(c) { continue; }
             if !is_ambilight(&c.path) {
                 continue;
             }
@@ -1278,6 +1290,7 @@ impl St {
     /// Погасить заднюю подсветку и не отдавать её триггеры ядру, пока кнопка включена.
     fn clear_backlight(&mut self) {
         for c in self.chans.iter_mut() {
+            if self.rear.owns(c) { continue; }
             if is_ambilight(&c.path) {
                 write(&c.path, 0);
                 c.last = 0;
@@ -1380,7 +1393,9 @@ impl St {
 
     fn begin_idle_overlay(&mut self) {
         if self.mode == Mode::Off && self.idle_overlay.is_none() {
-            self.idle_overlay = Some(self.chans.iter().map(|c| read_int(&c.path)).collect());
+            self.idle_overlay = Some(self.chans.iter().map(|c| {
+                if self.rear.owns(c) { 0 } else { read_int(&c.path) }
+            }).collect());
             self.take_triggers();
         }
     }
@@ -1390,6 +1405,7 @@ impl St {
         self.midi.plum_owned = false;
         if let Some(saved) = self.idle_overlay.take() {
             for (c, value) in self.chans.iter_mut().zip(saved) {
+                if self.rear.owns(c) { continue; }
                 // Firmware can retake an individual trigger between two plugin
                 // frames. Never blank or restore over its new hardware owner.
                 if plugin_owned && !plugin_ring::detached(c) {
@@ -1461,6 +1477,7 @@ impl St {
             trigger.push(name.to_owned());
         }
         for (c, name) in self.chans.iter_mut().zip(trigger) {
+            if self.rear.owns(c) { continue; }
             if name=="none" { continue; }
             if std::fs::write(c.path.with_file_name("trigger"),"none").is_err() {
                 self.restore_triggers();
@@ -1541,6 +1558,7 @@ impl St {
         // Снимок больше не нужен: возвращать его поверх кадра Алисы или под триггер ядра нельзя.
         if self.idle_overlay.take().is_none() { return; }
         for c in &mut self.chans {
+            if self.rear.owns(c) { continue; }
             if !c.trig.is_empty() || c.last > 0 && read_int(&c.path) == c.last {
                 write(&c.path, 0);
             }
@@ -1556,6 +1574,7 @@ impl St {
         }
         self.begin_idle_overlay();
         for c in &mut self.chans {
+            if self.rear.owns(c) { continue; }
             if c.color_idx >= 3 { continue; }
             let pixel = pixels[c.group * pixels.len() / self.groups.max(1) % pixels.len()];
             c.write_segment(gamma_brightness(pixel[c.color_idx] * brightness * self.dim, c.max), false);
@@ -1572,6 +1591,7 @@ impl St {
         let dim = ring_factor(self.dim, self.lamp.is_some());
         let mut ok = true;
         for c in &mut self.chans {
+            if self.rear.owns(c) { continue; }
             let level = zones[c.group][c.color_idx] * brightness * dim;
             c.write_segment(gamma_brightness(level, c.max), false);
             ok &= c.last != Chan::FAILED;
@@ -1929,7 +1949,7 @@ impl St {
 
     fn next_frame_wait(&self, usual: Duration) -> Duration {
         let now = Instant::now();
-        let usual = self.plugin_ring_wait(now, usual);
+        let usual = self.rear.wait(now, self.plugin_ring_wait(now, usual));
         self.midi.display.as_ref().and_then(|d| d.until_next_frame(now))
             .map_or(usual, |display| usual.min(display))
     }
@@ -2736,6 +2756,7 @@ impl St {
             self.begin_idle_overlay();
             let mono = self.chans.len() == self.groups;
             for c in &mut self.chans {
+                if self.rear.owns(c) { continue; }
                 let rgb = pixel(c.group, self.groups);
                 let value = if mono { rgb[0].max(rgb[1]) } else { rgb.get(c.color_idx).copied().unwrap_or(0.0) };
                 c.write_segment(gamma_brightness(value, c.max), false);
@@ -2757,7 +2778,18 @@ impl St {
             // Алису выключили посреди отсчёта: её таймера на дисплее больше нет.
             self.midi.alice_timer &= alice;
         }
-        // Один снимок спектра на кадр: экран и подсветка не должны дважды обновлять Meter.
+        self.rear.tick(now);
+        if self.rear.fenced() && std::mem::take(&mut self.backlight) {
+            // Native output now owns the rear channels. Retire only the legacy
+            // button state and its snapshots; the physical gate lives in rear.
+            for (i, c) in self.chans.iter().enumerate().filter(|(_, c)| self.rear.owns(c)) {
+                self.saved.remove(&c.path);
+                if let Some(value) = self.idle_overlay.as_mut().and_then(|saved| saved.get_mut(i)) {
+                    *value = 0;
+                }
+            }
+        }
+        // Один снимок спектра на кадр для штатного эквалайзера.
         let orion_sound = (self.orion_music() && self.mode == Mode::Off)
             .then(|| self.midi.meter.orion_frame(Instant::now()));
         self.draw_station3_clock(orion_sound.as_ref());
@@ -2833,6 +2865,7 @@ impl St {
                     mini1.paint(pixels);
                 }
                 for c in &mut self.chans {
+                    if self.rear.owns(c) { continue; }
                     let intensity = if level <= 0.0 {
                         0.0
                     } else if let Some(frames) = &pattern {
@@ -2857,6 +2890,7 @@ impl St {
             }
             self.vol_flash = None;
             for c in &mut self.chans {
+                if self.rear.owns(c) { continue; }
                 c.last = -1;
             }
             for c in &mut self.clock {
@@ -2889,6 +2923,7 @@ impl St {
                 }
                 if !self.chans.is_empty() {
                     for c in &mut self.chans {
+                        if self.rear.owns(c) { continue; }
                         let v = if c.color == "red" { gamma_brightness(0.35 * self.dim, c.max) } else { 0 };
                         if v != c.last {
                             write(&c.path, v);
@@ -2950,6 +2985,7 @@ impl St {
                         mini1.paint([[0; 3]; crate::mini1::PIXELS]);
                     }
                     for c in self.chans.iter_mut() {
+                        if self.rear.owns(c) { continue; }
                         if c.last != 0 {
                             write(&c.path, 0);
                             c.last = 0;
@@ -2983,6 +3019,7 @@ impl St {
                         mini1.paint(pixels);
                     }
                     for c in self.chans.iter_mut() {
+                        if self.rear.owns(c) { continue; }
                         let rgb = rgb_groups[c.group % rgb_groups.len()];
                         let doa_k = if mode == Mode::Listening {
                             Self::doa_multiplier(doa, groups, c.group)
@@ -3027,6 +3064,7 @@ impl St {
             0.45 + 1.15 * amplitude
         });
         for c in self.chans.iter_mut() {
+            if self.rear.owns(c) { continue; }
             let s = pulse.unwrap_or_else(|| Self::shape_at(mode, groups, lvl_elapsed, level, doa, c.group, t));
             let v = gamma_brightness(pal[c.color_idx] * s * self.dim, c.max);
             if v != c.last {
@@ -3165,6 +3203,7 @@ impl Leds {
                 auto_dim: initial.auto_brightness,
                 lamp: None,
                 backlight: false,
+                rear: rear::Output::discover(sys),
                 ring_clip: None,
                 weather: None,
                 stopwatch: None,
@@ -3207,11 +3246,22 @@ impl Leds {
                             st.end_show();
                             st.finish_idle_overlay();
                             st.restore_midi();
+                            if let Err(e) = st.rear.release() { log::warn!("{e}"); }
                             if let Some(mini1) = &mut st.mini1 { mini1.release(); }
                             if let Some(panel) = &mut st.station2 { panel.release(); }
                             if let Some(screen) = &mut st.station3 { screen.clear(); }
                             if let Some(display) = &mut st.midi.display { display.restore(); }
                             break;
+                        }
+                        if st.rear.update(Instant::now()) {
+                            for c in &mut st.chans {
+                                if is_ambilight(&c.path) { c.last = -1; }
+                            }
+                            if st.mode != Mode::Off || st.idle_overlay.is_some() || st.backlight {
+                                st.take_triggers();
+                            } else {
+                                st.restore_triggers();
+                            }
                         }
                         if st.mode == Mode::Off {
                             if st.vol_flash.is_some() {
@@ -3264,7 +3314,8 @@ impl Leds {
                             if st.midi.plugin_ring.lease.is_some() {
                                 st.frame();
                                 if st.midi.plugin_ring.lease.is_some() {
-                                    let wait = st.plugin_ring_wait(Instant::now(), Duration::from_millis(100));
+                                    let now = Instant::now();
+                                    let wait = st.rear.wait(now, st.plugin_ring_wait(now, Duration::from_millis(100)));
                                     let (guard, _) = inner.wake.wait_timeout(st, wait).unwrap();
                                     st = guard;
                                 }
@@ -3277,17 +3328,23 @@ impl Leds {
                                 continue;
                             }
                             let auto = st.auto_dim && st.ambient.available();
-                            if auto || (st.clock_fn.is_some() && (!st.clock.is_empty() || st.station3.is_some())) || (st.countdown_fn.is_some() && st.midi.ring.is_some()) {
+                            if st.rear.active() || auto || (st.clock_fn.is_some() && (!st.clock.is_empty() || st.station3.is_some())) || (st.countdown_fn.is_some() && st.midi.ring.is_some()) {
                                 st.frame();
                                 let now = Instant::now();
                                 let wait = if auto { st.ambient.next_frame(now) } else { Duration::from_secs(1) };
                                 st.redraw_until = st.redraw_until.filter(|until| now < *until);
                                 let wait = if st.redraw_until.is_some() { wait.min(Duration::from_millis(100)) } else { wait };
+                                let wait = st.rear.wait(now, wait);
                                 let (guard, _) = inner.wake.wait_timeout(st, wait).unwrap();
                                 st = guard;
                                 continue;
                             }
-                            st = inner.wake.wait(st).unwrap();
+                            st = if st.rear.supported() {
+                                let wait = st.rear.wait(Instant::now(), Duration::from_millis(500));
+                                inner.wake.wait_timeout(st, wait).unwrap().0
+                            } else {
+                                inner.wake.wait(st).unwrap()
+                            };
                             continue;
                         }
                         st.frame();
@@ -3718,6 +3775,11 @@ impl Leds {
         // Блокировка держится, пока меняем кадр: поток подсветки не должен вклиниться между
         // снятием триггеров и записью яркости.
         let mut st = inner;
+        if st.rear.active() || st.rear.fenced() {
+            let enabled = st.rear.toggle();
+            self.inner.wake.notify_one();
+            return enabled;
+        }
         st.backlight = !st.backlight;
         if st.backlight {
             st.take_triggers();
@@ -3979,6 +4041,14 @@ impl Leds {
 }
 
 static GLOBAL: std::sync::OnceLock<std::sync::Weak<Inner>> = std::sync::OnceLock::new();
+
+pub(crate) fn wake_ambilight() {
+    if let Some(inner) = GLOBAL.get().and_then(std::sync::Weak::upgrade) {
+        // Synchronize with the worker's transition into its condvar wait.
+        let _guard = inner.st.lock().unwrap();
+        inner.wake.notify_one();
+    }
+}
 static STANDALONE_RING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Событие для анимации дисплея Миди («home_on», «home_off»…). Без дисплея — ничего не делает.
@@ -4344,6 +4414,7 @@ impl Inner {
             st.finish_idle_overlay();
             let display_playing = st.midi.display.as_ref().is_some_and(|d| d.pending());
             let paths: Vec<PathBuf> = st.chans.iter()
+                .filter(|c| !st.rear.owns(c))
                 .chain(st.clock.iter().filter(|_| !display_playing))
                 .map(|c| c.path.clone()).collect();
             for p in paths {
@@ -4374,8 +4445,9 @@ impl Inner {
         if mode == Mode::Off {
             let display_playing = st.midi.display.as_ref().is_some_and(|d| d.pending());
             st.advance_firmware_minute();
-            let St { chans, clock, saved, .. } = &mut *st;
+            let St { chans, clock, saved, rear, .. } = &mut *st;
             for c in chans.iter_mut() {
+                if rear.owns(c) { continue; }
                 // Для каналов со штатным триггером ядра (ledfb-logo на Мини 3, led_ring_fb на Лайт 2)
                 // чтение brightness до захвата может вернуть 255 — гасим в 0 перед возвратом триггера,
                 // иначе при возврате триггера кольцо может остаться гореть белым.
@@ -4781,7 +4853,7 @@ mod tests {
         std::fs::create_dir_all(&dev).unwrap();
         std::fs::write(dev.join("fb0"), [0x80, 0, 0xff, 0x80, 0, 0xff, 0x80, 0, 0xff]).unwrap();
         std::fs::write(dev.join("fb1"), [7u8; 16]).unwrap();
-        assert_eq!(super::clear_led_framebuffers(&sys, &dev), 1);
+        assert_eq!(super::clear_led_framebuffers(&sys, &dev, false), 1);
         assert_eq!(std::fs::read(dev.join("fb0")).unwrap(), vec![0u8; 9]);
         assert_eq!(std::fs::read(dev.join("fb1")).unwrap(), vec![7u8; 16]);
         let _ = std::fs::remove_dir_all(&dir);
@@ -4863,6 +4935,7 @@ mod tests {
                 auto_dim: false,
                 lamp: None,
                 backlight: false,
+                rear: Default::default(),
                 ring_clip: None,
                 weather: None,
                 stopwatch: None,
@@ -4961,6 +5034,7 @@ mod tests {
                 auto_dim: false,
                 lamp: None,
                 backlight: false,
+                rear: Default::default(),
                 ring_clip: None,
                 weather: None,
                 stopwatch: None,
@@ -5078,6 +5152,7 @@ mod tests {
                 auto_dim: false,
                 lamp: None,
                 backlight: false,
+                rear: Default::default(),
                 ring_clip: None,
                 weather: None,
                 stopwatch: None,
@@ -5185,6 +5260,7 @@ mod tests {
                     auto_dim: false,
                     lamp: None,
                     backlight: false,
+                    rear: Default::default(),
                     ring_clip: None,
                     weather: None,
                     stopwatch: None,
@@ -5288,6 +5364,7 @@ mod tests {
                     auto_dim: false,
                     lamp: None,
                     backlight: false,
+                    rear: Default::default(),
                     ring_clip: None,
                     weather: None,
                     stopwatch: None,
@@ -5325,7 +5402,7 @@ mod tests {
             std::fs::write(p.join("trigger"), trig).unwrap();
             std::fs::write(p.join("brightness"), val).unwrap();
         }
-        assert_eq!(super::clear_sysfs_boot_leds(&dir), 2);
+        assert_eq!(super::clear_sysfs_boot_leds(&dir, false), 2);
         assert_eq!(std::fs::read_to_string(dir.join("mini2_blue_ring0").join("trigger")).unwrap(), "none");
         assert_eq!(std::fs::read_to_string(dir.join("mini2_blue_ring0").join("brightness")).unwrap(), "0");
         assert_eq!(std::fs::read_to_string(dir.join("mini2_white_clock-a1").join("brightness")).unwrap(), "180");
@@ -5579,7 +5656,7 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    fn state_with_clock(clock: Vec<Chan>) -> St {
+    pub(super) fn state_with_clock(clock: Vec<Chan>) -> St {
         let now = Instant::now();
         St {
             palette: default_palette(),
@@ -5624,6 +5701,7 @@ mod tests {
             auto_dim: false,
             lamp: None,
             backlight: false,
+            rear: Default::default(),
             ring_clip: None,
             weather: None,
             stopwatch: None,

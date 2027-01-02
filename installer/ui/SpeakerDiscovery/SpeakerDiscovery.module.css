@@ -156,6 +156,11 @@
   background: #f77b2c12;
 }
 
+.badge.ssh {
+  color: var(--acc);
+  background: #f77b2c12;
+}
+
 .arrow {
   color: var(--dim2);
   font-size: 18px;

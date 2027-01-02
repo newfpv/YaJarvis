@@ -358,7 +358,10 @@ fn should_wake_interrupt(
     if !enabled || !playing || recent_wake {
         return false;
     }
-    if playback_started_at.is_some_and(|t| now.saturating_duration_since(t) < WAKE_INTERRUPT_AEC_GRACE) {
+    let Some(started) = playback_started_at else {
+        return false;
+    };
+    if now.saturating_duration_since(started) < WAKE_INTERRUPT_AEC_GRACE {
         return false;
     }
     wake_prob >= WAKE_INTERRUPT_MIN_PROB
@@ -1232,6 +1235,11 @@ impl InputActivity {
 /// Плеер открыт весь разговор, поэтому судить по нему нельзя: модель получала бы одну тишину.
 fn hides_answer_echo(barge_enabled: bool, answer_sounds: bool) -> bool {
     !barge_enabled && answer_sounds
+}
+
+/// Реально ли сейчас звучит ответ или отклик колонки (а не просто открытый в простое плеер).
+fn answer_sounding(muted_input: bool, playing_voice: bool, holding: bool, render_chunk: &[i16]) -> bool {
+    muted_input || (playing_voice && (holding || peak(render_chunk) > 60.0))
 }
 
 /// Копия звука с усилением db (с ограничением по краям шкалы).
@@ -2314,7 +2322,7 @@ impl Engine {
                         near.hear(&near_lanes, raw.len());
                         // Ответ молчит, играет только музыка: слушаем и тихую речь, как в тишине.
                         own_sound = near.ignores(0.0);
-                        near.ignores(if e.player.playing() { called } else { 0.0 })
+                        near.ignores(if muted_input || (holding && e.player.playing()) { called } else { 0.0 })
                     });
                     let near_voice = near.as_ref().is_some_and(|near| near.verdict() == Some(true) && !not_for_us);
                     let dialog_active = live.is_some() || holding || busy || e.saying.load(Ordering::Relaxed);
@@ -2370,7 +2378,8 @@ impl Engine {
                         if echo_source.is_empty() {
                             clean.clear();
                         } else {
-                            proc_stats = vp.process_capture(echo_source, &mut clean, playing_voice || muted_input);
+                            let sound_out = answer_sounding(muted_input, playing_voice, holding, &render_chunk);
+                            proc_stats = vp.process_capture(echo_source, &mut clean, sound_out);
                         }
                         if holding {
                             let start = if own_sound {
@@ -2406,6 +2415,7 @@ impl Engine {
                             log::info!("эхоподавление: {s}");
                         }
                     }
+                    let playback_active = answer_sounding(muted_input, playing_voice, holding, &render_chunk);
                     let activity_pcm: &[i16] = if (live.is_some() || holding) && !mic_muted {
                         &clean
                     } else {
@@ -2415,7 +2425,7 @@ impl Engine {
                     let music = e.audio_playing();
                     let bare: Option<Vec<i16>> = multi.as_deref().filter(|_| !music).map(|m| m.iter().map(|f| f[2]).collect());
                     // Плеер открыт весь разговор и в паузах молчит, а до разговора открыт, только пока звучит отклик.
-                    let own = mic_muted || muted_input || playing_voice && (holding || peak(&render_chunk) > 60.0);
+                    let own = mic_muted || playback_active;
                     let whispers = e.store.whisper_reply();
                     // Только мост rev5 даёт направленный и опорный каналы в этом режиме.
                     let far_voice = rev5_bridge && e.store.alice_wake_channels();
@@ -2532,7 +2542,7 @@ impl Engine {
                     use crate::wake::WakeCondition;
                     let condition = (training_enabled && ready && enabled && (!busy || live.is_some()))
                         .then(|| {
-                            if e.player.playing() || e.saying.load(Ordering::Relaxed) {
+                            if (if live.is_some() || holding { playback_active } else { e.player.playing() }) || e.saying.load(Ordering::Relaxed) {
                                 WakeCondition::Reply
                             } else if e.music_playing() || crate::android_players::playing() {
                                 WakeCondition::Music
@@ -2707,7 +2717,6 @@ impl Engine {
                             }
                         }
                     }
-                    let playback_active = muted_input || playing_voice;
                     if near_voice && live.is_some() && (playback_active || own_voice.waiting() || e.own_voice.waiting()) {
                         e.on_near_voice();
                     }
@@ -2947,7 +2956,7 @@ impl Engine {
                                 });
                             } else if should_wake_interrupt(
                                 e.store.wake_interrupt(),
-                                e.player.playing(),
+                                playback_active,
                                 recent,
                                 playback_started_at,
                                 wake_prob,
@@ -2955,7 +2964,7 @@ impl Engine {
                             ) {
                                 det.reset();
                                 e.interrupt(&live, wake_prob);
-                            } else if !e.player.playing() && !recent && wake_prob >= WAKE_INTERRUPT_MIN_PROB {
+                            } else if !playback_active && !recent && wake_prob >= WAKE_INTERRUPT_MIN_PROB {
                                 det.reset();
                                 let ring = e.st.lock().unwrap().ring.make_contiguous().to_vec();
                                 e.repeat_wake_identify(&live, "слово".into(), h.phrase.clone(), wake_prob, target_id.clone(), ring);
@@ -3082,7 +3091,7 @@ impl Engine {
             log::info!("Джарвис: «{phrase}» сразу после своего слова — это оно же, пропускаю");
             return;
         }
-        let (live, busy, recent, playback_started_at, current_id) = {
+        let (live, busy, recent, playback_started_at, echo_muted, current_id) = {
             let st = self.st.lock().unwrap();
             (
                 st.live.clone(),
@@ -3090,9 +3099,11 @@ impl Engine {
                 st.last_wake
                     .is_some_and(|t| t.elapsed() < Duration::from_millis(2500)),
                 st.playback_started_at,
+                st.echo.muted(Instant::now()),
                 st.dialog_profile_id.clone(),
             )
         };
+        let answer_active = playback_started_at.is_some() || echo_muted;
         let wake_prob = 0.99;
         if let Some(live) = live {
             let resolved_target = self.st.lock().unwrap().same_dialog(target_profile_id.clone().unwrap_or(active_id));
@@ -3110,14 +3121,14 @@ impl Engine {
                 );
             } else if should_wake_interrupt(
                 self.store.wake_interrupt(),
-                self.player.playing(),
+                answer_active,
                 recent,
                 playback_started_at,
                 wake_prob,
                 Instant::now(),
             ) {
                 self.interrupt(&live, wake_prob);
-            } else if !self.player.playing() && !recent {
+            } else if !answer_active && !recent {
                 let ring = self.st.lock().unwrap().ring.make_contiguous().to_vec();
                 self.repeat_wake_identify(&live, source.into(), phrase.into(), wake_prob, resolved_target.clone(), ring);
             }
@@ -9597,6 +9608,8 @@ mod tests {
         assert!(!super::should_wake_interrupt(false, true, false, Some(now - ms(1000)), 0.99, now));
         // Плеер молчит (например, LLM ещё думает) — не глушим будущий ответ.
         assert!(!super::should_wake_interrupt(true, false, false, None, 0.99, now));
+        // Плеер открыт, но playback_started_at не установлен (ответ ещё не звучал) — не перебиваем.
+        assert!(!super::should_wake_interrupt(true, true, false, None, 0.99, now));
         // Недавнее пробуждение (<2.5 с) — игнорируем.
         assert!(!super::should_wake_interrupt(true, true, true, Some(now - ms(1000)), 0.99, now));
         // Первые 550 мс воспроизведения (сходимость VQE AEC на первом слове TTS) — игнорируем.
@@ -10497,6 +10510,87 @@ end}"#).unwrap();
         engine.player.stop(true);
         engine.st.lock().unwrap().live = None;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn open_silent_player_keeps_full_mic_gain_for_followup_turns() {
+        assert!(!super::answer_sounding(false, true, false, &[]));
+        assert!(!super::answer_sounding(false, true, false, &[10; 160]));
+        assert!(super::answer_sounding(false, true, false, &[500; 160]));
+        assert!(super::answer_sounding(true, false, false, &[]));
+        assert!(super::answer_sounding(false, true, true, &[]));
+
+        #[cfg(unix)]
+        {
+            use std::{
+                os::unix::fs::PermissionsExt,
+                sync::{Arc, atomic::{AtomicUsize, Ordering}},
+                time::Duration,
+            };
+            struct GeminiSpy {
+                dialog: crate::session::Dialog,
+                feed_calls: AtomicUsize,
+                over_calls: AtomicUsize,
+                unboosted_calls: AtomicUsize,
+            }
+            impl super::Session for GeminiSpy {
+                fn feed(&self, pcm: &[i16]) {
+                    if !pcm.is_empty() {
+                        self.feed_calls.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                fn feed_over_reply(&self, _pcm: &[i16]) {
+                    self.over_calls.fetch_add(1, Ordering::Relaxed);
+                }
+                fn feed_over_reply_unboosted(&self, _pcm: &[i16]) {
+                    self.unboosted_calls.fetch_add(1, Ordering::Relaxed);
+                }
+                fn needs_settled_playback(&self) -> bool { true }
+                fn voice_barge_in(&self) -> bool { true }
+                fn take_audio(&self) -> Option<std::sync::mpsc::Receiver<Vec<i16>>> { None }
+                fn rate(&self) -> usize { super::RATE }
+                fn ready(&self, _: Duration) -> Result<(), String> { Ok(()) }
+                fn say(&self, _: &str) -> Result<(), String> { Ok(()) }
+                fn close(&self) {}
+                fn dialog(&self) -> &crate::session::Dialog { &self.dialog }
+            }
+            let dir = std::env::temp_dir().join(format!("jarvis-silent-player-{}", crate::settings::rand_hex(6)));
+            std::fs::create_dir_all(&dir).unwrap();
+            let helper = dir.join("mini1-pcm");
+            std::fs::write(&helper, "#!/bin/sh\nexec cat >/dev/null\n").unwrap();
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let engine = test_engine_with_player(&dir, &dir);
+            engine.store.update(|s| {
+                s.mic_boost_db = 12;
+                s.voice_barge_in = true;
+            });
+            engine.run(crate::wake::Detector::empty());
+            let spy = Arc::new(GeminiSpy {
+                dialog: crate::session::Dialog::new(Arc::new(super::Journal::default()), "gemini", "test"),
+                feed_calls: AtomicUsize::new(0),
+                over_calls: AtomicUsize::new(0),
+                unboosted_calls: AtomicUsize::new(0),
+            });
+            engine.st.lock().unwrap().live = Some(spy.clone());
+            engine.player.start(24_000).unwrap();
+            for n in 0..30usize {
+                let pcm: Vec<i16> = (0..320usize)
+                    .map(|i| {
+                        let t = (n * 320 + i) as f32 / super::RATE as f32 * std::f32::consts::TAU * 180.0;
+                        (t.sin() * 240.0) as i16
+                    })
+                    .collect();
+                engine.mic.publish(pcm);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(spy.feed_calls.load(Ordering::Relaxed) > 0, "тихая речь при открытом молчащем плеере должна идти через feed()");
+            assert_eq!(spy.over_calls.load(Ordering::Relaxed), 0, "feed_over_reply не должен вызываться в тишине");
+            assert_eq!(spy.unboosted_calls.load(Ordering::Relaxed), 0, "feed_over_reply_unboosted не должен вызываться в тишине");
+            engine.player.stop(true);
+            engine.st.lock().unwrap().live = None;
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]

@@ -29,14 +29,23 @@ if [ -x /system/bin/linker64 ] && [ -x /system/bin/busybox-smp ]; then
     start_stop_daemon() { /system/bin/busybox-smp start-stop-daemon "$@"; }
     awk() { /system/bin/busybox-smp awk "$@"; }
     cmp() { /system/bin/busybox-smp cmp "$@"; }
+    tr() { /system/bin/busybox-smp tr "$@"; }
+    head() { /system/bin/busybox-smp head "$@"; }
     # toybox pidof на Android 6 печатает все PID и возвращает 0 для любого имени.
     pidof() { /system/bin/busybox-smp pidof "$@"; }
 else
     start_stop_daemon() { start-stop-daemon "$@"; }
 fi
 # Установка station1-root (Android): бинарники в /data/local/jarvis, данные и флаги — в data/ (ядро получает -data data/).
-if [ "$ANDROID" = 1 ] && [ "$0" = /data/local/jarvis/data/jarvisd.sh ]; then
-    D=/data/local/jarvis/data
+if [ "$ANDROID" = 1 ]; then
+    case "$0" in
+        /data/local/jarvis/data/jarvisd.sh) D=/data/local/jarvis/data ;;
+        *)
+            if [ "$(/system/bin/busybox-smp readlink -f "$0" 2>/dev/null)" = /data/local/jarvis/data/jarvisd.sh ]; then
+                D=/data/local/jarvis/data
+            fi
+            ;;
+    esac
 fi
 NO_ALICE=$D/no-alice
 NO_ALICE_TRY=$D/no-alice.trying
@@ -335,23 +344,55 @@ midi_clock_handover() {
         mv "$CLOCK_DAT.tmp" "$CLOCK_DAT"
 }
 
+# Первые 5 байт ELF64: 0x7f 'E' 'L' 'F' 0x02. Не зависит от флагов GNU/desktop od.
+is_elf64() {
+    [ -r "$1" ] || return 1
+    mkdir -p "$RUN"
+    head -c 5 "$1" > "$RUN/.elf.hdr" 2>/dev/null || { rm -f "$RUN/.elf.hdr"; return 1; }
+    awk 'BEGIN { printf "\177ELF\002" }' > "$RUN/.elf64.sig" 2>/dev/null || { rm -f "$RUN/.elf.hdr" "$RUN/.elf64.sig"; return 1; }
+    cmp -s "$RUN/.elf.hdr" "$RUN/.elf64.sig"
+    rc=$?
+    rm -f "$RUN/.elf.hdr" "$RUN/.elf64.sig"
+    return "$rc"
+}
+
 android_hook_on() {
+    mkdir -p "$RUN" && chmod 755 "$RUN"
     [ -f "$D/no-mic" ] && return 0
-    [ -f "$D/vqe_tap.so" ] || return 0
-    [ -x "$MAIND" ] || return 0
+    if [ ! -f "$D/vqe_tap.so" ]; then
+        echo "$(date) mic: нет $D/vqe_tap.so — перехват пропущен" >>"$LOG"
+        return 0
+    fi
+    if [ ! -x "$MAIND" ]; then
+        echo "$(date) mic: нет исполняемого $MAIND — перехват пропущен" >>"$LOG"
+        return 0
+    fi
     # Не подменяем чужое монтирование и не запускаем 64-битные модули в 32-битном процессе.
     if ! mounted "$MAIND"; then
-        [ "$(/system/bin/busybox-smp od -An -tu1 -j4 -N1 "$MAIND" | tr -d ' ')" = 2 ] || return 0
+        if ! is_elf64 "$MAIND"; then
+            echo "$(date) mic: $MAIND не ELF64 — перехват пропущен" >>"$LOG"
+            return 0
+        fi
     fi
-    mkdir -p "$D/real"
+    if ! (mkdir -p "$D/real" && chmod 755 "$D/real"); then
+        echo "$(date) mic: не удалось создать $D/real" >>"$LOG"
+        return 0
+    fi
     # Настоящий maind копируем файлом ДО подмены: иначе обёртка запустила бы сама себя. Второй bind-mount
     # не подходит: новое монтирование поверх maind распространяется на «пир» и зацикливает запуск.
     if ! mounted "$MAIND"; then
         if [ ! -x "$D/real/maind" ] || ! cmp -s "$MAIND" "$D/real/maind"; then
-            cp "$MAIND" "$D/real/maind.new" && chmod 755 "$D/real/maind.new" && mv -f "$D/real/maind.new" "$D/real/maind" || return 0
+            if ! (cp "$MAIND" "$D/real/maind.new" && chmod 755 "$D/real/maind.new" && mv -f "$D/real/maind.new" "$D/real/maind"); then
+                echo "$(date) mic: не удалось скопировать $MAIND в $D/real/maind" >>"$LOG"
+                rm -f "$D/real/maind.new"
+                return 0
+            fi
         fi
     fi
-    [ -x "$D/real/maind" ] || return 0
+    if [ ! -x "$D/real/maind" ]; then
+        echo "$(date) mic: нет исполняемого $D/real/maind — перехват пропущен" >>"$LOG"
+        return 0
+    fi
     # Хук нужен только голосовому процессу. Если библиотеки нет, обёртка просто запускает настоящий maind.
     cat > "$RUN/maind-wrapper.new" <<EOF
 #!/system/bin/sh
@@ -379,13 +420,35 @@ done
 exec $D/real/maind "\$@"
 EOF
     chmod 755 "$RUN/maind-wrapper.new"
-    if mounted "$MAIND"; then
+    if ! "$SHELL_BIN" -n "$RUN/maind-wrapper.new" 2>>"$LOG"; then
+        echo "$(date) mic: ошибка синтаксиса maind-wrapper.new" >>"$LOG"
         rm -f "$RUN/maind-wrapper.new"
-        [ "$MAIND" -ef "$RUN/maind-wrapper" ] || return 0
+        return 0
+    fi
+    if mounted "$MAIND"; then
+        if ! [ "$MAIND" -ef "$RUN/maind-wrapper" ]; then
+            rm -f "$RUN/maind-wrapper.new"
+            echo "$(date) mic: $MAIND уже смонтирован другим файлом" >>"$LOG"
+            return 0
+        fi
+        if ! cmp -s "$RUN/maind-wrapper" "$RUN/maind-wrapper.new"; then
+            cat "$RUN/maind-wrapper.new" > "$RUN/maind-wrapper" && chmod 755 "$RUN/maind-wrapper" || {
+                echo "$(date) mic: не удалось обновить $RUN/maind-wrapper" >>"$LOG"
+                rm -f "$RUN/maind-wrapper.new"
+                return 0
+            }
+        fi
+        rm -f "$RUN/maind-wrapper.new"
     else
-        "$SHELL_BIN" -n "$RUN/maind-wrapper.new" || return 0
-        mv -f "$RUN/maind-wrapper.new" "$RUN/maind-wrapper" || return 0
-        mount --bind "$RUN/maind-wrapper" "$MAIND" || return 0
+        if ! mv -f "$RUN/maind-wrapper.new" "$RUN/maind-wrapper"; then
+            echo "$(date) mic: не удалось записать $RUN/maind-wrapper" >>"$LOG"
+            rm -f "$RUN/maind-wrapper.new"
+            return 0
+        fi
+        if ! mount --bind "$RUN/maind-wrapper" "$MAIND" 2>>"$LOG"; then
+            echo "$(date) mic: не удалось смонтировать $RUN/maind-wrapper поверх $MAIND" >>"$LOG"
+            return 0
+        fi
     fi
     # Алиса могла стартовать раньше нас или держит прежнюю версию библиотеки
     restart_voice install
@@ -527,6 +590,7 @@ loop() {
 
 start() {
     mkdir -p "$RUN"
+    [ "$ANDROID" = 1 ] && chmod 755 "$RUN"
     [ "$ANDROID" = 0 ] && [ -f "$NO_ALICE" ] && [ -x "$D/jarvis-vqe" ] && ! pidof maind >/dev/null 2>&1 && no_alice_on
     running "$LOOP" && return 0
     [ -x "$D/jarvis-supervisor" ] || [ -x "$D/jarvisd" ] || return 1
@@ -701,6 +765,7 @@ detach-android)
 boot)
     [ -f "$D/disabled" ] && exit 0
     mkdir -p "$RUN"
+    [ "$ANDROID" = 1 ] && chmod 755 "$RUN"
     if [ "$ANDROID" = 1 ] && running "$LOOP"; then exit 0; fi
     [ "$ANDROID" = 1 ] && android_quiet_begin
     dns_stub_on
@@ -721,6 +786,11 @@ boot)
     fi
     ;;
 watch-quiet) android_quiet_watch ;;
+mic-on)
+    mkdir -p "$RUN"
+    [ "$ANDROID" = 1 ] && chmod 755 "$RUN"
+    mic_on
+    ;;
 start) start ;;
 loop) loop ;;
 stop)

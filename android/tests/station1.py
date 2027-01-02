@@ -221,6 +221,87 @@ reboot() { echo REBOOT >> "$D/reboot.calls"; }
         self.assertFalse((self.root / "reboot.calls").exists())
         self.assertEqual((self.root / "dns.calls").read_text(), "dns\ndns\n")
 
+    def test_is_elf64_without_od(self):
+        self.base += function("is_elf64") + "\n"
+        elf64 = self.root / "elf64"
+        elf32 = self.root / "elf32"
+        script = self.root / "script"
+        elf64.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 16)
+        elf32.write_bytes(b"\x7fELF\x01\x01\x01\x00" + b"\x00" * 16)
+        script.write_bytes(b"#!/system/bin/sh\n")
+        self.run_sh('is_elf64 "$D/elf64"', True)
+        self.run_sh('is_elf64 "$D/elf32"', False)
+        self.run_sh('is_elf64 "$D/script"', False)
+        self.assertFalse((self.root / ".elf.hdr").exists())
+        self.assertFalse((self.root / ".elf64.sig").exists())
+
+    def test_android_hook_on_installs_updates_wrapper_and_logs_non_elf64(self):
+        self.assertIn('tr() { /system/bin/busybox-smp tr "$@"; }', SCRIPT)
+        self.assertIn('head() { /system/bin/busybox-smp head "$@"; }', SCRIPT)
+        self.assertIn("\nmic-on)\n", SCRIPT)
+        self.assertNotIn("od -An", SCRIPT)
+
+        run_dir = self.root / "run"
+        maind = self.root / "maind"
+        (self.root / "vqe_tap.so").write_bytes(b"tap")
+        (self.root / "ring_guard.so").write_bytes(b"ring")
+        maind.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 16)
+        maind.chmod(0o755)
+        hook_env = (
+            f"RUN={shlex.quote(str(run_dir))}\n"
+            f"MAIND={shlex.quote(str(maind))}\n"
+            "mounted() { [ -f \"$D/is_mounted\" ]; }\n"
+            "mount() { echo \"$*\" >> \"$D/mount.calls\"; touch \"$D/is_mounted\"; }\n"
+            "restart_voice() { echo \"$*\" >> \"$D/restart.calls\"; }\n"
+            "date() { echo DATE; }\n"
+        )
+        self.base += hook_env + function("is_elf64") + "\n" + function("android_hook_on") + "\n"
+        self.run_sh("android_hook_on")
+        self.assertTrue((self.root / "real" / "maind").is_file())
+        self.assertEqual(run_dir.stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.root / "real").stat().st_mode & 0o777, 0o755)
+        wrapper = (run_dir / "maind-wrapper").read_text()
+        self.assertIn("vqe_tap.so", wrapper)
+        self.assertIn("ring_guard.so", wrapper)
+        self.assertIn("JARVIS_MIC_SOCKET=", wrapper)
+        self.assertIn("JARVIS_RAW_MIC_SOCKET=", wrapper)
+        self.assertIn("mount", f"mount {(self.root / 'mount.calls').read_text()}")
+        self.assertEqual((self.root / "restart.calls").read_text(), "install\n")
+        self.assertFalse((run_dir / "maind-wrapper.new").exists())
+
+        # Already mounted to our wrapper: stale wrapper content is updated in place.
+        wrapper_path = run_dir / "maind-wrapper"
+        wrapper_path.write_text("#!/bin/sh\necho old\n")
+        wrapper_path.chmod(0o755)
+        maind.unlink()
+        maind.hardlink_to(wrapper_path)
+        self.run_sh("android_hook_on")
+        updated = wrapper_path.read_text()
+        self.assertIn("vqe_tap.so", updated)
+        self.assertNotIn("echo old", updated)
+        self.assertEqual((self.root / "restart.calls").read_text(), "install\ninstall\n")
+
+        # Non-ELF64 unmounted maind: logged clearly and never mounted.
+        (self.root / "is_mounted").unlink()
+        (self.root / "mount.calls").unlink()
+        maind.unlink()
+        maind.write_bytes(b"#!/system/bin/sh\n")
+        maind.chmod(0o755)
+        self.run_sh("android_hook_on")
+        self.assertFalse((self.root / "mount.calls").exists())
+        self.assertIn("не ELF64", (self.root / "log").read_text())
+
+    def test_is_voice_proc_handles_nul_cmdline(self):
+        self.base += function("is_voice_proc") + "\n"
+        voice = self.root / "p_voice"
+        media = self.root / "p_media"
+        voice.mkdir()
+        media.mkdir()
+        (voice / "cmdline").write_bytes(b"/system/vendor/quasar/maind\x00--platformd\x00")
+        (media / "cmdline").write_bytes(b"/system/vendor/quasar/maind\x00--mediad\x00")
+        self.run_sh(f'is_voice_proc {shlex.quote(str(voice))}', True)
+        self.run_sh(f'is_voice_proc {shlex.quote(str(media))}', False)
+
 
 if __name__ == "__main__":
     unittest.main()

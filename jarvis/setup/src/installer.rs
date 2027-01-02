@@ -161,6 +161,10 @@ struct Job {
     busy: bool,
     #[serde(skip)]
     boot_id: String,
+    #[serde(skip)]
+    reboot_conn: Option<ConnTarget>,
+    #[serde(skip)]
+    reboot_su: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1290,7 +1294,7 @@ async fn scan(State(app): State<App>) -> Response {
         let app = app.clone();
         probes.spawn(async move {
             let found = tokio::time::timeout(Duration::from_secs(9), app.inspect(target)).await
-                .ok().and_then(Result::ok).filter(|speaker| !new || !speaker.userland.is_empty());
+                .ok().and_then(Result::ok).filter(|speaker| !new || !speaker.userland.is_empty() || speaker.ssh_port.is_some());
             if new && found.is_none() {
                 let _ = app.adb(&["disconnect", &target.to_string()], 2).await;
             }
@@ -1729,18 +1733,22 @@ async fn reboot(
         Ok(c) => c,
         Err(e) => return bad(e),
     };
-    let ip = conn.addr.ip();
+    let ip = *conn.addr.ip();
     if !ip.is_private() {
         return bad("Нужен IP вашей колонки в домашней сети");
     }
-    let (mut old_boot_id, existing_url) = {
+    let (mut old_boot_id, existing_url, saved_conn, saved_su) = {
         let job = app.job.lock().unwrap();
-        let same_host = job.adb_address.contains(&format!("{ip}:"));
+        let same_host = job.adb_address.contains(&format!("{ip}:"))
+            || job.reboot_conn.as_ref().is_some_and(|c| *c.addr.ip() == ip);
         (
             (same_host && !job.boot_id.is_empty()).then(|| job.boot_id.clone()),
             (same_host && !job.url.is_empty()).then(|| job.url.clone()),
+            same_host.then(|| job.reboot_conn.clone()).flatten(),
+            same_host.then(|| job.reboot_su.clone()).flatten(),
         )
     };
+    let conn = saved_conn.unwrap_or(conn);
     if old_boot_id.is_none()
         && !app.skip_panel_check
         && let Some(url) = existing_url
@@ -1759,7 +1767,7 @@ async fn reboot(
         return bad(error);
     }
     let reboot_sh = "if [ -x /system/bin/reboot ]; then setsid sh -c 'sync; sleep 1; /system/bin/reboot' </dev/null >/dev/null 2>&1 & else start-stop-daemon -S -b -x /bin/sh -- -c 'sync; sleep 1; reboot'; fi";
-    match app.conn_shell(&conn, reboot_sh, None).await {
+    match app.conn_shell(&conn, reboot_sh, saved_su.as_deref()).await {
         Ok(_) => {
             if !app.skip_panel_check {
                 let start_watch = {
@@ -1772,7 +1780,7 @@ async fn reboot(
                     }
                 };
                 if start_watch {
-                    tokio::spawn(wait_panel_after_reboot(app.clone(), *ip, old_boot_id));
+                    tokio::spawn(wait_panel_after_reboot(app.clone(), ip, old_boot_id));
                 }
             }
             reply(StatusCode::OK, json!({"ok": true}))
@@ -1800,7 +1808,7 @@ async fn wait_panel_after_reboot(app: App, ip: Ipv4Addr, old_boot_id: Option<Str
                 probe_panel_port(&client, ip, PANEL_PORTS, old_boot_id.as_deref(), None).await
             {
                 let mut job = app.job.lock().unwrap();
-                if !job.busy && job.adb_address.starts_with(&format!("{ip}:")) {
+                if !job.busy && job.adb_address.contains(&format!("{ip}:")) {
                     job.url = format!("http://{ip}:{port}/");
                     job.reboot_needed = false;
                     job.reboot_reason.clear();
@@ -2529,7 +2537,22 @@ fi"#
         ""
     };
     let quiet_block = if mode == "station1-root" {
-        r#"for f in alice_mute.so ring_guard.so vqe_tap.so; do
+        r#"tap_changed=0
+old_tap=""
+new_tap=""
+if [ -f "$s/vqe_tap.so" ]; then
+    if [ -x /system/bin/busybox-smp ]; then
+        new_tap=$(/system/bin/busybox-smp sha256sum "$s/vqe_tap.so" | /system/bin/busybox-smp awk '{print $1}')
+        [ -f "$data/vqe_tap.so" ] && old_tap=$(/system/bin/busybox-smp sha256sum "$data/vqe_tap.so" | /system/bin/busybox-smp awk '{print $1}')
+    else
+        new_tap=$(sha256sum "$s/vqe_tap.so" | awk '{print $1}')
+        [ -f "$data/vqe_tap.so" ] && old_tap=$(sha256sum "$data/vqe_tap.so" | awk '{print $1}')
+    fi
+    if [ -n "$new_tap" ] && [ "$new_tap" != "$old_tap" ]; then
+        tap_changed=1
+    fi
+fi
+for f in alice_mute.so ring_guard.so vqe_tap.so; do
     [ -f "$s/$f" ] || continue
     cp -f "$s/$f" "$data/$f.new"
     chmod 644 "$data/$f.new"
@@ -2542,6 +2565,7 @@ if [ -f "$s/jarvisd.sh" ] && [ -x /system/bin/busybox-smp ]; then
     mv -f "$data/jarvisd.sh.new" "$data/jarvisd.sh"
     if [ ! -e "$data/jarvisd" ]; then ln -s "$d/jarvisd" "$data/jarvisd"; fi
     touch "$data/.station1"
+    rm -f "$data/disabled"
     /system/bin/sh "$data/jarvisd.sh" enable-boot || echo YJ_BOOT_UNAVAILABLE
 else
     echo YJ_BOOT_UNAVAILABLE
@@ -2564,6 +2588,8 @@ d={ANDROID_ROOT_DIR}; data="$d/data"; s={stage}
 {ANDROID_PROCESS_SH}
 {ANDROID_CHECK_CONFLICT}
 mkdir -p "$data"
+chmod 755 "$d" "$data"
+tap_changed=0
 if [ -x /system/bin/busybox-smp ]; then
     awk() {{ /system/bin/busybox-smp awk "$@"; }}
 fi
@@ -2609,11 +2635,15 @@ sleep 1
 {mic_block}
 stop_jarvis_process jarvisd
 if [ -f "$data/.station1" ] && [ -x "$data/jarvisd.sh" ]; then
+    /system/bin/sh "$data/jarvisd.sh" mic-on || true
     /system/bin/sh "$data/jarvisd.sh" start
 else
     setsid "$d/jarvisd" -data "$data" </dev/null >>"$d/jarvisd.log" 2>&1 &
 fi
-sync"#
+sync
+if [ "${{tap_changed:-0}}" = 1 ]; then
+    printf '%s\n' '{TAP_CHANGED}'
+fi"#
     )
 }
 
@@ -2812,7 +2842,7 @@ async fn stage_install_android(
         app.job.lock().unwrap().warning =
             "Панель запущена без перехвата микрофона (режим --no-mic или неподдерживаемая сборка прошивки).".into();
     }
-    wait_android_panel(app, *conn.addr.ip(), &image.version, false).await
+    wait_android_panel(app, conn, sp, &image.version, false).await
 }
 
 fn sh_quote(s: &str) -> String {
@@ -2991,10 +3021,17 @@ async fn stage_restore_android(
     let script = android_restore_script(stage);
     let output = run_script_conn(app, conn, su_bin, stage, temp, "restore-android.sh", &script).await?;
     check_android_conflict(&output)?;
-    wait_android_panel(app, *conn.addr.ip(), &speaker.installed, true).await
+    wait_android_panel(app, conn, speaker, &speaker.installed, true).await
 }
 
-async fn wait_android_panel(app: &Setup, ip: Ipv4Addr, version: &str, restoring: bool) -> Result<String, String> {
+async fn wait_android_panel(
+    app: &Setup,
+    conn: &ConnTarget,
+    sp: &Speaker,
+    version: &str,
+    restoring: bool,
+) -> Result<String, String> {
+    let ip = *conn.addr.ip();
     if app.skip_panel_check {
         app.job.lock().unwrap().panel_check_skipped = true;
         app.log("Готово. Проверка панели с компьютера пропущена");
@@ -3010,8 +3047,38 @@ async fn wait_android_panel(app: &Setup, ip: Ipv4Addr, version: &str, restoring:
     let limit = Duration::from_secs(if restoring { 25 } else { 35 });
     let start = tokio::time::Instant::now();
     while start.elapsed() < limit {
-        if let Some(port) = probe_panel_port(&client, ip, PANEL_PORTS, None, Some(version)).await {
+        if let Some((port, status)) = probe_panel_health(&client, ip, PANEL_PORTS, None, Some(version)).await {
             app.log(&panel_port_log(port, false));
+            if let Some(boot_id) = status["boot_id"].as_str().filter(|s| !s.is_empty()) {
+                app.job.lock().unwrap().boot_id = boot_id.to_string();
+            }
+            if !restoring && sp.android_mode == "station1-root" {
+                let mut mic_online = status["mic"].as_bool();
+                if mic_online != Some(true) {
+                    app.log("Проверяю подключение микрофона Станции 1…");
+                    for _ in 0..15 {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        if let Ok(resp) = client.get(format!("http://{ip}:{port}/healthz")).send().await
+                            && let Ok(next_status) = resp.json::<Value>().await
+                        {
+                            mic_online = next_status["mic"].as_bool();
+                            if mic_online == Some(true) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let vqe_state = station1_voice_vqe_state(app, conn, sp.su_bin.as_deref()).await;
+                if let Some(reason) = station1_reboot_reason(&vqe_state, mic_online) {
+                    app.log(&format!("Внимание: {reason}"));
+                    let mut job = app.job.lock().unwrap();
+                    job.reboot_needed = true;
+                    job.reboot_reason = reason.into();
+                    job.adb_address = conn.display();
+                    job.reboot_conn = Some(conn.clone());
+                    job.reboot_su = sp.su_bin.clone();
+                }
+            }
             app.log(if restoring { "Готово. Бэкап восстановлен" } else { "Готово. Панель Джарвиса отвечает" });
             return Ok(format!("http://{ip}:{port}/"));
         }
@@ -3378,13 +3445,13 @@ async fn read_panel_port(app: &Setup, target: SocketAddrV4) -> Option<u16> {
         .and_then(|s| parse_panel_port(&s))
 }
 
-async fn probe_panel_port(
+async fn probe_panel_health(
     client: &reqwest::Client,
     ip: Ipv4Addr,
     ports: &[u16],
     old_boot_id: Option<&str>,
     version: Option<&str>,
-) -> Option<u16> {
+) -> Option<(u16, Value)> {
     for &port in ports {
         let url = format!("http://{ip}:{port}/healthz");
         let Ok(response) = client.get(url).send().await else {
@@ -3406,9 +3473,61 @@ async fn probe_panel_port(
         {
             continue;
         }
-        return Some(port);
+        return Some((port, status));
     }
     None
+}
+
+async fn probe_panel_port(
+    client: &reqwest::Client,
+    ip: Ipv4Addr,
+    ports: &[u16],
+    old_boot_id: Option<&str>,
+    version: Option<&str>,
+) -> Option<u16> {
+    probe_panel_health(client, ip, ports, old_boot_id, version)
+        .await
+        .map(|(port, _)| port)
+}
+
+async fn station1_voice_vqe_state(app: &Setup, conn: &ConnTarget, su_bin: Option<&str>) -> String {
+    let script = r#"if [ -x /system/bin/busybox-smp ]; then
+    tr() { /system/bin/busybox-smp tr "$@"; }
+    awk() { /system/bin/busybox-smp awk "$@"; }
+fi
+for p in /proc/[0-9]*; do
+    [ -r "$p/cmdline" ] || continue
+    if tr '\0' '\n' <"$p/cmdline" 2>/dev/null | awk -F/ '
+        NR == 1 { maind = ($NF == "maind"); next }
+        maind && /^--(platformd|cucumber)$/ { found = 1 }
+        END { exit !found }
+    '; then
+        if grep -q 'vqe_tap\.so (deleted)' "$p/maps" 2>/dev/null; then echo deleted; exit 0; fi
+        if grep -q '/vqe_tap\.so$' "$p/maps" 2>/dev/null; then
+            if awk -v expected="/data/local/jarvis/data/vqe_tap.so" '$NF ~ /\/vqe_tap[.]so$/ && $NF != expected { exit 1 }' "$p/maps"; then
+                echo loaded
+            else
+                echo deleted
+            fi
+            exit 0
+        fi
+        if grep -q 'vqe_tap\.so' "$p/maps" 2>/dev/null; then echo loaded; exit 0; fi
+        echo missing; exit 0
+    fi
+done
+echo none"#;
+    app.conn_shell(conn, script, su_bin)
+        .await
+        .unwrap_or_else(|_| "unknown".into())
+}
+
+fn station1_reboot_reason(vqe_state: &str, mic_online: Option<bool>) -> Option<&'static str> {
+    match vqe_state {
+        "deleted" => Some("Библиотека микрофона обновилась, но Алиса (maind) держит старую версию до перезагрузки колонки."),
+        "missing" | "none" => Some("Перехват микрофона установлен, но Алиса работает без него до перезагрузки колонки."),
+        _ if mic_online == Some(false) => Some("Перехват микрофона загружен, но звук пока не поступает — перезагрузите колонку."),
+        _ => None,
+    }
 }
 
 async fn voice_daemon_vqe_state(app: &Setup, target: SocketAddrV4) -> String {
@@ -4039,7 +4158,11 @@ mod mic_and_script_tests {
 
         let station1 = android_install_script("/data/local/tmp/s", "station1-root", false, true, false, false);
         assert!(station1.contains("/system/bin/sh \"$data/jarvisd.sh\" stop"));
+        assert!(station1.contains("rm -f \"$data/disabled\""));
+        assert!(station1.contains("chmod 755 \"$d\" \"$data\""));
+        assert!(station1.contains("/system/bin/sh \"$data/jarvisd.sh\" mic-on"));
         assert!(station1.contains("/system/bin/sh \"$data/jarvisd.sh\" start"));
+        assert!(station1.contains(TAP_CHANGED));
         assert!(!station1.contains("pidof"));
         assert!(station1.contains("enable-boot"));
         assert!(station1.contains("ring_guard.so"));
@@ -4047,6 +4170,16 @@ mod mic_and_script_tests {
         assert!(!android_uninstall_script(true).contains("detach-android"));
         assert!(android_restore_script("/stage").contains("jarvisd.sh\" start"));
         assert!(!with_mic.contains("jarvisd.sh\" stop"));
+    }
+
+    #[test]
+    fn station1_reboot_reason_handles_hook_and_mic_states() {
+        assert!(station1_reboot_reason("loaded", Some(true)).is_none());
+        assert!(station1_reboot_reason("loaded", None).is_none());
+        assert!(station1_reboot_reason("deleted", Some(true)).is_some());
+        assert!(station1_reboot_reason("missing", Some(false)).is_some());
+        assert!(station1_reboot_reason("none", Some(false)).is_some());
+        assert!(station1_reboot_reason("loaded", Some(false)).is_some());
     }
 
     #[test]

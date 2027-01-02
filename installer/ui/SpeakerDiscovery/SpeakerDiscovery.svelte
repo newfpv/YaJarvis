@@ -71,6 +71,10 @@
     }
   }
 
+  function needsSsh(speaker) {
+    return Boolean(speaker.android && !speaker.root && speaker.ssh_port);
+  }
+
   function speakerDetails(speaker) {
     const details = [speaker.adb_address ?? speaker.ip];
     if (speaker.free_mb) details.push(`свободно ${speaker.free_mb} МБ`);
@@ -103,7 +107,7 @@
     {#each speakers as speaker, index}
       <button
         type="button"
-        class={[styles.speaker, speaker.problems?.length && styles.unavailable]}
+        class={[styles.speaker, speaker.problems?.length && !needsSsh(speaker) && styles.unavailable]}
         style:--i={index}
         onclick={() => onSelect(attachConn(speaker, { ip: speaker.adb_address ?? speaker.ip, transport: speaker.transport || "adb" }))}
         disabled={checking}
@@ -113,7 +117,9 @@
           <b>{speaker.model || "Колонка"}</b>
           <small>{speakerDetails(speaker)}</small>
         </span>
-        {#if speaker.problems?.length}
+        {#if needsSsh(speaker)}
+          <span class={[styles.badge, styles.ssh]}>через SSH :{speaker.ssh_port}</span>
+        {:else if speaker.problems?.length}
           <span class={[styles.badge, styles.unsupported]}>не подходит</span>
         {:else if speaker.installed}
           <span class={[styles.badge, styles.installed]}>Джарвис {speaker.installed}</span>

@@ -141,8 +141,8 @@ pub fn asked(cmd: &str) -> Option<Ask> {
         return None;
     }
     let first = words[0];
-    let rest: Vec<&str> = words.iter().copied().filter(|w| !about(w)
-        && !matches!(*w, "на" | "в" | "с" | "для" | "мне" | "режим" | "звука" | "звук" | "музыки" | "колонки" | "сейчас" | "название")).collect();
+    let filler = |w: &&str| matches!(*w, "на" | "в" | "с" | "для" | "мне" | "режим" | "звука" | "звук" | "музыки" | "колонки" | "сейчас" | "название");
+    let rest: Vec<&str> = words.iter().copied().filter(|w| !about(w) && !filler(w)).collect();
     let only = |known: &[&str]| rest.iter().all(|w| known.contains(w));
     if ["какой", "что"].contains(&first) && only(&["какой", "что", "за", "у", "тебя", "нас", "стоит", "включен", "включён", "выбран", "играет", "установлен"]) {
         return Some(Ask::Which);
@@ -157,7 +157,11 @@ pub fn asked(cmd: &str) -> Option<Ask> {
     if !about(first) && !DO.contains(&first) && !["следующий", "другой", "предыдущий", "прошлый"].contains(&first) {
         return None;
     }
-    let name: Vec<&str> = rest.into_iter().filter(|w| !DO.contains(w)).collect();
+    // Предлоги внутри названия значимы, например «Рок в машине» и «Рок для дома».
+    let name: Vec<&str> = words.into_iter()
+        .filter(|w| !about(w) && !DO.contains(w))
+        .skip_while(filler)
+        .collect();
     match name[..] {
         [] => Some(if ["переключи", "смени", "поменяй", "измени"].contains(&first) { Ask::Next } else { Ask::List }),
         ["следующий" | "другой"] => Some(Ask::Next),
@@ -436,7 +440,7 @@ pub(crate) mod tests {
     use crate::mp3_stream::Eq;
 
     /// Настройки звука общие на процесс: такие тесты идут по одному.
-    pub(crate) static ONE: Mutex<()> = Mutex::new(());
+    pub(crate) static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn sine(f: f32, amp: f32, seconds: f32) -> Vec<f32> {
         (0..(RATE * seconds) as usize).map(|i| amp * (std::f32::consts::TAU * f * i as f32 / RATE).sin()).collect()
@@ -453,7 +457,7 @@ pub(crate) mod tests {
 
     #[test]
     fn bypass_starts_on_the_first_bluetooth_sample_and_drops_the_old_tail() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = ONE.blocking_lock();
         let sound = SoundSettings { bluetooth: false, level: "tracks".into(), ..Default::default() };
         set(&sound, [6; 9], false);
         let mut eq = Eq::new();
@@ -470,7 +474,7 @@ pub(crate) mod tests {
 
     #[test]
     fn packet_gain_is_scoped_to_the_active_source() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = ONE.blocking_lock();
         set_plugin_gain(Some(("a", 0.125)));
         assert_eq!(plugin_gain("a", 50), 0.0625);
         assert_eq!(plugin_gain("b", 50), 0.5);
@@ -481,7 +485,7 @@ pub(crate) mod tests {
 
     #[test]
     fn nine_bands_never_overload() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = ONE.blocking_lock();
         let mut bands = [0; 9];
         bands[5] = 6;
         set(&SoundSettings::default(), bands, false);
@@ -505,7 +509,7 @@ pub(crate) mod tests {
 
     #[test]
     fn quiet_volume_brings_bass_and_night_takes_it_away() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = ONE.blocking_lock();
         assert_eq!([100, 50, 45, 30, 10, 0].map(lift), [0, 0, 1, 4, 8, 8]);
         let tilt = || gain_db(&mut Eq::new(), 60., 0.2) - gain_db(&mut Eq::new(), 1000., 0.2);
         set(&SoundSettings { quiet_bass: true, ..Default::default() }, [0; 9], false);
@@ -532,6 +536,8 @@ pub(crate) mod tests {
         let set = |name: &str| Some(Ask::Set(name.into()));
         for (text, ask) in [
             ("включи пресет рок", set("рок")),
+            ("включи пресет рок для дома", set("рок для дома")),
+            ("переключи пресет на рок в машине", set("рок в машине")),
             ("поставь эквалайзер на джаз", set("джаз")),
             ("эквалайзер вокал", set("вокал")),
             ("переключи пресет на кухню", set("кухню")),
@@ -572,7 +578,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_spoken_preset_is_saved() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = ONE.blocking_lock();
         let dir = std::env::temp_dir().join(format!("yj-tone-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = Store::open(dir.join("settings.json")).unwrap();
@@ -634,7 +640,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_changed_setting_does_not_click() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = ONE.blocking_lock();
         set(&SoundSettings::default(), [0; 9], false);
         let mut eq = Eq::new();
         eq.refresh();
@@ -655,7 +661,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_voice_has_its_own_tone() {
-        let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = ONE.blocking_lock();
         set(&SoundSettings { voice: [6, 0, -6], ..Default::default() }, [0; 9], false);
         let at = |f: f32| {
             let mut voice = Voice::default();

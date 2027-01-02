@@ -1371,7 +1371,7 @@ rmdir busy
 
     #[test]
     fn eq_is_transparent_when_flat_and_boosts_bass() {
-        let _one = crate::tone::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = crate::tone::tests::ONE.blocking_lock();
         let mut eq = Eq::new();
         crate::tone::set(&Default::default(), [0; 9], false);
         eq.refresh();

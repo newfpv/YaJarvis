@@ -1111,7 +1111,7 @@ mod tests {
 
     #[test]
     fn stereo_roles_and_mono_output() {
-        let _one = crate::tone::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = crate::tone::tests::ONE.blocking_lock();
         let mut eq = MusicEq::new();
         let input = [12, 0, 20, 0];
         assert_eq!(Side::Left.other().split(12., 20.), (20., 20.));
@@ -1170,6 +1170,7 @@ mod plugin_gain_tests {
 
     #[tokio::test]
     async fn independent_streams_do_not_share_gain_or_reset_each_other() {
+        let _one = crate::tone::tests::ONE.lock().await;
         let (mut a, mut b) = (None, None);
         for (slot, gain, expected) in [
             (&mut a, 50, "9AEM/g=="),
@@ -1186,7 +1187,20 @@ mod plugin_gain_tests {
     }
 
     #[tokio::test]
+    async fn muted_packet_is_silent_even_with_filter_history() {
+        let _one = crate::tone::tests::ONE.lock().await;
+        crate::tone::set(&Default::default(), [6; 9], false);
+        let mut slot = None;
+        let first = PluginOutput::route_for("a", &mut slot, json!({"pcm":"6AMY/A==","gain_percent":50})).await.unwrap();
+        let muted = PluginOutput::route_for("a", &mut slot, json!({"pcm":"6AMY/A==","gain_percent":0})).await.unwrap();
+        crate::tone::set(&Default::default(), [0; 9], false);
+        assert_ne!(first["pcm"], "AAAAAA==");
+        assert_eq!(muted["pcm"], "AAAAAA==");
+    }
+
+    #[tokio::test]
     async fn gain_is_local_to_one_packet() {
+        let _one = crate::tone::tests::ONE.lock().await;
         let mut slot = None;
         for gain in [-1, 101, 999] {
             assert!(PluginOutput::route(&mut slot, json!({"pcm":"6AMY/A==","gain_percent":gain})).await.is_err());

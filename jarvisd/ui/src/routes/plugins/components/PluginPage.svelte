@@ -161,7 +161,11 @@
         <SettingSelect id="plugin-dialog-start" label="Разрешить начинать голосовой диалог"
           value={!!installed.dialog_start_allowed} onchange={(next) => setDialogAccess("start", next)}
           disabled={changingDialogAccess || (!installed.enabled && !installed.dialog_start_allowed)} />
-        <small>Плагин сможет сам задать вопрос. Когда загорится индикатор, можно ответить без слова активации. Ответ услышит выбранный ассистент.</small>
+        {#if has("voice_input")}
+          <small>Плагин сможет начинать разговор. Если выбрать его для распознавания в активном профиле, он сможет передавать команды от вашего имени, в том числе управлять устройствами.</small>
+        {:else}
+          <small>Плагин сможет сам задать вопрос. Когда загорится индикатор, можно ответить без слова активации. Ответ услышит выбранный ассистент.</small>
+        {/if}
       </div>
       {#if installed.permissions.includes("dialog.prompt")}
         <div class="f">

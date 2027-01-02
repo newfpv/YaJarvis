@@ -60,6 +60,25 @@ impl Engine {
         Ok(true)
     }
 
+    pub(crate) fn voice_input_profile(&self, plugin: &str) -> Option<String> {
+        if !self.host.dialog_listen_allowed(plugin) || self.mic.is_muted()
+            || !self.mic.online() || self.plugin_voice_blocked().is_some() {
+            return None;
+        }
+        self.store.with(|s| {
+            let p = s.active_profile_ref()?;
+            (p.is_classic() && p.effective_stt_engine() == plugin).then(|| p.id.clone())
+        })
+    }
+
+    pub(crate) fn submit_voice_input(self: &Arc<Self>, plugin: &str, profile: &str, text: String) -> Result<bool, String> {
+        if self.talking() || self.voice_input_profile(plugin).as_deref() != Some(profile) {
+            return Ok(false);
+        }
+        self.start_voice_turn(&format!("plugin:{plugin}"), self.listener.phrase(), 1.0, None,
+            Some(profile.into()), None, None, Some(text)).map(|_| true).map_err(str::to_owned)
+    }
+
     /// `dialog.listen`: послушать ответ без слова активации. Только с согласия хозяина колонки.
     pub fn listen_by_plugin(self: &Arc<Self>, plugin: &str, profile: Option<&str>) -> Result<bool, String> {
         if !self.host.dialog_listen_allowed(plugin) {
@@ -73,7 +92,7 @@ impl Engine {
             self.trigger(&source, 1.0);
             return Ok(self.talking());
         };
-        match self.start_voice_turn(&source, self.listener.phrase(), 1.0, None, Some(id.into()), None, None) {
+        match self.start_voice_turn(&source, self.listener.phrase(), 1.0, None, Some(id.into()), None, None, None) {
             Ok(()) => Ok(true),
             Err("busy" | "muted") => Ok(false),
             Err(reason) => Err(reason.into()),

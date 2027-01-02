@@ -81,6 +81,8 @@ pub trait Session: Send + Sync {
     fn ready(&self, timeout: Duration) -> Result<(), String>;
     /// Попросить произнести ровно эту фразу.
     fn say(&self, text: &str) -> Result<(), String>;
+    /// Готовая первая реплика пользователя доступна только в Classic.
+    fn submit_transcript(&self, _text: &str) -> bool { false }
     /// Deliver an already model-processed reply to this session only.
     fn submit_result(&self, mut delivery: crate::deferred::Delivery) -> Result<(), String> {
         let reply = delivery.claim().ok_or("Задача больше не активна")?;

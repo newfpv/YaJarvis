@@ -13,6 +13,7 @@ pub mod widget;
 pub mod wake_access;
 pub mod page;
 pub mod dialog_access;
+pub(crate) mod voice_input;
 pub mod coresvc;
 pub mod install;
 mod builtin;
@@ -844,6 +845,9 @@ impl Manifest {
         {
             return Err("Для Rust-пакета нужны подходящая архитектура, api: 1 или 2 и имя бинарника в корне ZIP".into());
         }
+        if self.provides("voice_input") && !voice_input::declared(self) {
+            return Err("voice_input требует Rust API 2, stt и права dialog, dialog.listen, voice_input".into());
+        }
         if self.provides("llm_stream") && (self.kind != "rust" || self.api != 2 || !self.provides("llm")) {
             return Err("Для llm_stream нужен Rust-плагин с API 2 и поддержкой llm".into());
         }
@@ -1010,6 +1014,9 @@ pub struct Hooks {
     pub notify: Box<dyn Fn(&str, &str, Note<'_>) -> Result<bool, &'static str> + Send + Sync>,
     /// `dialog.announce` и `dialog.cancel_announcement`.
     pub announce: Box<dyn Fn(Value) -> BoxFut<Result<Value, String>> + Send + Sync>,
+    /// Только для выбранного STT активного профиля Classic.
+    pub voice_profile: Box<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    pub voice_submit: Box<dyn Fn(&str, &str, String) -> Result<bool, String> + Send + Sync>,
     /// Послушать ответ на объявление плагина (id плагина, необязательный id ассистента). `false`: сейчас нельзя.
     pub listen: Box<dyn Fn(&str, Option<&str>) -> Result<bool, String> + Send + Sync>,
     /// Один запрос к текстовой модели без истории и инструментов.
@@ -1051,6 +1058,8 @@ impl Default for Hooks {
             say: Box::new(|_| {}),
             notify: Box::new(|_, _, _| Err("unavailable")),
             announce: Box::new(|_| Box::pin(async { Err("Озвучка недоступна".into()) })),
+            voice_profile: Box::new(|_| None),
+            voice_submit: Box::new(|_, _, _| Ok(false)),
             listen: Box::new(|_, _| Ok(false)),
             rephrase: Box::new(|_| Box::pin(async { Err("Модель недоступна".into()) })),
             dialog_close: Box::new(|_, _| false),

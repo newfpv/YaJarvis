@@ -635,6 +635,17 @@ async fn run(f: Flags, store: settings::Store) {
                     })
                 })
             },
+            voice_profile: {
+                let cell = engine_cell.clone();
+                Box::new(move |id| cell.get()?.upgrade()?.voice_input_profile(id))
+            },
+            voice_submit: {
+                let cell = engine_cell.clone();
+                Box::new(move |id, profile, text| {
+                    cell.get().and_then(std::sync::Weak::upgrade).ok_or("Движок ещё запускается")?
+                        .submit_voice_input(id, profile, text)
+                })
+            },
             listen: {
                 let cell = engine_cell.clone();
                 Box::new(move |id, profile| {

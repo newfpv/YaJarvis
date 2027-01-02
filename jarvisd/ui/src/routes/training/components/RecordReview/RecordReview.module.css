@@ -597,3 +597,11 @@
     animation: none;
   }
 }
+
+/* Разбор в проводнике: один вопрос и два больших ответа. */
+.controls[hidden] { display: none; }
+.ask { font-size: 20px; line-height: 1.35; font-weight: 700; text-align: center; letter-spacing: -.01em; overflow-wrap: anywhere; }
+.verdict { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+:global(#view) .verdict :global(.btn) { min-height: 62px; border-radius: 16px; font-size: 20px; }
+.advice { color: var(--fg2); font-size: 14.5px; text-align: center; }
+.rest { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 14px; }

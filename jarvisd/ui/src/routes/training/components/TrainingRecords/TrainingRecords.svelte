@@ -5,7 +5,7 @@
 </script>
 
 <script>
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { ask } from "#helpers/ask.js";
   import { api, icon, toast } from "#helpers/core.js";
   import BackgroundRecording from "../BackgroundRecording/BackgroundRecording.svelte";
@@ -39,7 +39,8 @@
   } from "./records.js";
   import styles from "./TrainingRecords.module.css";
 
-  let { phrase, profileId, onrefined } = $props();
+  // simple — только разбор записей, без лимитов, рангов и архива: так его показывает проводник.
+  let { phrase, profileId, onrefined, simple = false, onempty } = $props();
   let scope = $derived("?profile_id=" + encodeURIComponent(profileId));
   let refining = $state(false);
 
@@ -77,7 +78,7 @@
   let counts = $derived(data?.counts || {});
   let offload = $derived(data?.offload || {});
   let hasCloud = $derived(connected ?? Boolean(offload.connected));
-  let queue = $derived(reviewQueue(clips, view.skipped));
+  let queue = $derived(reviewQueue(clips, simple ? new Set() : view.skipped));
   let activeClip = $derived(revisit ? revisit.currentClip : queue[0]);
   let canGoBack = $derived(reviewHistory.length > 0);
   let remainingCount = $derived.by(() => {
@@ -129,6 +130,14 @@
     const upcoming = queue.slice(0, 12);
     if (upcoming.length) prefetchQueue(upcoming, 12);
   });
+
+  $effect(() => {
+    if (simple && data && !activeClip && !error) untrack(() => void finish());
+  });
+
+  async function finish() {
+    if (await flushPendingDeletesToQueue() && !signal.aborted) onempty();
+  }
 
   function sameClipRef(a, b) {
     if (!a || !b) return false;
@@ -459,7 +468,7 @@
   }
 
   function answer(to) {
-    if (busy || !activeClip) return;
+    if (busy || !activeClip || (simple && to === "skip")) return;
     const targetClip = activeClip;
     let answered = false;
     autoplay = true;
@@ -524,7 +533,7 @@
         }
       }
     }
-    if (answered) {
+    if (answered && !simple) {
       const remainingAfter = reviewQueue(data?.clips || [], view.skipped).length;
       emitGamifyFeedback(targetClip, to, remainingAfter);
     }
@@ -658,7 +667,14 @@
   </div>
 {/if}
 
-{#if data}
+{#if data && simple}
+  {#if activeClip}
+    <RecordReview simple {phrase} clip={activeClip} {visitToken} remaining={remainingCount} {autoplay} {busy} {canGoBack}
+      onanswer={answer} onback={goBack} onplay={() => { autoplay = true; }} />
+  {:else}
+    <p class="note" role="status">Всё разобрано. Сохраняю ответы…</p>
+  {/if}
+{:else if data}
   <section class="sec">
     <div class="sec-h">
       <h2>Короткие записи</h2>

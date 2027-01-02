@@ -907,6 +907,386 @@ def check_system_sounds(browser, width):
     page.close()
 
 
+class TrainingStand:
+    """Колонка с плагином «Обучение слова»: записи, Диск, модели. Отвечает как ядро."""
+
+    def __init__(self, browser, width, path="", scheme="dark", **records):
+        import io
+        import wave
+
+        data = io.BytesIO()
+        with wave.open(data, "wb") as wav:
+            wav.setparams((1, 2, 16000, 0, "NONE", ""))
+            wav.writeframes(bytes(2 * 32000))
+        self.fixture = Fixture()
+        self.fixture.settings.update(training_records=True, wake_profile="")
+        self.state = self.fixture.routes["/api/state"]
+        self.state["profiles"][0]["wake_words"] = ["jarvis"]
+        self.state["wake_profiles"] = [dict(id="", phrase="Джарвис")]
+        self.profiles = self.fixture.routes["/api/train/wake/profiles"]
+        self.profiles["training"] = True
+        self.records = dict(clips=[], counts={}, mode=False, voice_review=False, limit_mb=2, max_limit_mb=100,
+                            used_kb=0, can_refine=False, offload=dict(connected=False))
+        self.records.update(records)
+        self.cloud = dict(connected=bool(self.records["offload"]["connected"]))
+        self.made = 0
+        self.hears = True
+        self.train_errors = []
+        self.calls = []
+        self.errors = []
+        self.page = browser.new_page(viewport=dict(width=width, height=840), service_workers="block", color_scheme=scheme)
+        self.page.set_default_timeout(8000)
+        self.page.on("pageerror", lambda e: self.errors.append(str(e)))
+        # Паузы между записями в тесте не нужны
+        self.page.add_init_script("const wait = setTimeout; window.setTimeout = (f, ms, ...a) => wait(f, [450, 800, 900].includes(ms) ? 0 : ms, ...a)")
+        self.page.route("**/*", self.fixture.intercept)
+        self.page.route("**/api/train/**", self.answer)
+        self.wav = data.getvalue()
+        self.page.goto(ORIGIN + "/plugins/training" + path)
+
+    def clips(self, kind, reviewed, count):
+        tail = "_r" if reviewed else ""
+        for _ in range(count):
+            self.made += 1
+            self.records["clips"].append(dict(kind=kind, name=f"{kind}{self.made}_t900{tail}.wav", trigger_ms=900, reviewed=reviewed,
+                                              time="2027-01-01T12:00:00Z", size=len(self.wav)))
+
+    def answer(self, route):
+        req = route.request
+        url = urlparse(req.url)
+        path, method = url.path, req.method
+        self.calls.append((method, path))
+        if path == "/api/train/records" and method == "PUT":
+            self.records.update(req.post_data_json)
+            return route.fulfill(json=dict(ok=True))
+        if path == "/api/train/records":
+            return route.fulfill(json=self.records)
+        if path == "/api/train/records/clip":
+            return route.fulfill(body=self.wav, content_type="audio/wav")
+        if path == "/api/train/records/move":
+            body = req.post_data_json
+            clip = next(c for c in self.records["clips"] if c["name"] == body["name"])
+            if body["to"] == "delete":
+                self.records["clips"].remove(clip)
+            else:
+                clip.update(kind=body["to"], reviewed=True, name=clip["name"].replace("_r.wav", ".wav").replace(".wav", "_r.wav"))
+            return route.fulfill(json=dict(ok=True))
+        if path == "/api/train/records/download":
+            return route.fulfill(body=b"PK", content_type="application/zip", headers={"content-disposition": "attachment; filename=jarvis-train-1.zip"})
+        if path == "/api/train/background/cloud":
+            self.cloud = dict(connected=False, login=dict(code="ABCD-1234", url="https://ya.ru/device")) if method == "PUT" else dict(connected=False)
+            return route.fulfill(json=self.cloud)
+        if path == "/api/train/background":
+            return route.fulfill(json=self.cloud)
+        if path == "/api/train/wake/capture":
+            if not self.hears:
+                return route.fulfill(status=400, json=dict(error="Остановите разговор или музыку и запишите ещё раз"))
+            return route.fulfill(body=b"\0" * 102400, content_type="application/octet-stream")
+        if path in ("/api/train/wake/train", "/api/train/wake/refine"):
+            if self.train_errors:
+                return route.fulfill(status=400, json=dict(error=self.train_errors.pop(0)))
+            phrase = parse_qs(url.query).get("phrase", ["Пятница"])[0]
+            made = dict(id=f"new{len(self.profiles['profiles'])}", phrase=phrase)
+            self.profiles["profiles"].append(made)
+            self.state["wake_profiles"].append(made)
+            return route.fulfill(json=dict(ok=True, profile=made))
+        if path.startswith("/api/train/wake/test/"):
+            return route.fulfill(json=dict(detected=self.hears_word.pop(0) if self.hears_word else True, peak=.9))
+        if path == "/api/train/wake/active":
+            self.profiles["selected"] = self.fixture.settings["wake_profile"] = req.post_data_json["id"]
+            return route.fulfill(json=dict(ok=True))
+        if path.startswith("/api/train/wake/profiles/") and method == "DELETE":
+            self.profiles["profiles"] = [p for p in self.profiles["profiles"] if p["id"] != path.rsplit("/", 1)[1]]
+            return route.fulfill(json=dict(ok=True))
+        return route.fallback()
+
+    hears_word = ()
+
+    def own_word(self, **records):
+        """Включена своя модель «Пятница», которую можно дообучить."""
+        self.fixture.settings["wake_profile"] = self.profiles["selected"] = "own1"
+        own = dict(id="own1", phrase="Пятница")
+        self.profiles["profiles"].append(own)
+        self.state["wake_profiles"].append(own)
+        self.records.update(can_refine=True, **records)
+        self.page.reload()
+
+    def point(self, name):
+        """Раскрыт ровно этот пункт, в нём одна главная кнопка и одна стрелка к ней."""
+        item = self.page.locator(f'[data-point="{name}"]')
+        expect(item).to_have_attribute("data-state", "now")
+        expect(self.page.locator('[data-state="now"]')).to_have_count(1)
+        return item
+
+    def go(self, text):
+        """Главная кнопка: одна на экране, крупная, над ней стрелка, за край ничего не уходит."""
+        button = self.page.locator(".go .big")
+        expect(button).to_have_count(1)
+        expect(button).to_have_text(text)
+        expect(self.page.locator(".go .arrow")).to_have_count(1)
+        assert button.bounding_box()["height"] >= 52, button.bounding_box()
+        self.fits()
+        return button
+
+    def fits(self):
+        assert self.page.evaluate("document.documentElement.scrollWidth <= innerWidth"), self.page.viewport_size
+        cut = self.page.evaluate("""() => [...document.querySelectorAll('[data-guide] *')].filter(el => {
+            const r = el.getBoundingClientRect(); return r.width && (r.left < -1 || r.right > innerWidth + 1);
+        }).map(el => el.outerHTML.slice(0, 90))""")
+        assert not cut, cut
+
+    def close(self):
+        assert not self.errors, self.errors
+        self.page.close()
+
+
+def check_training_guide_start(browser, width):
+    """G1, G3-G6: первый вход, «Назад», полный вид и его память."""
+    stand = TrainingStand(browser, width)
+    page = stand.page
+    expect(page.locator("main h1")).to_have_text("Что хотите сделать?")
+    choices = page.locator(".pick")
+    expect(choices).to_have_count(2)
+    expect(choices.nth(0)).to_contain_text("Чтобы «Джарвис» откликался лучше")
+    expect(choices.nth(1)).to_contain_text("Добавить своё слово")
+    expect(page.locator("main button")).to_have_count(2)
+    expect(page.locator("main .sec")).to_have_count(0)
+    stand.fits()
+    choices.nth(0).click()
+    stand.point("disk")
+    page.get_by_role("button", name="Назад").click()
+    expect(choices).to_have_count(2)
+    choices.nth(1).click()
+    stand.point("word")
+    page.go_back()
+    expect(choices).to_have_count(2)
+    page.get_by_role("link", name="Все настройки плагина").click()
+    page.locator("#wake-pick").wait_for()
+    page.goto(ORIGIN + "/plugins/training")
+    page.locator("#wake-pick").wait_for()
+    page.get_by_role("link", name="По шагам").click()
+    expect(choices).to_have_count(2)
+    page.goto(ORIGIN + "/plugins/training")
+    expect(choices).to_have_count(2)
+    # Старая версия плагина записей не отдаёт: показываем прежнюю страницу.
+    stand.fixture.settings["training_records"] = False
+    page.reload()
+    page.locator("#wake-pick").wait_for()
+    expect(page.get_by_role("link", name="По шагам")).to_have_count(0)
+    stand.close()
+
+
+def check_training_guide_better(browser, width):
+    """B1-B7: от Диска до отправки файла боту."""
+    stand = TrainingStand(browser, width, "#better")
+    page = stand.page
+    stand.point("disk")
+    stand.go("Подключить Яндекс Диск").click()
+    expect(page.locator(".code")).to_have_text("ABCD-1234")
+    button = stand.go("Скопировать код и открыть Яндекс")
+    assert button.get_attribute("href") == "https://ya.ru/device" and button.get_attribute("target") == "_blank"
+    page.evaluate("""() => {
+        Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+        document.execCommand = (name) => { if (name === "copy") window.copied = document.activeElement.value; return name === "copy"; };
+        document.querySelector(".go .big").addEventListener("click", (event) => event.preventDefault());
+    }""")
+    button.click()
+    page.wait_for_function("window.copied === 'ABCD-1234'")
+    # Доступ разрешили на телефоне: страница сама идёт дальше.
+    stand.cloud = dict(connected=True)
+    stand.records["offload"] = dict(connected=True)
+    item = stand.point("start")
+    expect(item).to_contain_text("на ваш Диск")
+    expect(item).to_contain_text("никуда не отправляются")
+    stand.go("Начать собирать").click()
+    item = stand.point("wait")
+    assert stand.records["mode"] is True and stand.records["limit_mb"] == 10, stand.records
+    expect(item).to_contain_text("завтра или через день-два")
+    expect(item).to_contain_text("Разобрано 0 из 200")
+    expect(item).to_contain_text("можно закрыть")
+    expect(page.locator(".go")).to_have_count(0)
+    expect(item.locator("button")).to_have_text(["Остановить сбор"])
+    stand.fits()
+
+    # Через день на другом телефоне: памяти браузера нет, записи ждут.
+    stand.clips("near", False, 22)
+    page.evaluate("localStorage.clear()")
+    page.goto(ORIGIN + "/plugins/training")
+    item = stand.point("sort")
+    for extra in ("Награды", "серия", "триггер", "XP"):
+        expect(item).not_to_contain_text(extra)
+    stand.go("Послушать").click()
+    yes, no = item.get_by_role("button", name="Да", exact=True), item.get_by_role("button", name="Нет", exact=True)
+    expect(item).to_contain_text("Слышно «Джарвис», и зовут колонку?")
+    assert yes.bounding_box()["height"] >= 52
+    stand.fits()
+    yes.click()
+    expect(item).to_contain_text("Осталось 21")
+    item.get_by_role("button", name="Вернуть прошлую").click()
+    expect(item).to_contain_text("Осталось 22")
+    no.click()
+    expect(item).to_contain_text("Осталось 21")
+    item.get_by_role("button", name="удалить").click()
+    for left in range(20, 0, -1):
+        expect(item).to_contain_text(f"Осталось {left}")
+        yes.click()
+    item = stand.point("wait")
+    expect(item).to_contain_text("Отлично, всё разобрано")
+    expect(item).to_contain_text("Разобрано 21 из 200")
+    kinds = [c["kind"] for c in stand.records["clips"]]
+    assert (len(kinds), kinds.count("pos"), kinds.count("false")) == (21, 20, 1), kinds
+
+    # Раньше срока тоже можно, «Назад» возвращает к ожиданию.
+    page.get_by_role("button", name="Отправить, что уже есть").click()
+    stand.point("file")
+    page.get_by_role("button", name="Назад").click()
+    stand.point("wait")
+
+    stand.clips("pos", True, 180)
+    stand.clips("near", False, 3)
+    page.reload()
+    item = stand.point("file")
+    expect(item).to_contain_text("домашний разговор")
+    expect(item).to_contain_text("3 новые записи ещё не разобраны")
+    with page.expect_download() as got:
+        stand.go("Скачать файл").click()
+    assert got.value.suggested_filename.startswith("jarvis-train"), got.value.suggested_filename
+    item = stand.point("send")
+    expect(item).to_contain_text("скрепку")
+    page.reload()
+    stand.point("send")
+    button = stand.go("Открыть бота")
+    assert button.get_attribute("href") == "https://t.me/YajarvisSupportBot?start=records"
+    assert button.get_attribute("target") == "_blank"
+    page.evaluate("document.querySelector('.go .big').addEventListener('click', (event) => event.preventDefault())")
+    button.click()
+    stand.go("Файл отправлен").click()
+    expect(page.locator(".finish")).to_contain_text("Спасибо")
+    expect(page.locator('[data-state="done"]')).to_have_count(6)
+    stand.go("Собирать дальше").click()
+    expect(stand.point("wait")).to_contain_text("Разобрано 0 из 200")
+    page.goto(ORIGIN + "/plugins/training")
+    item = stand.point("wait")
+    item.get_by_role("button", name="Остановить сбор").click()
+    stand.point("start")
+    assert stand.records["mode"] is False
+    stand.close()
+
+
+def check_training_guide_trouble(browser, width):
+    """B2, B3: без Диска, отказ Яндекса, мало места."""
+    stand = TrainingStand(browser, width, "#better", max_limit_mb=18)
+    page = stand.page
+    stand.cloud = dict(connected=False, login=dict(error="Код устарел. Получите новый"))
+    page.reload()
+    expect(stand.point("disk").get_by_role("alert")).to_have_text("Код устарел. Получите новый")
+    page.get_by_role("button", name="Нет Яндекс Диска?").click()
+    item = stand.point("start")
+    page.get_by_role("button", name="Назад").click()
+    stand.point("disk")
+    page.get_by_role("button", name="Нет Яндекс Диска?").click()
+    stand.go("Начать собирать").click()
+    stand.point("wait")
+    assert stand.records["limit_mb"] == 18, stand.records
+    expect(page.locator('[data-point="disk"]')).to_contain_text("лежат на колонке")
+    stand.close()
+
+
+def check_training_guide_word(browser, width):
+    """W1-W7: своё слово от названия до включения."""
+    stand = TrainingStand(browser, width, "#word")
+    page = stand.page
+    stand.point("word")
+    stand.go("Дальше").click()
+    expect(page.get_by_role("alert")).to_have_text("Введите слово или фразу")
+    page.get_by_label("Слово", exact=True).fill("Пятница")
+    page.keyboard.press("Enter")
+    item = stand.point("say")
+    expect(item).to_contain_text("Скажите «Пятница» 10 раз")
+    expect(item).to_contain_text("Слушает колонка, а не телефон")
+    # Музыка играет: причина видна, после паузы продолжаем с того же места.
+    stand.hears = False
+    stand.go("Начать запись").click()
+    expect(item.get_by_role("alert")).to_contain_text("Остановите разговор или музыку")
+    stand.hears = True
+    stand.go("Начать запись").click()
+    for title, done in (("Отойдите на два-три шага", 4), ("Позовите, как зовёте обычно", 7)):
+        expect(item).to_contain_text(title)
+        expect(item.locator("i.on")).to_have_count(done)
+        stand.go("Продолжить").click()
+    item = stand.point("talk")
+    # Записи ещё не на колонке: уход спрашивает.
+    page.get_by_role("button", name="Назад").click()
+    question = page.locator("dialog.ask")
+    question.locator("[data-no]").click()
+    expect(question).to_have_count(0)
+    stand.point("talk")
+    stand.train_errors = ["«Фраза 2» — не слышно речи. Скажите фразу громче или подойдите ближе к колонке."]
+    stand.go("Продолжить").click()
+    item = stand.point("say")
+    expect(item.get_by_role("alert")).to_contain_text("не слышно речи")
+    expect(item.locator("i.on")).to_have_count(9)
+    captures = stand.calls.count(("POST", "/api/train/wake/capture"))
+    stand.hears_word = [False, True]
+    stand.go("Записать ещё раз").click()
+    item = stand.point("check")
+    assert stand.calls.count(("POST", "/api/train/wake/capture")) == captures + 1
+    stand.go("Проверить").click()
+    expect(item.get_by_role("alert")).to_contain_text("не узнала")
+    expect(item.get_by_role("button", name="Записать слово заново")).to_be_visible()
+    stand.go("Проверить ещё раз").click()
+    stand.point("enable")
+    assert stand.fixture.settings["wake_profile"] == ""
+    stand.go("Включить «Пятница»").click()
+    finish = page.locator(".finish")
+    expect(finish).to_contain_text("Готово. Скажите «Пятница»")
+    expect(finish).to_contain_text("«Джарвис» тоже работает")
+    assert stand.fixture.settings["wake_profile"] == "new1"
+    stand.fits()
+    finish.get_by_role("button", name="Закончить").click()
+    expect(page.locator(".pick").nth(0)).to_contain_text("«Пятница»")
+    page.get_by_role("button", name="Вернуть «Джарвис»").click()
+    expect(page.locator(".pick").nth(0)).to_contain_text("«Джарвис»")
+    assert stand.fixture.settings["wake_profile"] == ""
+    # Записанное слово не пропало, его можно включить без новой записи.
+    page.locator(".pick").nth(1).click()
+    page.get_by_role("button", name="Уже записано: «Пятница»").click()
+    stand.hears_word = [False]
+    stand.go("Проверить").click()
+    page.get_by_role("button", name="Записать слово заново").click()
+    stand.point("say")
+    assert ("DELETE", "/api/train/wake/profiles/new1") not in stand.calls
+    stand.close()
+
+
+def check_training_guide_own(browser, width):
+    """B8: своя модель дообучается на колонке, боту ничего не предлагаем."""
+    stand = TrainingStand(browser, width, "#better")
+    page = stand.page
+    stand.clips("pos", True, 28)
+    stand.clips("false", True, 2)
+    stand.own_word(mode=True)
+    stand.point("refine")
+    expect(page.locator("main")).not_to_contain_text("бот")
+    stand.go("Собирать дальше").click()
+    stand.point("wait")
+    stand.clips("false", True, 1)
+    page.reload()
+    stand.go("Дообучить").click()
+    stand.point("enable")
+    stand.go("Проверить").click()
+    stand.go("Включить").click()
+    expect(page.locator(".finish")).to_contain_text("новая модель включена")
+    assert stand.fixture.settings["wake_profile"] == "new2", stand.fixture.settings["wake_profile"]
+    stand.go("Закончить").click()
+    expect(page.locator(".pick")).to_have_count(2)
+    stand.close()
+
+
+TRAINING_GUIDE = (check_training_guide_start, check_training_guide_better, check_training_guide_trouble,
+                  check_training_guide_word, check_training_guide_own)
+
+
 def check_wake_training(browser, width):
     fixture = Fixture()
     fixture.routes["/api/train/wake/profiles"]["training"] = True
@@ -922,7 +1302,7 @@ def check_wake_training(browser, width):
     page.route("**/api/train/wake/capture", lambda route: route.fulfill(body=b"\0" * 102400, content_type="application/octet-stream"))
     replies = ["«Фраза 2» — не слышно речи. Скажите фразу громче или подойдите ближе к колонке. Ещё не подошли: 5."]
     page.route("**/api/train/wake/train?*", lambda route: route.fulfill(status=400, json=dict(error=replies[0])))
-    page.goto(ORIGIN + "/plugins/training")
+    page.goto(ORIGIN + "/plugins/training#all")
     record = page.locator("#wake-record")
     for done in range(1, 14):
         record.click()
@@ -1013,7 +1393,7 @@ def check_review_layout(browser, width):
     page = browser.new_page(viewport=dict(width=width, height=840), service_workers="block")
     page.route("**/*", fixture.intercept)
     page.route("**/api/train/records/clip?*", lambda r: r.fulfill(body=data.getvalue(), content_type="audio/wav"))
-    page.goto(ORIGIN + "/plugins/training")
+    page.goto(ORIGIN + "/plugins/training#all")
     for item in (page.get_by_role("button", name=re.compile("^Награды ")), page.get_by_text("Старт с 1.5 с", exact=False)):
         expect(item).to_be_visible()
         assert item.evaluate("""el => {
@@ -1515,6 +1895,8 @@ def check(browser, width):
     check_wifi_add(browser, width)
     check_wifi_policy(browser, width)
     check_wake_training(browser, width)
+    for check_guide in TRAINING_GUIDE:
+        check_guide(browser, width)
     check_review_layout(browser, width)
     check_lite2_display(browser, width)
     if width == 320:

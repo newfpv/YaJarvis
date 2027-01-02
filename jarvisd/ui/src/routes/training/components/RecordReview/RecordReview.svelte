@@ -11,6 +11,7 @@
 <script>
   import { onMount, untrack } from "svelte";
   import { icon } from "#helpers/core.js";
+  import Go from "../Guide/Go.svelte";
   import ReviewGuide from "./ReviewGuide.svelte";
   import { BADGES } from "../TrainingRecords/gamify.js";
   import {
@@ -47,6 +48,7 @@
     onanswer,
     onback,
     ontogglesound,
+    simple = false,
   } = $props();
 
   let audio = $state();
@@ -60,6 +62,7 @@
   let currentTime = $state(0);
   let pressedKey = $state("");
   let badgesOpen = $state(false);
+  let heard = $state(untrack(() => Boolean(autoplay)));
   let seekedInitial = false;
   let disposed = false;
   let loadSeq = 0;
@@ -387,6 +390,7 @@
     {/key}
   {/if}
 
+  {#if !simple}
   <div class={styles.head}>
     <span class="chip k-{guessKind} {styles.guess}">{guess[guessKind]}{clipProb(clip) ? ` · ${clipProb(clip)}%` : ""}</span>
     <span class="chip {styles.triggerChip}">
@@ -399,6 +403,7 @@
     <span class="spacer"></span>
     <span class="muted {styles.headWhen}">{clipWhen(clip)} · осталось {remaining}</span>
   </div>
+  {/if}
 
   <audio
     bind:this={audio}
@@ -408,12 +413,12 @@
     preload="auto"
     onloadedmetadata={handleMetadata}
     onended={handleEnded}
-    onplaying={() => { playing = true; playbackError = ""; onplay(); }}
+    onplaying={() => { playing = true; heard = true; playbackError = ""; onplay(); }}
     onpause={() => { playing = false; }}
     onerror={() => { if (mediaSrc) playbackError = "Не удалось воспроизвести запись"; }}
   ></audio>
 
-  <div class={styles.controls}>
+  <div class={styles.controls} hidden={simple && !heard}>
     <button
       class="np-play"
       type="button"
@@ -422,13 +427,13 @@
     >{@html icon(playing ? "pause" : "play", "solid")}</button>
 
     <div class="{styles.wave} {loading ? styles.waveLoading : ''}">
-      {#if duration > 0}
+      {#if duration > 0 && !simple}
         <div class={styles.triggerZone} style:left={`${zoneLeftPct}%`} style:width={`${zoneWidthPct}%`} aria-hidden="true"></div>
       {/if}
       {#each bars as height, index}
         <i aria-hidden="true" class:filled={index < progress} style:--height={height + "%"}></i>
       {/each}
-      {#if duration > 0}
+      {#if duration > 0 && !simple}
         <div class={styles.triggerMark} style:left={`${triggerPct}%`} aria-hidden="true"></div>
       {/if}
       <input
@@ -446,6 +451,27 @@
     <span class={styles.time}>{currentTime.toFixed(1)} / {duration ? duration.toFixed(1) : "…"} с</span>
   </div>
 
+  {#if simple}
+    {#if playbackError}
+      <p class="oops" role="alert">{playbackError} <button class="btn sm ghost" type="button" onclick={() => loadClip(clip)}>Повторить</button></p>
+    {/if}
+    {#if !heard}
+      <p>Послушайте запись и ответьте, зовут ли в ней колонку. Всего записей: {remaining}.</p>
+      <Go disabled={loading} onclick={play}>Послушать</Go>
+    {:else}
+      <b class={styles.ask}>Слышно «{phrase}», и зовут колонку?</b>
+      <div class={styles.verdict}>
+        <button class="btn primary" type="button" disabled={busy} onclick={(e) => handleAnswerClick(e, "pos")}>Да</button>
+        <button class="btn" type="button" disabled={busy} onclick={(e) => handleAnswerClick(e, "false")}>Нет</button>
+      </div>
+      <p class={styles.advice}>Телевизор, песня, похожее слово или разговор о колонке: «Нет».</p>
+      <div class={styles.rest}>
+        {#if canGoBack}<button class="quiet" type="button" disabled={busy} onclick={(e) => { e.currentTarget.blur(); onback?.(); }}>Вернуть прошлую</button>{/if}
+        <button class="quiet" type="button" disabled={busy} onclick={(e) => handleAnswerClick(e, "delete")}>Непонятно или личное: удалить</button>
+      </div>
+      <p class={styles.advice}>Осталось {remaining}</p>
+    {/if}
+  {:else}
   <div class={styles.metaRow}>
     <div class={styles.metaLeft}>
       {#if playbackError}
@@ -516,4 +542,5 @@
       onclick={(e) => handleAnswerClick(e, "delete")}
     >Удалить запись</button>
   </div>
+  {/if}
 </div>

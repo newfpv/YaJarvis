@@ -5,7 +5,7 @@
   import { onMount } from "svelte";
   import { icon } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
-  import { artOf, clockStr, idleMusicLabel, mountPlayback, music, musicAct, musicData, playMusicQuery, setArt, setYoutubeLike, subscribeLikes } from "#state/player.js";
+  import { artOf, clockStr, idleMusicLabel, isStation, mountPlayback, music, musicAct, musicData, musicLink, playMusicQuery, setArt, setYoutubeLike, subscribeLikes } from "#state/player.js";
 
   // Обложка в большом виджете: "card" — с краями, "full" — во весь виджет.
   let { coverView = "card" } = $props();
@@ -30,6 +30,8 @@
   let kicker = $derived(active ? source + (state.paused ? " · пауза" : "") : playback === "loading" ? "ищу…" : state ? "Плеер" : "");
   let image = $derived(active ? artOf(track, true, state) : "");
   let fallback = $derived(active ? artOf(track, false, state) : "");
+  let live = $derived(active && !!state?.live);
+  let station = $derived(live && isStation(state));
   let duration = $derived(state?.dur ? clockStr(state.dur) : "");
   let youtubeSigned = $derived(Boolean($speaker?.youtube?.plugin && ($speaker?.youtube?.account?.signed_in || $speaker?.youtube?.set)));
   let canLike = $derived(isYoutube ? youtubeSigned : Boolean(!yandex && state?.can_like));
@@ -124,13 +126,13 @@
   <div class="controls np-play-ui">
     <button class="cbtn" type="button" data-m="stop" aria-label="Выключить" disabled={pending === "stop"}
       onclick={(event) => control(event, "stop")}>{@html icon("stop", "solid")}</button>
-    <button class="cbtn" type="button" data-m="prev" id="np-prev" aria-label="Предыдущий"
-      disabled={pending === "prev" || state?.can_prev === false}
+    <button class="cbtn" type="button" data-m="prev" id="np-prev" aria-label={station ? "Предыдущая станция" : "Предыдущий"}
+      disabled={pending === "prev" || state?.can_prev === false || (station && state?.can_next === false)}
       onclick={(event) => control(event, "prev")}>{@html icon("prev", "solid")}</button>
     <button class="cbtn big" type="button" data-m="toggle" id="np-toggle" disabled={pending === "toggle"}
       aria-label={state?.paused ? "Продолжить" : "Пауза"}
       onclick={(event) => control(event, "toggle")}>{@html icon(playback === "playing" ? "pause" : "play", "solid")}</button>
-    <button class="cbtn" type="button" data-m="next" id="np-next" aria-label="Следующий"
+    <button class="cbtn" type="button" data-m="next" id="np-next" aria-label={station ? "Следующая станция" : "Следующий"}
       disabled={pending === "next" || state?.can_next === false}
       onclick={(event) => control(event, "next")}>{@html icon("skip", "solid")}</button>
     {#if !yandex && active && track?.ID && canLike}
@@ -140,11 +142,12 @@
         data-tip={isYoutube && !youtubeSigned ? "Войдите в YouTube в настройках" : isLiked ? "Убрать лайк" : "Поставить лайк"}
         onclick={toggleLike}>{@html icon("heart")}</button>
     {:else}
-      <button class="cbtn" type="button" data-m="copy" aria-label="Скопировать ссылку" disabled={pending === "copy"}
+      <button class="cbtn" type="button" data-m="copy" aria-label="Скопировать ссылку" disabled={pending === "copy" || (station && !musicLink(state))}
         onclick={(event) => control(event, "copy")}>{@html icon("link")}</button>
     {/if}
   </div>
-  <div class="progress np-play-ui">
+  <div class={["progress", "np-play-ui", { live }]}>
+    {#if live}<span class="on-air"><i></i>{state.paused ? "Эфир на паузе" : "В эфире"}</span>{/if}
     <span class="roll" id="np-cur" bind:this={time}></span><div id="np-seek" bind:this={seek}></div><span id="np-dur">{duration}</span>
   </div>
   <div class="np-quick">

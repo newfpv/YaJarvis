@@ -909,6 +909,15 @@ h1 { font-size: 34px; line-height: 40px; }
 .progress { display: grid; grid-template-columns: 40px minmax(0, 1fr) 40px; align-items: center; gap: 10px; font: 12px var(--mono); color: var(--fg2); }
 .progress > :last-child { text-align: right; }
 .progress .roll { display: inline-flex; }
+/* Эфир: длины нет, поэтому вместо перемотки — отметка и сколько уже играет. */
+.progress.live { display: flex; justify-content: space-between; min-height: 22px; }
+.progress.live > :is(.jelly, :last-child) { display: none; }
+.on-air { display: inline-flex; align-items: center; gap: 7px; font: 600 12.5px var(--sans); color: var(--fg); }
+.on-air i { width: 8px; height: 8px; border-radius: 50%; background: var(--acc); animation: on-air 1.8s ease-in-out infinite; }
+[data-state="paused"] .on-air i { background: var(--fg3); animation: none; }
+[data-state="paused"] .progress.live .roll { visibility: hidden; }
+@keyframes on-air { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .on-air i { animation: none; } }
 .np[data-state="idle"] .np-play-ui, .np[data-state="loading"] .np-play-ui { display: none; }
 .np .np-form { display: none; gap: 10px; }
 .np[data-state="idle"] .np-form, .np[data-state="loading"] .np-form { display: flex; }

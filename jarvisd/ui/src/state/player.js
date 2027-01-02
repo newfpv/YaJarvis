@@ -101,6 +101,9 @@ function acceptMusic(state) {
   renderMusic();
 }
 
+// Станция, а не песня: у эфира нет длины и похожих треков, а «дальше» — другие станции.
+export const isStation = (state) => !!state?.live && !!state.source && !["youtube", "yandex"].includes(state.source);
+
 export function subscribeMusic(listener) {
   listener(M);
   musicListeners.add(listener);

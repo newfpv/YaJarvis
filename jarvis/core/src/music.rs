@@ -1911,7 +1911,9 @@ impl Music {
         let merged_history = merge_histories(&ledger_entries, &provider_histories, UNIFIED_HISTORY_MAX);
 
         let preferred = self.preferred.get().map(|f| f()).unwrap_or_default();
+        let live = live_stream(&music);
         if let Some(obj) = music.as_object_mut() {
+            obj.insert("live".into(), json!(live));
             obj.insert("history".into(), Value::Array(merged_history.clone()));
             obj.insert("sources".into(), Value::Array(sources.clone()));
             obj.insert("preferred".into(), Value::String(preferred.clone()));
@@ -3870,6 +3872,23 @@ fn merge_track_fields(dst: &mut Value, src: &Value, prefer_src: bool) -> bool {
     changed
 }
 
+/// Эфир: у радио и прямой трансляции нет длины, перематывать и повторять нечего. Плагин говорит об этом сам (`live`),
+/// а если промолчал — верим длине ноль. У обычной песни она бывает нулевой только в первые секунды.
+fn live_stream(state: &Value) -> bool {
+    let on = |key: &str| state[key] == true;
+    if !on("playing") && !on("paused") {
+        return false;
+    }
+    if let Some(live) = state["live"].as_bool() {
+        return live;
+    }
+    let track = &state["track"];
+    let lengths = [&state["dur"], &state["total_dur"], &track["Duration"], &track["duration"], &track["durationMs"], &track["duration_ms"]];
+    let zero = lengths.iter().any(|v| v.as_f64() == Some(0.0));
+    let known = lengths.iter().any(|v| v.as_f64().is_some_and(|d| d > 0.0) || v.as_str().is_some_and(|d| d.chars().any(|c| ('1'..='9').contains(&c))));
+    zero && !known && !on("loading") && (on("paused") || state["pos"].as_f64().unwrap_or(0.0) >= 3.0)
+}
+
 fn snapshot_likes(snapshot: &Value) -> Value {
     if snapshot["can_like"] != true { return Value::Null; }
     let ids = snapshot["liked_ids"].as_array().into_iter().flatten().filter_map(|id| {
@@ -5516,6 +5535,27 @@ mod tests {
             "cur": {"ID": "trk-2", "Title": "Two"}
         }));
         assert!(m.voice_pause.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_stream_without_length_is_live() {
+        let radio = json!({"playing": true, "paused": false, "pos": 42.0, "dur": 0, "track": {"ID": "r", "Title": "Радио", "Duration": 0}});
+        let with = |patch: Value| {
+            let mut state = radio.clone();
+            for (key, value) in patch.as_object().unwrap() { state[key.as_str()] = value.clone(); }
+            live_stream(&state)
+        };
+        assert!(with(json!({})));
+        // На паузе эфир остаётся эфиром, хотя счёт начнётся заново.
+        assert!(with(json!({"playing": false, "paused": true, "pos": 0})));
+        assert!(!with(json!({"playing": false})), "ничего не играет");
+        // Песня ещё открывается: длина вот-вот появится.
+        assert!(!with(json!({"pos": 1.0})) && !with(json!({"loading": true})));
+        assert!(!with(json!({"dur": 210})) && !with(json!({"track": {"Duration": 210}})) && !with(json!({"track": {"duration": "3:30"}})));
+        // Плагин длину не сообщает вовсе (AirPlay): это ещё не радио.
+        assert!(!live_stream(&json!({"playing": true, "pos": 42.0, "track": {"ID": "a"}})));
+        // Слово плагина важнее догадки.
+        assert!(!with(json!({"live": false})) && with(json!({"live": true, "pos": 0.0, "dur": 3600})));
     }
 
     #[test]

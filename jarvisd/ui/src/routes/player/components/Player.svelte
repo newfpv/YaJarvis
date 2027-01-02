@@ -6,6 +6,7 @@
     music,
     musicData,
     musicLibrary,
+    isStation,
     subscribeMusic,
     youtubeLibrary,
   } from "#state/player.js";
@@ -60,6 +61,7 @@
     ),
   );
   let yandexActive = $derived(musicState?.source === "yandex");
+  let queueName = $derived((musicState?.playing || musicState?.paused) && isStation(musicState) ? "Станции" : "Очередь");
   let queueNext = $derived(yandexActive ? [] : musicState?.next || []);
   let queueCount = $derived(yandexActive ? 0 : Math.max(musicState?.queue || 0, queueNext.length));
   let searchAll = $state(false);
@@ -271,8 +273,8 @@
   <aside class="player-current"><NowPlaying /></aside>
 
   <nav class="section-pills dj-mtabs" aria-label="Разделы плеера">
-    <button type="button" class:on={mode === "queue"} aria-pressed={mode === "queue"} aria-label="Очередь" onclick={() => (mode = "queue")}>
-      Очередь{#if queueCount} <small>{queueCount}</small>{/if}
+    <button type="button" class:on={mode === "queue"} aria-pressed={mode === "queue"} aria-label={queueName} onclick={() => (mode = "queue")}>
+      {queueName}{#if queueCount} <small>{queueCount}</small>{/if}
     </button>
     <button type="button" class:on={mode === "search"} aria-pressed={mode === "search"} onclick={() => (mode = "search")}>Поиск</button>
     <button type="button" class:on={mode === "library"} aria-pressed={mode === "library"} onclick={openMobileLibrary}>Мои треки</button>
@@ -290,9 +292,9 @@
         {/if}
       </label>
 
-      <button type="button" class={["dj-item", { on: mode === "queue" }]} aria-label="Очередь" onclick={() => (mode = "queue")}>
+      <button type="button" class={["dj-item", { on: mode === "queue" }]} aria-label={queueName} onclick={() => (mode = "queue")}>
         <span class="dj-ico" aria-hidden="true">{@html icon("list")}</span>
-        <span class="dj-name">Очередь</span>
+        <span class="dj-name">{queueName}</span>
         {#if queueCount}<small>{queueCount}</small>{/if}
       </button>
 
@@ -525,7 +527,7 @@
           {#if yandexActive}
             Яндекс Музыка
           {:else if queueCount}
-            Далее
+            {queueName === "Станции" ? "Станции" : "Далее"}
           {:else}
             Очередь пуста
           {/if}

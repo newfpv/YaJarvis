@@ -1,5 +1,6 @@
 <script>
   import { goto } from "$app/navigation";
+  import { page } from "$app/state";
   import SettingSelect from "#components/SettingSelect.svelte";
   import ServiceEditor from "#components/ServiceEditor/ServiceEditor.svelte";
   import VpnPage from "#components/ServiceEditor/VpnPage.svelte";
@@ -12,6 +13,7 @@
   import PluginName from "./PluginName.svelte";
   import PluginAccess from "#components/PluginAccess.svelte";
   import PluginNotes from "#components/PluginNotes.svelte";
+  import { guidePath } from "../../training/components/Guide/guide.js";
 
   let { plugin, services, panel } = $props();
   let item = $derived(plugin.item);
@@ -55,6 +57,18 @@
     installed.size && plSize(installed.size),
     installed.author,
   ].filter(Boolean).join(" · "));
+
+  // «Обучение слова» встречает проводником. Полный вид остаётся по ссылке #all и запоминается.
+  const GUIDE = "jarvis:training:view:v1";
+  let guided = $derived(item.id === "training" && installed.enabled && Boolean(panel.settings.wake_training && panel.settings.training_records));
+  let guideSaved = "";
+  try { guideSaved = localStorage.getItem(GUIDE) || ""; } catch { /* память браузера закрыта */ }
+  let path = $derived(guidePath(page.url.hash, guideSaved));
+  $effect(() => {
+    if (!guided || !page.url.hash) return;
+    guideSaved = path === "all" || path === "better" ? path : "";
+    try { localStorage.setItem(GUIDE, guideSaved); } catch { /* запомнить негде */ }
+  });
 
   async function toggle(next) {
     toggling = true;
@@ -105,6 +119,14 @@
   }
 </script>
 
+{#if guided && path !== "all"}
+  {#await import("../../training/components/Guide/Guide.svelte") then { default: Guide }}
+    <Guide {path} profileId={panel.settings.wake_profile || ""}
+      phrase={panel.wake_profiles?.find((p) => p.id === (panel.settings.wake_profile || ""))?.phrase || "Джарвис"} />
+  {:catch error}
+    <p class="err">{error.message}</p>
+  {/await}
+{:else}
 <header class="ph ph-row">
   <div>
     <h1><PluginName plugin={item.x} /></h1>
@@ -113,6 +135,7 @@
   <div class="actions">
     {#if source}<a class="btn sm ghost pinned-source" href={source} target="_blank" rel="noopener noreferrer">Репозиторий</a>{/if}
     <a class="btn sm ghost" href="/plugins">Каталог плагинов</a>
+    {#if guided}<a class="btn sm" href="#choose">По шагам</a>{/if}
   </div>
 </header>
 
@@ -242,6 +265,7 @@
     </div>
   </div>
 </section>
+{/if}
 
 <style>
   :global(.view:not(.pinned-page)) .pinned-source {display:none}

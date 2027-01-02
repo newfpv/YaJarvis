@@ -2345,6 +2345,14 @@ impl Music {
     }
 
     pub async fn control(&self, host: &Host, text: &str) -> Option<String> {
+        self.control_impl(host, text, false).await
+    }
+
+    pub(crate) async fn voice_control(&self, host: &Host, text: &str) -> Option<String> {
+        self.control_impl(host, text, true).await
+    }
+
+    async fn control_impl(&self, host: &Host, text: &str, voice: bool) -> Option<String> {
         if deferred_stop(text) {
             return Some(DEFERRED_STOP_REPLY.into());
         }
@@ -2354,7 +2362,7 @@ impl Music {
             .into_iter().find_map(|s| normalized.strip_suffix(s));
         if let Some((op, _, _)) = phone_only.and_then(self::command) {
             return Some(match self.phone_command(op).await {
-                Some(Ok(s)) => s.into(),
+                Some(Ok(s)) => control_success(voice, op, s),
                 Some(Err(e)) => e,
                 None => "Нет активного плеера телефона по Bluetooth.".into(),
             });
@@ -2364,7 +2372,7 @@ impl Music {
             && !(matches!(*op, "dont_recommend" | "allow_recommend")
                 && args.get("name").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()))
             && let Some(result) = self.phone_command(op).await {
-            return Some(result.map(str::to_owned).unwrap_or_else(|e| e));
+            return Some(result.map(|s| control_success(voice, op, s)).unwrap_or_else(|e| e));
         }
         if let Some((op @ ("dont_recommend" | "allow_recommend"), args, _)) = command {
             let source_hint = match_source_hint(&host.music_providers(), text);
@@ -2377,7 +2385,7 @@ impl Music {
             if *op == "shuffle" { return Some("Я не управляю порядком треков Алисы.".into()); }
             return Some(match self.alice_control(op, args).await {
                 Ok(()) if *op == "related" => "Переключаю трек.".into(),
-                Ok(()) => (*answer).into(),
+                Ok(()) => control_success(voice, op, answer),
                 Err(e) => format!("Не получилось: {e}"),
             });
         }
@@ -2411,10 +2419,35 @@ impl Music {
                 "Этот источник не умеет перемешивать текущую очередь.".into(),
             Err(e) => format!("Не получилось: {e}"),
             Ok(v) if op == "related" => format_related_reply(v, false, answer),
-            Ok(_) => answer.into(),
+            Ok(_) => control_success(voice, op, answer),
         })
     }
 }
+
+// Смену трека, паузу и возобновление слышно сразу. Голосовое подтверждение
+// перекрывает начало музыки и мешает следующей команде. Только после успеха
+// возвращаем Some("") вызывающему коду, чтобы команда не ушла повторно в LLM.
+// Текстовый чат, результаты инструментов и сообщения об ошибках сохраняем.
+fn control_success(voice: bool, op: &str, answer: &str) -> String {
+    if voice && matches!(op, "next" | "prev" | "pause" | "resume" | "stop" | "toggle") {
+        String::new()
+    } else {
+        answer.to_owned()
+    }
+}
+
+#[test]
+fn voice_transport_is_silent_only_on_success() {
+    for text in ["Дальше", "предыдущий трек", "пауза", "продолжить", "выключи музыку"] {
+        let (op, _, answer) = command(text).unwrap();
+        assert_eq!(control_success(true,op,answer), "", "{text}");
+        assert_eq!(control_success(false,op,answer), answer);
+    }
+    for op in ["status","upcoming","like","related"] {
+        assert_eq!(control_success(true,op,"ответ"), "ответ");
+    }
+}
+
 
 /// Приводит ответ провайдера на `op = "related"` / `"next"` к формату `Включил «...».`,
 /// чтобы `played_music_title` и автозакрытие диалога срабатывали для любого плагина.

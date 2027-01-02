@@ -203,8 +203,7 @@ impl Engine {
                             step.flash(&self.leds);
                             return Ok(step.reply());
                         }
-                        let next = (crate::speakervol::speaker_volume().unwrap_or(5) + d).clamp(0, 10);
-                        let _ = crate::speakervol::set_alice_volume(next);
+                        let next = crate::speakervol::step_volume(d);
                         self.leds.flash_volume(next);
                         format!("Громкость {next}.")
                     }

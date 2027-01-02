@@ -120,6 +120,8 @@ struct Vol {
     // На Миди Алиса не пишет «Changed volume» и не трогает Master: без этого шаг читал
     // старую строку журнала, и «громче» с 5 ставило 3.
     own: Option<OwnLevel>,
+    /// Миди рядом с Алисой: последний уровень, который мы видели или поставили сами.
+    known: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -132,6 +134,82 @@ struct OwnLevel {
 /// Наш уровень ещё действует, если с тех пор никто не менял громкость снаружи.
 fn own_level_holds(own: &OwnLevel, pct: Option<i64>, stamp: &str) -> bool {
     own.pct == pct && own.stamp == stamp
+}
+
+/// Миди рядом с Алисой: громкость Алиса меняет у себя, а Master всегда стоит на 100 %. Принимать его
+/// за уровень нельзя: ночной режим «запоминал» 10 после каждой перезагрузки и утром ставил 100 %.
+fn alice_hides_volume() -> bool {
+    midi() && is_alice_available()
+}
+
+fn midi() -> bool {
+    static MIDI: LazyLock<bool> = LazyLock::new(|| crate::hardware::station_model().id == "midi");
+    *MIDI
+}
+
+/// Когда запустилось ядро, если Алиса должна подняться следом.
+static WAITING_ALICE: OnceLock<Instant> = OnceLock::new();
+const ALICE_BOOT: Duration = Duration::from_secs(120);
+
+/// После включения ядро стартует раньше Алисы, а Master стоит на 100 %. Свою громкость она ещё не вернула,
+/// поэтому уровень пока неизвестен и трогать его рано.
+fn alice_booting(since: Option<Duration>, available: impl FnOnce() -> bool) -> bool {
+    since.is_some_and(|age| age < ALICE_BOOT) && !available()
+}
+
+/// Алиса только что записала свой уровень в журнал (0..10).
+pub fn note_alice_level(level: f64) {
+    if midi() && (0.0..=10.0).contains(&level) {
+        VOL.lock().unwrap().know(level);
+    }
+}
+
+/// Миди: папка, где уровень Алисы и запомненный на ночь уровень переживают перезагрузку.
+static LEVELS: OnceLock<PathBuf> = OnceLock::new();
+const ALICE_LEVEL: &str = "alice-level";
+const NIGHT_LEVEL: &str = "night-level";
+
+fn read_level(dir: &Path, name: &str) -> Option<f64> {
+    let level = std::fs::read_to_string(dir.join(name)).ok()?.trim().parse::<f64>().ok()?;
+    (0.0..=10.0).contains(&level).then_some(level)
+}
+
+fn write_level(dir: &Path, name: &str, level: Option<f64>) {
+    if read_level(dir, name) == level {
+        return;
+    }
+    let path = dir.join(name);
+    let Some(level) = level else {
+        let _ = std::fs::remove_file(path);
+        return;
+    };
+    if let Err(e) = crate::settings::write_atomic(&path, level.to_string().as_bytes(), 0o600) {
+        log::warn!("громкость: не удалось запомнить уровень: {e}");
+    }
+}
+
+/// После перезагрузки Алиса возвращает свой прежний уровень молча, поэтому помним его сами.
+fn recall_levels(dir: &Path, vol: &mut Vol, night: &mut NightVolume) {
+    vol.known = vol.known.or_else(|| read_level(dir, ALICE_LEVEL));
+    night.restore = night.restore.or_else(|| read_level(dir, NIGHT_LEVEL).map(|v| v.round() as i64));
+}
+
+impl Vol {
+    fn know(&mut self, level: f64) {
+        self.known = Some(level);
+        if let Some(dir) = LEVELS.get() {
+            write_level(dir, ALICE_LEVEL, self.known);
+        }
+    }
+
+    /// Уровень по строке журнала, если она новая, иначе последний известный. None — ещё не знаем.
+    fn learn(&mut self, v: Option<f64>, stamp: &str) -> Option<f64> {
+        if v.is_some() && stamp != self.last_stamp {
+            self.last_stamp = stamp.into();
+            v.into_iter().for_each(|level| self.know(level));
+        }
+        self.known
+    }
 }
 
 static VOL: LazyLock<Mutex<Vol>> = LazyLock::new(Mutex::default);
@@ -776,11 +854,22 @@ pub fn current_fine_level() -> f64 {
     })
 }
 
+/// Уровень неизвестен, но шаг Алиса сделает от настоящего.
+fn step_unknown(dir: i64) {
+    if let Err(e) = alice::text(if dir < 0 { "тише" } else { "громче" }, true) {
+        log::info!("громкость: {e}");
+    }
+}
+
 /// Шаг громкости колонки на dir (±1). Возвращает новый уровень 0..10.
 pub fn step_volume(dir: i64) -> i64 {
     note_user_volume_change();
     let _write = VOLUME_WRITE.lock().unwrap();
-    let next = (speaker_volume().unwrap_or(5) + dir).clamp(0, 10);
+    let Some(now) = speaker_volume().or_else(|| (!is_alice_available()).then_some(5)) else {
+        step_unknown(dir);
+        return (5 + dir).clamp(0, 10);
+    };
+    let next = (now + dir).clamp(0, 10);
     if let Err(e) = apply_volume_level(next) {
         log::info!("громкость: {e}");
         return speaker_volume().unwrap_or(next);
@@ -795,6 +884,7 @@ pub fn update_live_volume(level_0_10: f64) {
     if level_0_10.is_finite() {
         let clamped = level_0_10.clamp(0.0, 10.0);
         *LIVE_VOL.lock().unwrap() = Some((clamped, Instant::now()));
+        VOL.lock().unwrap().know(clamped);
         if !is_alarm_vol_active() && !is_announce_vol_active() && !is_ducked() {
             remember_bt_gain(direct_master_pct_f(clamped), None);
         }
@@ -977,7 +1067,13 @@ fn current_volume() -> Option<f64> {
     if let Some(v) = live_volume() {
         return Some(v);
     }
+    if alice_booting(WAITING_ALICE.get().map(Instant::elapsed), is_alice_available) {
+        return None;
+    }
     let (v, stamp) = alice_volume_log();
+    if alice_hides_volume() {
+        return VOL.lock().unwrap().learn(v, &stamp);
+    }
     let pct = master_percent();
     // Без Алисы её журнал не обновляется: последняя строка так и осталась бы «громкостью»,
     // и ночной режим каждую минуту убавлял бы уже убавленное.
@@ -1096,7 +1192,27 @@ fn last_volume_in(path: &str) -> (Option<f64>, String) {
     if f.seek(SeekFrom::Start(off)).is_err() || f.read_to_end(&mut buf).is_err() {
         return (None, String::new());
     }
-    parse_volume_line(&String::from_utf8_lossy(&buf))
+    let text = String::from_utf8_lossy(&buf);
+    let (v, stamp) = parse_volume_line(&text);
+    if !midi() {
+        return (v, stamp);
+    }
+    let (own, own_stamp) = parse_midi_volume(&text);
+    if own.is_some() && own_stamp >= stamp { (own, own_stamp) } else { (v, stamp) }
+}
+
+/// Миди пишет свою шкалу 0..20: «[2026-12-10 12:13:22.272] … onVolumeChanged: platformVolume: 9, …, stream: MEDIA».
+fn parse_midi_volume(log: &str) -> (Option<f64>, String) {
+    log.lines()
+        .rev()
+        .find_map(|line| {
+            let (head, rest) = line.split_once("onVolumeChanged: platformVolume: ")?;
+            let level: f64 = rest.split(',').next()?.trim().parse().ok()?;
+            let stamp = head.split('[').filter_map(|s| s.split(']').next())
+                .find(|s| s.len() >= 19 && s.as_bytes()[4] == b'-' && s.as_bytes()[10] == b' ')?;
+            (rest.contains("stream: MEDIA") && (0.0..=20.0).contains(&level)).then(|| (Some(level / 2.0), stamp.into()))
+        })
+        .unwrap_or_default()
 }
 
 /// Последняя строка «Changed volume to X» (ищем с конца, без регулярки): уровень 0..10 с половинками и время строки.
@@ -1581,6 +1697,13 @@ fn own_direct_level(saved: Option<i64>, pct: Option<i64>) -> Option<f64> {
 /// то есть на 10. Поэтому сами помним последний уровень и сразу после загрузки ставим его.
 /// После обычного перезапуска ядра (колонка работает дольше 10 минут) громкость не трогаем.
 pub fn restore_saved_volume(data: &Path, alice_expected: bool) {
+    if alice_expected {
+        let _ = WAITING_ALICE.set(Instant::now());
+    }
+    if midi() && LEVELS.set(data.to_path_buf()).is_ok() {
+        let mut night = NIGHT_VOLUME.lock().unwrap();
+        recall_levels(data, &mut VOL.lock().unwrap(), &mut night);
+    }
     let path = data.join("speaker-volume");
     let _ = SAVED_VOLUME.set(path.clone());
     let uptime = boot_uptime_secs().unwrap_or(f64::MAX);
@@ -2601,6 +2724,10 @@ fn finish() -> i64 {
     v.busy = false;
     v.set_at = Some(Instant::now());
     let level = v.set.unwrap_or(0);
+    v.know(level as f64);
+    if !stamp.is_empty() {
+        v.last_stamp = stamp.clone();
+    }
     v.own = Some(OwnLevel { level, pct, stamp });
     publish_volume(level * 10);
     for tx in v.waiters.drain(..) {
@@ -2716,6 +2843,7 @@ fn worker() {
             let (_, stamp) = alice_volume_log();
             let mut v = VOL.lock().unwrap();
             v.by_pct.insert(p, cur);
+            v.know(cur);
             if !stamp.is_empty() {
                 v.last_stamp = stamp;
             }
@@ -2865,6 +2993,13 @@ impl NightVolume {
     }
 }
 
+/// Перезагрузка посреди ночи не должна оставить колонку тихой на весь день.
+fn save_night_level(state: &NightVolume) {
+    if let Some(dir) = LEVELS.get() {
+        write_level(dir, NIGHT_LEVEL, state.restore.map(|v| v as f64));
+    }
+}
+
 static NIGHT_VOLUME: Mutex<NightVolume> = Mutex::new(NightVolume { restore: None, dismissed: false });
 
 /// Активен ли сейчас ночной режим; задаётся в `watch_night`.
@@ -2882,7 +3017,12 @@ pub fn note_user_volume_change() {
     if !night() {
         return;
     }
-    let changed = NIGHT_VOLUME.lock().unwrap().dismiss();
+    let changed = {
+        let mut state = NIGHT_VOLUME.lock().unwrap();
+        let changed = state.dismiss();
+        save_night_level(&state);
+        changed
+    };
     if changed {
         log::info!("ночной режим: громкость изменена пользователем — ограничение и возврат до конца ночи отключены");
     }
@@ -2905,6 +3045,10 @@ fn night_volume_ready(
 }
 
 fn night_cap_checked(store: &Store) -> bool {
+    // Ядро могли перезапустить и без перезагрузки колонки: Алиса ещё не поднялась, а запись ушла бы в Master.
+    if alice_booting(WAITING_ALICE.get().map(Instant::elapsed), is_alice_available) {
+        return false;
+    }
     let (night, cap, alice_expected) = store.with(|s| (s.is_night(), s.night.speaker, !s.standalone_no_alice));
     if !night_volume_ready(
         crate::clock_sync::is_set(),
@@ -2923,6 +3067,7 @@ fn night_cap_checked(store: &Store) -> bool {
         || speaker_volume(),
         |lvl| set_volume_internal(lvl, true),
     );
+    save_night_level(&state);
     true
 }
 
@@ -3766,6 +3911,60 @@ mod voice_step_tests {
         assert_eq!(own_direct_level(Some(3), Some(100)), None);
         assert_eq!(own_direct_level(None, Some(35)), None);
         assert_eq!(own_direct_level(Some(3), None), None);
+    }
+
+    #[test]
+    fn midi_level_comes_from_alice_and_is_unknown_after_a_reboot() {
+        let line = |time: &str, level: i64, stream: &str| format!(
+            "[1:2] [2026-12-10 {time}] [volume] [info] onVolumeChanged: platformVolume: {level}, source: voice, stream: {stream}, isMuted: 0\n");
+        let log = line("12:00:00.000", 7, "MEDIA") + &line("12:00:01.000", 9, "MEDIA") + &line("12:00:02.000", 20, "ALARM");
+        assert_eq!(parse_midi_volume(&log), (Some(4.5), "2026-12-10 12:00:01.000".into()));
+        assert_eq!(parse_midi_volume("Number to draw 45"), (None, String::new()));
+        // Ядро поднялось раньше Алисы: Master 100 % ещё ничего не значит.
+        assert!(alice_booting(Some(Duration::from_secs(1)), || false));
+        assert!(!alice_booting(Some(Duration::from_secs(1)), || true));
+        assert!(!alice_booting(Some(ALICE_BOOT), || false), "Алиса так и не поднялась");
+        assert!(!alice_booting(None, || false), "режим без Алисы");
+        let mut vol = Vol::default();
+        // Сразу после перезагрузки уровня не знает никто: ночному режиму нечего убавлять и возвращать.
+        assert_eq!(vol.learn(None, ""), None);
+        let mut night = NightVolume::default();
+        night.sync(true, 3, false, || None, |_| unreachable!("громкость неизвестна"));
+        night.sync(false, 3, false, || None, |_| unreachable!("утром возвращать нечего"));
+        assert_eq!(vol.learn(Some(4.5), "a"), Some(4.5));
+        // Поставили сами, а журнал повторяет прежнюю строку или уже сменился.
+        vol.known = Some(3.0);
+        assert_eq!(vol.learn(Some(4.5), "a"), Some(3.0));
+        assert_eq!(vol.learn(None, ""), Some(3.0));
+        assert_eq!(vol.learn(Some(6.0), "b"), Some(6.0));
+    }
+
+    #[test]
+    fn midi_levels_survive_a_reboot() {
+        let dir = std::env::temp_dir().join(format!("jarvis-levels-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let recall = || {
+            let (mut vol, mut night) = (Vol::default(), NightVolume::default());
+            recall_levels(&dir, &mut vol, &mut night);
+            (vol, night)
+        };
+        assert_eq!((recall().0.known, recall().1.restore), (None, None));
+        // Вечером было 4,5, ночной режим убавил до 2, и колонку перезагрузили.
+        write_level(&dir, ALICE_LEVEL, Some(2.0));
+        write_level(&dir, NIGHT_LEVEL, Some(5.0));
+        let (mut vol, mut night) = recall();
+        assert_eq!(vol.learn(None, ""), Some(2.0));
+        let level = vol.known.map(|v| v as i64);
+        assert_eq!(night.sync(true, 2, false, || level, |_| unreachable!("уже тихо")), NightVolumeAction::None);
+        assert_eq!(night.sync(false, 2, false, || level, |_| Ok(())), NightVolumeAction::Restore { to: 5 });
+        // Вернули: больше не возвращать. Битый файл - не уровень.
+        write_level(&dir, NIGHT_LEVEL, night.restore.map(|v| v as f64));
+        assert!(!dir.join(NIGHT_LEVEL).exists());
+        for bad in ["", "NaN", "40", "-1", "x"] {
+            std::fs::write(dir.join(ALICE_LEVEL), bad).unwrap();
+            assert_eq!(recall().0.known, None, "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

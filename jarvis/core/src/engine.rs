@@ -9154,6 +9154,7 @@ impl Engine {
                 e.observe_alice_interaction(line, Instant::now());
                 e.alice_heard_stop(line);
                 if let Some((volume, button)) = parse_alice_volume(line) {
+                    crate::speakervol::note_alice_level(volume as f64 / 2.0);
                     crate::speakervol::request_panel_volume();
                     e.leds.lend_lamp(Some(ALICE_RING_VOLUME));
                     let before = last_volume.lock().unwrap().replace(volume);

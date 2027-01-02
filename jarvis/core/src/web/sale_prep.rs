@@ -141,6 +141,8 @@ const WIPE_JARVIS_ITEMS: &[&str] = &[
     "ha-phrases",
     "say-cache",
     "speaker-volume",
+    "alice-level",
+    "night-level",
     "jarvisd.log",
     "jarvisd.prev.log",
     "boot.log",

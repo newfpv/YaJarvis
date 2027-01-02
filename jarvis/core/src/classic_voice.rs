@@ -918,8 +918,7 @@ impl Classic {
                             format!("Громкость {lvl}.")
                         }
                         crate::speakervol::VolumeAction::Step(d) | crate::speakervol::VolumeAction::StationStep(d) => {
-                            let next = (crate::speakervol::speaker_volume().unwrap_or(5) + d).clamp(0, 10);
-                            let _ = crate::speakervol::set_alice_volume(next);
+                            let next = crate::speakervol::step_volume(d);
                             format!("Громкость {next}.")
                         }
                     };

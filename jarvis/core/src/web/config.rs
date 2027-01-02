@@ -63,6 +63,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "wake_reply_sound",
         "voice_error_alice",
         "wake_check",
+        "wake_cloud_check",
         "vpn",
         "vpn_auto_switch",
         "chatgpt_voice_transport",

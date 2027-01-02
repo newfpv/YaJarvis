@@ -258,6 +258,8 @@ struct St {
     whispered: bool,
     /// Имя узнали только по порогу для шёпота: оно могло и послышаться.
     misheard: bool,
+    /// До порога имя не дотянуло: разговор открыт, чтобы его проверил Gemini.
+    doubtful: bool,
     hold_echo: usize, // столько отсчётов с начала hold мог звучать отклик («Да?»)
     phrase_spot: Option<crate::phrasespot::Spot>,
     phrase_claimed: bool,
@@ -1066,6 +1068,7 @@ pub struct Engine {
     scripted: Mutex<Option<Box<dyn Fn() -> Arc<dyn Session> + Send + Sync>>>,
     /// Кто начал разговор: в продолжении режима общения имени нет, а личная память должна остаться его.
     talk_speaker: Mutex<Option<(crate::bio::SpeakerSlot, Option<crate::bio::SpeakerMatch>)>>,
+    doubt: Mutex<crate::wake::Doubt>,
     /// Верим ли имени шёпотом: после разговоров без единого ответа на время перестаём.
     whisper_trust: Mutex<crate::whisper::Trust>,
     human_until: Mutex<Option<Instant>>,
@@ -1161,6 +1164,14 @@ impl NameCheck {
         }
         Some(known)
     }
+}
+
+/// Проверять ли сомнительное имя у Gemini. Без согласия хозяина (`wake_cloud_check`) звук никуда не уходит.
+/// Своё слово и своя модель не подходят: пороги подобраны под штатную модель «Джарвиса».
+fn cloud_name_check(s: &Settings, phrase: &str, profile_id: Option<&str>) -> bool {
+    s.wake_cloud_check
+        && fastcmd::norm_text(phrase) == fastcmd::norm_text(crate::wake_profiles::DEFAULT_PHRASE)
+        && s.profiles.iter().find(|p| p.id == profile_id.unwrap_or(&s.active)).is_some_and(|p| p.engine == "gemini" && !p.is_classic())
 }
 
 /// Движок слышит само имя и присылает расшифровку: есть где его искать.
@@ -2044,7 +2055,7 @@ impl Engine {
             alice_interaction: Default::default(),
             speech_epoch: AtomicU64::new(0), speech_notify: tokio::sync::Notify::new(), saying: AtomicBool::new(false), previews: Default::default(),
             plugin_speech: Mutex::new(None),
-            wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(), chat: Default::default(), aside_memory: Default::default(), #[cfg(test)] scripted: Default::default(), talk_speaker: Default::default(), human_vad: Default::default(), intonation: Default::default(), ear: Default::default(), whisper_trust: Default::default(), human_until: Mutex::new(None), answered_at: Mutex::new(None), last_profile: Mutex::new(None), pauses: Default::default(),
+            wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(), chat: Default::default(), aside_memory: Default::default(), #[cfg(test)] scripted: Default::default(), talk_speaker: Default::default(), human_vad: Default::default(), intonation: Default::default(), ear: Default::default(), doubt: Default::default(), whisper_trust: Default::default(), human_until: Mutex::new(None), answered_at: Mutex::new(None), last_profile: Mutex::new(None), pauses: Default::default(),
             phrases: Default::default(),
             last_error_notice: Mutex::default(), last_music_cmd: Mutex::default(), error_speaking: AtomicBool::new(false),
             alarm_preview: AtomicBool::new(false),
@@ -2498,6 +2509,7 @@ impl Engine {
                 let mut det_bnr: Option<crate::wake::Detector> = None;
                 let mut wake_trace = crate::wake::WakeTrace::default();
                 let mut whispered_name = crate::whisper::Name::default();
+                let mut misses = crate::wake::Misses::default();
                 // Шёпот издалека слышно только в усиленном микрофоне, и только в тихой комнате.
                 let mut far: Option<(crate::wake::Detector, crate::faint::Lift)> = None;
                 let mut far_paused = false;
@@ -2820,6 +2832,7 @@ impl Engine {
                     };
                     // Шёпотом то же имя звучит для модели слова непривычно: у шёпота порог ниже.
                     let mut hit = hit;
+                    let mut lifted_prob = 0.0;
                     if !whispers {
                         far = None;
                     }
@@ -2838,7 +2851,8 @@ impl Engine {
                                     det.reset();
                                 }
                                 det.feed_secondary(&lift.feed(m.iter().map(|f| f[2])), None, true);
-                                crate::whisper::Name::sure(prob, det.default_prob(), sensitivity)
+                                lifted_prob = det.default_prob();
+                                crate::whisper::Name::sure(prob, lifted_prob, sensitivity)
                             }
                             None => {
                                 far_paused = true;
@@ -2857,6 +2871,22 @@ impl Engine {
                         if let Some(best) = whispered_name.missed(now, prob, hit.is_some()) && whispered() {
                             crate::health::near_miss();
                             log::info!("слово активации: похоже на имя шёпотом, уверенность {best:.2} ниже порога");
+                        }
+                    }
+                    if ready && enabled && !mic_muted && !busy && live.is_none() && e.store.with(|s| s.wake_cloud_check) && !det.own_model()
+                        && let Some(mut call) = det.default_hit(0.0)
+                        && e.store.with(|s| cloud_name_check(s, &call.phrase, call.profile_id.as_deref()))
+                        && !e.music_playing()
+                    {
+                        let second = bnr.and_then(|_| det_bnr.as_ref()).map_or(0.0, |d| d.default_prob());
+                        let now = Instant::now();
+                        if let Some(best) = misses.observe(now, [det.default_prob(), second, lifted_prob], hit.is_some())
+                            && e.doubt.lock().unwrap().ask(now, best)
+                        {
+                            let [main, second, lifted] = best;
+                            log::info!("слово активации: имя слышно неуверенно (основной {main:.2}, без фона {second:.2}, усиленный {lifted:.2}) — проверяю у Gemini, звали ли меня");
+                            call.prob = main.max(second);
+                            hit = Some(call);
                         }
                     }
                     if hit.is_some() {
@@ -4348,6 +4378,7 @@ impl Engine {
             st.in_phrase = None;
             st.whispered = false;
             st.misheard = false;
+            st.doubtful = false;
             st.hold_echo = 0;
             // Для плагина можно собирать ответ только после воспроизведения вопроса.
             st.holding = opening.is_none();
@@ -4366,10 +4397,18 @@ impl Engine {
         {
             self.leds.set_doa(deg);
         }
-        let unsure = source == "слово" && prob < 0.9 && self.store.with(|s| s.wake_check);
+        let doubtful = self.doubt.lock().unwrap().take(Instant::now()) && source == "слово";
+        // Ответ на сомнительное имя ждёт, пока оно найдётся в расшифровке, при любой настройке.
+        let unsure = doubtful || source == "слово" && prob < 0.9 && self.store.with(|s| s.wake_check);
         // Музыка из колонки звучит без пауз и сошла бы за речь.
         if by_word && !self.music_playing() && self.store.with(|s| s.ignore_mentions) {
             self.st.lock().unwrap().in_phrase = crate::addressed::phrase_before(&clip);
+        }
+        if doubtful {
+            let mut st = self.st.lock().unwrap();
+            st.doubtful = true;
+            // Решение пришло на полсекунды позже слова: без начала записи модель не услышит имени.
+            st.in_phrase = Some(clip.len());
         }
         let name = self.ear.lock().unwrap().wake(by_word);
         if let Some(name) = name {
@@ -4380,7 +4419,7 @@ impl Engine {
             st.misheard = whispered && source == "слово" && prob < crate::whisper::Name::SURE;
         }
         // хвост перед срабатыванием: фразу часто начинают говорить сразу за «Джарвис»
-        if by_word && source == "слово" && !self.store.with(|s| s.standalone_no_alice) {
+        if by_word && source == "слово" && !doubtful && !self.store.with(|s| s.standalone_no_alice) {
             // Alice may still be listening for a follow-up after answering.
             // End only her dialog, never send a general stop to the music player.
             // The old "cancel and clear queue" request paused her music on every wake.
@@ -4618,7 +4657,7 @@ impl Engine {
                 st.phrase_claimed = false;
                 st.local_turn = LocalTurn::default();
                 st.in_phrase = None;
-                (st.whispered, st.misheard) = (false, false);
+                (st.whispered, st.misheard, st.doubtful) = (false, false, false);
                 st.keep_replay = false;
                 st.replay = None;
                 st.hold.clear();
@@ -4971,8 +5010,8 @@ impl Engine {
             let st = self.st.lock().unwrap();
             // Имя шёпотом могло послышаться, и подсказка про not_for_me нужна при любой настройке.
             // На вопрос плагина отвечают без имени: проверять обращение незачем.
-            (if opening.is_none() && (s.ignore_mentions || st.misheard) { rules::addressing(phrase) } else { String::new() })
-                + if st.misheard { rules::MISHEARD } else if st.in_phrase.is_some() { rules::MENTIONED } else { "" }
+            (if opening.is_none() && (s.ignore_mentions || st.misheard || st.doubtful) { rules::addressing(phrase) } else { String::new() })
+                + if st.misheard || st.doubtful { rules::MISHEARD } else if st.in_phrase.is_some() { rules::MENTIONED } else { "" }
                 + if s.whisper_reply { rules::WHISPER_RULES } else { "" } + if st.whispered { rules::WHISPER_NOW } else { "" }
                 + if self.chat.on() && opening.is_none() { rules::CHAT_RULES } else { "" }
         };
@@ -6069,11 +6108,12 @@ impl Engine {
         let stop_session_flag = Arc::new(AtomicBool::new(false));
         let not_called_flag = Arc::new(AtomicBool::new(false));
         let chat_flag = Arc::new(AtomicBool::new(chat));
-        let (in_phrase, whispered, misheard) = {
+        let (in_phrase, whispered, misheard, doubtful) = {
             let st = self.st.lock().unwrap();
-            (st.in_phrase.is_some(), st.whispered, st.misheard)
+            (st.in_phrase.is_some(), st.whispered, st.misheard, st.doubtful)
         };
         if misheard { events.whisper = Some(&self.whisper_trust); }
+        let misheard = misheard || doubtful;
         let mut hushed = whispered; // последнюю реплику сказали шёпотом
         let mut question_voice = crate::faint::Question::default();
         let mut asked = usize::MAX; // после скольких реплик человека решали, шептать ли
@@ -6591,6 +6631,9 @@ impl Engine {
                             }
                             answered = true;
                             self.chat.answered();
+                            if source == "слово" && fastcmd::heard_name(&x.dialog().utterance().1, &wake_phrase) {
+                                self.doubt.lock().unwrap().confirmed();
+                            }
                             if p.single_reply {
                                 x.dialog().block_followups();
                                 aloud.voice();
@@ -9649,6 +9692,22 @@ mod tests {
         assert!(super::loud(&[0, 700]) && !super::loud(&[600, -600]));
         assert_eq!(super::boost(&[1000], 6)[0], 1995);
         assert_eq!(super::peak(&[-32768, 5]), 32768.0);
+    }
+
+    #[test]
+    fn a_doubtful_name_goes_to_the_cloud_only_with_consent() {
+        use super::cloud_name_check;
+        let mut s = crate::settings::Settings::default();
+        let mut p = s.active_profile();
+        (p.id, p.engine) = ("p1".into(), "gemini".into());
+        (s.profiles, s.active) = (vec![p], "p1".into());
+        assert!(!s.wake_cloud_check && !cloud_name_check(&s, "Джарвис", None), "без согласия звук никуда не уходит");
+        s.wake_cloud_check = true;
+        assert!(cloud_name_check(&s, "Джарвис", None) && cloud_name_check(&s, "Джарвис", Some("p1")));
+        assert!(!cloud_name_check(&s, "Настя", None), "своё слово проверять нечем");
+        assert!(!cloud_name_check(&s, "Джарвис", Some("нет такого")));
+        s.profiles[0].engine = "openai".into();
+        assert!(!cloud_name_check(&s, "Джарвис", None), "согласие было только на Gemini");
     }
 
     #[test]

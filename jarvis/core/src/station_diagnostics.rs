@@ -101,6 +101,7 @@ fn settings(engine: &Engine) -> Value {
             "wake_enabled": s.wake_enabled,
             "wake_sensitivity": s.wake_sensitivity,
             "wake_check": s.wake_check,
+            "wake_cloud_check": s.wake_cloud_check,
             "wake_reply_enabled": s.wake_reply_enabled,
             "mic_gain_db": s.mic_gain_db,
             "mic_boost_db": s.mic_boost_db,

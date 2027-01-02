@@ -1161,6 +1161,10 @@ pub struct Settings {
     #[serde(deserialize_with = "nd")]
     pub wake_profile_owner: String,
     pub wake_check: bool,
+    /// Имя, расслышанное неуверенно, проверять у Gemini: туда уходит звук комнаты, даже если колонку не звали.
+    /// Только с согласия хозяина.
+    #[serde(default)]
+    pub wake_cloud_check: bool,
     pub wake_sensitivity: i64,
     /// Ноль означает общую чувствительность.
     pub wake_sensitivity_music: i64,
@@ -1418,6 +1422,7 @@ impl Default for Settings {
             wake_profile_bound: false,
             wake_profile_owner: String::new(),
             wake_check: false,
+            wake_cloud_check: false,
             wake_sensitivity: 5,
             wake_sensitivity_music: 0,
             wake_sensitivity_reply: 0,

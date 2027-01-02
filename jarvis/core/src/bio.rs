@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Порог узнавания по умолчанию для штатного движка биометрии.
 pub const GUEST_THRESHOLD: f32 = 0.66;
 pub const CONFIDENCE_THRESHOLD: f32 = 0.815;
 pub const CONFIDENCE_DIFF_THRESHOLD: f32 = 0.02;
@@ -20,6 +21,130 @@ const LIKELY_LEAD: f32 = 0.15;
 pub const MAX_SAMPLES: usize = 5;
 /// Сколько открытие разговора ждёт имя. Не успели — разговор идёт без имени.
 pub(crate) const NAME_WAIT: std::time::Duration = std::time::Duration::from_millis(450);
+
+/// Шкала сходства движка биометрии. Штатная модель использует 0.66 / 0.815 / 450 мс.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EngineScale {
+    pub guest: f32,
+    pub confidence: f32,
+    pub name_wait: Duration,
+}
+
+pub(crate) const DEFAULT_ENGINE_SCALE: EngineScale = EngineScale {
+    guest: GUEST_THRESHOLD,
+    confidence: CONFIDENCE_THRESHOLD,
+    name_wait: NAME_WAIT,
+};
+
+static ENGINE_SCALE: std::sync::RwLock<EngineScale> = std::sync::RwLock::new(DEFAULT_ENGINE_SCALE);
+
+pub fn engine_scale() -> EngineScale {
+    *ENGINE_SCALE.read().unwrap()
+}
+
+pub fn threshold_min_for(scale: EngineScale) -> f64 {
+    (f64::from(scale.guest) * 100.0).ceil()
+}
+
+pub fn threshold_min() -> f64 {
+    threshold_min_for(engine_scale())
+}
+
+impl EngineScale {
+    pub fn from_declared(v: &Value) -> Option<Self> {
+        let guest = v.get("guest")?.as_f64()? as f32;
+        let confidence = v.get("confidence")?.as_f64()? as f32;
+        let wait = match v.get("name_wait_ms") {
+            Some(val) => val.as_u64()?,
+            None => NAME_WAIT.as_millis() as u64,
+        };
+        (guest > 0.0 && guest < confidence && confidence <= 1.0 && (1..=5000).contains(&wait))
+            .then_some(Self { guest, confidence, name_wait: Duration::from_millis(wait) })
+    }
+
+    #[cfg(unix)]
+    pub fn probe(command: &mut Command) -> Option<Self> {
+        use std::{io::Read, os::{fd::OwnedFd, unix::net::UnixStream}};
+        let (mut output, writer) = UnixStream::pair().ok()?;
+        output.set_nonblocking(true).ok()?;
+        let mut child = command
+            .arg("--thresholds")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(OwnedFd::from(writer)))
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        // Release the writer held by Command before waiting for EOF.
+        command.stdout(Stdio::null());
+        let end = Instant::now() + Duration::from_secs(1);
+        let mut bytes = [0; 4097];
+        let mut used = 0;
+        let mut eof = false;
+        while Instant::now() < end {
+            if !eof {
+                match output.read(&mut bytes[used..]) {
+                    Ok(0) => eof = true,
+                    Ok(n) => {
+                        used += n;
+                        if used == bytes.len() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => break,
+                }
+            }
+            match child.try_wait() {
+                Ok(Some(status)) if !status.success() => return None,
+                Ok(Some(_)) if eof => {
+                    return Self::from_declared(&serde_json::from_slice(&bytes[..used]).ok()?);
+                }
+                Ok(Some(_)) => {
+                    // A descendant can inherit the writer. Never block waiting for it.
+                    match output.read(&mut bytes[used..]) {
+                        Ok(0) => {
+                            return Self::from_declared(
+                                &serde_json::from_slice(&bytes[..used]).ok()?,
+                            );
+                        }
+                        Ok(n) if used + n < bytes.len() => {
+                            used += n;
+                            continue;
+                        }
+                        _ => return None,
+                    }
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        None
+    }
+
+    #[cfg(not(unix))]
+    pub fn probe(_command: &mut Command) -> Option<Self> {
+        None
+    }
+}
+
+fn probe_engine_scale(bin: &Path) -> Option<EngineScale> {
+    if !cfg!(unix) || !bin.exists() {
+        return None;
+    }
+    let mut cmd = Command::new(bin);
+    cmd.env(
+        "LD_LIBRARY_PATH",
+        crate::cmdspot::quasar_ld_library_path(std::env::var("LD_LIBRARY_PATH").ok().as_deref()),
+    );
+    EngineScale::probe(&mut cmd)
+}
 
 /// Кто говорит, по слову активации. Анализ идёт рядом с открытием разговора.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,7 +164,7 @@ pub type Speaker = tokio::sync::watch::Receiver<Heard>;
 /// `first_turn`: в Classic инструкции собираются на каждый ход, а имя нужно только в первом ответе.
 pub async fn speaker_note(speaker: Option<Speaker>, first_turn: bool) -> String {
     let Some(mut rx) = speaker else { return String::new() };
-    let heard = match tokio::time::timeout(NAME_WAIT, rx.wait_for(|h| *h != Heard::Pending)).await {
+    let heard = match tokio::time::timeout(engine_scale().name_wait, rx.wait_for(|h| *h != Heard::Pending)).await {
         Ok(Ok(h)) => h.clone(),
         _ => {
             log::info!("биометрия: имя не успело к началу разговора");
@@ -70,9 +195,13 @@ pub(crate) fn valid_name(name: &str) -> bool {
 
 /// Порог уверенности ассистента в долях: в настройках лежат проценты.
 pub fn profile_threshold(s: &crate::settings::Settings, profile_id: &str) -> f32 {
+    profile_threshold_for(engine_scale(), s, profile_id)
+}
+
+pub(crate) fn profile_threshold_for(scale: EngineScale, s: &crate::settings::Settings, profile_id: &str) -> f32 {
     s.bio_thresholds
         .get(profile_id)
-        .map_or(CONFIDENCE_THRESHOLD, |v| (v.clamp(66.0, 100.0) / 100.0) as f32)
+        .map_or(scale.confidence, |v| (v.clamp(threshold_min_for(scale), 100.0) / 100.0) as f32)
 }
 
 /// Ассистент, которого нужно выбрать по голосу в начале разговора.
@@ -374,6 +503,7 @@ impl SpeakerSlot {
 pub struct BioStore {
     bin: PathBuf,
     path: PathBuf,
+    scale: EngineScale,
     prints: Mutex<Vec<Voiceprint>>,
     /// Последняя неустранимая беда и когда она случилась.
     failure: Mutex<Option<(Failed, Instant)>>,
@@ -420,7 +550,19 @@ impl BioStore {
         for p in &mut prints {
             p.sample_ids.resize_with(p.embeddings.len(), || rand_hex(6));
         }
-        Self { bin, path, prints: Mutex::new(prints), failure: Mutex::default(), current: Mutex::default() }
+        let scale = if let Some(declared) = probe_engine_scale(&bin) {
+            log::info!(
+                "биометрия: движок объявил шкалу (гость {:.2}, уверенно {:.2}, ожидание имени {} мс)",
+                declared.guest,
+                declared.confidence,
+                declared.name_wait.as_millis()
+            );
+            declared
+        } else {
+            DEFAULT_ENGINE_SCALE
+        };
+        *ENGINE_SCALE.write().unwrap() = scale;
+        Self { bin, path, scale, prints: Mutex::new(prints), failure: Mutex::default(), current: Mutex::default() }
     }
 
     pub fn available(&self) -> bool {
@@ -537,7 +679,14 @@ impl BioStore {
             }))
             .collect();
         let error = self.failure.lock().unwrap().as_ref().map(|(f, _)| f.text.clone());
-        json!({"available": self.available(), "max_samples": MAX_SAMPLES, "voiceprints": list, "error": error})
+        json!({
+            "available": self.available(),
+            "max_samples": MAX_SAMPLES,
+            "threshold_min": threshold_min_for(self.scale),
+            "threshold_default": (f64::from(self.scale.confidence) * 1000.0).round() / 10.0,
+            "voiceprints": list,
+            "error": error
+        })
     }
 
     /// Образцы записаны не той моделью, которой колонка слушает сейчас.
@@ -879,7 +1028,7 @@ impl BioStore {
     /// Кто говорит: совпадение для плагинов и подсказка для ассистента.
     pub fn hear(&self, voice: &BioAnalysis, threshold: f32) -> (Option<SpeakerMatch>, Heard) {
         let prints = self.comparable(voice);
-        let Some(m) = match_embedding(&prints, &voice.emb, threshold) else { return (None, Heard::Unknown) };
+        let Some(m) = match_embedding_with(&prints, &voice.emb, self.scale.guest, threshold) else { return (None, Heard::Unknown) };
         let second = prints.iter().filter(|p| p.id != m.id).map(|p| best_score(p, &voice.emb)).fold(0.0, f32::max);
         let heard = if m.confident {
             if prints.iter().any(|p| p.id == m.id && p.say_name) { Heard::Address(m.name.clone()) } else { Heard::Known(m.name.clone()) }
@@ -912,7 +1061,7 @@ impl BioStore {
         let Some(&(_, top)) = scores.first() else {
             return Err("Сначала запишите образец голоса".into());
         };
-        let found = match_embedding(&prints, emb, threshold);
+        let found = match_embedding_with(&prints, emb, self.scale.guest, threshold);
         let reason = match &found {
             Some(m) if m.confident => "Голос узнан",
             Some(_) if top >= threshold => "Два голоса слишком похожи",
@@ -952,6 +1101,15 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
 }
 
 pub fn match_embedding(prints: &[Voiceprint], emb: &[f32], threshold: f32) -> Option<SpeakerMatch> {
+    match_embedding_with(prints, emb, GUEST_THRESHOLD, threshold)
+}
+
+fn match_embedding_with(
+    prints: &[Voiceprint],
+    emb: &[f32],
+    guest_threshold: f32,
+    threshold: f32,
+) -> Option<SpeakerMatch> {
     let mut scored: Vec<(&Voiceprint, f32)> = prints
         .iter()
         .filter_map(|p| {
@@ -959,7 +1117,7 @@ pub fn match_embedding(prints: &[Voiceprint], emb: &[f32], threshold: f32) -> Op
                 return None;
             }
             let best = best_score(p, emb);
-            (best >= GUEST_THRESHOLD).then_some((p, best))
+            (best >= guest_threshold).then_some((p, best))
         })
         .collect();
     if scored.is_empty() {
@@ -1516,5 +1674,51 @@ mod tests {
         st.migrate_legacy(false, false, &[], &[]);
         assert!(!st.has_recognizable());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engine_scale_validates_declared_bounds() {
+        let ok = EngineScale::from_declared(&json!({"guest": 0.45, "confidence": 0.72, "name_wait_ms": 900})).unwrap();
+        assert!((ok.guest - 0.45).abs() < 1e-6);
+        assert!((ok.confidence - 0.72).abs() < 1e-6);
+        assert_eq!(ok.name_wait, Duration::from_millis(900));
+        assert_eq!(threshold_min_for(ok), 45.0);
+        let mut s = crate::settings::Settings::default();
+        assert!((profile_threshold_for(ok, &s, "p") - 0.72).abs() < 1e-6);
+        s.bio_thresholds.insert("p".into(), 20.0);
+        assert!((profile_threshold_for(ok, &s, "p") - 0.45).abs() < 1e-6);
+        let def_wait = EngineScale::from_declared(&json!({"guest": 0.5, "confidence": 0.8})).unwrap();
+        assert_eq!(def_wait.name_wait, NAME_WAIT);
+
+        for bad in [
+            json!({"guest": 0.0, "confidence": 0.8}),
+            json!({"guest": 0.8, "confidence": 0.8}),
+            json!({"guest": 0.9, "confidence": 0.8}),
+            json!({"guest": 0.5, "confidence": 1.1}),
+            json!({"guest": 0.5, "confidence": 0.8, "name_wait_ms": 0}),
+            json!({"guest": 0.5, "confidence": 0.8, "name_wait_ms": 5001}),
+            json!({"guest": 0.5, "confidence": 0.8, "name_wait_ms": "bad"}),
+        ] {
+            assert!(EngineScale::from_declared(&bad).is_none(), "should reject {bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_scale_probe_rejects_errors_and_inherited_stdout() {
+        let mut ok_cmd = Command::new("/bin/sh");
+        ok_cmd.args(["-c", r#"printf '{"guest":0.42,"confidence":0.77,"name_wait_ms":650}\n'"#]);
+        let got = EngineScale::probe(&mut ok_cmd).expect("valid exit 0 output");
+        assert!((got.guest - 0.42).abs() < 1e-6 && got.name_wait == Duration::from_millis(650));
+
+        let mut fail_cmd = Command::new("/bin/sh");
+        fail_cmd.args(["-c", r#"printf '{"guest":0.42,"confidence":0.77}\n'; exit 1"#]);
+        assert!(EngineScale::probe(&mut fail_cmd).is_none());
+
+        let mut inherit_cmd = Command::new("/bin/sh");
+        inherit_cmd.args(["-c", r#"printf '{"guest":0.42,"confidence":0.77}\n'; (sleep 3) & exit 0"#]);
+        let start = Instant::now();
+        assert!(EngineScale::probe(&mut inherit_cmd).is_none());
+        assert!(start.elapsed() < Duration::from_millis(1500), "probe took too long: {:?}", start.elapsed());
     }
 }

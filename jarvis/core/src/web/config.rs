@@ -168,8 +168,9 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
                 if !s.profiles.iter().any(|p| &p.id == id) {
                     return Err(invalid("Ассистент не найден"));
                 }
-                if !value.as_f64().is_some_and(|x| (66.0..=100.0).contains(&x)) {
-                    return Err(invalid("Порог голоса — от 66 до 100"));
+                let min = crate::bio::threshold_min();
+                if !value.as_f64().is_some_and(|x| (min..=100.0).contains(&x)) {
+                    return Err(invalid(format!("Порог голоса — от {} до 100", min as i64)));
                 }
                 out[k][id] = value.clone();
             }

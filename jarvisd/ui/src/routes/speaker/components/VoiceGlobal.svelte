@@ -8,7 +8,10 @@
   let data = $state(null);
   let assistant = $state("");
   let id = $derived(assistants.some((a) => a.id === assistant) ? assistant : active);
-  let threshold = $derived(settings.bio_thresholds?.[id] ?? 81.5);
+  // Штатный движок биометрии: 66–100 %. Движок с другой шкалой объявляет её сам (/api/people).
+  let thresholdMin = $derived(data?.threshold_min ?? 66);
+  let thresholdDefault = $derived(data?.threshold_default ?? 81.5);
+  let threshold = $derived(settings.bio_thresholds?.[id] ?? thresholdDefault);
   let count = $derived(data?.voiceprints?.length || 0);
 
   onMount(() => { api("GET", "/api/people").then((people) => { data = people; }).catch((error) => toast(error.message, true)); });
@@ -33,7 +36,7 @@
 {#key id}
   <div class="f">
     <label for="voice-threshold">Порог узнавания</label>
-    <SettingRange id="voice-threshold" label="Порог узнавания" min={66} max={100} step={0.5} value={threshold}
+    <SettingRange id="voice-threshold" label="Порог узнавания" min={thresholdMin} max={100} step={0.5} value={threshold}
       format={(value) => `${Number(value).toLocaleString("ru-RU")}%`} disabled={pending.has("bio_thresholds")}
       onchange={(value) => save("bio_thresholds", () => ({ bio_thresholds: { [id]: value } }), "Порог сохранён")} />
     <small>Свой у каждого ассистента. Ниже — узнаёт чаще, но может перепутать похожие голоса.</small>

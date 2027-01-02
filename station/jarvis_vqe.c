@@ -14,6 +14,14 @@
  *     содержит выделенную для детектора тихую речь с ограниченным усилением.
  * Управляющий DGRAM-сокет (--ctl-sock):
  *   VOL <0..10>, ASR <0|1>, MUTE <0|1>, STATUS, LOOPBACK_TEST.
+ *
+ * Внешний микрофонный тракт: --input-fifo <путь> (JARVIS_VQE_INPUT) — основной канал 16 кГц,
+ * mono, s16le пишет в FIFO другой процесс, который уже обработал микрофоны (диаграмма и AEC
+ * стокового ПО платы; библиотек VQE Яндекса на ней нет — например, порт на другом SoC).
+ * ALSA и VQE при этом не открываются. Для такого тракта: --gain-db <дБ> — фиксированное
+ * усиление, --hpf — срез нижних частот 300 Гц, --dump <файл> — диагностический отвод основного
+ * канала; в переменных окружения — JARVIS_VQE_GAIN_DB, JARVIS_VQE_HPF.
+ * Запись доступна только с --input-fifo, по явному --dump и в новый файл.
  */
 #define _GNU_SOURCE
 #include <ctype.h>
@@ -1695,6 +1703,145 @@ static void mark_seen_once(int *seen_written, const char *seen_path,
     *seen_written = 1;
 }
 
+/* Fixed digital gain of the main channel, --gain-db (may be negative): the wake model of
+ * Jarvis needs speech around -47...-32 dBFS, and a chain in front of jarvis-vqe can deliver
+ * any level. Applied to the main channel only (raw and --input-fifo modes). */
+static float mic_gain = 1.0f;
+
+static float mic_gain_from_db(const char *db) {
+    char *end = NULL;
+    float value = strtof(db, &end);
+    if (end == db || *end || !isfinite(value) || value < -60 || value > 30) return 0;
+    return powf(10.0f, value / 20.0f);
+}
+
+static void mic_apply_gain(int16_t *pcm, size_t n) {
+    if (mic_gain == 1.0f) return;
+    for (size_t i = 0; i < n; i++) {
+        float x = (float)pcm[i] * mic_gain;
+        if (x < -32768.0f) x = -32768.0f;
+        if (x > 32767.0f) x = 32767.0f;
+        pcm[i] = (int16_t)lrintf(x);
+    }
+}
+
+/* --hpf: 300 Hz high-pass (fourth order) for the main channel of a capture without the
+ * firmware's processing. Such a capture can carry mains hum and LF rumble 20-30 dB above
+ * the rest of the spectrum; the wake model's low mel bands drown in it (VK Capsula Mini:
+ * a wake word from across the room scored 0.13 at any gain, 0.96-0.99 with this filter).
+ * Off by default. */
+static const float mic_hpf_b[2][3] = {
+    { 0.857246085f, -1.714492170f, 0.857246085f },
+    { 1.0f, -2.0f, 1.0f },
+};
+static const float mic_hpf_a[2][2] = { /* a0 is normalised to 1 */
+    { -1.791587697f, 0.804092844f },
+    { -1.900646564f, 0.913912934f },
+};
+static float mic_hpf_z[2][2];
+static int mic_hpf_on;
+
+static void mic_hpf(int16_t *pcm, size_t n) {
+    if (!mic_hpf_on) return;
+    for (size_t i = 0; i < n; i++) {
+        float x = (float)pcm[i];
+        for (int s = 0; s < 2; s++) {
+            float *z = mic_hpf_z[s];
+            float y = mic_hpf_b[s][0] * x + z[0];
+            z[0] = mic_hpf_b[s][1] * x - mic_hpf_a[s][0] * y + z[1];
+            z[1] = mic_hpf_b[s][2] * x - mic_hpf_a[s][1] * y;
+            x = y;
+        }
+        if (x < -32768.0f) x = -32768.0f;
+        if (x > 32767.0f) x = 32767.0f;
+        pcm[i] = (int16_t)lrintf(x);
+    }
+}
+
+/* --input-fifo: the main channel comes from a FIFO (16 kHz, mono, s16le) written by another
+ * process that has already processed the microphones (beamforming, AEC of the board's stock
+ * software) instead of ALSA. Nothing is opened on the card. The FIFO stays open for the whole
+ * run: a writer that is gone (no data yet, or EOF after the last one left) is just a wait, and
+ * the next one is picked up on the same descriptor. */
+static const char *fifo_path;
+static int mic_fifo_fd = -1;
+
+/* Opens without waiting for a writer, so that the process stops by signal even when there is
+ * none; the waiting is done in mic_fifo_read. */
+static int mic_fifo_open(const char *path) {
+    int fd;
+    struct stat st;
+    if (!path || !*path) return -1;
+    if (mkfifo(path, 0600) != 0 && errno != EEXIST) return -1;
+    if (lstat(path, &st) || !S_ISFIFO(st.st_mode)) return -1;
+    do fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -1;
+    struct stat opened;
+    if (fstat(fd, &opened) || !S_ISFIFO(opened.st_mode) ||
+        st.st_dev != opened.st_dev || st.st_ino != opened.st_ino) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Return to poll_ctl while idle. Never splice a partial sample across writers.
+ * External writers must write whole 10 ms frames (multiples of 320 bytes)
+ * sequentially and must not overlap concurrently on the same FIFO. */
+static snd_pcm_sframes_t mic_fifo_read(void *buf, snd_pcm_uframes_t frames, int muted) {
+    static size_t have;
+    static int was_muted;
+    const size_t need = (size_t)frames * 2;
+    if (was_muted != muted) {
+        was_muted = muted;
+        have = 0;
+        memset(mic_hpf_z, 0, sizeof(mic_hpf_z));
+    }
+    ssize_t r = read(mic_fifo_fd, (char *)buf + have, need - have);
+    if (r <= 0) {
+        if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return -1;
+        if (r == 0) {
+            have = 0;
+            memset(mic_hpf_z, 0, sizeof(mic_hpf_z));
+        }
+        usleep(10000);
+        return 0;
+    }
+    have += (size_t)r;
+    if (have < need) return 0;
+    have = 0;
+    if (muted) memset(buf, 0, need);
+    return (snd_pcm_sframes_t)frames;
+}
+
+/* --dump=<file>: diagnostic tap for a port with quiet microphones. Keeps the 16 kHz mono main
+ * channel (what goes to --mic-sock, after --gain-db and --hpf) as raw s16le. Off unless set.
+ * Five minutes at most: it writes 32 KB/s, usually into a tmpfs. */
+#define MIC_DUMP_MAX_BYTES (300u * 16000u * 2u)
+static size_t mic_dump_left;
+
+static int mic_dump_open(const char *path) {
+    if (!path || !*path) return -1;
+    mic_dump_left = MIC_DUMP_MAX_BYTES;
+    return open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+}
+
+static void mic_dump_write(int fd, const int16_t *pcm, size_t n) {
+    if (fd < 0 || !pcm || !n || !mic_dump_left) return;
+    size_t bytes = n * sizeof(int16_t);
+    if (bytes > mic_dump_left) bytes = mic_dump_left;
+    const char *data = (const char *)pcm;
+    while (bytes) {
+        ssize_t wr = write(fd, data, bytes);
+        if (wr < 0 && errno == EINTR) continue;
+        if (wr <= 0) { mic_dump_left = 0; break; }
+        bytes -= (size_t)wr;
+        mic_dump_left -= (size_t)wr;
+        data += wr;
+    }
+}
+
 /* Raw ALSA lacks the firmware's level control. Give the second wake detector
  * a speech-band signal without changing the primary mic, recording or call. */
 typedef struct {
@@ -1951,6 +2098,9 @@ int main(int argc, char **argv) {
     int parent_die = 0;
     int dev_explicit = 0;
     int models_explicit = 0;
+    int gain_explicit = 0;
+    int hpf_explicit = 0;
+    const char *dump_path = NULL;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--selftest") == 0) selftest = 1;
@@ -1971,7 +2121,36 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[i], "--multi-sock") == 0 && i + 1 < argc) multi_sock_path = argv[++i];
         else if (strcmp(argv[i], "--ref-sock") == 0 && i + 1 < argc) ref_sock_path = argv[++i];
         else if (strcmp(argv[i], "--log") == 0 && i + 1 < argc) log_path = argv[++i];
+        else if (strcmp(argv[i], "--input-fifo") == 0) {
+            if (++i == argc || !*argv[i]) return 2;
+            fifo_path = argv[i];
+        }
+        else if (strcmp(argv[i], "--gain-db") == 0 && i + 1 < argc) {
+            mic_gain = mic_gain_from_db(argv[++i]);
+            gain_explicit = 1;
+        }
+        else if (strcmp(argv[i], "--hpf") == 0) {
+            mic_hpf_on = 1;
+            hpf_explicit = 1;
+        }
+        else if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc) dump_path = argv[++i];
     }
+    /* The options of the external mic path also come from the environment: for start scripts
+     * that do not assemble the command line (an OpenRC /etc/conf.d file). */
+    if (!fifo_path || !*fifo_path) {
+        fifo_path = getenv("JARVIS_VQE_INPUT");
+        if (fifo_path && !*fifo_path) fifo_path = NULL;
+    }
+    if (!gain_explicit) {
+        const char *v = getenv("JARVIS_VQE_GAIN_DB");
+        if (v && *v) mic_gain = mic_gain_from_db(v);
+    }
+    if (!hpf_explicit) {
+        const char *v = getenv("JARVIS_VQE_HPF");
+        mic_hpf_on = v && atoi(v) > 0;
+    }
+    if (!mic_gain || (dump_path && !fifo_path)) return 2;
+    if (fifo_path) raw_only = 1;
 
     if (log_path && *log_path) {
         if (!freopen(log_path, "a", stderr)) {
@@ -2018,7 +2197,14 @@ int main(int argc, char **argv) {
     }
     int vqe_lib_ok = !raw_only && load_vqe_libs() == 0;
 
-    if (load_alsa_lib() != 0) return 2;
+    /* За чужой обработкой микрофона на плате ничего не открывается — libasound не нужна. */
+    if (fifo_path) {
+        mic_fifo_fd = mic_fifo_open(fifo_path);
+        if (mic_fifo_fd < 0) return 2;
+    }
+    int dump_fd = mic_dump_open(dump_path);
+    if (dump_path && dump_fd < 0) return 2;
+    if (mic_fifo_fd < 0 && load_alsa_lib() != 0) return 2;
 
     uint32_t mics = 4, spks = 2, in_rate = 48000, out_rate = 16000, chunk = 512;
     char chosen_preset[64] = {0};
@@ -2038,12 +2224,20 @@ int main(int argc, char **argv) {
     unsigned int probed_ch = 0;
     uint32_t probed_peak = 0;
 
+    if (mic_fifo_fd >= 0) {
+        fallback_raw = 1;
+        mics = total_ch = 1;
+        spks = 0;
+        used_dev = "fifo";
+        in_rate = 16000;
+        chunk = 160;
+    }
     if (vqe) {
         fprintf(stderr, "jarvis-vqe: открываю ALSA %s (ch=%u rate=%u)\n", device, wide_channels(mics, spks), in_rate);
         pcm = open_native_capture(device, in_rate, mics, spks, chunk, 0, &used_dev, &total_ch, &alsa_fmt);
     }
 
-    if (!pcm) {
+    if (!pcm && mic_fifo_fd < 0) {
         if (vqe) {
             fprintf(stderr, "jarvis-vqe: не удалось открыть %u каналов ALSA, fallback raw capture\n", total_ch);
             vqe_free(vqe);
@@ -2061,7 +2255,8 @@ int main(int argc, char **argv) {
         read_device_tree(dt, sizeof(dt));
         int mini_board = is_mini_board(dt);
         int direct_mics = str_contains_ci(dt, "cucumber") || str_contains_ci(dt, "pickle") ||
-                          str_contains_ci(dt, "bergamot") || mini_board;
+                          str_contains_ci(dt, "bergamot") || mini_board ||
+                          str_contains_ci(dt, "capsula-mini"); /* VK Capsula Mini (A113X, mainline port) */
         // On Mini 1 (axg_s420_v03, Linux 4.9.68), reopening dmicarray (ALSA loopback)
         // can hit "invalid toddr src" and hang the kernel. Try direct mics before dmicarray.
         const char *raw_devs[] = {
@@ -2240,7 +2435,8 @@ int main(int argc, char **argv) {
             ref_fd = sock_restore(ref_fd, ref_sock_path, &ref_id, open_ref_socket, "сокет звука для эхоподавления");
         }
 
-        snd_pcm_sframes_t got = alsa_readi(pcm, alsa_buf, chunk);
+        snd_pcm_sframes_t got = mic_fifo_fd >= 0 ? mic_fifo_read(alsa_buf, chunk, st.muted) : alsa_readi(pcm, alsa_buf, chunk);
+        if (got < 0 && mic_fifo_fd >= 0) break; /* из FIFO читают до сигнала остановки или фатальной ошибки */
         if (got < 0) {
             st.xruns++;
             consecutive_read_errs++;
@@ -2491,7 +2687,7 @@ int main(int argc, char **argv) {
                 }
             }
 
-            mic_stat_feed(&g_mic_stat, mic_buf, mic_stat_ch, NULL, 0, got_frames, in_rate);
+            if (mic_fifo_fd < 0) mic_stat_feed(&g_mic_stat, mic_buf, mic_stat_ch, NULL, 0, got_frames, in_rate);
 
             size_t out_n = 0;
             if (alsa_fmt == ALSA_FORMAT_S32_LE) {
@@ -2519,7 +2715,10 @@ int main(int argc, char **argv) {
                     down_buf[out_n++] = (int16_t)avg;
                 }
             }
+            mic_apply_gain(down_buf, out_n);
+            mic_hpf(down_buf, out_n);
             send_raw_wake(multi_fd, &multi_dst, multi_len, &raw_wake, down_buf, out_n, st.muted);
+            if (!st.muted) mic_dump_write(dump_fd, down_buf, out_n);
             if (send_pcm_s16(mic_fd, &mic_dst, mic_len, down_buf, out_n, st.muted)) {
                 mark_seen_once(&seen_written, seen_path, chosen_preset, used_dev, total_ch, in_rate, fallback_raw, raw_ch);
             }
@@ -2533,6 +2732,8 @@ int main(int argc, char **argv) {
     if (raw_fd >= 0) close(raw_fd);
     if (multi_fd >= 0) close(multi_fd);
     if (pcm) alsa_close(pcm);
+    if (mic_fifo_fd >= 0) close(mic_fifo_fd);
+    if (dump_fd >= 0) close(dump_fd);
     if (vqe) vqe_free(vqe);
     free(alsa_buf);
     free(mic_buf);

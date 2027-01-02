@@ -6007,7 +6007,7 @@ impl Engine {
         // Голос узнаём один раз, в начале разговора. Ждём, только когда от него зависит ассистент,
         // характер, детский режим или личная память: остальным эта задержка ни к чему.
         let matched = if recognize && (s.memory.people || allow_voice_switch && self.bio.picks_assistant(None) || self.bio.picks_character() || self.bio.picks_child()) {
-            let wait = crate::bio::NAME_WAIT;
+            let wait = crate::bio::engine_scale().name_wait;
             self.rt.block_on(speaker_slot.wait(if s.memory.people { wait.max(Duration::from_millis(800)) } else { wait }))
         } else {
             None

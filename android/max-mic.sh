@@ -140,7 +140,11 @@ on)
     mv "$work/libyandexvqe.so" "$work/libyandexvqe.orig.so"
     cp "$here/libyandexvqe.so" "$work/"
     chown root:root "$work" "$work"/* 2>/dev/null || true
-    chmod 755 "$work" /tmp/jarvisd
+    chmod 755 "$work"
+    # /tmp/jarvisd — общий каталог: здесь jarvisd (uid приложения) биндит
+    # near_mic.sock, а сторож держит max-mic.guard. Нужен o+w, иначе после
+    # повторного "max-mic.sh on" near_mic.sock перестаёт забиндиваться.
+    chmod 1777 /tmp/jarvisd
     chmod 644 "$work"/*
     chcon u:object_r:vendor_file:s0 "$work" "$work"/*
 

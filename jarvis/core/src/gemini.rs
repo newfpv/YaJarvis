@@ -216,10 +216,10 @@ pub(crate) fn declarations(tools: &[Value]) -> Vec<Value> {
 /// Модели с большим каталогом голосов (в том числе русскими «ru-ru-…»). Старые живые модели
 /// знают только 30 классических голосов, а незнакомое имя молча меняют на свой голос по умолчанию.
 pub(crate) fn has_voice_catalog(model: &str) -> bool {
-    model.starts_with("gemini-4")
+    model == "gemini-live-1" || model.starts_with("gemini-4")
 }
 
-/// Голос из каталога Gemini 4 (у классических в имени нет дефиса).
+/// Голос из каталога Gemini (у классических в имени нет дефиса).
 pub(crate) fn is_catalog_voice(voice: &str) -> bool {
     voice.contains('-')
 }
@@ -399,7 +399,27 @@ mod tests {
     }
 
     #[test]
-    fn russian_catalog_voices_only_on_gemini_4() {
+    fn gemini_live_1_catalog_and_setup() {
+        let model = "gemini-live-1";
+        let catalog: Value = serde_json::from_str(include_str!("catalog.json")).unwrap();
+        let ids = catalog["gemini_models"].as_array().unwrap();
+        let info = catalog["gemini_model_info"].as_array().unwrap();
+        assert_eq!(ids.iter().filter(|id| *id == model).count(), 1);
+        assert!(ids.iter().eq(info.iter().map(|m| &m["id"])));
+        assert_eq!(ids[0], crate::gemini_pool::DEFAULT_LIVE_MODEL);
+        assert!(crate::gemini_pool::is_live_model(model));
+        let request = live_setup(model, "ru-ru-concierge-1", "Kore", "i", "ru", &[], false);
+        let setup = &request["setup"];
+        assert_eq!(setup["model"], "models/gemini-live-1");
+        assert_eq!(setup["generationConfig"]["responseModalities"], json!(["AUDIO"]));
+        let speech = &setup["generationConfig"]["speechConfig"];
+        assert_eq!(speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "ru-ru-concierge-1");
+        assert_eq!(speech["languageCode"], "ru-RU");
+        assert_eq!(setup["inputAudioTranscription"]["languageCodes"], json!(["ru-RU"]));
+    }
+
+    #[test]
+    fn russian_catalog_voices_and_legacy_fallback() {
         let v4 = live_setup("gemini-4-live", "ru-ru-concierge-1", "Kore", "i", "ru", &[], false);
         let speech = &v4["setup"]["generationConfig"]["speechConfig"];
         assert_eq!(speech["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], "ru-ru-concierge-1");

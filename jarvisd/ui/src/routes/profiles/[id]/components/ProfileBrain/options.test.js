@@ -46,3 +46,12 @@ test("словарь STT сохраняется с обрезкой пробел
   const live = { ...saved, engine: "gemini", mode: "live" };
   assert.equal(profilePayload(live, models).stt_vocabulary, "WLED, Теппо");
 });
+
+test("непрерывный разговор сохраняется только у Dot без ограничения одним ответом", () => {
+  const dot = { ...profile, chatgpt_dot: true, chatgpt_dot_id: "example", dot_continuous_dialog: true };
+  assert.equal(profilePayload(dot, models).dot_continuous_dialog, true);
+  for (const mode of [{ chatgpt_dot: false }, { chatgpt_dot_id: "" }, { engine: "classic" },
+    { engine: "gemini" }, { single_reply: true }]) {
+    assert.ok(!profilePayload({ ...dot, ...mode }, models).dot_continuous_dialog);
+  }
+});

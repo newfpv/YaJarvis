@@ -473,6 +473,9 @@ pub struct Profile {
     /// Пустое значение сохраняет обычный GPT-Live у существующих профилей.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub chatgpt_dot_id: String,
+    /// В одном звонке команды обрабатывает сам Dot, кроме остановки разговора.
+    #[serde(skip_serializing_if = "is_false")]
+    pub dot_continuous_dialog: bool,
     /// Обработчик задач GPT-Live по подписке. Пусто — штатная модель ChatGPT.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub live_delegate_plugin: String,
@@ -568,6 +571,12 @@ impl Profile {
         if self.eleven_volume_boost.unwrap_or(true)
             && (self.engine == "eleven_realtime" || (self.is_classic() && self.effective_tts_engine() == "elevenlabs"))
         { 2 } else { 1 }
+    }
+
+    /// Команды выполняет только провайдер. Локально остаётся остановка разговора.
+    pub fn provider_managed(&self) -> bool {
+        self.dot_continuous_dialog && !self.single_reply && !self.is_classic()
+            && self.engine == "chatgpt" && crate::chatgpt::valid_dot_id(&self.chatgpt_dot_id)
     }
 
     pub fn live_delegate(&self) -> Option<&str> {

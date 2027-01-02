@@ -23,6 +23,8 @@ use std::{
 };
 
 use jarvis_chatgpt::CHATGPT_VOICES as VOICES;
+// Если нет response.done, через минуту разговор продлевают только текст и звук.
+const DOT_RESPONSE_WAIT: Duration = Duration::from_secs(60);
 const LIVE_MODEL: &str = "GPT-Live по подписке";
 
 /// Пауза перед следующим голосовым звонком после HTTP 429.
@@ -196,6 +198,7 @@ pub fn valid_dot_id(id: &str) -> bool {
 pub struct Open {
     pub plugin_started: bool,
     pub dot_id: String,
+    pub provider_managed: bool,
     /// Кто говорит. Только для GPT-Live: Dot своих инструкций не принимает.
     pub speaker: Option<crate::bio::Speaker>,
     pub host: Arc<Host>,
@@ -238,7 +241,7 @@ impl ChatGptSession {
     ) -> Arc<ChatGptSession> {
         let brain = brain.filter(|_| access.options().tools);
         Self::open_inner(rt, Open {
-            plugin_started: true, dot_id: String::new(), speaker: None, host, voice,
+            plugin_started: true, dot_id: String::new(), provider_managed: false, speaker: None, host, voice,
             thread: Value::Null, instructions, brain, timers: None, journal: Arc::new(Journal::default()),
             memory: None, proxy: Some(proxy),
         }, Some(access))
@@ -252,7 +255,9 @@ impl ChatGptSession {
             dialog: if o.dot_id.is_empty() {
                 Dialog::new(o.journal.clone(), "GPT-Live (subscription)", LIVE_MODEL)
             } else {
-                Dialog::new(o.journal.clone(), "ChatGPT Dot", "ChatGPT Dot")
+                let mut dialog = Dialog::new(o.journal.clone(), "ChatGPT Dot", "ChatGPT Dot");
+                dialog.provider_managed = o.provider_managed;
+                dialog
             }.with_plugin_opening(o.plugin_started),
             journal: o.journal,
             memory: o.memory,
@@ -606,6 +611,10 @@ pub fn module_voice_event(p: Value) {
             // Some RTC sessions only send transcript deltas. A new VAD onset
             // must also delimit replies when the previous final never arrived.
             *s.turn.lock().unwrap() = TurnTiming::default();
+            if s.dialog.provider_managed && s.dialog.user_turns() > 0 {
+                // Не склеивать короткий «стоп» с предыдущей командой без текста ответа.
+                s.dialog.provider_turn_complete();
+            }
             s.dialog.confirmed_speech(Instant::now());
             if s.first_audio.load(Ordering::Acquire) {
                 s.output.lock().unwrap().interrupt();
@@ -660,6 +669,10 @@ pub fn module_voice_event(p: Value) {
                 log::info!("ChatGPT: сервер сообщил модель {}", clip_error(text));
             }
         },
+        "response.created" | "response.done" if s.dialog.provider_managed && !text.is_empty() => {
+            let wait = (kind == "response.created").then_some(DOT_RESPONSE_WAIT);
+            s.dialog.provider_response(text, wait, Instant::now());
+        }
         "working" => {
             let delta = value.as_i64().unwrap_or(0) as i32;
             if delta > 0 {
@@ -683,6 +696,7 @@ pub fn module_voice_event(p: Value) {
             let message = s.fail(crate::voice_error::Stage::Stream, text);
             log::info!("ChatGPT: ошибка сессии: {}", clip_error(&message));
             s.dialog.finish_turn(&message);
+            if s.dialog.provider_managed { s.cancel(); }
         },
         "closed" => s.cancel(),
         "audio" => {
@@ -1142,6 +1156,62 @@ mod tests {
     }
 
     #[test]
+    fn continuous_dot_is_opt_in_and_live_only() {
+        let mut p: super::Profile = serde_json::from_str(r#"{"engine":"chatgpt","chatgpt_dot_id":"test"}"#).unwrap();
+        assert!(!p.provider_managed());
+        p.dot_continuous_dialog = true;
+        let mut p: super::Profile = serde_json::from_value(serde_json::to_value(p).unwrap()).unwrap();
+        assert!(p.provider_managed());
+        p.single_reply = true;
+        assert!(!p.provider_managed());
+        p.single_reply = false;
+        p.mode = "classic".into();
+        assert!(!p.provider_managed());
+        p.mode = "live".into();
+        for engine in ["openai", "gemini", "grok", "eleven_realtime", "plugin"] {
+            p.engine = engine.into();
+            assert!(!p.provider_managed());
+        }
+        p.engine = "chatgpt".into();
+        p.chatgpt_dot_id.clear();
+        assert!(!p.provider_managed());
+    }
+
+    #[tokio::test]
+    async fn dot_response_before_transcript_keeps_stop_separate() {
+        use super::*;
+        // До первого await задача подключения не выполняется. Подаём события напрямую.
+        let host = Host::new(std::env::temp_dir().join(new_id()), crate::plugins::Hooks::default());
+        let s = ChatGptSession::open(&tokio::runtime::Handle::current(), Open {
+            plugin_started: false, dot_id: "test".into(), provider_managed: true, speaker: None,
+            host: host.clone(), voice: "cove".into(), thread: Value::Null, instructions: String::new(),
+            brain: None, timers: None, journal: Arc::new(Journal::default()), memory: None, proxy: None,
+        });
+        *s.provider.lock().unwrap() = Some(host.provider("chatgpt").unwrap());
+        SESSIONS.lock().unwrap().insert(s.id.clone(), Arc::downgrade(&s));
+        let emit = |kind: &str, value: Value| module_voice_event(json!({"id":s.id,"kind":kind,"value":value}));
+        emit("speech_started", Value::Null);
+        emit("user", json!("включи свет"));
+        emit("heard", Value::Null);
+        emit("speech_started", Value::Null);
+        emit("response.created", json!("r"));
+        emit("response.created", json!("r"));
+        emit("response.done", json!("wrong-id"));
+        assert!(s.dialog.busy());
+        assert_eq!(s.dialog.delegations(), 0);
+        assert!(!s.dialog.awaiting_tool_reply());
+        emit("user", json!("стоп"));
+        assert_eq!(s.dialog.utterance().1, "стоп");
+        assert_eq!(s.dialog.user_turns(), 2);
+        emit("response.done", json!("r"));
+        emit("response.done", json!("r"));
+        assert!(!s.dialog.busy());
+        emit("closed", Value::Null);
+        assert!(s.cancelled.load(Ordering::SeqCst));
+        SESSIONS.lock().unwrap().remove(&s.id);
+    }
+
+    #[test]
     fn efforts_and_ids() {
         assert_eq!(super::effort("gpt-6.3-astra", "max"), "max");
         assert_eq!(super::effort("gpt-6.3-astra", "none"), "low");
@@ -1259,7 +1329,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("jarvis-voice-{}", new_id()));
         let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
         let s = ChatGptSession::open(&tokio::runtime::Handle::current(), Open {
-            plugin_started: true, dot_id: String::new(), speaker: None, host,
+            plugin_started: true, dot_id: String::new(), provider_managed: false, speaker: None, host,
             voice: "cove".into(), thread: Value::Null, instructions: String::new(),
             brain: Some(Brain::Subscription(Arc::new(|task| Box::pin(async move {
                 assert_eq!(task.rsplit_once(TASK_MARK).map(|(_, task)| task), Some("ответ"));
@@ -1309,7 +1379,7 @@ mod tests {
         use super::*;
         let host = Host::new(std::env::temp_dir().join(new_id()), crate::plugins::Hooks::default());
         let s = ChatGptSession::open(&tokio::runtime::Handle::current(), Open {
-            plugin_started: false, dot_id: String::new(), speaker: None, host: host.clone(),
+            plugin_started: false, dot_id: String::new(), provider_managed: false, speaker: None, host: host.clone(),
             voice: "cove".into(), thread: Value::Null, instructions: String::new(),
             brain: None, timers: None, journal: Arc::new(Journal::default()), memory: None, proxy: None,
         });
@@ -1393,7 +1463,7 @@ mod tests {
                 &tokio::runtime::Handle::current(),
                 super::Open {
                     plugin_started: false,
-                    dot_id: String::new(),
+                    dot_id: String::new(), provider_managed: false,
                     speaker: None,
                     host,
                     voice: "cove".into(),

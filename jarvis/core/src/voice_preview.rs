@@ -540,6 +540,7 @@ impl Engine {
                 chatgpt::Open {
                     plugin_started: false,
                     dot_id: String::new(),
+                    provider_managed: false,
                     speaker: None,
                     host: self.host.clone(),
                     voice: profile.voice,

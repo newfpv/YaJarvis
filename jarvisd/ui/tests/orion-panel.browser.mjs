@@ -11,13 +11,14 @@ const { chromium } = createRequire(import.meta.url)('playwright');
 const mock = {
   name: 'orion-fixture', enforce: 'pre',
   resolveId(id) {
-    if (['#helpers/core.js', '#helpers/ask.js', '#state/panelState.js'].includes(id)) return '\0fixture';
+    if (id === '#helpers/ask.js') return process.cwd() + '/jarvisd/ui/src/helpers/ask.js';
+    if (['#helpers/core.js', '#state/plugins.js', '#state/panelState.js'].includes(id)) return '\0fixture';
   },
   load(id) { if (id === '\0fixture') return `
     export const S = { speaker: { model_id: window.model, clock_display: true }, settings: { led: { music_display:'orion_wave' } } };
     export const speaker = { subscribe(fn) { fn(null); return () => {}; } };
     export function jelly() {}
-    export function ask() {}
+    export function plSize() {}
     export function toast() {}
     export function reload() {}
     export async function api(method, url, body) {
@@ -42,7 +43,8 @@ const mock = {
         return {values:window.values};
       }
       if (body.step !== 'data') throw Error('missing data');
-      if (action === 'preset-list') return { message: JSON.stringify(data.name ? { music_shape: 'solid', music_anim_colors: ['#123456','#abcdef'], brightness: .9 } : ['Моя']) };
+      if (action === 'preset-rename') window.presetName = data.new_name;
+      if (action === 'preset-list') return { message: JSON.stringify(data.name ? { music_shape: 'solid', music_anim_colors: ['#123456','#abcdef'], brightness: .9 } : [window.presetName || 'Моя']) };
       if (action === 'music-meter') {
         if (window.reading) window.overlap = true;
         window.reading = true;
@@ -83,6 +85,8 @@ async function open(t, values = {}, model = 'station3', clock = false) {
         window.model = ${JSON.stringify(model)};
         window.values = {enabled:true,...${JSON.stringify(values)}};
         const { default: Panel } = await import('/jarvisd/ui/src/routes/speaker/components/Lighting/Lighting.svelte');
+        const { default: Ask } = await import('/jarvisd/ui/src/components/Ask.svelte');
+        mount(Ask, {target: document.body});
         mount(Panel, {target: document.querySelector('main'), props: { clockFields: () => {} }});
       </script>`)
   }));
@@ -185,18 +189,21 @@ test('copy to a draft, save and activate separately without importing global bri
   assert.equal(effect.auto_music, true);
   assert.equal('brightness' in effect, false);
   await button(p, 'Музыка').click();
-  p.once('dialog', d => d.accept('Другое'));
   await button(p, 'Действия: Моя').click();
   await button(p, 'Переименовать').click();
-  p.once('dialog', d => d.dismiss());
-  await button(p, 'Действия: Моя').click();
+  await p.getByRole('textbox', { name: 'Новое имя эффекта' }).fill('Другое');
+  await button(p, 'Сохранить').click();
+  await button(p, 'Действия: Другое').click();
   await button(p, 'Удалить').click();
+  const dialog = p.getByRole('dialog', { name: 'Удалить эффект «Другое»?' });
+  await button(dialog, 'Отмена').click();
   assert.equal(await p.evaluate(() => calls.some(c => c.action === 'preset-delete')), false);
-  p.once('dialog', d => d.accept());
-  await button(p, 'Действия: Моя').click();
+  await button(p, 'Действия: Другое').click();
   await button(p, 'Удалить').click();
+  await button(dialog, 'Удалить').click();
+  await p.waitForFunction(() => calls.some(c => c.action === 'preset-delete'));
   assert.deepEqual(await p.evaluate(() => calls.filter(c => ['preset-rename', 'preset-delete'].includes(c.action))), [
-    {action: 'preset-rename', data: {name: 'Моя', new_name: 'Другое'}}, {action: 'preset-delete', data: {name: 'Моя'}},
+    {action: 'preset-rename', data: {name: 'Моя', new_name: 'Другое'}}, {action: 'preset-delete', data: {name: 'Другое'}},
   ]);
 });
 
@@ -272,7 +279,7 @@ test('polling preserves failed fields, merges external fields and drops a read o
   await button(p, 'Повторить').waitFor();
   await p.evaluate(() => Object.assign(values, { scene: 'night', enabled: false }));
   await p.clock.fastForward(5000);
-  await p.getByText('Выкл', { exact: true }).waitFor();
+  await p.getByRole('switch', { name: 'Включить подсветку', checked: false }).waitFor();
   assert.equal(await button(p, 'Дыхание').getAttribute('aria-pressed'), 'true');
   assert.equal(await p.getByText('Сохранено', {exact:true}).count(), 0);
 
@@ -452,12 +459,11 @@ test('off scene blocks both station trials even with the power toggle on', async
 test('music tab is one gallery of equal effects with descriptions and matching swatches', async t => {
   const p = await open(t);
   await button(p, 'Музыка').click();
-  await p.getByRole('heading', { name: 'Светомузыка' }).waitFor();
+  await p.getByRole('heading', { name: 'Готовые эффекты' }).waitFor();
   assert.equal(await p.getByText('Стандартная светомузыка', { exact: true }).count(), 0);
   assert.equal(await p.getByText(/Анимации ·/).count(), 0);
-  assert.equal(await p.getByRole('heading', { name: 'Готовые' }).count(), 1);
   const grid = p.locator('.amb section').first().locator('.grid');
-  const cards = grid.locator('button.card');
+  const cards = grid.locator('button.effect');
   assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(n => n.getAttribute('aria-label'))),
     ['Обложка трека', 'Тёплый свет', 'Цвета зон', 'Своя палитра', 'Неон', 'Закат', 'Пульс', 'Радуга']);
   assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(n => n.querySelector('small')?.textContent.trim())),
@@ -466,6 +472,17 @@ test('music tab is one gallery of equal effects with descriptions and matching s
       'Фиолетовая волна в такт музыке', 'Плавный перелив радуги']);
   assert.equal(await grid.locator('.card-effect').count(), 4);
   assert.equal(await grid.locator('.more').count(), 4);
+  for (const width of [360, 1280]) {
+    await p.setViewportSize({ width, height: 900 });
+    const sizes = await cards.evaluateAll(nodes => nodes.map(n => ({
+      swatch: n.querySelector('i').offsetWidth,
+      inset: parseFloat(getComputedStyle(n).paddingLeft),
+      menu: n.parentElement.querySelector('.more')?.offsetHeight ?? 0,
+    })));
+    assert.ok(sizes.every(s => Math.abs(s.swatch - sizes[0].swatch) <= 1), 'equal swatches with and without actions');
+    assert.ok(sizes.every(s => s.inset >= 8), 'card padding survives global panel styles');
+    assert.ok(sizes.slice(4).every(s => s.menu >= 36 && s.menu <= 44), 'compact actions');
+  }
   const swatches = await cards.evaluateAll(nodes => Object.fromEntries(nodes.map(n => [n.getAttribute('aria-label'), n.querySelector('i').style.background])));
   assert.match(swatches['Обложка трека'], /103, 58, 196/);
   assert.match(swatches['Тёплый свет'], /255, 87, 43/);
@@ -485,7 +502,7 @@ test('music tab is one gallery of equal effects with descriptions and matching s
 
 test('light scenes have descriptions and static scene is Цвета зон', async t => {
   const p = await open(t);
-  const cards = p.locator('.amb section').first().locator('button.card');
+  const cards = p.locator('.amb section').first().locator('button.effect');
   assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(n => n.getAttribute('aria-label'))),
     ['Свеча', 'Дыхание', 'Поток', 'Ночник', 'Цвета зон']);
   assert.deepEqual(await cards.evaluateAll(nodes => nodes.map(n => n.querySelector('small')?.textContent.trim())),

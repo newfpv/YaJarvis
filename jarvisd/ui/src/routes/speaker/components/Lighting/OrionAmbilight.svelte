@@ -470,7 +470,7 @@
       <strong>{status.split("\n")[0] || "Статус недоступен"}</strong>
       {#if saving}<small>Сохраняем…</small>{:else if !error}<small>Сохранено</small>{/if}
     </div>
-    <label>{current.enabled ? "Вкл" : "Выкл"}
+    <label class="power">
       <input type="checkbox" role="switch" aria-label="Включить подсветку" checked={current.enabled}
         onchange={e => edit(e.currentTarget.checked && scene === "off" ? { enabled: true, scene: "static" } : { enabled: e.currentTarget.checked })}>
     </label>
@@ -488,7 +488,7 @@
       <h3>Фоновая сцена</h3>
       <div class="grid">
         {#each scenes as [key, name, desc, colors]}
-          <button class="card" aria-label={name} aria-pressed={scene === key} onclick={() => edit({ scene: key })}>
+          <button class="effect" aria-label={name} aria-pressed={scene === key} onclick={() => edit({ scene: key })}>
             <i style:background={`linear-gradient(100deg,${key === "static" || key === "flow" ? current.zones.join(",") : key === "breathe" ? `#16141e,${current.color}` : colors})`}></i>
             <strong>{name}</strong><small>{desc}</small>
           </button>
@@ -497,18 +497,17 @@
     </section>
   {:else if tab === "Музыка"}
     <section>
-      <h3>Светомузыка</h3>
-      <h4>Готовые</h4>
+      <h3>Готовые эффекты</h3>
       <div class="grid">
         {#each sources as [key, name, desc]}
-          <button class="card" aria-label={name} aria-pressed={standard && current.music_colors === key} onclick={() => chooseSource(key)}>
+          <button class="effect" aria-label={name} aria-pressed={standard && current.music_colors === key} onclick={() => chooseSource(key)}>
             <i style:background={`linear-gradient(100deg,${sourceColors[key]})`}></i>
             <strong>{name}</strong><small>{desc}</small>
           </button>
         {/each}
         {#each builtins as item}
           <div class="card-effect">
-            <button class="card" disabled={busy} aria-label={item.name} aria-pressed={!namedEffect && active === item} onclick={() => use(item.settings)}>
+            <button class="effect" disabled={busy} aria-label={item.name} aria-pressed={!namedEffect && active === item} onclick={() => use(item.settings)}>
               <i style:background={`linear-gradient(100deg,${palette(item.settings)})`}></i>
               <strong>{item.name}</strong><small>{item.desc}</small>
             </button>
@@ -517,25 +516,28 @@
         {/each}
       </div>
     </section>
-    <section>
-      <h3>Мои эффекты</h3>
+    <section class="library">
+      <div class="library-head">
+        <div>
+          <h3>Мои эффекты</h3>
+          {#if !names.length && !message}<small>{busy ? "Загружаем…" : "Здесь появятся сохранённые анимации"}</small>{/if}
+        </div>
+        <button class="create" onclick={() => openEditor({ music_shape: "gradient", music_motion: "flow" })}>+ Создать анимацию</button>
+      </div>
       <div class="grid">
         {#key names}
           {#each names as name (name)}
             <div class="card-effect" use:lazyPalette={name}>
-              <button class="card" disabled={busy} aria-label={name} aria-pressed={namedEffect === name} onclick={() => load(name, "use")}>
+              <button class="effect" disabled={busy} aria-label={name} aria-pressed={namedEffect === name} onclick={() => load(name, "use")}>
                 <i style:background={`linear-gradient(100deg,${palette(swatches.get(name))})`}></i>
                 <strong>{name}</strong><small>Ваша анимация</small>
               </button>
               {@render operations(name, null)}
             </div>
-          {:else}
-            <small>{busy ? "Загружаем…" : "Здесь будут ваши анимации"}</small>
           {/each}
         {/key}
       </div>
       {#if message}<p role="status">{message}</p><button disabled={busy} onclick={() => library(list)}>Обновить список</button>{/if}
-      <button class="link" onclick={() => openEditor({ music_shape: "gradient", music_motion: "flow" })}>+ Создать анимацию</button>
     </section>
   {:else if tab === "Настройки"}
     <section>
@@ -700,23 +702,26 @@
 </div>
 
 <style>
-  .card-effect { display: grid; grid-template-columns: minmax(0, 1fr) 34px; gap: 2px; align-content: start; }
-  .card-effect .more { background: var(--raise); font-size: 19px; }
-  .operations { grid-column: 1 / -1; display: grid; font-size: 12px; }
+  .card-effect { position: relative; min-width: 0; display: flex; flex-direction: column; }
+  .card-effect .more {
+    position: absolute; right: 2px; top: 42px; width: 40px; min-height: 40px;
+    background: transparent; padding: 0; color: var(--fg2); font-size: 20px; line-height: 1;
+  }
+  .more:hover, .more[aria-expanded=true] { color: var(--fg); background: var(--raise2); border-color: var(--line); }
+  .operations { display: grid; gap: 4px; font-size: 12px; margin-top: 6px; }
+  .operations button { padding-inline: 4px; }
   .operations input { min-width: 0; width: 100%; }
   .name { flex: 1; }
   footer { position: sticky; bottom: 0; z-index: 2; background: var(--card); padding: 8px 0; }
   footer button { flex: auto; }
   button.primary { background: var(--acc); color: var(--on-acc); font-weight: 700; }
   button:disabled { opacity: .5; cursor: default; }
-  .link { width: 100%; margin-top: 10px; text-align: left; }
-  .amb { min-width: 0; overflow-wrap: anywhere; font-size: 14px; }
+  .amb { min-width: 0; overflow-wrap: anywhere; font-size: 14px; padding: 14px clamp(10px, 2vw, 18px); container-type: inline-size; }
   .row, label, nav, .amb-presets { display: flex; align-items: center; gap: 8px; }
   .row, .amb-presets { flex-wrap: wrap; }
   .row, label { min-height: 46px; justify-content: space-between; }
   .grow, input[type=range] { flex: 1; min-width: 70px; }
   h3 { font-size: 15px; margin: 0 0 10px; }
-  h4 { font-size: 13px; margin: 0 0 8px; color: var(--fg2); font-weight: 600; }
   small, p, summary, .amb-strip-label { display: block; color: var(--fg2); font-size: 13px; white-space: pre-line; }
   summary { cursor: pointer; line-height: 44px; display: list-item; }
   button, select, input { font: inherit; color: inherit; min-width: 0; accent-color: var(--acc); }
@@ -727,15 +732,58 @@
   input[type=checkbox] { width: 23px; height: 23px; }
   input[type=color] { width: 44px; height: 42px; padding: 0; border: 0; background: none; cursor: pointer; }
   input[type=text], input[type=number] { width: 100px; }
-  nav { padding: 4px; background: var(--bg); border-radius: 15px; margin: 10px 0; gap: 3px; }
-  nav button { flex: auto; font-size: 13px; font-weight: 600; background: transparent; padding: 6px 2px; }
-  section { border-bottom: 1px solid var(--line2); padding: 10px 0 14px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(190px,1fr)); gap: 6px; }
-  .grid button { padding: 9px 3px; }
-  button.card { display: flex; flex-direction: column; align-items: stretch; gap: 2px; text-align: left; padding: 9px; }
-  button.card i { margin: 0 0 6px; }
-  button.card strong { font-size: 13px; font-weight: 600; line-height: 1.2; }
-  button.card small { font-size: 11.5px; line-height: 1.25; white-space: normal; }
+  .power input {
+    appearance: none; width: 44px; height: 26px; border-radius: 20px; background: var(--fg2);
+    padding: 3px; margin: 0; cursor: pointer;
+  }
+  .power input::before { content: ""; display: block; width: 20px; height: 20px; border-radius: 50%; background: white; }
+  .power input:checked { background: var(--acc); }
+  .power input:checked::before { transform: translateX(18px); }
+  .amb :is(button,input):focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+  nav { padding: 4px; background: var(--bg); border-radius: 13px; margin: 12px 0 4px; gap: 3px; }
+  nav button { flex: 1; min-height: 38px; border-radius: 10px; font-size: 13px; font-weight: 600; background: transparent; padding: 6px 2px; color: var(--fg2); }
+  section { padding: 16px 0; }
+  section + section { border-top: 1px solid var(--line2); }
+  section:last-child { padding-bottom: 2px; }
+  .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  section:not(.library) .grid:not(:has(.operations)) { grid-auto-rows: 1fr; }
+  .grid:has(.operations) { align-items: start; }
+  button.effect {
+    display: flex; flex-direction: column; align-items: stretch; flex: 1;
+    padding: 10px 10px 12px; border-color: var(--line); background: var(--raise);
+    text-align: left; color: var(--fg); gap: 4px;
+  }
+  .effect:hover { border-color: var(--fg2); }
+  .effect[aria-pressed=true] { background: var(--acc-soft); border-color: var(--acc); }
+  .effect i { position: relative; height: 32px; border-radius: 7px; margin: 0 0 6px; }
+  .effect[aria-pressed=true] i::after {
+    content: "✓"; position: absolute; right: 6px; top: 6px; width: 20px; border-radius: 50%;
+    background: #fff; color: #14141a; font: bold 14px/20px sans-serif; text-align: center;
+  }
+  .effect strong { font-size: 14px; line-height: 20px; font-weight: 600; }
+  .card-effect strong { padding-right: 30px; }
+  .effect small { font-size: 12px; line-height: 1.4; white-space: normal; }
+  .library-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .library-head h3 { margin: 0; }
+  .library-head small { margin-top: 4px; }
+  .library .grid:not(:empty) { margin-top: 12px; }
+  .create { color: var(--acc-ink); background: var(--acc-soft); font-weight: 600; padding-inline: 14px; }
+  @container (max-width: 669px) {
+    .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  }
+  @container (max-width: 400px) {
+    nav { gap: 2px; }
+    nav button { flex: auto; font-size: 12px; }
+    .create { width: 100%; }
+  }
+  @container (max-width: 264px) {
+    .grid { grid-template-columns: 1fr; }
+    nav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    button.effect { display: grid; grid-template-columns: 42px 1fr; gap: 3px 10px; padding: 10px; }
+    .effect i { grid-row: span 2; height: auto; margin: 0; }
+    .card-effect .more { top: 1px; }
+    .card-effect small { padding-right: 22px; }
+  }
   i { display: block; height: 18px; border-radius: 8px; margin: 0 6px 8px; }
   .amb-editor { display: grid; grid-template-columns: 58px minmax(0, 1fr); gap: 14px; }
   .amb-strip-wrap { text-align: center; }

@@ -29,7 +29,122 @@ struct WakeSlot {
     is_default: bool,
 }
 
+/// Вторая модель «Джарвис» (openWakeWord) лучше слышит имя сквозь шум, но чаще ошибается на чужой
+/// речи. Поэтому сама она не будит: нужно, чтобы и основная (KWS) хоть немного расслышала имя.
+#[derive(Default)]
+struct Backup {
+    /// Часы детектора: сколько отсчётов прошло.
+    now: u64,
+    main_at: Option<u64>,
+    /// Когда была уверена вторая модель и насколько.
+    second: Option<(u64, f32)>,
+    mute_until: u64,
+    paused: bool,
+}
+
+impl Backup {
+    /// Без имени основная модель почти всегда ниже: 4 ч чужой речи не дали ни одного совпадения.
+    const MAIN_ENOUGH: f32 = 0.2;
+    /// Основная модель узнаёт имя раньше: ей не нужно окно в 1,28 с.
+    const MAIN_FOR: u64 = 16 * 640;
+    const SECOND_FOR: u64 = 16 * 400;
+    const MUTE: u64 = 16 * 1500;
+    /// Ниже 0,9: «Проверять имя перед ответом» должно перепроверить такую активацию.
+    const MAX_PROB: f32 = 0.89;
+
+    /// Порог второй модели на ступень мягче её собственного: лишнее отсекает основная. Мягче шестой
+    /// ступени не опускаем: имя находится почти не чаще, а похожие слова проходят.
+    fn threshold(steps: [f32; 10], sensitivity: i64) -> f32 {
+        steps[sensitivity.clamp(1, 5) as usize]
+    }
+
+    fn hear(&mut self, samples: usize, main: f32, second: f32, threshold: f32) -> Option<f32> {
+        self.now += samples as u64;
+        if self.now < self.mute_until {
+            return None;
+        }
+        if main >= Self::MAIN_ENOUGH {
+            self.main_at = Some(self.now);
+        }
+        if second >= threshold {
+            self.second = Some((self.now, second));
+        }
+        let main_at = self.main_at.filter(|at| self.now - at <= Self::MAIN_FOR);
+        let (_, prob) = self.second.filter(|(at, _)| self.now - at <= Self::SECOND_FOR)?;
+        main_at?;
+        self.mute();
+        Some(prob.min(Self::MAX_PROB))
+    }
+
+    /// Слово уже сработало или только что закончился разговор: его хвост второй раз не будит.
+    fn mute(&mut self) {
+        self.main_at = None;
+        self.second = None;
+        self.mute_until = self.now + Self::MUTE;
+    }
+}
+
+/// Сколько процессора берёт подстраховка. Не тянет колонка — выключаем её до перезапуска Джарвиса.
+#[derive(Default)]
+pub struct BackupLoad {
+    since: Option<Instant>,
+    last: Option<Instant>,
+    spent: Duration,
+    high: u8,
+    percent: Option<u8>,
+    off: bool,
+    /// Записи прогоняем быстрее живого звука, там доля ничего не значит: меряем только микрофон.
+    live: bool,
+}
+
+static BACKUP_LOAD: std::sync::Mutex<BackupLoad> = std::sync::Mutex::new(BackupLoad::new());
+
+impl BackupLoad {
+    const WINDOW: Duration = Duration::from_secs(20);
+    /// Доля одного ядра. Выше неё три окна подряд — минуту — и выключаем.
+    const LIMIT: u8 = 50;
+    const WINDOWS: u8 = 3;
+
+    const fn new() -> Self {
+        Self { since: None, last: None, spent: Duration::ZERO, high: 0, percent: None, off: false, live: false }
+    }
+
+    /// Учесть работу над одним куском звука. Все детекторы считаются вместе: они делят один поток.
+    fn add(&mut self, now: Instant, spent: Duration) {
+        if !self.live { return; }
+        // После паузы (шёл разговор) начинаем окно заново, иначе она занизит долю.
+        if self.last.replace(now).is_none_or(|last| now.duration_since(last) > Duration::from_secs(1)) {
+            self.since = Some(now);
+            self.spent = Duration::ZERO;
+            return;
+        }
+        self.spent += spent;
+        let Some(wall) = self.since.map(|since| now.duration_since(since)).filter(|wall| *wall >= Self::WINDOW) else { return };
+        let percent = (self.spent.as_secs_f64() / wall.as_secs_f64() * 100.0).round().min(255.0) as u8;
+        self.percent = Some(percent);
+        self.since = Some(now);
+        self.spent = Duration::ZERO;
+        self.high = if percent >= Self::LIMIT { self.high + 1 } else { 0 };
+        if self.high >= Self::WINDOWS && !self.off {
+            self.off = true;
+            log::warn!("слово активации: вторая модель занимает {percent}% ядра, выключаю её до перезапуска");
+        }
+    }
+}
+
+/// Детектор слушает живой микрофон: с этого момента следим за нагрузкой.
+pub fn watch_backup_load() {
+    BACKUP_LOAD.lock().unwrap().live = true;
+}
+
+/// Для панели: доля ядра в процентах и выключена ли подстраховка из-за нагрузки.
+pub fn backup_load() -> (Option<u8>, bool) {
+    let load = BACKUP_LOAD.lock().unwrap();
+    (load.percent, load.off)
+}
+
 pub struct Detector {
+    backup: Option<Backup>,
     multi_oww: Option<(MultiOww, Vec<WakeSlot>)>,
     extra_kws: Vec<(Kws, WakeSlot)>,
     last_prob: f32,
@@ -42,6 +157,7 @@ pub struct Detector {
 impl Detector {
     pub fn empty() -> Self {
         Self {
+            backup: None,
             multi_oww: None,
             extra_kws: Vec::new(),
             last_prob: 0.0,
@@ -54,6 +170,37 @@ impl Detector {
     pub fn has_slots(&self) -> bool {
         self.multi_oww.as_ref().is_some_and(|(_, slots)| !slots.is_empty())
             || !self.extra_kws.is_empty()
+    }
+
+    /// Без второй модели: там, где нужна только уверенность основной.
+    pub fn without_backup(mut self) -> Self {
+        self.drop_backup();
+        self
+    }
+
+    fn drop_backup(&mut self) {
+        self.backup = None;
+        if let Some((oww, slots)) = &mut self.multi_oww {
+            oww.drop_backup();
+            if slots.is_empty() {
+                self.multi_oww = None;
+            }
+        }
+    }
+
+    /// Во время разговора вторая модель молчит: прервать ответ может только уверенно услышанное имя.
+    pub fn pause_backup(&mut self, paused: bool) {
+        if let Some(backup) = &mut self.backup
+            && backup.paused != paused
+        {
+            backup.paused = paused;
+            backup.mute();
+            if let Some((oww, slots)) = &mut self.multi_oww
+                && slots.is_empty()
+            {
+                oww.restart();
+            }
+        }
     }
 
     pub fn last_prob(&self) -> f32 {
@@ -105,6 +252,9 @@ impl Detector {
     }
 
     pub fn reset(&mut self) {
+        if let Some(backup) = &mut self.backup {
+            backup.mute();
+        }
         if let Some((oww, _)) = &mut self.multi_oww {
             oww.reset();
         }
@@ -136,7 +286,13 @@ impl Detector {
         let mut default_p = 0.0f32;
         self.near_wake = None;
 
-        if let Some((oww, slots)) = &mut self.multi_oww {
+        if self.backup.is_some() && BACKUP_LOAD.lock().unwrap().off {
+            self.drop_backup();
+        }
+        let started = Instant::now();
+        // Своих фраз на openWakeWord нет, а подстраховка на паузе — признаки не считаем.
+        let idle = self.backup.as_ref().is_some_and(|b| b.paused);
+        if let Some((oww, slots)) = self.multi_oww.as_mut().filter(|(_, slots)| !idle || !slots.is_empty()) {
             let default_slot = slots.iter().position(|slot| slot.is_default);
             let hit = match default_slot.zip(tuning) {
                 Some(setting) => oww.feed_with_tuning(pcm, Some(setting)),
@@ -157,6 +313,9 @@ impl Detector {
             if let Some(idx) = default_slot {
                 default_p = oww.head_last_prob(idx);
                 self.near_wake = oww.head_near_wake(idx);
+            }
+            if self.backup.is_some() {
+                BACKUP_LOAD.lock().unwrap().add(Instant::now(), started.elapsed());
             }
         }
 
@@ -195,6 +354,22 @@ impl Detector {
         self.last_prob = max_p;
         self.default_prob = default_p;
 
+        let hit = self.settle(oww_hit, kws_hit);
+        let Some(backup) = &mut self.backup else { return hit };
+        if hit.is_some() {
+            backup.mute();
+            return hit;
+        }
+        let (oww, _) = self.multi_oww.as_ref().filter(|_| !backup.paused)?;
+        let sensitivity = tuning.map_or_else(|| oww.sensitivity(), |t| t.sensitivity);
+        let threshold = Backup::threshold(oww.backup_thresholds()?, sensitivity);
+        let prob = backup.hear(pcm.len(), default_p, oww.backup_peak(), threshold)?;
+        log::info!("слово активации: имя подтвердила вторая модель ({:.2}, основная {:.2})", prob, default_p);
+        self.default_hit(prob)
+    }
+
+    /// Сработали две фразы сразу — остаётся та, что слышна увереннее.
+    fn settle(&mut self, oww_hit: Option<WakeHit>, kws_hit: Option<(usize, WakeHit)>) -> Option<WakeHit> {
         match (oww_hit, kws_hit) {
             (Some(oh), Some((win_idx, kh))) => {
                 if kh.prob > oh.prob {
@@ -376,20 +551,26 @@ fn load(data: &Path, store: &Store, training: bool) -> Loaded {
         }
     }
 
-    let multi_oww = if !oww_heads.is_empty() {
+    // Файл-выключатель на случай, если колонке не хватает процессора.
+    let mut backup = extra_kws.iter().any(|(_, slot)| slot.is_default) && !data.join("no-wake-backup").exists();
+    let multi_oww = if !oww_heads.is_empty() || backup {
         match std::fs::read(data.join("oww.bin")) {
             Ok(feat) => {
                 let slices: Vec<&[u8]> = oww_heads.iter().map(Vec::as_slice).collect();
-                match MultiOww::load(&feat, &slices, sens(store)) {
+                let head = backup.then_some(wake_profiles::BACKUP_JARVIS);
+                match MultiOww::load_with_backup(&feat, &slices, head, sens(store)) {
                     Ok(multi) => {
                         let oww_kb = (feat.len() + oww_heads.iter().map(Vec::len).sum::<usize>()) / 1024;
-                        let labels: Vec<String> = oww_slots
+                        let mut labels: Vec<String> = oww_slots
                             .iter()
                             .map(|slot| match &slot.profile_id {
                                 Some(pid) => format!("«{}» ({pid})", slot.phrase),
                                 None => format!("«{}»", slot.phrase),
                             })
                             .collect();
+                        if backup {
+                            labels.push(format!("подстраховка для «{DEFAULT_PHRASE}»"));
+                        }
                         log::info!(
                             "слово активации: openWakeWord загружен ({oww_kb} КБ): {}",
                             labels.join(", ")
@@ -398,6 +579,7 @@ fn load(data: &Path, store: &Store, training: bool) -> Loaded {
                     }
                     Err(error) => {
                         log::warn!("слово активации: openWakeWord: {error} — пробую wake.bin");
+                        backup = false;
                         if let Some(def) = oww_slots.into_iter().find(|s| s.is_default)
                             && let Ok(det) = Kws::load(wake_profiles::BUILTIN_JARVIS, sens(store))
                         {
@@ -409,7 +591,12 @@ fn load(data: &Path, store: &Store, training: bool) -> Loaded {
                 }
             }
             Err(error) => {
-                log::warn!("слово активации: нет oww.bin ({error}) — пробую wake.bin");
+                if oww_slots.is_empty() {
+                    log::warn!("слово активации: нет oww.bin ({error}) — «{DEFAULT_PHRASE}» без подстраховки");
+                } else {
+                    log::warn!("слово активации: нет oww.bin ({error}) — пробую wake.bin");
+                }
+                backup = false;
                 if let Some(def) = oww_slots.into_iter().find(|s| s.is_default)
                     && let Ok(det) = Kws::load(wake_profiles::BUILTIN_JARVIS, sens(store))
                 {
@@ -447,6 +634,7 @@ fn load(data: &Path, store: &Store, training: bool) -> Loaded {
     }
 
     let det = Detector {
+        backup: backup.then(Backup::default),
         multi_oww,
         extra_kws,
         last_prob: 0.0,
@@ -805,6 +993,98 @@ mod tests {
     }
 
     #[test]
+    fn backup_wakes_only_when_both_models_hear_the_name() {
+        const MS: usize = 16;
+        const LIMIT: f32 = 0.766;
+        let quiet = |b: &mut Backup, ms: usize| assert_eq!(b.hear(ms * MS, 0.0, 0.0, LIMIT), None);
+
+        let mut b = Backup::default();
+        assert_eq!(b.hear(80 * MS, 0.0, 0.99, LIMIT), None, "вторая модель одна не будит");
+        quiet(&mut b, 700);
+        assert_eq!(b.hear(80 * MS, 0.25, 0.0, LIMIT), None);
+        quiet(&mut b, 300);
+        assert_eq!(b.hear(80 * MS, 0.0, 0.99, LIMIT), Some(Backup::MAX_PROB));
+        assert_eq!(b.hear(80 * MS, 0.3, 0.99, LIMIT), None, "то же слово второй раз не будит");
+        quiet(&mut b, 1500);
+        assert_eq!(b.hear(80 * MS, 0.3, 0.8, LIMIT), Some(0.8));
+
+        let mut b = Backup::default();
+        assert_eq!(b.hear(80 * MS, 0.3, 0.0, LIMIT), None);
+        quiet(&mut b, 700);
+        assert_eq!(b.hear(80 * MS, 0.0, 0.99, LIMIT), None, "основная слышала похожее слишком давно");
+        assert_eq!(Backup::default().hear(80 * MS, 0.3, 0.7, LIMIT), None);
+    }
+
+    #[test]
+    fn backup_threshold_follows_sensitivity_and_stops_at_the_sixth_step() {
+        let steps = std::array::from_fn(|i| 1.0 - i as f32 * 0.1);
+        assert_eq!(Backup::threshold(steps, 1), steps[1]);
+        assert_eq!(Backup::threshold(steps, 5), steps[5]);
+        assert_eq!(Backup::threshold(steps, 10), steps[5]);
+    }
+
+    #[test]
+    fn backup_switches_itself_off_after_a_minute_of_heavy_load() {
+        let t0 = Instant::now();
+        let run = |load: &mut BackupLoad, from: u64, seconds: u64, spent_ms: u64| {
+            for i in 0..seconds * 10 {
+                load.add(t0 + Duration::from_millis(from * 1000 + i * 100), Duration::from_millis(spent_ms));
+            }
+        };
+        let mut recorded = BackupLoad::new();
+        run(&mut recorded, 0, 120, 100);
+        assert!(!recorded.off && recorded.percent.is_none(), "запись быстрее живого звука не считаем");
+
+        let live = || BackupLoad { live: true, ..BackupLoad::new() };
+        let mut light = live();
+        run(&mut light, 0, 300, 20);
+        assert_eq!((light.percent, light.off), (Some(20), false));
+
+        let mut short = live();
+        run(&mut short, 0, 45, 80);
+        run(&mut short, 45, 60, 10);
+        run(&mut short, 105, 45, 80);
+        assert!(!short.off, "всплеск короче минуты");
+
+        let mut heavy = live();
+        run(&mut heavy, 0, 50, 70);
+        assert!(!heavy.off);
+        run(&mut heavy, 50, 20, 70);
+        assert!(heavy.off);
+
+        let mut paused = live();
+        run(&mut paused, 0, 10, 40);
+        run(&mut paused, 300, 25, 40);
+        assert_eq!(paused.percent, Some(40), "пауза не занижает долю");
+    }
+
+    #[test]
+    fn backup_is_paused_dropped_and_switched_off() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dir = std::env::temp_dir().join(format!("jarvis-wake-backup-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        assert!(load_detector(&dir, &store, false).backup.is_none(), "нет oww.bin — работает одна основная");
+
+        std::fs::copy(root.join("models/oww.bin"), dir.join("oww.bin")).unwrap();
+        let mut det = load_detector(&dir, &store, false);
+        assert!(det.has_slots() && det.default_thresholds().is_some());
+        assert!((0..30).all(|_| det.feed(&[0; 1280]).is_none()));
+        assert!(det.multi_oww.as_ref().unwrap().0.backup_peak() > 0.0);
+        det.pause_backup(true);
+        det.feed(&[0; 1280]);
+        assert_eq!(det.multi_oww.as_ref().unwrap().0.backup_peak(), 0.0);
+
+        let det = det.without_backup();
+        assert!(det.backup.is_none() && det.multi_oww.is_none() && det.has_slots());
+
+        std::fs::write(dir.join("no-wake-backup"), b"").unwrap();
+        let det = load_detector(&dir, &store, false);
+        assert!(det.backup.is_none() && det.multi_oww.is_none() && det.has_slots());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn default_thresholds_come_from_the_main_word_model() {
         assert!(Detector::empty().default_thresholds().is_none());
         let dir = std::env::temp_dir().join(format!("jarvis-wake-thresholds-{}", crate::settings::rand_hex(6)));
@@ -928,7 +1208,8 @@ mod tests {
         // When training plugin turns off, custom profile head unloads and default remains
         let stock = listener.take_reload(&dir, &store, false).unwrap();
         assert_eq!(stock.extra_kws.len(), 1);
-        assert!(stock.multi_oww.is_none());
+        assert!(stock.multi_oww.as_ref().unwrap().1.is_empty(), "осталась только подстраховка");
+        assert!(stock.backup.is_some());
         assert!(!stock.own_model());
         assert_eq!(listener.phrases(), vec![DEFAULT_PHRASE.to_string()]);
 

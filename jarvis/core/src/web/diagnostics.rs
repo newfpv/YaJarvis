@@ -778,6 +778,9 @@ fn runtime_section(app: &App, s: &crate::settings::Settings) -> String {
         app.engine.alice_wake_available(),
         app.engine.yandex_wake_available()
     );
+    let (load, off) = crate::wake::backup_load();
+    let load = load.map_or_else(|| "не измерена".into(), |p| format!("{p}% ядра"));
+    let _ = writeln!(out, "вторая_модель_Джарвис: нагрузка {load}, выключена из-за нагрузки: {off}");
     out
 }
 

@@ -273,7 +273,7 @@ pub async fn probe(State(app): State<App>, Json(input): Json<ProbeInput>) -> Res
     let training = app.plugins.wake_training();
     let result = tokio::task::spawn_blocking(move || -> Result<Measured, String> {
         let _guard = guard;
-        let mut det = crate::wake::load_detector(&data, &store, training);
+        let mut det = crate::wake::load_detector(&data, &store, training).without_backup();
         let thresholds = det.default_thresholds().ok_or(ONLY_MAIN)?;
         let pcm = record(&engine)?;
         let peak = score(&mut det, &pcm);

@@ -311,7 +311,13 @@ impl Speaker {
         let temp_ok = self.storage.temp_kib >= needed.temp_kib;
         self.space_ok = Some(flash_ok && temp_ok);
         if !flash_ok {
-            return Err(format!("На колонке нужно {} МиБ для этого пакета", needed.flash_kib.div_ceil(1024)));
+            let need_mb = needed.flash_kib.div_ceil(1024);
+            if self.android_mode == "station1-root" {
+                return Err(format!(
+                    "На колонке нужно {need_mb} МиБ для этого пакета. Если /data неожиданно заполнен, проверьте логи /data/dropbear/freeze.log и /data/dropbear/dropbear.log"
+                ));
+            }
+            return Err(format!("На колонке нужно {need_mb} МиБ для этого пакета"));
         }
         if !temp_ok {
             return Err(format!("Для распаковки на колонке нужно {} МиБ в /tmp", needed.temp_kib.div_ceil(1024)));
@@ -2271,6 +2277,17 @@ mod payload_tests {
         speaker.storage.flash_kib += 4;
         speaker.storage.temp_kib += 4;
         assert!(speaker.check_space(&files).is_ok());
+
+        speaker.mini1_pcm = false;
+        speaker.storage.flash_kib = clean.flash_kib - 1;
+        let err_default = speaker.check_space(&files).unwrap_err();
+        assert!(err_default.contains("На колонке нужно"));
+        assert!(!err_default.contains("dropbear"));
+
+        speaker.android_mode = "station1-root".into();
+        let err_st1 = speaker.check_space(&files).unwrap_err();
+        assert!(err_st1.contains("На колонке нужно"));
+        assert!(err_st1.contains("/data/dropbear/freeze.log"));
     }
 }
 

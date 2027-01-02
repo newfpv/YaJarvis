@@ -704,8 +704,19 @@
   }
 }
 
-.card:has(img:global(.ok)) :is(.artist, .seek, .kicker, .volume, .vol-big) {
+.card:has(img:global(.ok)) :is(.artist, .seek, .kicker) {
   color: #f0edf0;
+}
+
+.card:has(img:global(.ok)) .volume {
+  --fg: #fff;
+  --fg2: #f0edf0;
+}
+
+/* Без трека карточка низкая: ползунки громкости раскрываются под ней. */
+.card:has(:global(#np-vol.open.down)) {
+  z-index: 3;
+  overflow: visible;
 }
 
 .card:has(img:global(.ok)) :global(.j-track) {

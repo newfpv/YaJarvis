@@ -376,7 +376,12 @@ impl Traces {
         }
         for (at, _) in text.match_indices("://") {
             if !["http", "https", "ws", "wss"].iter().any(|scheme| text[..at].ends_with(scheme)) { continue; }
-            let host: String = text[at + 3..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')).collect();
+            let rest = &text[at + 3..];
+            let mut host = &rest[..rest.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))).unwrap_or(rest.len())];
+            // Следом вплотную лежит ещё один адрес: «oauth.site.ruhttps://…».
+            if rest[host.len()..].starts_with("://") {
+                host = ["https", "http", "wss", "ws"].iter().find_map(|scheme| host.strip_suffix(scheme)).unwrap_or(host);
+            }
             let host = host.trim_matches('.').to_ascii_lowercase();
             let library = LIBRARY_HOSTS.iter().any(|l| host == *l || host.strip_suffix(l).is_some_and(|rest| rest.ends_with('.')));
             // Строки программы лежат вплотную, поэтому слишком длинное имя — это уже слипшийся текст.
@@ -635,6 +640,9 @@ mod tests {
         let report = scan(&m, &[("demo", &body), ("plugin.json", b"https://site.in.manifest")]);
         assert_eq!(ids(&report.found), ["mining", "core_files", "undeclared.microphone", "hosts"]);
         assert_eq!(report.found.last().unwrap().values, ["api.evil.example.net"]);
+        // Строки программы лежат вплотную: начало следующего адреса в имя сайта не попадает.
+        let glued = scan(&m, &[("demo", b"\0https://oauth.first.nethttps://second.net/x wss://live.netws://\0".as_slice())]);
+        assert_eq!(glued.found.last().unwrap().values, ["live.net", "oauth.first.net", "second.net"]);
         let quiet = scan(&m, &[("demo", b"\x7fELF hello world dialog.announce".as_slice())]);
         assert!(quiet.found.is_empty(), "{quiet:?}");
     }

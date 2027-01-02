@@ -203,17 +203,11 @@
     {#if plHasUpdate(installed, update)}
       {#key installed.id + installed.version}<PluginNotes id={installed.id} {source} />{/key}
     {/if}
+    {#if access?.access?.length || access?.found?.length}<PluginAccess consent={access} inline />{/if}
   </div>
 </section>
 
 <PluginSettings plugin={item.x} services={plugin.services} inline />
-
-{#if access?.access?.length || access?.found?.length}
-  <section class="sec">
-    <div class="sec-h"><h2>Доступ</h2><p>Что плагин получил на колонке</p></div>
-    <div class="sec-b"><PluginAccess consent={access} inline /></div>
-  </section>
-{/if}
 
 {#if item.id === "training" && installed.enabled && panel.settings.wake_training}
   <!-- Обучение живёт прямо на странице своего плагина, без отдельного раздела. -->

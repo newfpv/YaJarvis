@@ -1,46 +1,96 @@
 <script>
   import { onMount } from "svelte";
-  import { icon, tip, toast } from "#helpers/core.js";
+  import { icon, toast } from "#helpers/core.js";
   import { speaker, savePlayerVolume } from "#state/panelState.js";
   import { mountVolume } from "#state/player.js";
   import { refreshPluginVolume, setPluginVolume, subscribePluginVolume } from "#state/pluginVolume.js";
   import SettingRange from "./SettingRange.svelte";
 
+  // Столько раскрытые ползунки ждут следующего движения, потом сворачиваются.
+  const IDLE_MS = 4000;
+
   let { state: playback, class: className = "" } = $props();
-  let volume = $state();
+  let root = $state();
   let level = $state(null);
+  let open = $state(false);
+  let place = $state.raw({});
   let saving = $state({ music: false, voice: false });
-  let selected = $state("music");
   let controls = $state.raw([]);
-  let pluginChoice = $state("");
-  const controlKey = (c) => JSON.stringify([c.plugin, c.id]);
-  let extra = $derived(controls.find((c) => controlKey(c) === pluginChoice) ?? controls[0]);
   let pending = $state(false);
   let voice = $derived($speaker?.voice_volume_set != null);
   let music = $derived(playback?.source !== "yandex" && playback?.sources?.length > 0 && $speaker?.settings?.music_volume != null);
-  let channels = $derived(voice || music || !!extra);
-  let current = $derived.by(() => {
-    if (extra && selected === controlKey(extra)) return selected;
-    if (selected === "station" && level !== null) return "station";
-    if (selected === "voice" && voice) return "voice";
-    return music ? "music" : voice ? "voice" : level === null && extra ? controlKey(extra) : "station";
-  });
-  const hints = {
-    music: "Громкость треков в плеере. Если музыка заглушает ответы, убавьте её здесь.",
-    voice: "Как громко отвечает ассистент. Этот ползунок не меняет громкость музыки.",
-    station: "Общая громкость Станции, как у кнопок «+» и «−». Может влиять и на музыку, и на голос.",
-  };
+  let channels = $derived(voice || music || controls.length > 0);
+  let shown = $derived(open && channels);
+  let title = $derived(voice || music ? "Громкость музыки и голоса" : "Все регуляторы громкости");
 
-  onMount(() => mountVolume(volume, (value) => { level = value; }));
+  function station(node) {
+    return { destroy: mountVolume(node, (value) => { level = value; }) };
+  }
+
   onMount(() => {
     const unsubscribe = subscribePluginVolume((next) => { controls = next; });
     void refreshPluginVolume();
     return unsubscribe;
   });
 
-  function choose(key) {
-    selected = key;
-    if (controls.some((c) => controlKey(c) === key)) pluginChoice = key;
+  // Карточка не растёт: ползунки ложатся поверх неё, вверх от общей громкости.
+  // В низкой карточке без трека места сверху нет — тогда вниз, поверх страницы.
+  function toggle() {
+    if (!open) {
+      const page = root.closest("#plh");
+      const card = (page || root.closest("#np")).getBoundingClientRect();
+      const row = root.getBoundingClientRect();
+      const room = Math.floor(row.top - card.top - 8);
+      const others = music + voice + controls.length;
+      // На странице «Плеер» колонка громкости узкая, на главной ползунки и так во всю ширину.
+      const wider = page ? Math.floor(Math.max(0, Math.min(300 - row.width, row.left - card.left - 16))) : 0;
+      place = {
+        down: !!page && room < Math.min(others, 2) * 30,
+        room: `${room}px`,
+        width: wider ? `${row.width + wider}px` : undefined,
+        shift: wider ? `${-wider}px` : undefined,
+        tight: row.width + wider < 220,
+      };
+    }
+    open = !open;
+  }
+
+  // Открыты, пока ими пользуются: ведут ползунок, держат над ними мышь или ходят по ним с клавиатуры.
+  function temporary() {
+    let timer;
+    let held = false;
+    const wait = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (held || root.matches(":hover") && matchMedia("(hover: hover)").matches || root.querySelector(":focus-visible")) wait();
+        else open = false;
+      }, IDLE_MS);
+    };
+    const press = (event) => {
+      if (!root.contains(event.target)) { open = false; return; }
+      held = true;
+      wait();
+    };
+    const release = () => { held = false; wait(); };
+    const key = (event) => {
+      if (event.key === "Escape") open = false;
+      else wait();
+    };
+    const close = () => { open = false; };
+    addEventListener("pointerdown", press, true);
+    addEventListener("pointerup", release, true);
+    addEventListener("pointercancel", release, true);
+    addEventListener("keydown", key);
+    addEventListener("resize", close);
+    wait();
+    return { destroy() {
+      clearTimeout(timer);
+      removeEventListener("pointerdown", press, true);
+      removeEventListener("pointerup", release, true);
+      removeEventListener("pointercancel", release, true);
+      removeEventListener("keydown", key);
+      removeEventListener("resize", close);
+    } };
   }
 
   async function changePlugin(c, value) {
@@ -61,99 +111,148 @@
   }
 </script>
 
-<div id="np-vol" class={className} class:channels class:hidden={level === null && !channels}>
-  {#if channels}
-    <div class="picker">
-      <select aria-label="Канал громкости" value={current} onchange={(e) => choose(e.currentTarget.value)}>
-        {#if music}<option value="music">Музыка</option>{/if}
-        {#if voice}<option value="voice">Голос</option>{/if}
-        {#if level !== null}<option value="station">Колонка</option>{/if}
-        {#each controls as c (controlKey(c))}
-          <option value={controlKey(c)}>{c.label} · {c.plugin}</option>
-        {/each}
-      </select>
-      {@html tip(hints[current] ?? extra?.hint ?? extra?.label ?? "")}
-    </div>
-  {/if}
-  {#if music}
-    <div class="channel" class:current={current === "music"}>
-      <span>Музыка {@html tip(hints.music)}</span>
-      <SettingRange label="Громкость музыки" min={10} max={100} step={5}
-        value={$speaker.settings.music_volume} format={(v) => `${v}%`} disabled={saving.music} onchange={(v) => save("music", v)} />
-    </div>
-  {/if}
-  {#if voice}
-    <div class="channel" class:current={current === "voice"}>
-      <span>Голос {@html tip(hints.voice)}</span>
-      {#key $speaker.voice_volume_profile}
-        <SettingRange label="Громкость голоса" min={10} max={100} step={5}
-          value={$speaker.voice_volume_set} format={(v) => `${v}%`} disabled={saving.voice} onchange={(v) => save("voice", v)} />
-      {/key}
-    </div>
-  {/if}
-  <div class="channel" class:current={current === "station"} class:hidden={level === null} title="Громкость колонки">
-    {#if channels}<span>Колонка {@html tip(hints.station)}</span>{:else}{@html icon("speaker")}{/if}
-    <div bind:this={volume}></div><b class="vol-big" id="vol-big" data-v={level ?? undefined}>{level ?? "–"}%</b>
+<div id="np-vol" bind:this={root} class={[className, { channels, open: shown, down: place.down, wide: controls.length > 0, tight: place.tight, hidden: level === null && !channels }]}
+  style:width={shown ? place.width : undefined} style:margin-left={shown ? place.shift : undefined}>
+  <div class="overall" class:hidden={level === null} title="Громкость колонки">
+    {#if shown && !place.tight}<span class="name">Колонка</span>{:else}{@html icon("speaker")}{/if}
+    <div use:station></div>
+    {#if !channels}<b class="vol-big" id="vol-big" data-v={level ?? undefined}>{level ?? "–"}%</b>{/if}
   </div>
-  {#if extra}
-    {@const c = extra}
-    <div class="channel" class:current={current === controlKey(c)}>
-      <span class="plugin-label">
-        <select aria-label="Регулятор плагина" value={controlKey(c)} onchange={(e) => choose(e.currentTarget.value)}>
-          {#each controls as item (controlKey(item))}
-            <option value={controlKey(item)}>{item.label} · {item.plugin}</option>
-          {/each}
-        </select>
-        {@html tip(c.hint || c.label + " · " + c.plugin)}
-      </span>
-      {#key JSON.stringify([c.plugin, c.id, c.min, c.max, c.step, c.label, c.unit])}
-        <SettingRange label={c.label + " · " + c.plugin} min={c.min} max={c.max} step={c.step} snapFromMin
-          value={c.value} format={(v) => Number(v.toPrecision(8)) + c.unit}
-          disabled={pending} onchange={(v) => changePlugin(c, v)} />
-      {/key}
+  {#if channels}
+    <button class="more" class:alone={level === null} type="button" aria-expanded={open} aria-controls="np-mixer" aria-label={title}
+      data-tip={level === null || open ? undefined : title} onclick={toggle}>
+      {#if level === null}<span>{title}</span>{:else}<b class="vol-big" id="vol-big" data-v={level}>{level}%</b>{/if}
+      {@html icon("down")}
+    </button>
+  {/if}
+  {#if shown}
+    <div class="mixer" id="np-mixer" role="group" aria-label={title} use:temporary style:--room={place.down ? "60vh" : place.room}>
+      <div class="rows">
+        {#if music}
+          <div class="channel">
+            <span class="name" data-tip="Если музыка заглушает ответы, убавьте её здесь.">{#if place.tight}{@html icon("music")}{:else}Музыка{/if}</span>
+            <SettingRange label="Громкость музыки" min={10} max={100} step={5}
+              value={$speaker.settings.music_volume} format={(v) => `${v}%`} disabled={saving.music} onchange={(v) => save("music", v)} />
+          </div>
+        {/if}
+        {#if voice}
+          <div class="channel">
+            <span class="name" data-tip="Как громко отвечает ассистент. Музыку не меняет.">{#if place.tight}{@html icon("mic")}{:else}Голос{/if}</span>
+            {#key $speaker.voice_volume_profile}
+              <SettingRange label="Громкость голоса" min={10} max={100} step={5}
+                value={$speaker.voice_volume_set} format={(v) => `${v}%`} disabled={saving.voice} onchange={(v) => save("voice", v)} />
+            {/key}
+          </div>
+        {/if}
+        {#each controls as c (JSON.stringify([c.plugin, c.id]))}
+          <div class="channel">
+            <span class="name" data-tip={[c.label, c.hint, "Плагин " + c.plugin].filter(Boolean).join(" · ")}>{c.label}</span>
+            {#key JSON.stringify([c.min, c.max, c.step, c.label, c.unit])}
+              <SettingRange label={c.label + " · " + c.plugin} min={c.min} max={c.max} step={c.step} snapFromMin
+                value={c.value} format={(v) => Number(v.toPrecision(8)) + c.unit}
+                disabled={pending} onchange={(v) => changePlugin(c, v)} />
+            {/key}
+          </div>
+        {/each}
+      </div>
     </div>
   {/if}
 </div>
 
 <style>
   #np-vol {
+    --name: 18px;
+    --row: 32px;
+    --line: 30px;
     display: grid;
-    grid-template-columns: 18px minmax(0, 1fr) 34px;
+    grid-template-columns: var(--name) minmax(0, 1fr) 34px;
     align-items: center;
-    gap: 2px 8px;
+    gap: 0 8px;
     min-width: 0;
     color: var(--fg2);
     font-size: 12px;
     font-weight: 600;
   }
-  #np-vol.channels { grid-template-columns: max-content minmax(0, 1fr) 34px; }
+  #np-vol.channels { position: relative; grid-template-columns: var(--name) minmax(0, 1fr) 58px; }
+  #np-vol.open { --name: 56px; z-index: 3; max-width: none; color: var(--fg); }
+  #np-vol.open.wide { --name: 92px; }
+  #np-vol.open.tight { --name: 18px; }
   :global(.music-panel) #np-vol { width: 100%; }
-  .channel, .channel :global(.rng) { display: contents; }
-  .channel :global(.ic) { width: 17px; height: 17px; }
-  .channel :global(.val), .vol-big {
+  .overall { display: contents; }
+  #np-vol :global(.ic) { width: 17px; height: 17px; }
+  .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #np-vol :global(.val), .vol-big {
+    min-width: 0;
+    margin: 0;
     color: inherit;
-    font-size: 12px;
+    font: 600 12px var(--sans);
+    letter-spacing: 0;
     text-align: right;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
-  .channel > span, .picker { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
-  .picker { display: none; }
-  .plugin-label select, .picker select {
-    max-width: 76px;
-    font: inherit;
-    color: inherit;
-    background: transparent;
+  .more {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 3px;
+    height: var(--row);
+    padding: 0 4px;
     border: 0;
-    padding: 0;
-    height: 32px;
-    appearance: auto;
-    text-overflow: ellipsis;
+    border-radius: 10px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    transition: background .15s;
   }
-  .channel :global(.val) { overflow: hidden; text-overflow: ellipsis; }
-  /* В низком виджете настраиваемой сетки есть место только для одной шкалы. */
-  @container hw (max-height: 470px) {
-    .picker { display: flex; }
-    .channels .channel:not(.current), .channels .channel > span { display: none; }
+  .more:hover { background: color-mix(in srgb, var(--fg) 9%, transparent); }
+  .more :global(.ic) { width: 15px !important; height: 15px !important; flex: none; opacity: .8; transition: transform .15s; }
+  .open:not(.down) .more :global(.ic), .down:not(.open) .more :global(.ic) { transform: rotate(180deg); }
+  .more.alone { grid-column: 1 / -1; }
+  .more > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; }
+
+  /* Общая громкость остаётся под пальцем, остальные раскрываются от неё поверх карточки. */
+  .mixer {
+    position: absolute;
+    z-index: -1;
+    inset: auto -10px -5px;
+    padding: 5px 10px calc(var(--row) + 5px);
+    border: 1px solid color-mix(in srgb, var(--fg) 14%, transparent);
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--raise2) 62%, transparent);
+    backdrop-filter: blur(22px) saturate(1.3);
+    box-shadow: 0 8px 24px -12px rgb(0 0 0 / .4);
+    animation: unfold .16s ease-out;
+    transform-origin: bottom;
+  }
+  .rows {
+    display: flex;
+    flex-direction: column-reverse;
+    max-height: var(--room);
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+  .down .mixer { inset: -5px -10px auto; padding: calc(var(--row) + 5px) 10px 5px; transform-origin: top; }
+  .down .rows { flex-direction: column; }
+  :global(:is(#np, #plh):has(img.ok)) .mixer { border-color: #ffffff2e; background: #ffffff1c; backdrop-filter: blur(22px) saturate(1.3) brightness(.82); }
+  .channel {
+    display: grid;
+    flex: none;
+    grid-template-columns: var(--name) minmax(0, 1fr) 58px;
+    align-items: center;
+    gap: 0 8px;
+    height: var(--line);
+  }
+  #np-vol.open .vol-big { color: inherit; }
+  .channel :global(.rng) { display: contents; }
+  #np-vol .channel :global(.jelly) { height: var(--line); }
+  .channel :global(.val) { padding-right: 22px; overflow: hidden; text-overflow: ellipsis; }
+  @keyframes unfold { from { opacity: 0; transform: scaleY(.6); } }
+  @media (max-width: 860px) {
+    #np-vol { --row: 44px; --line: 36px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .mixer { animation: none; }
   }
 </style>

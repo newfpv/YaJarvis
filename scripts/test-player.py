@@ -120,41 +120,163 @@ def check_station(browser, width):
     print(f"Radio {width}px OK", flush=True)
 
 
+def volume_page(browser, width, fixture, height=800):
+    mobile = width <= 860
+    page = browser.new_page(viewport=dict(width=width, height=height), has_touch=mobile, is_mobile=mobile,
+                            service_workers="block")
+    page.route("**/*", fixture.intercept)
+    page.route("**/api/speaker/volume", lambda route: route.fulfill(json=dict(percent=route.request.post_data_json["percent"])))
+    page.set_default_timeout(5000)
+    return page
+
+
+def settled(locator):
+    """Место элемента, когда страница уже встала после появления."""
+    box = None
+    for _ in range(40):
+        last, box = box, locator.bounding_box()
+        if box and box == last:
+            return box
+        locator.page.wait_for_timeout(60)
+    raise AssertionError(("элемент не встал на место", box))
+
+
 def check_volume(browser, width):
+    """Один ползунок, по нажатию остальные раскрываются поверх карточки и сами сворачиваются."""
+    mobile = width <= 860
     fixture = Player()
     fixture.settings["music_volume"] = 40
     fixture.routes["/api/state"].update(voice_volume_set=30, voice_volume_profile="demo")
-    page = browser.new_page(viewport=dict(width=width, height=800), service_workers="block")
-    page.route("**/*", fixture.intercept)
-    page.route("**/api/speaker/volume", lambda route: route.fulfill(json=dict(percent=route.request.post_data_json["percent"])))
-    music = page.get_by_role("slider", name="Громкость музыки")
-    voice = page.get_by_role("slider", name="Громкость голоса")
-    station = page.get_by_role("slider", name="Громкость колонки")
-    for path in ("/", "/player"):
+    page = volume_page(browser, width, fixture)
+    opener = page.get_by_role("button", name="Громкость музыки и голоса")
+    box = page.locator("#np-vol")
+    mixer = box.get_by_role("group")
+    music = box.get_by_role("slider", name="Громкость музыки")
+    voice = box.get_by_role("slider", name="Громкость голоса")
+    station = box.get_by_role("slider", name="Громкость колонки")
+    for path, card in (("/", "#np"), ("/player", "#plh")):
         for source, sources in (("youtube", [dict(id="youtube", name="YouTube")]), ("yandex", []), ("", [])):
-            fixture.music.update(source=source, sources=sources)
+            fixture.music.update(source=source, sources=sources, playing=bool(source), track=dict(Title="Песня", Author="Певец", ID="x", Duration=90) if source else None)
             page.goto(panel.ORIGIN + path)
-            expect(voice).to_be_visible()
+            expect(box.get_by_role("slider")).to_have_count(1)
             expect(station).to_be_visible()
+            expect(box.locator("#vol-big")).to_have_text("55%")
+            expect(box.locator(".tip")).to_have_count(0)
+            expect(opener).to_have_attribute("aria-expanded", "false")
+            page.evaluate("document.fonts.ready")
+            before = settled(page.locator(card))
+            button = opener.bounding_box()
+            assert round(button["height"]) >= (44 if mobile else 32) and round(button["width"]) >= 44, button
+            opener.click()
+            expect(voice).to_be_visible()
+            expect(opener).to_have_attribute("aria-expanded", "true")
+            expect(music).to_have_count(1 if sources else 0)
+            mixer.evaluate("e => Promise.all(e.getAnimations().map(a => a.finished)).then(() => 0)")
+            # Высота карточки прежняя, кнопка и общая громкость на месте.
+            assert page.locator(card).bounding_box() == before, (path, source, before, page.locator(card).bounding_box())
+            moved = opener.bounding_box()
+            assert abs(moved["y"] - button["y"]) < 1 and abs(moved["x"] + moved["width"] - button["x"] - button["width"]) < 1, (button, moved)
+            area = mixer.bounding_box()
+            assert area["x"] >= 0 and area["x"] + area["width"] <= width and area["y"] >= 0, area
+            if source:
+                assert area["y"] >= before["y"] and area["y"] + area["height"] <= before["y"] + before["height"] + 1, (area, before)
+            for slider in (voice, station, *([music] if sources else [])):
+                bounds = slider.bounding_box()
+                assert bounds["y"] >= area["y"] and bounds["y"] + bounds["height"] <= area["y"] + area["height"] + 1, (path, source, bounds, area)
+                # Ползунок сверху, а не под кнопками плеера.
+                assert slider.evaluate("""e => { const r = e.getBoundingClientRect();
+                    return e.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)); }"""), (path, source, "ползунок перекрыт")
             if sources:
-                expect(music).to_be_visible()
                 with page.expect_request("**/api/speaker/volume") as sent:
                     voice.press("ArrowRight")
                 assert sent.value.post_data_json == dict(target="voice", percent=35, profile="demo")
                 expect(voice).to_have_attribute("aria-valuenow", "35")
                 expect(music).to_have_attribute("aria-valuenow", "40")
                 expect(station).to_have_attribute("aria-valuenow", "55")
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            # Сворачивается нажатием мимо, Esc и той же кнопкой.
+            if source == "youtube":
+                page.keyboard.press("Escape")
+            elif source == "yandex":
+                opener.click()
             else:
-                expect(music).to_have_count(0)
+                page.mouse.click(3, 3)
+            expect(mixer).to_have_count(0)
+            expect(opener).to_have_attribute("aria-expanded", "false")
+    # Само, через несколько секунд без движения. Пока мышь над ползунками — не сворачивается.
+    page.mouse.move(3, 3)
+    opener.click()
+    expect(voice).to_be_visible()
+    if not mobile:
+        page.wait_for_timeout(4600)
+        expect(voice).to_be_visible()
+        page.mouse.move(3, 3)
+    expect(mixer).to_have_count(0, timeout=9000)
     page.close()
     print(f"Player volume {width}px OK", flush=True)
+
+
+def check_volume_widgets(browser):
+    """Виджет плеера любого размера: раскрытые ползунки внутри карточки и под тем же краем."""
+    for w, h in ((2, 2), (3, 3), (4, 4), (6, 6)):
+        fixture = Player()
+        fixture.settings["music_volume"] = 40
+        fixture.routes["/api/state"].update(voice_volume_set=30, voice_volume_profile="demo")
+        fixture.music.update(source="youtube", sources=[dict(id="youtube", name="YouTube")], playing=True,
+                             track=dict(Title="Песня", Author="Певец", ID="x", Duration=90))
+        place = dict(id="player", kind="builtin", enabled=True, size="sm", col=1, row=1, w=w, h=h)
+        layout = dict(columns=12, widgets=[place], mobile_widgets=[place])
+        fixture.routes["/api/state"]["panel"]["home"].update(layout)
+        fixture.routes["/api/panel/widgets"]["home"].update(layout)
+        page = volume_page(browser, 1440, fixture)
+        page.goto(panel.ORIGIN + "/")
+        row = page.locator("#np-vol")
+        opener = row.locator("button")
+        expect(opener).to_be_visible()
+        page.evaluate("document.fonts.ready")
+        card, place = settled(page.locator("#np")), settled(row)
+        opener.click()
+        mixer = row.get_by_role("group")
+        mixer.evaluate("e => Promise.all(e.getAnimations().map(a => a.finished)).then(() => 0)")
+        area = mixer.bounding_box()
+        assert page.locator("#np").bounding_box() == card and row.bounding_box() == place, (w, h, place, row.bounding_box())
+        assert area["x"] >= card["x"] and area["x"] + area["width"] <= card["x"] + card["width"] + 1, (w, h, area, card)
+        assert area["y"] >= card["y"] and area["y"] + area["height"] <= card["y"] + card["height"] + 1, (w, h, area, card)
+        assert row.get_by_role("slider", name="Громкость голоса").bounding_box()["width"] >= 100, (w, h)
+        page.close()
+    print("Volume widgets OK", flush=True)
+
+
+def check_volume_limits(browser, width):
+    """Раскрывать нечего — кнопки нет. Громкость колонки неизвестна — остаётся кнопка с подписью."""
+    fixture = Player()
+    page = volume_page(browser, width, fixture)
+    fixture.music.update(source="yandex", sources=[])
+    for path in ("/", "/player"):
+        page.goto(panel.ORIGIN + path)
+        expect(page.locator("#np-vol").get_by_role("slider")).to_be_visible()
+        expect(page.locator("#np-vol button")).to_have_count(0)
+    fixture.routes["/api/state"].update(voice_volume_set=30, voice_volume_profile="demo")
+    fixture.routes["/api/state"]["speaker"].update(volume=-1, volume_pct=None)
+    fixture.routes["/api/journal"].update(volume=-1, volume_pct=None)
+    for path in ("/", "/player"):
+        page.goto(panel.ORIGIN + path)
+        opener = page.get_by_role("button", name="Громкость музыки и голоса")
+        expect(opener).to_have_text("Громкость музыки и голоса")
+        expect(page.locator("#np-vol").get_by_role("slider")).to_have_count(0)
+        opener.click()
+        expect(page.get_by_role("slider", name="Громкость голоса")).to_be_visible()
+        expect(page.get_by_role("slider", name="Громкость колонки")).to_have_count(0)
+    page.close()
+    print(f"Volume limits {width}px OK", flush=True)
 
 
 def check_plugin_volume(browser, width):
     fixture = Player()
     fixture.settings["music_volume"] = 40
     fixture.routes["/api/state"].update(voice_volume_set=30, voice_volume_profile="demo")
-    fixture.music.update(source="demo", sources=[dict(id="demo", name="Плеер")])
+    fixture.music.update(source="demo", sources=[dict(id="demo", name="Плеер")], playing=True,
+                         track=dict(Title="Песня", Author="Певец", ID="x", Duration=90))
     controls = [dict(plugin=f"p{i}", id="level", label="Дополнительный выход", min=1, max=91,
                      step=5, value=21, unit="%") for i in range(8)]
     edits = []
@@ -166,15 +288,25 @@ def check_plugin_volume(browser, width):
                 if (c["plugin"], c["id"]) == (edit["plugin"], edit["id"]):
                     c["value"] = edit["value"]
         route.fulfill(json=dict(controls=controls))
-    for path in ("/", "/player"):
-        page = browser.new_page(viewport=dict(width=width, height=800), service_workers="block")
-        page.route("**/*", fixture.intercept)
+    for path, card in (("/", "#np"), ("/player", "#plh")):
+        page = volume_page(browser, width, fixture)
         page.route("**/api/panel/volume", volume)
         page.goto(panel.ORIGIN + path)
-        picker = page.locator('#np-vol select:visible')
-        expect(picker.locator("option").filter(has_text="· p7")).to_have_count(1)
-        picker.select_option(label="Дополнительный выход · p7")
-        slider = page.get_by_role("slider", name="Дополнительный выход · p7")
+        box = page.locator("#np-vol")
+        expect(box.get_by_role("slider")).to_have_count(1)
+        page.evaluate("document.fonts.ready")
+        before = settled(page.locator(card))
+        box.locator("button").click()
+        expect(box.get_by_role("slider")).to_have_count(11)
+        box.get_by_role("group").evaluate("e => Promise.all(e.getAnimations().map(a => a.finished)).then(() => 0)")
+        assert page.locator(card).bounding_box() == before, (path, before, page.locator(card).bounding_box())
+        area = box.get_by_role("group").bounding_box()
+        assert area["y"] >= before["y"] and area["y"] + area["height"] <= before["y"] + before["height"] + 1, (area, before)
+        # Первой над общей громкостью видна музыка, до остальных можно пролистать.
+        first = box.get_by_role("slider", name="Громкость музыки").bounding_box()
+        assert first["y"] >= area["y"] and first["y"] + first["height"] <= area["y"] + area["height"], (first, area)
+        slider = box.get_by_role("slider", name="Дополнительный выход · p7")
+        slider.scroll_into_view_if_needed()
         expect(slider).to_be_visible()
         expect(slider).to_have_attribute("aria-valuenow", "21")
         with page.expect_request(lambda r: r.url.endswith("/api/panel/volume") and r.method == "POST"):
@@ -684,11 +816,14 @@ if __name__ == "__main__":
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel=args.channel)
         check_independent_search_scroll(browser)
+        check_volume_widgets(browser)
         for width in (320, 390, 861, 1280):
             check(browser, width)
             check_station(browser, width)
-        for width in (390, 1440):
+        for width in (320, 390, 861, 1440):
             check_volume(browser, width)
+            check_volume_limits(browser, width)
+        for width in (390, 1440):
             check_plugin_volume(browser, width)
             check_library(browser, width)
             check_main_source(browser, width)

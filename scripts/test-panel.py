@@ -1064,7 +1064,7 @@ def check_vpn(browser, width):
     page.locator(".vpn-choices").get_by_text("Подписки", exact=True).click()
     expect(page.locator("main")).to_contain_text("Серверы VPN")
     label = page.locator(".vpn-subs").get_by_text("Добавить", exact=True)
-    for name in ("Ссылки VLESS", "Подписка"):
+    for name in ("Ссылки", "Подписка"):
         page.get_by_role("tab", name=name, exact=True).click()
         expect(label).to_be_visible()
         assert label.evaluate("""el => {
@@ -2486,6 +2486,39 @@ def check(browser, width):
     print(f"Panel {width}px OK", flush=True)
 
 
+def check_plugin_access(browser, width):
+    """Доступ плагина — свёрнутая строка в карточке «Плагин», отдельного раздела нет."""
+    fixture = Fixture()
+    plugin = dict(id="youtube", name="YouTube", enabled=True, official=True, running=True, version="1.1.22",
+                  kind="rust", values={}, settings=[], author="YaJarvis", size=7_500_000)
+    fixture.routes["/api/plugins"]["installed"] = [plugin]
+    report = dict(access=[dict(id="all", level="danger", title="Вся колонка", detail="Это отдельная программа, колонка не может её ограничить"),
+                          *CONSENT["access"]], found=CONSENT["found"])
+    page = browser.new_page(viewport=dict(width=width, height=900), service_workers="block")
+    page.set_default_timeout(6000)
+    page.route("**/*", fixture.intercept)
+    page.route("**/api/plugins/youtube/access*", lambda route: route.fulfill(json=report))
+    page.goto(ORIGIN + "/plugins/youtube")
+    card = page.locator("section.sec").filter(has=page.get_by_role("heading", name="Плагин", exact=True))
+    row = card.locator("details.access")
+    expect(row).to_be_visible()
+    expect(page.get_by_role("heading", name="Доступ", exact=True)).to_have_count(0)
+    expect(row.locator("summary")).to_contain_text("Вся колонка · Другие плагины · Интернет и ещё 1")
+    expect(row.get_by_text("Нашлось в коде")).to_be_hidden()
+    row.locator("summary").click()
+    expect(row.get_by_text("Нашлось в коде")).to_be_visible()
+    expect(row).to_contain_text("api.open-meteo.com, 192.168.0.0/16")
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    if os.environ.get("PANEL_SHOTS"):
+        page.screenshot(path=os.path.join(os.environ["PANEL_SHOTS"], f"plugin-page-{width}.png"))
+    row.locator("summary").click()
+    expect(row.get_by_text("Нашлось в коде")).to_be_hidden()
+    if os.environ.get("PANEL_SHOTS"):
+        page.screenshot(path=os.path.join(os.environ["PANEL_SHOTS"], f"plugin-page-closed-{width}.png"))
+    page.close()
+    print(f"Plugin access {width}px OK", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--channel", help="Playwright Chromium channel")
@@ -2496,5 +2529,6 @@ if __name__ == "__main__":
     with sync_playwright() as pw:
         browser = pw.chromium.launch(channel=args.channel)
         for width in args.widths:
+            check_plugin_access(browser, width)
             check(browser, width)
         browser.close()

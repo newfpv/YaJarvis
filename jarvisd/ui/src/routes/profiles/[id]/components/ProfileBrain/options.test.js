@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { profilePayload } from "../profileDraft.js";
-import { liveDelegateOptions } from "./options.js";
+import { readFileSync } from "node:fs";
+import { reload, S } from "#state/panelState.js";
+import { brainOptions, liveDelegateOptions } from "./options.js";
 
 const plugin = { id: "hermes-agent", name: "Hermes Agent" };
 const profile = { name: "Тест", engine: "chatgpt", llm_plugin: "other", llm_engine: "other" };
@@ -54,4 +56,17 @@ test("непрерывный разговор сохраняется тольк�
     { engine: "gemini" }, { single_reply: true }]) {
     assert.ok(!profilePayload({ ...dot, ...mode }, models).dot_continuous_dialog);
   }
+});
+
+test("Gemini Live 1 можно выбрать основной или запасной без изменения старых профилей", async (t) => {
+  const catalog = JSON.parse(readFileSync(new URL("../../../../../../../../jarvis/core/src/catalog.json", import.meta.url), "utf8"));
+  t.mock.method(globalThis, "fetch", async () => Response.json({ ...catalog, speaker: { volume_pct: 50 } }));
+  await reload();
+  const selected = (live_model, gemini_models = []) =>
+    brainOptions(S, { engine: "gemini", live_model, gemini_models }).initial.geminiModels;
+  assert.deepEqual(selected("gemini-live-1"), ["gemini-live-1"]);
+  const both = ["gemini-4-live", "gemini-live-1"];
+  assert.deepEqual(selected("gemini-4-live", both), both);
+  assert.deepEqual(selected(""), ["gemini-4-live"]);
+  assert.deepEqual(selected("gemini-3.8-live"), ["gemini-3.8-live"]);
 });

@@ -6,6 +6,7 @@
     music,
     musicData,
     musicLibrary,
+    isStation,
     subscribeMusic,
     youtubeLibrary,
   } from "#state/player.js";
@@ -60,6 +61,8 @@
     ),
   );
   let yandexActive = $derived(musicState?.source === "yandex");
+  let station = $derived((musicState?.playing || musicState?.paused) && isStation(musicState));
+  let queueName = $derived(station ? "Станции" : "Очередь");
   let queueNext = $derived(yandexActive ? [] : musicState?.next || []);
   let queueCount = $derived(yandexActive ? 0 : Math.max(musicState?.queue || 0, queueNext.length));
   let searchAll = $state(false);
@@ -246,6 +249,7 @@
           await music({ action: "queue_play", index, expected: track.ID, ...via });
           return;
         }
+        const removeAfterPlay = !station;
         const ok = await music({
           action: "id",
           ...via,
@@ -253,7 +257,7 @@
           title: track.Title || "",
           author: track.Author || "",
         });
-        if (ok && musicState?.next?.[index]?.ID === track.ID) {
+        if (ok && removeAfterPlay && !station && musicState?.next?.[index]?.ID === track.ID) {
           await music({ action: "unqueue", index, ...via });
         }
       } finally {
@@ -271,8 +275,8 @@
   <aside class="player-current"><NowPlaying /></aside>
 
   <nav class="section-pills dj-mtabs" aria-label="Разделы плеера">
-    <button type="button" class:on={mode === "queue"} aria-pressed={mode === "queue"} aria-label="Очередь" onclick={() => (mode = "queue")}>
-      Очередь{#if queueCount} <small>{queueCount}</small>{/if}
+    <button type="button" class:on={mode === "queue"} aria-pressed={mode === "queue"} aria-label={queueName} onclick={() => (mode = "queue")}>
+      {queueName}{#if queueCount} <small>{queueCount}</small>{/if}
     </button>
     <button type="button" class:on={mode === "search"} aria-pressed={mode === "search"} onclick={() => (mode = "search")}>Поиск</button>
     <button type="button" class:on={mode === "library"} aria-pressed={mode === "library"} onclick={openMobileLibrary}>Мои треки</button>
@@ -290,9 +294,9 @@
         {/if}
       </label>
 
-      <button type="button" class={["dj-item", { on: mode === "queue" }]} aria-label="Очередь" onclick={() => (mode = "queue")}>
+      <button type="button" class={["dj-item", { on: mode === "queue" }]} aria-label={queueName} onclick={() => (mode = "queue")}>
         <span class="dj-ico" aria-hidden="true">{@html icon("list")}</span>
-        <span class="dj-name">Очередь</span>
+        <span class="dj-name">{queueName}</span>
         {#if queueCount}<small>{queueCount}</small>{/if}
       </button>
 
@@ -524,6 +528,8 @@
         <span class="dj-qbar-lbl">
           {#if yandexActive}
             Яндекс Музыка
+          {:else if station}
+            {queueCount ? "Станции" : "Других станций нет"}
           {:else if queueCount}
             Далее
           {:else}
@@ -543,7 +549,7 @@
       <button
         type="button"
         class={["dj-qopen", { on: mode === "queue" }]}
-        aria-label="Открыть список очереди"
+        aria-label={station ? "Открыть список станций" : "Открыть список очереди"}
         onclick={() => (mode = "queue")}
       >
         {`Открыть список${queueCount ? ` · ${queueCount}` : ""}`}

@@ -84,6 +84,42 @@ class Player(panel.Fixture):
         return super().intercept(route)
 
 
+def check_station(browser, width):
+    fixture = Player()
+    other = dict(ID="two", Title="Второе радио")
+    fixture.music.update(source="radio", source_name="Радио", sources=[dict(id="radio", name="Радио")],
+                         live=True, playing=True, pos=42, dur=0, queue=1, next=[other],
+                         history=[], track=dict(ID="one", Title="Первое радио"))
+    page = browser.new_page(viewport=dict(width=width, height=800), service_workers="block")
+    page.route("**/*", fixture.intercept)
+    page.set_default_timeout(5000)
+    page.goto(panel.ORIGIN + "/player")
+    expect(page.locator("#plh .on-air")).to_have_text("В эфире")
+    expect(page.locator("#player-queue-title")).to_have_text("Другие станции")
+    for selector in ("#pl-repeat", "#pl-related", "#plh .progress .jelly"):
+        expect(page.locator(selector)).not_to_be_visible()
+    page.get_by_role("button", name="Включить «Второе радио»").click()
+    expect(page.locator("#pl-toggle")).to_be_enabled()
+    page.locator("#pl-toggle").click()
+    expect(page.locator("#plh .on-air")).to_have_text("Эфир на паузе")
+    assert [op["action"] for op in fixture.commands] == ["id", "pause"], fixture.commands
+    fixture.music.update(can_next=False, next=[], queue=0)
+    page.reload()
+    for selector in ("#pl-prev", "#pl-next"):
+        expect(page.locator(selector)).to_be_disabled()
+    expect(page.locator("#player-queue")).to_contain_text("Других станций нет")
+    page.goto(panel.ORIGIN + "/")
+    expect(page.locator("#np .on-air")).to_have_text("Эфир на паузе")
+    fixture.music.update(live=False, dur=180, playing=True, paused=False, can_next=True)
+    page.goto(panel.ORIGIN + "/player")
+    expect(page.locator("#plh .on-air")).to_have_count(0)
+    expect(page.locator("#plh .progress .jelly")).to_be_visible()
+    expect(page.locator("#pl-repeat")).to_be_visible()
+    expect(page.locator("#player-queue-title")).to_have_text("Дальше")
+    page.close()
+    print(f"Radio {width}px OK", flush=True)
+
+
 def check_volume(browser, width):
     fixture = Player()
     fixture.settings["music_volume"] = 40
@@ -650,6 +686,7 @@ if __name__ == "__main__":
         check_independent_search_scroll(browser)
         for width in (320, 390, 861, 1280):
             check(browser, width)
+            check_station(browser, width)
         for width in (390, 1440):
             check_volume(browser, width)
             check_plugin_volume(browser, width)

@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { icon, toast } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
-  import { providerLikes, moveQueue, music, musicWithReply, setMusicLike, subscribeLikes, subscribeMusic } from "#state/player.js";
+  import { isStation, providerLikes, moveQueue, music, musicWithReply, setMusicLike, subscribeLikes, subscribeMusic } from "#state/player.js";
   import styles from "./PlayerQueue.module.css";
 
   let { embed = false } = $props();
@@ -15,6 +15,7 @@
   let queued = $derived(state?.queue || 0);
   let next = $derived(yandex ? [] : state?.next || []);
   let editable = $derived(!!state?.can_reorder);
+  let station = $derived(playing && isStation(state));
   let drag = $state.raw(null);
   let sources = $derived(state?.sources || []);
   let blockedArtists = $derived(Array.isArray(state?.blocked?.artists) ? state.blocked.artists : []);
@@ -65,8 +66,9 @@
         await music({ action: "queue_play", index, expected: track.ID, ...via });
         return;
       }
+      const removeAfterPlay = index != null && !station;
       const ok = await music({ action: "id", ...via, query: track.ID, title: track.Title || "", author: track.Author || "" });
-      if (ok && index != null && state?.next?.[index]?.ID === track.ID)
+      if (ok && removeAfterPlay && !station && state?.next?.[index]?.ID === track.ID)
         await music({ action: "unqueue", index, expected: next[index]?.ID, ...via });
     });
   }
@@ -265,7 +267,7 @@
         {@html icon("heart")}
       </button>
     {/if}
-    {#if index != null}
+    {#if index != null && !station}
       <button class={["ib", styles.remove]} type="button" disabled={busy}
         aria-label={`Убрать из очереди «${track.Title || "…"}»`} data-tip="Убрать" onclick={() => remove(index)}>
         {@html icon("x")}
@@ -277,20 +279,20 @@
 <div class={embed ? styles.twoCol : styles.stack}>
 <section class={embed ? styles.embedSec : "card"} aria-labelledby="player-queue-title">
   <div class={embed ? styles.embedHead : "card-head"}>
-    <h2 id="player-queue-title">Дальше</h2>
+    <h2 id="player-queue-title">{station ? "Другие станции" : "Дальше"}</h2>
   </div>
   {#if next.length}
     <ul class={[styles.list, { [styles.sorting]: drag }]}
-        style:--slot={drag ? drag.to * drag.step + "px" : null} aria-label="Дальше">
+        style:--slot={drag ? drag.to * drag.step + "px" : null} aria-label={station ? "Другие станции" : "Дальше"}>
       {#each next as track, index}
-        {@render row(track, index < queued ? "" : state.wave ? "Моя волна" : state.radio ? "похожее" : "дальше", editable || index < queued ? index : null)}
+        {@render row(track, index < queued || station ? "" : state.wave ? "Моя волна" : state.radio ? "похожее" : "дальше", editable || index < queued ? index : null)}
       {/each}
     </ul>
   {/if}
   {#if playing && yandex}
     <p class="empty">Очередью Яндекс Музыки управляет Алиса: «Алиса, следующий трек», «Алиса, включи похожее».</p>
   {:else if !next.length}
-    <p class="empty">{state ? "Очередь пуста. Добавляйте треки из поиска или медиатеки." : "Загружаю очередь…"}</p>
+    <p class="empty">{station ? "Других станций нет. Добавьте их в настройках плагина." : state ? "Очередь пуста. Добавляйте треки из поиска или медиатеки." : "Загружаю очередь…"}</p>
   {/if}
 </section>
 

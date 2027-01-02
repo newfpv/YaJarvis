@@ -101,6 +101,9 @@ function acceptMusic(state) {
   renderMusic();
 }
 
+// Станция, а не песня: у эфира нет длины и похожих треков, а «дальше» — другие станции.
+export const isStation = (state) => !!state?.live && !!state.source && !["youtube", "yandex"].includes(state.source);
+
 export function subscribeMusic(listener) {
   listener(M);
   musicListeners.add(listener);
@@ -236,7 +239,7 @@ export function mountPlayback(seekEl, timeEl, eqEl, onMusic) {
   };
 
   const seek = jelly(seekEl, { label: "Перемотка", min: 0, max: Math.max(1, M?.dur || 1), value: 0, format: clockStr, keyStep: 5,
-    disabled: () => !M?.dur,
+    disabled: () => !M?.dur || !!M.live,
     onInput(v) {
       seekHeld = v;
       Motion.add(anim);
@@ -247,7 +250,7 @@ export function mountPlayback(seekEl, timeEl, eqEl, onMusic) {
     },
     onChange(v) {
       seekHeld = null;
-      if (!M?.dur) return;
+      if (!M?.dur || M.live) return;
       M.pos = v;
       mAt = Date.now();
       Motion.add(anim);

@@ -3558,6 +3558,8 @@ impl Leds {
             "station2_exiting": st.station2.as_ref().is_some_and(station2::Panel::exiting),
             "station2_lit_pixels": lit_pixels,
             "station3_clock": st.station3.is_some(),
+            "ambilight_available": st.rear.supported(),
+            "ambilight_chans": st.rear.channels(),
             "station3_errors": st.station3.as_ref().map_or(0, |s| s.errors),
             "mini1_ring": st.mini1.is_some(),
             "mini1_errors": st.mini1.as_ref().map_or(0, |r| r.errors),
@@ -5579,6 +5581,8 @@ mod tests {
             }),
         };
         let status = leds.hardware_status();
+        assert_eq!(status["ambilight_available"], false);
+        assert_eq!(status["ambilight_chans"], 0);
         assert_eq!(status["mini1_ring"], false);
         assert_eq!(status["mode"], "");
     }

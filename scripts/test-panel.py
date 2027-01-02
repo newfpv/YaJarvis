@@ -1517,7 +1517,11 @@ def check(browser, width):
     visit("/")
     page.locator("#home-chat").wait_for()
     expect(page.locator("#home-sub")).to_have_text("Паша · Яндекс Станция Миди · в работе 20 ч 3 мин")
+    expect(page).to_have_title(overview["name"] + " · Джарвис")
+    overview["name"] = "Колонка"
+    expect(page).to_have_title("Джарвис")
     overview["name"] = "Миди"
+    expect(page).to_have_title("Миди · Джарвис")
     del fixture.routes["/api/state"]["sys"]["uptime_s"]
     check_volume()
     expect(page.get_by_role("slider", name="Громкость колонки")).to_have_attribute("aria-valuenow", "55")

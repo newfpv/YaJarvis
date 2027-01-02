@@ -293,6 +293,15 @@ impl Output {
         Self::default()
     }
 
+    // Count physical colour channels separately from the driver's sync controls.
+    pub fn channels(&self) -> usize {
+        self.backend.as_ref().map_or(0, |dev| {
+            dev.nodes.iter().filter(|p| {
+                p.file_name().is_some_and(|n| !n.to_string_lossy().contains("sync"))
+            }).count()
+        })
+    }
+
     pub fn supported(&self) -> bool {
         self.backend.is_some()
     }
@@ -397,6 +406,9 @@ mod tests {
                 source: Box::new(crate::settings::default_led),
             }),
         };
+        let status = leds.hardware_status();
+        assert_eq!(status["ambilight_available"], true);
+        assert_eq!(status["ambilight_chans"], 4);
         assert!(leds.toggle_backlight());
         assert_ne!(fs::read_to_string(&path).unwrap(), "0");
         let mut st = leds.inner.st.lock().unwrap();

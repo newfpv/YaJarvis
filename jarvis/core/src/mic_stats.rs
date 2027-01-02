@@ -6,6 +6,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 const STAT_PATH: &str = "/tmp/jarvisd/mics.txt";
+// Match STAT_BLOCKS and STAT_MAX_MICS in station/jarvis_vqe.c.
+const MAX_BLOCKS: usize = 40;
+const MAX_MICS: usize = 8;
+const MAX_STAT_BYTES: u64 = 4096;
 /// dBFS → дБ звукового давления, калибровка Midi из quasar.cfg (`splCalibShift`).
 const SPL_CALIB_SHIFT: f64 = 121.8;
 /// Динамик молчит: опорный сигнал тише этого (иначе микрофон слышит саму колонку).
@@ -21,30 +25,58 @@ pub struct Block {
 
 /// Разобрать файл jarvis-vqe: строки «mic0 .. micN spk», старые сверху.
 pub fn parse(text: &str) -> Vec<Block> {
-    text.lines()
-        .filter(|l| !l.starts_with('#'))
-        .filter_map(|l| {
-            let v: Vec<f32> = l.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-            if v.len() < 2 {
-                return None;
+    // Dropping one bad value would shift channel indices or misidentify the speaker reference.
+    let mut blocks = Vec::new();
+    let mut channels = None;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line.starts_with('#') {
+            for count in line.split_whitespace().filter_map(|s| s.strip_prefix("mics=")) {
+                let Ok(n @ 1..=MAX_MICS) = count.parse::<usize>() else { return vec![] };
+                if channels.is_some_and(|c| c != n) { return vec![]; }
+                channels = Some(n);
             }
-            let (mics, spk) = v.split_at(v.len() - 1);
-            Some(Block { mics: mics.to_vec(), spk: spk[0] })
-        })
-        .collect()
+            continue;
+        }
+        if blocks.len() == MAX_BLOCKS { return vec![]; }
+        let mut row = [0.0; MAX_MICS + 1];
+        let mut len = 0;
+        for token in line.split_whitespace() {
+            let Ok(db) = token.parse::<f32>() else { return vec![] };
+            if len == row.len() || !db.is_finite() { return vec![]; }
+            row[len] = db;
+            len += 1;
+        }
+        if len < 2 || *channels.get_or_insert(len - 1) != len - 1 { return vec![]; }
+        blocks.push(Block { mics: row[..len - 1].to_vec(), spk: row[len - 1] });
+    }
+    blocks
 }
 
 /// Свежие блоки (файл обновлялся за последние 3 с), иначе пусто — старый jarvis-vqe или Алиса.
 pub fn read_blocks() -> Vec<Block> {
-    let fresh = std::fs::metadata(STAT_PATH)
-        .and_then(|m| m.modified())
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+    }
+    let Ok(file) = options.open(STAT_PATH) else { return vec![] };
+    let fresh = file.metadata()
         .ok()
+        .filter(|m| m.is_file() && m.len() <= MAX_STAT_BYTES)
+        .and_then(|m| m.modified().ok())
         .and_then(|t| SystemTime::now().duration_since(t).ok())
         .is_some_and(|age| age < Duration::from_secs(3));
     if !fresh {
         return vec![];
     }
-    std::fs::read_to_string(STAT_PATH).map(|t| parse(&t)).unwrap_or_default()
+    let mut text = String::new();
+    match file.take(MAX_STAT_BYTES + 1).read_to_string(&mut text) {
+        Ok(n) if n <= MAX_STAT_BYTES as usize => parse(&text),
+        _ => vec![],
+    }
 }
 
 /// Средняя мощность нескольких уровней в dB.
@@ -271,6 +303,18 @@ pub fn spawn_watch(store: crate::settings::Store) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damaged_stats_cannot_shift_channels_or_fake_silence() {
+        for row in ["-40 bad -96", "-40 -96", "-40 -60 NaN", "-40 inf -96", "-40 -60 -96 -90"] {
+            assert!(parse(&format!("# jarvis-vqe mics=2 rate=48000 block_ms=500\n{row}\n")).is_empty(), "{row}");
+        }
+        assert!(parse("# mics=2 mics=3\n-50 -60 -96").is_empty());
+        assert_eq!(parse(&"-50 -60 -96\n".repeat(40)).len(), 40);
+        assert!(parse("-50 -60 -96\n-40 -95").is_empty());
+        assert!(parse(&"-50 -60 -96\n".repeat(41)).is_empty());
+        assert!(parse("-50 -50 -50 -50 -50 -50 -50 -50 -50 -96").is_empty());
+    }
 
     #[test]
     fn parses_vqe_levels() {

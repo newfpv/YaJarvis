@@ -317,15 +317,21 @@ impl MultiMic {
     }
 
     fn push(&self, frames: &[[i16; 3]], raw_alsa: bool) {
+        // A queue which take() already treats as offline belongs to the old stream.
         let mut q = self.fifo.lock().unwrap();
-        if q.raw_alsa != raw_alsa {
+        if q.raw_alsa != raw_alsa || !self.online() {
             q.frames.clear();
             q.raw_alsa = raw_alsa;
         }
-        q.frames.extend(frames.iter().copied());
-        if q.frames.len() > MULTI_LAG_MAX {
-            let extra = q.frames.len() - MULTI_LAG_KEEP;
-            q.frames.drain(..extra);
+        // Keep the same tail without allocating space for discarded input.
+        let total = q.frames.len() + frames.len();
+        if total > MULTI_LAG_MAX {
+            let discard = total - MULTI_LAG_KEEP;
+            let old = discard.min(q.frames.len());
+            q.frames.drain(..old);
+            q.frames.extend(&frames[discard - old..]);
+        } else {
+            q.frames.extend(frames);
         }
         self.seen.store(now_ms(), Ordering::Relaxed);
     }
@@ -1428,6 +1434,33 @@ mod tests {
         let raw = "state: PREPARED\nowner_pid   : 812\ntrigger_time: 0.000000000\ndelay       : 0\navail       : 8192\navail_max   : 8192\n-----\nhw_ptr      : 0\nappl_ptr    : 8192\n";
         assert_eq!(output_state(raw), "state: PREPARED, owner_pid: 812, delay: 0, avail: 8192, hw_ptr: 0, appl_ptr: 8192");
         assert_eq!(output_state("closed\n"), "");
+    }
+
+    #[test]
+    fn multi_restart_never_replays_previous_input() {
+        let m = MultiMic { fifo: Default::default(), seen: Default::default() };
+        m.push(&[[1; 3]; 160], false);
+        m.seen.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(!m.online());
+        m.push(&[[2; 3]; 160], false);
+        assert_eq!(m.take(160), Some((vec![[2; 3]; 160], false)));
+        assert!(m.take(1).is_none());
+    }
+
+    #[test]
+    fn multi_overflow_does_not_grow_buffer_before_discarding_old_samples() {
+        let m = MultiMic { fifo: Default::default(), seen: Default::default() };
+        m.push(&[[1; 3]; super::MULTI_LAG_MAX], false);
+        let capacity = m.fifo.lock().unwrap().frames.capacity();
+        m.push(&[[2; 3]; 160], false);
+        assert_eq!(m.fifo.lock().unwrap().frames.capacity(), capacity);
+        let mut tail = vec![[1; 3]; 352];
+        tail.extend([[2; 3]; 160]);
+        assert_eq!(m.take(512), Some((tail, false)));
+        m.push(&[[2; 3]; super::MULTI_LAG_MAX + 1], false);
+        assert_eq!(m.fifo.lock().unwrap().frames.capacity(), capacity);
+        assert_eq!(m.take(512), Some((vec![[2; 3]; 512], false)));
+        assert!(m.take(1).is_none());
     }
 
     #[test]

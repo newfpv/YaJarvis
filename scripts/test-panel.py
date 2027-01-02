@@ -1076,6 +1076,47 @@ def check_training_guide_start(browser, width):
     stand.close()
 
 
+def check_training_guide_batch(browser, width):
+    """B9: тысяча записей не пугает, разбор идёт порциями и заканчивается."""
+    stand = TrainingStand(browser, width, offload=dict(connected=True), mode=True)
+    page = stand.page
+    stand.clips("near", False, 1300)
+    page.goto(ORIGIN + "/plugins/training#better")
+    page.reload()
+    item = stand.point("sort")
+    expect(item).to_contain_text("30 записей")
+    expect(item).not_to_contain_text("1300")
+    stand.go("Послушать").click()
+    yes = item.get_by_role("button", name="Да", exact=True)
+
+    def batch():
+        for left in range(30, 0, -1):
+            expect(item).to_contain_text(f"Осталось {left}")
+            yes.click()
+
+    batch()
+    expect(item).to_contain_text("Разобрано 30 из 200")
+    expect(item).not_to_contain_text("1270")
+    stand.go("Разобрать ещё 30").click()
+    batch()
+    expect(item).to_contain_text("Разобрано 60 из 200")
+    item.get_by_role("button", name="Хватит на сегодня").click()
+    item = stand.point("wait")
+    expect(item).to_contain_text("завтра или через день-два")
+    expect(item).to_contain_text("Разобрано 60 из 200")
+    expect(item).not_to_contain_text("1240")
+    stand.fits()
+    item.get_by_role("button", name="Разобрать ещё 30").click()
+    item = stand.point("sort")
+    page.get_by_role("button", name="Назад").click()
+    stand.point("wait")
+    # Двести набралось: дальше файл, хотя неразобранных ещё больше тысячи.
+    stand.clips("pos", True, 140)
+    page.reload()
+    stand.point("file")
+    stand.close()
+
+
 def check_training_guide_better(browser, width):
     """B1-B7: от Диска до отправки файла боту."""
     stand = TrainingStand(browser, width, "#better")
@@ -1259,6 +1300,64 @@ def check_training_guide_word(browser, width):
     stand.close()
 
 
+def check_training_guide_deaf(browser, width):
+    """W8-W9: колонка не слышит человека — это видно сразу, и по кругу никто не ходит."""
+    stand = TrainingStand(browser, width, "#word")
+    page = stand.page
+    speaker = stand.state["speaker"]
+    speaker["muted"] = True
+    stand.fixture.routes["/api/journal"]["muted"] = True
+    page.reload()
+    page.get_by_label("Слово", exact=True).fill("Пятница")
+    page.keyboard.press("Enter")
+    item = stand.point("say")
+    expect(item).to_contain_text("Микрофон колонки выключен")
+    expect(item).to_contain_text("кнопку микрофона")
+    expect(page.locator(".go")).to_have_count(0)
+    stand.fits()
+    # Кнопку нажали, страницу никто не трогал.
+    speaker["muted"] = False
+    stand.fixture.routes["/api/journal"]["muted"] = False
+    expect(item).to_contain_text("Начать запись", timeout=12000)
+
+    speaker["muted"] = True
+    stand.fixture.routes["/api/journal"]["muted"] = True
+    stand.records.update(mode=True, offload=dict(connected=True))
+    page.goto(ORIGIN + "/plugins/training#better")
+    page.reload()
+    expect(stand.point("wait")).to_contain_text("Микрофон колонки выключен")
+
+    speaker["muted"] = False
+    stand.fixture.routes["/api/journal"]["muted"] = False
+    page.goto(ORIGIN + "/plugins/training#word")
+    page.reload()
+    page.get_by_label("Слово", exact=True).fill("Пятница")
+    page.keyboard.press("Enter")
+    item = stand.point("say")
+    expect(item).not_to_contain_text("Микрофон колонки выключен")
+    for button in ("Начать запись", "Продолжить", "Продолжить"):
+        stand.go(button).click()
+    stand.point("talk")
+    quiet = "«Фраза 1» — не слышно речи. Скажите фразу громче или подойдите ближе к колонке. Ещё не подошли: "
+    stand.train_errors = [quiet + "2, 3, 4, 5, 6, 7, 8, 9, 10.", quiet.replace("1", "3") + "7."]
+    stand.go("Продолжить").click()
+    item = stand.point("say")
+    expect(item).to_contain_text("Колонка вас почти не слышит")
+    expect(item).to_contain_text("Подойдите")
+    expect(item).not_to_contain_text("2, 3, 4")
+    expect(item.locator("i.on")).to_have_count(0)
+    capture = ("POST", "/api/train/wake/capture")
+    before = stand.calls.count(capture)
+    stand.go("Записать заново").click()
+    expect(item).to_contain_text("Скажите «Пятница» ещё 2 раза")
+    assert stand.calls.count(capture) == before + 10, stand.calls.count(capture) - before
+    expect(item.locator("i.on")).to_have_count(8)
+    stand.go("Записать ещё раз").click()
+    stand.point("check")
+    assert stand.calls.count(capture) == before + 12
+    stand.close()
+
+
 def check_training_guide_own(browser, width):
     """B8: своя модель дообучается на колонке, боту ничего не предлагаем."""
     stand = TrainingStand(browser, width, "#better")
@@ -1283,8 +1382,8 @@ def check_training_guide_own(browser, width):
     stand.close()
 
 
-TRAINING_GUIDE = (check_training_guide_start, check_training_guide_better, check_training_guide_trouble,
-                  check_training_guide_word, check_training_guide_own)
+TRAINING_GUIDE = (check_training_guide_start, check_training_guide_better, check_training_guide_batch, check_training_guide_trouble,
+                  check_training_guide_word, check_training_guide_deaf, check_training_guide_own)
 
 
 def check_wake_training(browser, width):

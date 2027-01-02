@@ -4,26 +4,30 @@
 
 <script>
   import { onMount } from "svelte";
-  import { api, upload } from "#helpers/core.js";
+  import { api, plural, upload } from "#helpers/core.js";
   import { trackDraft } from "#helpers/drafts.js";
   import { validateWakePhrase } from "#helpers/wake-phrase.js";
   import { PROFILES, loadWakeProfiles, recordWakeSample, selectWakeProfile } from "#helpers/wake-training.js";
   import { S, profileWakeWords, reload } from "#state/panelState.js";
   import CheckWord from "./CheckWord.svelte";
   import Go from "./Go.svelte";
+  import MicOff from "./MicOff.svelte";
   import Points from "./Points.svelte";
   import Say from "./Say.svelte";
-  import { PHRASES, ROUNDS, SAMPLES, WORDS, roundAt } from "./guide.js";
+  import { micSwitch } from "./mic.svelte.js";
+  import { PHRASES, ROUNDS, SAMPLES, WORDS, badSamples, roundAt } from "./guide.js";
 
   let { onback, onbetter } = $props();
   const controller = new AbortController();
   const { signal } = controller;
+  const mic = micSwitch();
 
   let typed = $state("");
   let typeError = $state("");
   let word = $state("");
   let samples = $state.raw([]);
-  let bad = $state(null);
+  // Записи, которые колонка не приняла: переписываем только их.
+  let redo = $state.raw([]);
   let cue = $state("");
   let error = $state("");
   let training = $state(false);
@@ -33,8 +37,8 @@
   let enabled = $state(false);
   let saved = $state.raw([]);
 
-  let at = $derived(bad ?? samples.length);
-  let round = $derived(bad === null ? roundAt(samples.length) : null);
+  let at = $derived(redo[0] ?? samples.length);
+  let round = $derived(redo.length ? null : roundAt(samples.length));
   let line = $derived(at < WORDS ? word : PHRASES[at - WORDS]);
   let current = $derived.by(() => {
     if (enabled) return "";
@@ -77,11 +81,11 @@
   }
 
   async function record() {
-    if (cue || !(round || bad !== null)) return;
-    const end = bad === null ? round.to : bad + 1;
+    if (cue || !(round || redo.length)) return;
+    const turn = redo.length ? redo : Array.from({ length: round.to - at }, (_, i) => at + i);
     error = "";
     try {
-      for (let i = at; i < end; i++) {
+      for (const i of turn) {
         cue = "ready";
         const pcm = await recordWakeSample(signal, 900, () => { cue = "say"; });
         signal.throwIfAborted();
@@ -90,8 +94,8 @@
         const next = samples.slice();
         next[i] = pcm;
         samples = next;
+        redo = redo.filter((n) => n !== i);
       }
-      bad = null;
     } catch (failure) {
       if (!signal.aborted) error = failure.message;
     } finally {
@@ -110,9 +114,8 @@
       samples = [];
     } catch (failure) {
       if (signal.aborted) return;
-      const number = Number(/(?:«Фраза |В записи )(\d+)/iu.exec(failure.message)?.[1]);
-      if (number >= 1 && number <= WORDS) bad = number - 1;
-      error = failure.message;
+      redo = badSamples(failure.message);
+      error = failure.message.replace(/\s*Ещё не подошли:.*$/iu, "");
     } finally {
       training = false;
     }
@@ -124,7 +127,7 @@
     profile = null;
     heard = false;
     samples = [];
-    bad = null;
+    redo = [];
     error = "";
     if (old && !saved.includes(old)) await api("DELETE", PROFILES + "/" + encodeURIComponent(old.id)).catch(() => {});
   }
@@ -165,9 +168,15 @@
     {:else if id === "say" || id === "talk"}
       {#if cue}
         <Say {cue} text={line} />
-      {:else if bad !== null}
+      {:else if mic.off}
+        <MicOff />
+      {:else if redo.length > 3}
+        <p class="oops" role="alert">Колонка вас почти не слышит.</p>
+        <p><b>Подойдите к ней ближе и говорите громче.</b> Запишем слово заново, {redo.length} {plural(redo.length, "раз", "раза", "раз")}. Если не поможет, прибавьте «Общее усиление микрофона» в разделе «Микрофоны».</p>
+        <Go onclick={record}>Записать заново</Go>
+      {:else if redo.length}
         <p class="oops" role="alert">{error}</p>
-        <p>Переделаем только её: скажите «{line}» один раз.</p>
+        <p>Остальные записи подошли. Скажите «{line}» ещё {redo.length} {plural(redo.length, "раз", "раза", "раз")}.</p>
         <Go onclick={record}>Записать ещё раз</Go>
       {:else}
         {#if id === "say"}
@@ -180,7 +189,7 @@
       {/if}
       <div class="dots" aria-label={`Записано ${Math.min(samples.length, id === "say" ? WORDS : SAMPLES) - (id === "say" ? 0 : WORDS)} из ${id === "say" ? WORDS : SAMPLES - WORDS}`} role="img">
         {#each ROUNDS.filter((r) => (r.to <= WORDS) === (id === "say")) as r (r.from)}
-          <span>{#each { length: r.to - r.from } as _, i (i)}<i class:on={r.from + i < samples.length && r.from + i !== bad} class:now={cue && r.from + i === at}></i>{/each}</span>
+          <span>{#each { length: r.to - r.from } as _, i (i)}<i class:on={r.from + i < samples.length && !redo.includes(r.from + i)} class:now={cue && r.from + i === at}></i>{/each}</span>
         {/each}
       </div>
     {:else if id === "check"}

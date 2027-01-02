@@ -22,30 +22,41 @@
   import { recordsUrl } from "../TrainingRecords/records.js";
   import CheckWord from "./CheckWord.svelte";
   import Go from "./Go.svelte";
+  import MicOff from "./MicOff.svelte";
   import Points from "./Points.svelte";
-  import { canRefine, collectLimit, collectStage, progress, sentAfter } from "./guide.js";
+  import { micSwitch } from "./mic.svelte.js";
+  import { BATCH, canRefine, collectLimit, collectStage, progress, readSent, sentAfter } from "./guide.js";
 
   let { phrase, profileId, data, refresh, onback, onrefined } = $props();
   const id = untrack(() => profileId);
   const own = Boolean(id);
+  const mic = micSwitch();
   const scope = "?profile_id=" + encodeURIComponent(id);
   // Отправка просит записи только для «Джарвиса»: его модель общая, своё слово дообучает сама колонка.
   const disk = yandexDisk((connected) => { if (connected && !data.offload?.connected) void refresh(true); });
 
-  let sent = $state(Number(read("localStorage", SENT)) || 0);
+  let sent = $state.raw(readSent(read("localStorage", SENT)));
   let noDisk = $state(false);
   let early = $state("");
   let file = $state(own ? "" : read("sessionStorage", FILE));
   let busy = $state(false);
   let error = $state("");
   let praised = $state(false);
+  // Порция разобрана: "count" — колонка пересчитывает, "ask" — спрашиваем, продолжать ли.
+  let pause = $state("");
+  let rest = $state(false);
   let refined = $state.raw(null);
   let heard = $state(false);
   let finished = $state(false);
 
-  let options = $derived({ own, sent: own ? 0 : sent, noDisk });
+  let options = $derived({ own, sent: own ? null : sent, noDisk });
   let count = $derived(progress(data, options));
-  let stage = $derived(early || (file ? "finish" : collectStage(data, options)));
+  let more = $derived(Math.min(count.todo, BATCH));
+  let stage = $derived.by(() => {
+    if (early) return early;
+    const next = file ? "finish" : collectStage(data, options);
+    return rest && next === "sort" ? "wait" : next;
+  });
   let current = $derived.by(() => {
     if (finished) return "";
     if (stage !== "finish") return stage;
@@ -98,9 +109,22 @@
   });
 
   async function sorted() {
-    early = "";
+    pause = "count";
     praised = true;
     await refresh(true);
+    rest = false;
+    early = "";
+    pause = stage === "sort" ? "ask" : "";
+  }
+
+  function sortMore() {
+    pause = "";
+    early = "sort";
+  }
+
+  function enough() {
+    pause = "";
+    rest = true;
   }
 
   function remember(value) {
@@ -116,7 +140,7 @@
   const done = () => run(async () => {
     await refresh();
     sent = sentAfter(data);
-    write("localStorage", SENT, String(sent));
+    write("localStorage", SENT, JSON.stringify(sent));
     remember("");
     early = "";
     finished = true;
@@ -142,9 +166,15 @@
   }
 </script>
 
+{#snippet meter()}
+  <div class="meter" aria-hidden="true"><i style:width={`${count.percent}%`}></i></div>
+  <p class="hint">Разобрано {count.sorted} из {count.target}.</p>
+{/snippet}
+
 <Points title={`Чтобы «${phrase}» откликался лучше`} {points} {current} onback={back}>
   {#snippet children(point)}
     {#if error}<p class="oops" role="alert">{error}</p>{/if}
+    {#if mic.off && (point === "start" || point === "wait")}<MicOff />{/if}
     {#if point === "disk"}
       {@const login = disk.result?.login}
       {#if login?.code}
@@ -163,25 +193,34 @@
       <p>Когда колонка услышит «{phrase}» или похожее слово, она сохранит несколько секунд звука{onDisk ? " на ваш Диск" : ""}.</p>
       <p>Сами записи никуда не отправляются. Предупредите домашних: их голоса тоже могут попасть в запись.</p>
       <Go disabled={busy} onclick={() => collect(true)}>{busy ? "Включаю…" : "Начать собирать"}</Go>
-      {#if count.todo}<button class="quiet" type="button" onclick={() => { early = "sort"; }}>Разобрать то, что уже собрано: {count.todo}</button>{/if}
+      {#if count.todo}<button class="quiet" type="button" onclick={sortMore}>Разобрать то, что уже собрано</button>{/if}
     {:else if point === "wait"}
-      <p>{#if praised && count.sorted}<b>Отлично, всё разобрано.</b> Нужно ещё немного записей.{:else}<b>Сбор идёт, сейчас ничего делать не надо.</b>{/if}
+      <p>{#if praised && count.sorted}<b>{count.todo ? "Отлично, на сегодня хватит." : "Отлично, всё разобрано."}</b> Нужно ещё немного записей.{:else}<b>Сбор идёт, сейчас ничего делать не надо.</b>{/if}
         Зовите колонку как обычно: из разных мест, тихо, громко, под музыку.</p>
       <div class="later">Вернитесь сюда завтра или через день-два</div>
-      <div class="meter" role="img" aria-label={`Разобрано ${count.sorted} из ${count.target}`}><i style:width={`${count.percent}%`}></i></div>
-      <p class="hint">Разобрано {count.sorted} из {count.target}{count.todo ? `. Ждут разбора: ${count.todo}` : ""}. Эту страницу можно закрыть.</p>
+      {@render meter()}
+      <p class="hint">Эту страницу можно закрыть.</p>
       {#if onDisk && data.offload?.error}<p class="oops" role="status">{data.offload.error}. Пока записи остаются на колонке.</p>{/if}
       {#if count.todo}
-        <button class="quiet" type="button" onclick={() => { early = "sort"; }}>Разобрать сейчас: {count.todo}</button>
+        <button class="quiet" type="button" onclick={sortMore}>{praised ? "Разобрать ещё" : "Разобрать сейчас"} {more}</button>
       {:else if own ? canRefine(data) : count.sorted >= 20}
         <button class="quiet" type="button" onclick={() => { early = "finish"; }}>{own ? "Дообучить на том, что есть" : "Отправить, что уже есть"}</button>
       {/if}
       <button class="quiet" type="button" disabled={busy} onclick={() => collect(false)}>Остановить сбор</button>
     {:else if point === "sort"}
-      <TrainingRecords {phrase} {profileId} simple onempty={sorted} />
+      {#if pause === "count"}
+        <p role="status"><b>Отлично!</b> Считаю, сколько уже разобрано…</p>
+      {:else if pause}
+        <p><b>Отлично!</b> Можно продолжить или вернуться в другой день: записи подождут.</p>
+        {@render meter()}
+        <Go onclick={sortMore}>Разобрать ещё {more}</Go>
+        <button class="quiet" type="button" onclick={enough}>Хватит на сегодня</button>
+      {:else}
+        <TrainingRecords {phrase} {profileId} simple batch={BATCH} autostart={praised} onempty={sorted} />
+      {/if}
     {:else if point === "file"}
       <p>В файле все записи «{phrase}» и кусочки фона. В них мог попасть домашний разговор, поэтому отправляйте, только если не против.</p>
-      {#if count.todo}<p class="hint">{count.todo} {plural(count.todo, "новая запись ещё не разобрана", "новые записи ещё не разобраны", "новых записей ещё не разобраны")}, {plural(count.todo, "она", "они", "они")} тоже {plural(count.todo, "попадёт", "попадут", "попадут")} в файл. <button class="lnk inline" type="button" onclick={() => { early = "sort"; }}>Разобрать</button></p>{/if}
+      {#if count.todo}<p class="hint">{count.todo} {plural(count.todo, "новая запись ещё не разобрана", "новые записи ещё не разобраны", "новых записей ещё не разобраны")}, {plural(count.todo, "она", "они", "они")} тоже {plural(count.todo, "попадёт", "попадут", "попадут")} в файл. <button class="lnk inline" type="button" onclick={sortMore}>Разобрать</button></p>{/if}
       <Go href={recordsUrl + "/download" + scope} download="jarvis-train.zip" onclick={() => setTimeout(() => remember("file"), 600)}>Скачать файл</Go>
       <p class="hint">{onDisk ? "Колонка соберёт его с Диска, это может занять несколько минут." : "Он появится в папке «Загрузки»."}</p>
     {:else if point === "send"}

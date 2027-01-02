@@ -10,7 +10,7 @@
 
 <script>
   import { onMount, untrack } from "svelte";
-  import { icon } from "#helpers/core.js";
+  import { icon, plural } from "#helpers/core.js";
   import Go from "../Guide/Go.svelte";
   import ReviewGuide from "./ReviewGuide.svelte";
   import { BADGES } from "../TrainingRecords/gamify.js";
@@ -456,7 +456,7 @@
       <p class="oops" role="alert">{playbackError} <button class="btn sm ghost" type="button" onclick={() => loadClip(clip)}>Повторить</button></p>
     {/if}
     {#if !heard}
-      <p>Послушайте запись и ответьте, зовут ли в ней колонку. Всего записей: {remaining}.</p>
+      <p>Разберём {remaining} {plural(remaining, "запись", "записи", "записей")}, это пара минут. Послушайте и ответьте, зовут ли в ней колонку.</p>
       <Go disabled={loading} onclick={play}>Послушать</Go>
     {:else}
       <b class={styles.ask}>Слышно «{phrase}», и зовут колонку?</b>

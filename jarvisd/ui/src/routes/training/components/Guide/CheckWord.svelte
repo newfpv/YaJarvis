@@ -4,11 +4,14 @@
   import { upload } from "#helpers/core.js";
   import { recordWakeSample } from "#helpers/wake-training.js";
   import Go from "./Go.svelte";
+  import MicOff from "./MicOff.svelte";
   import Say from "./Say.svelte";
+  import { micSwitch } from "./mic.svelte.js";
 
   let { profile, onheard, onredo } = $props();
   const controller = new AbortController();
   const { signal } = controller;
+  const mic = micSwitch();
   let cue = $state("");
   let missed = $state(false);
   let error = $state("");
@@ -35,6 +38,8 @@
 
 {#if cue}
   <Say {cue} text={profile.phrase} />
+{:else if mic.off}
+  <MicOff />
 {:else}
   {#if error}
     <p class="oops" role="alert">{error}</p>

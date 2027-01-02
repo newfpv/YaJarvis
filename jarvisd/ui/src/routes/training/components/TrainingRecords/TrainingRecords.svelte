@@ -40,7 +40,9 @@
   import styles from "./TrainingRecords.module.css";
 
   // simple — только разбор записей, без лимитов, рангов и архива: так его показывает проводник.
-  let { phrase, profileId, onrefined, simple = false, onempty } = $props();
+  // batch — сколько записей разобрать за один раз, autostart — играть первую сразу.
+  let { phrase, profileId, onrefined, simple = false, batch = Infinity, autostart = false, onempty } = $props();
+  let batchDone = $state(0);
   let scope = $derived("?profile_id=" + encodeURIComponent(profileId));
   let refining = $state(false);
 
@@ -54,7 +56,7 @@
   let pending = $state(false);
   let connected = $state(null);
   let view = $state.raw(archiveView);
-  let autoplay = $state(false);
+  let autoplay = $state(untrack(() => autostart));
   let audio = $state();
   let selectedKey = $state("");
   let archivePlaying = $state(false);
@@ -79,12 +81,11 @@
   let offload = $derived(data?.offload || {});
   let hasCloud = $derived(connected ?? Boolean(offload.connected));
   let queue = $derived(reviewQueue(clips, simple ? new Set() : view.skipped));
-  let activeClip = $derived(revisit ? revisit.currentClip : queue[0]);
+  let activeClip = $derived(revisit ? revisit.currentClip : batchDone < batch ? queue[0] : undefined);
   let canGoBack = $derived(reviewHistory.length > 0);
   let remainingCount = $derived.by(() => {
-    if (!revisit) return queue.length;
-    const inQueue = queue.some((item) => sameClipRef(item, revisit.currentClip));
-    return queue.length + (inQueue ? 0 : 1);
+    const inQueue = Boolean(revisit) && queue.some((item) => sameClipRef(item, revisit.currentClip));
+    return Math.min(queue.length - (inQueue ? 1 : 0), batch - batchDone) + (revisit ? 1 : 0);
   });
   let visibleClips = $derived(clips.filter((clip) => {
     if (view.filter === "all") return true;
@@ -470,6 +471,7 @@
   function answer(to) {
     if (busy || !activeClip || (simple && to === "skip")) return;
     const targetClip = activeClip;
+    const first = !revisit;
     let answered = false;
     autoplay = true;
     stopArchive();
@@ -533,6 +535,7 @@
         }
       }
     }
+    if (answered && first) batchDone++;
     if (answered && !simple) {
       const remainingAfter = reviewQueue(data?.clips || [], view.skipped).length;
       emitGamifyFeedback(targetClip, to, remainingAfter);

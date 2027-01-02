@@ -1,9 +1,11 @@
 //! Optional in-process VPN/proxy client. No subprocesses, system proxy, TUN or changes to host routing.
-//! VLESS (TCP/WebSocket/XHTTP, TLS, REALITY with optional XTLS Vision) and SOCKS5/HTTP/HTTPS CONNECT proxies.
+//! VLESS (TCP/WebSocket/XHTTP, TLS, REALITY with optional XTLS Vision), Hysteria2, Balancers, and SOCKS5/HTTP/HTTPS CONNECT proxies.
+mod balancer;
 mod config;
 mod chrome;
 mod client_hello;
 mod firefox;
+mod hysteria2;
 mod protocol;
 mod proxy;
 mod reality;
@@ -16,7 +18,9 @@ mod vision;
 mod websocket;
 mod xhttp;
 
-use config::Config;
+use balancer::BalancerRuntime;
+use config::{Config, Upstream};
+use hysteria2::Hy2Session;
 use serde_json::{Value, json};
 use std::{
     sync::{
@@ -40,10 +44,105 @@ pub struct Vpn {
     active: Mutex<Option<Live>>,
     stopped: AtomicBool,
 }
+enum UpstreamRuntime {
+    Single {
+        config: Arc<Config>,
+        tls: Arc<reality_tls::ClientConfig>,
+        hy2: Option<Arc<Hy2Session>>,
+    },
+    Balancer(Arc<BalancerRuntime>),
+}
+
+impl UpstreamRuntime {
+    fn from_config(config: Arc<Config>) -> Result<Self, String> {
+        match &config.upstream {
+            Upstream::Balancer(_) => Ok(Self::Balancer(BalancerRuntime::new(&config)?)),
+            Upstream::Hysteria2(_) => Ok(Self::Single {
+                tls: transport::tls_config(&config)?,
+                hy2: Some(Hy2Session::new(config.clone())?),
+                config,
+            }),
+            _ => Ok(Self::Single {
+                tls: transport::tls_config(&config)?,
+                hy2: None,
+                config,
+            }),
+        }
+    }
+
+    fn supports_udp(&self) -> bool {
+        match self {
+            Self::Single { config, .. } => config.supports_udp(),
+            Self::Balancer(b) => b.supports_udp(),
+        }
+    }
+
+    async fn dial_tcp(&self, target: &protocol::Target) -> std::io::Result<protocol::BoxIo> {
+        match self {
+            Self::Single { hy2: Some(hy2), .. } => hy2.connect_tcp(target).await,
+            Self::Single { config, tls, hy2: None } => {
+                transport::dial(config, tls.clone(), target).await
+            }
+            Self::Balancer(b) => b.dial_tcp(target).await,
+        }
+    }
+
+    async fn associate_udp(
+        &self,
+        mut socket: TcpStream,
+        target: protocol::Target,
+        limit: Arc<tokio::sync::Semaphore>,
+    ) {
+        match self {
+            Self::Single { hy2: Some(hy2), .. } => {
+                let _ = hy2.associate_udp(socket, target, limit).await;
+            }
+            Self::Single { config, tls, hy2: None } => {
+                let _ = udp::associate(socket, target, config.clone(), tls.clone(), limit).await;
+            }
+            Self::Balancer(b) => {
+                if let Some(candidate) = b.best_udp_candidate() {
+                    let _ = candidate.associate_udp(socket, target, limit).await;
+                } else {
+                    let _ = protocol::socks_reply(&mut socket, 7).await;
+                }
+            }
+        }
+    }
+
+    fn hint_for_error(&self, err: &str) -> String {
+        match self {
+            Self::Single { config, .. }
+                if err.contains("certificate_name_mismatch")
+                    && config.verify_names.is_empty()
+                    && config.pinned_sha256.is_empty() =>
+            {
+                format!(". {NAME_MISMATCH_HINT}")
+            }
+            _ => String::new(),
+        }
+    }
+
+    fn decorate_info(&self, info: &mut Value) {
+        if let Self::Balancer(b) = self {
+            b.decorate_info(info);
+        }
+    }
+
+    fn close(&self) {
+        match self {
+            Self::Single { hy2: Some(hy2), .. } => hy2.close(),
+            Self::Single { hy2: None, .. } => {}
+            Self::Balancer(b) => b.close(),
+        }
+    }
+}
+
 struct Live {
     raw: String,
     state: Value,
     health: Arc<Mutex<DialHealth>>,
+    runtime: Arc<UpstreamRuntime>,
     task: JoinHandle<()>,
     cancel: tokio::sync::watch::Sender<bool>,
 }
@@ -134,18 +233,21 @@ impl AsyncWrite for ObservedTunnel {
 impl Live {
     fn snapshot(&self) -> Value {
         let mut state = self.state.clone();
+        self.runtime.decorate_info(&mut state["info"]);
         state["info"]["tcp_tunnel_health"] = self.health.lock().unwrap().view();
         state
     }
 }
 impl Drop for Live {
     fn drop(&mut self) {
+        self.runtime.close();
         self.task.abort();
     }
 }
 impl Live {
     async fn close(mut self) {
         self.cancel.send_replace(true);
+        self.runtime.close();
         let _ = (&mut self.task).await;
     }
 }
@@ -176,9 +278,8 @@ impl Vpn {
         Ok(Config::parse(raw)?.info())
     }
 
-    /// Measure latency and HTTP reachability through a VLESS node without altering the active tunnel.
+    /// Measure latency and HTTP reachability through a VPN node without altering the active tunnel.
     pub async fn probe(params: Value) -> Result<Value, String> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let raw = params
             .get("link")
             .and_then(Value::as_str)
@@ -194,18 +295,23 @@ impl Vpn {
             .clamp(1000, 15000);
         let config = Arc::new(Config::parse(raw)?);
         let mode = config.probe_mode();
+        if let Upstream::Balancer(_) = &config.upstream {
+            let balancer = BalancerRuntime::new(&config)?;
+            let res = balancer.probe(timeout_ms).await;
+            balancer.close();
+            return res;
+        }
         // Новые подписки Xray вместо совпадения с SNI присылают pcs или vcn (#413).
         let name_hint = config.verify_names.is_empty() && config.pinned_sha256.is_empty();
-        let tls = transport::tls_config(&config)?;
+        let runtime = UpstreamRuntime::from_config(config)?;
         let target = protocol::Target {
             address: protocol::Address::Domain(b"www.gstatic.com".to_vec()),
             port: 80,
         };
         let started = std::time::Instant::now();
-        let outcome = tokio::time::timeout(Duration::from_millis(timeout_ms), async move {
-            let mut io = transport::dial(&config, tls, &target)
-                .await
-                .map_err(|e| e.to_string())?;
+        let outcome = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut io = runtime.dial_tcp(&target).await.map_err(|e| e.to_string())?;
             io.write_all(
                 b"GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n",
             )
@@ -238,6 +344,7 @@ impl Vpn {
                 .ok_or_else(|| "неверный HTTP-ответ через VPN".to_string())
         })
         .await;
+        runtime.close();
         let ms = started.elapsed().as_millis() as u64;
         match outcome {
             Ok(Ok(code)) if (200..400).contains(&code) => {
@@ -281,7 +388,7 @@ impl Vpn {
             return Ok(json!({}));
         }
         let config = Arc::new(Config::parse(raw)?);
-        let tls = transport::tls_config(&config)?;
+        let runtime = Arc::new(UpstreamRuntime::from_config(config.clone())?);
         let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(|_| "Не открыть локальный порт VPN")?;
@@ -295,23 +402,23 @@ impl Vpn {
         };
         let user = secret()?;
         let pass = secret()?;
-        let state = json!({"socks":addr.to_string(),"user":user,"pass":pass,"udp":config.supports_udp(),"info":config.info()});
+        let state = json!({"socks":addr.to_string(),"user":user,"pass":pass,"udp":runtime.supports_udp(),"info":config.info()});
         let mut active = self.active.lock().unwrap();
         if self.stopped.load(Ordering::SeqCst) {
+            runtime.close();
             return Err("модуль VPN остановлен".into());
         }
         let (cancel, receive) = tokio::sync::watch::channel(false);
         let health = Arc::new(Mutex::new(DialHealth::default()));
         let task = tokio::spawn(serve(
             listener,
-            config,
-            tls,
+            runtime.clone(),
             user.into_bytes(),
             pass.into_bytes(),
             receive,
             health.clone(),
         ));
-        let live = Live { raw: raw.to_string(), state, health, task, cancel };
+        let live = Live { raw: raw.to_string(), state, health, runtime, task, cancel };
         let snapshot = live.snapshot();
         *active = Some(live);
         Ok(snapshot)
@@ -328,13 +435,18 @@ impl Vpn {
 
 async fn serve(
     listener: TcpListener,
-    config: Arc<Config>,
-    tls: Arc<reality_tls::ClientConfig>,
+    runtime: Arc<UpstreamRuntime>,
     user: Vec<u8>,
     pass: Vec<u8>,
     mut cancel: tokio::sync::watch::Receiver<bool>,
     health: Arc<Mutex<DialHealth>>,
 ) {
+    let warmup = if let UpstreamRuntime::Balancer(b) = &*runtime {
+        let b = b.clone();
+        Some(tokio::spawn(async move { b.warmup().await }))
+    } else {
+        None
+    };
     let credentials = Arc::new((user, pass));
     let udp_limit = Arc::new(tokio::sync::Semaphore::new(32));
     let mut connections = JoinSet::new();
@@ -346,12 +458,16 @@ async fn serve(
             accepted = listener.accept() => {
                 let Ok((socket, _)) = accepted else { break };
                 if connections.len() >= 64 { drop(socket); continue; }
-                connections.spawn(connection(socket, config.clone(), tls.clone(), credentials.clone(), udp_limit.clone(), health.clone()));
+                connections.spawn(connection(socket, runtime.clone(), credentials.clone(), udp_limit.clone(), health.clone()));
             }
         }
     }
+    if let Some(w) = warmup {
+        w.abort();
+    }
     drop(listener);
     connections.shutdown().await;
+    runtime.close();
 }
 
 fn log_dial_error(msg: &str) {
@@ -368,8 +484,7 @@ fn log_dial_error(msg: &str) {
 
 async fn connection(
     mut socket: TcpStream,
-    config: Arc<Config>,
-    tls: Arc<reality_tls::ClientConfig>,
+    runtime: Arc<UpstreamRuntime>,
     credentials: Arc<(Vec<u8>, Vec<u8>)>,
     udp_limit: Arc<tokio::sync::Semaphore>,
     health: Arc<Mutex<DialHealth>>,
@@ -378,26 +493,22 @@ async fn connection(
         protocol::socks_handshake(&mut socket, &credentials.0, &credentials.1)).await else { return; };
     let target = match request {
         protocol::Request::Associate(target) => {
-            if !config.supports_udp() {
+            if !runtime.supports_udp() {
                 let _ = protocol::socks_reply(&mut socket, 7).await;
                 return;
             }
-            let _ = udp::associate(socket, target, config, tls, udp_limit).await;
+            runtime.associate_udp(socket, target, udp_limit).await;
             return;
         }
         protocol::Request::Connect(target) => target,
     };
     let setup = async {
-        let upstream = match transport::dial(&config, tls, &target).await {
+        let upstream = match runtime.dial_tcp(&target).await {
             Ok(io) => { health.lock().unwrap().record("setup_ok"); io }
             Err(e) => {
                 health.lock().unwrap().record("setup_failed");
                 // Та же подсказка, что при проверке узла: в журнале видят именно эту строку (#413).
-                let hint = if e.to_string().contains("certificate_name_mismatch") && config.verify_names.is_empty() && config.pinned_sha256.is_empty() {
-                    format!(". {NAME_MISMATCH_HINT}")
-                } else {
-                    String::new()
-                };
+                let hint = runtime.hint_for_error(&e.to_string());
                 log_dial_error(&format!("сбой подключения: {e}{hint}"));
                 let _ = protocol::socks_reply(&mut socket, 5).await;
                 return Err(e);

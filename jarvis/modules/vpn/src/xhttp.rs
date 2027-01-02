@@ -213,7 +213,7 @@ impl Drop for ConnectionTask {
 
 pub(crate) async fn connect(config: &Config, target: &Target, io: BoxIo) -> io::Result<BoxIo> {
     let settings = config.xhttp.as_ref().ok_or_else(|| io::Error::other("[xhttp] unsupported transport configuration"))?;
-    if !config.tls {
+    if !config.tls && config.reality.is_none() {
         return Err(io::Error::other("[xhttp] unsupported transport configuration"));
     }
     let (client, connection) = client::handshake(io).await.map_err(|_| io::Error::other("[xhttp] HTTP/2 handshake failed"))?;
@@ -222,17 +222,16 @@ pub(crate) async fn connect(config: &Config, target: &Target, io: BoxIo) -> io::
         return connect_stream_one(client, connection_task, settings, target, &config.uuid).await;
     }
     let session = session_id()?;
-    let referer = referer(settings)?;
     let get_uri = request_uri(settings, &session, None)?;
     let mut client = client;
     std::future::poll_fn(|cx| client.poll_ready(cx)).await.map_err(|_| io::Error::other("[xhttp] HTTP/2 connection closed"))?;
-    let request = Request::builder()
+    let mut request = Request::builder()
         .version(Version::HTTP_2)
         .method(Method::GET)
         .uri(get_uri)
-        .header(header::REFERER, &referer)
         .body(())
         .map_err(|_| io::Error::other("[xhttp] invalid request"))?;
+    apply_packet_headers(&mut request, settings)?;
     let (response, _) = client.send_request(request, true).map_err(|_| io::Error::other("[xhttp] GET request failed"))?;
     let response = response.await.map_err(|_| io::Error::other("[xhttp] GET response failed"))?;
     let body = checked_response(response)?;
@@ -450,19 +449,69 @@ fn request_uri(config: &XhttpConfig, session: &str, sequence: Option<u64>) -> io
         .map_err(|_| io::Error::other("[xhttp] invalid request target"))
 }
 
-fn referer(config: &XhttpConfig) -> io::Result<http::HeaderValue> {
+fn apply_packet_headers(request: &mut Request<()>, config: &XhttpConfig) -> io::Result<()> {
     let separator = if config.query.is_empty() { "?" } else { "&" };
     let query = if config.query.is_empty() { String::new() } else { format!("?{}", config.query) };
-    let padding = random_padding()?;
-    let url = format!("https://{}{path}{query}{separator}x_padding={padding}", config.authority, path = config.path);
-    http::HeaderValue::from_str(&url).map_err(|_| io::Error::other("[xhttp] invalid Referer"))
-}
-
-fn random_padding() -> io::Result<String> {
-    let mut random = [0; 4];
-    getrandom::fill(&mut random).map_err(|_| io::Error::other("[xhttp] padding generation failed"))?;
-    let length = 100 + (u32::from_be_bytes(random) % 901) as usize;
-    Ok("X".repeat(length))
+    let padding = padding_value(config)?;
+    let mut padding_header = if padding.is_empty() {
+        None
+    } else if !config.extra.padding_obfs_mode {
+        let url = format!(
+            "https://{}{path}{query}{separator}{}={padding}",
+            config.authority,
+            config.extra.padding_key,
+            path = config.path
+        );
+        Some((
+            header::REFERER.clone(),
+            HeaderValue::from_str(&url).map_err(|_| io::Error::other("[xhttp] invalid Referer"))?,
+        ))
+    } else {
+        match config.extra.padding_placement {
+            XhttpPaddingPlacement::QueryInHeader => {
+                let mut url = request.uri().to_string();
+                append_query_pair(&mut url, &config.extra.padding_key, &padding);
+                let value = HeaderValue::from_str(&url)
+                    .map_err(|_| io::Error::other("[xhttp] invalid padding URL"))?;
+                Some((config.extra.padding_header.clone(), value))
+            }
+            XhttpPaddingPlacement::Query => {
+                let mut path_and_query = format!(
+                    "{}{}",
+                    request.uri().path(),
+                    request
+                        .uri()
+                        .query()
+                        .map(|q| format!("?{q}"))
+                        .unwrap_or_default()
+                );
+                append_query_pair(&mut path_and_query, &config.extra.padding_key, &padding);
+                let uri = Uri::from_str(&format!("https://{}{}", config.authority, path_and_query))
+                    .map_err(|_| io::Error::other("[xhttp] invalid padded URI"))?;
+                *request.uri_mut() = uri;
+                None
+            }
+            XhttpPaddingPlacement::Header => Some((
+                config.extra.padding_header.clone(),
+                HeaderValue::from_str(&padding)
+                    .map_err(|_| io::Error::other("[xhttp] invalid padding header"))?,
+            )),
+            XhttpPaddingPlacement::Cookie => None,
+        }
+    };
+    let headers = request.headers_mut();
+    for (name, value) in &config.extra.headers {
+        headers.insert(name.clone(), value.clone());
+    }
+    if !padding.is_empty()
+        && config.extra.padding_obfs_mode
+        && config.extra.padding_placement == XhttpPaddingPlacement::Cookie
+    {
+        append_cookie(headers, &config.extra.padding_key, &padding)?;
+    } else if let Some((name, value)) = padding_header.take() {
+        headers.insert(name, value);
+    }
+    Ok(())
 }
 
 fn random_range(min: usize, max: usize) -> io::Result<usize> {
@@ -595,15 +644,14 @@ fn checked_response(response: Response<h2::RecvStream>) -> io::Result<h2::RecvSt
 async fn send_packet(client: &mut SendRequest<Bytes>, config: &XhttpConfig, session: &str, sequence: u64, packet: &[u8]) -> io::Result<()> {
     std::future::poll_fn(|cx| client.poll_ready(cx)).await.map_err(|_| io::Error::other("[xhttp] HTTP/2 connection closed"))?;
     let uri = request_uri(config, session, Some(sequence))?;
-    let referer = referer(config)?;
-    let request = Request::builder()
+    let mut request = Request::builder()
         .version(Version::HTTP_2)
         .method(Method::POST)
         .uri(uri)
         .header(header::CONTENT_LENGTH, packet.len())
-        .header(header::REFERER, referer)
         .body(())
         .map_err(|_| io::Error::other("[xhttp] invalid upload request"))?;
+    apply_packet_headers(&mut request, config)?;
     let (response, mut body) = client.send_request(request, false).map_err(|_| io::Error::other("[xhttp] POST request failed"))?;
     body.send_data(Bytes::copy_from_slice(packet), true).map_err(|_| io::Error::other("[xhttp] POST upload failed"))?;
     let response = response.await.map_err(|_| io::Error::other("[xhttp] POST response failed"))?;

@@ -233,7 +233,11 @@ pub(crate) fn client(config: &Config) -> Result<tls::ClientConnection, String> {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Verifier(context.clone())))
         .with_no_client_auth();
-    settings.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    settings.alpn_protocols = if config.xhttp.is_some() {
+        vec![b"h2".to_vec()]
+    } else {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    };
     settings.resumption = tls::client::Resumption::disabled();
     if !matches!(
         config.fingerprint,

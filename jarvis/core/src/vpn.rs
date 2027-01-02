@@ -292,7 +292,7 @@ fn failover_candidates(s: &crate::settings::Settings) -> Vec<String> {
 
 async fn probe_node(provider: &crate::plugins::Runtime, link: &str) -> Option<bool> {
     let value = provider.request("vpn.probe", json!({"link": link, "timeout_ms": 4500}), Duration::from_secs(6)).await.ok()?;
-    if value["mode"] != "vless" {
+    if !matches!(value["mode"].as_str(), Some("vless" | "hysteria2" | "balancer")) {
         return None;
     }
     Some(value["ok"].as_bool()? && value["code"] == 204)

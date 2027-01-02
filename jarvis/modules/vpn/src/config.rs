@@ -9,8 +9,29 @@ pub(crate) struct ProxyAuth {
     pub pass: String,
 }
 
+pub(crate) struct Hy2Config {
+    pub auth: String,
+    pub obfs_salamander: Option<String>,
+    pub mport: Vec<(u16, u16)>,
+    pub down_mbps: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BalancerStrategy {
+    LeastLoad,
+    Fallback,
+}
+
+pub(crate) struct BalancerConfig {
+    pub strategy: BalancerStrategy,
+    pub primary: Vec<Config>,
+    pub fallback: Vec<Config>,
+}
+
 pub(crate) enum Upstream {
     Vless,
+    Hysteria2(Hy2Config),
+    Balancer(BalancerConfig),
     Socks5 { auth: Option<ProxyAuth> },
     Http { auth: Option<ProxyAuth> },
 }
@@ -477,19 +498,38 @@ fn is_forbidden_http2_header(name: &HeaderName) -> bool {
     )
 }
 
-fn parse_xhttp_extra(raw: &str, stream_one: bool) -> Result<XhttpExtra, String> {
+fn parse_xhttp_extra(
+    raw: &str,
+    stream_one: bool,
+    x_padding_bytes: &str,
+) -> Result<XhttpExtra, String> {
     let mut extra = XhttpExtra::default();
+    if !x_padding_bytes.is_empty() {
+        let range = parse_extra_range_string(
+            x_padding_bytes,
+            0,
+            8192,
+            XhttpExtraErrorCategory::Padding,
+        )
+        .map_err(xhttp_extra_error)?;
+        extra.padding_bytes = if range == (0, 0) {
+            (100, 1000)
+        } else {
+            (range.0 as usize, range.1 as usize)
+        };
+    }
     if raw.is_empty() {
         return Ok(extra);
     }
-    if !stream_one {
-        return Err("Дополнительные параметры XHTTP не поддерживаются".into());
-    }
-    parse_xhttp_stream_one_extra(raw, &mut extra).map_err(xhttp_extra_error)?;
+    parse_xhttp_stream_one_extra(raw, stream_one, &mut extra).map_err(xhttp_extra_error)?;
     Ok(extra)
 }
 
-fn parse_xhttp_stream_one_extra(raw: &str, extra: &mut XhttpExtra) -> XhttpExtraResult<()> {
+fn parse_xhttp_stream_one_extra(
+    raw: &str,
+    stream_one: bool,
+    extra: &mut XhttpExtra,
+) -> XhttpExtraResult<()> {
     let value: Value = serde_json::from_str(raw).map_err(|_| XhttpExtraErrorCategory::Shape)?;
     if value.is_null() {
         return Ok(());
@@ -687,8 +727,14 @@ fn parse_xhttp_stream_one_extra(raw: &str, extra: &mut XhttpExtra) -> XhttpExtra
         }
     }
     if optional_extra_string(&object, "mode", XhttpExtraErrorCategory::RequestFraming)?
-        .filter(|mode| !mode.is_empty())
-        .is_some_and(|mode| mode != "stream-one")
+        .filter(|mode| !mode.is_empty() && mode != "auto")
+        .is_some_and(|mode| {
+            if stream_one {
+                mode != "stream-one"
+            } else {
+                mode != "packet-up"
+            }
+        })
     {
         return Err(XhttpExtraErrorCategory::RequestFraming);
     }
@@ -771,12 +817,19 @@ fn parse_fragment_name(url: &url::Url) -> String {
 
 impl Config {
     pub fn supports_udp(&self) -> bool {
-        matches!(self.upstream, Upstream::Vless) && self.xhttp.is_none()
+        match &self.upstream {
+            Upstream::Vless => self.xhttp.is_none(),
+            Upstream::Hysteria2(_) => true,
+            Upstream::Balancer(b) => b.primary.iter().chain(&b.fallback).any(Config::supports_udp),
+            Upstream::Socks5 { .. } | Upstream::Http { .. } => false,
+        }
     }
 
     pub fn probe_mode(&self) -> &'static str {
         match &self.upstream {
             Upstream::Vless => "vless",
+            Upstream::Hysteria2(_) => "hysteria2",
+            Upstream::Balancer(_) => "balancer",
             Upstream::Socks5 { .. } => "socks5",
             Upstream::Http { .. } if self.tls => "https",
             Upstream::Http { .. } => "http",
@@ -784,38 +837,237 @@ impl Config {
     }
 
     pub fn redacted_secrets(&self) -> Vec<&str> {
-        let mut out = Vec::with_capacity(3);
-        if !self.host.is_empty() {
-            out.push(self.host.as_str());
-        }
-        if let Upstream::Socks5 { auth: Some(auth) } | Upstream::Http { auth: Some(auth) } =
-            &self.upstream
-        {
-            if !auth.user.is_empty() {
-                out.push(auth.user.as_str());
+        let mut out = Vec::with_capacity(4);
+        match &self.upstream {
+            Upstream::Balancer(b) => {
+                for c in b.primary.iter().chain(&b.fallback) {
+                    out.extend(c.redacted_secrets());
+                }
             }
-            if !auth.pass.is_empty() {
-                out.push(auth.pass.as_str());
+            other => {
+                if !self.host.is_empty() {
+                    out.push(self.host.as_str());
+                }
+                match other {
+                    Upstream::Socks5 { auth: Some(auth) }
+                    | Upstream::Http { auth: Some(auth) } => {
+                        if !auth.user.is_empty() {
+                            out.push(auth.user.as_str());
+                        }
+                        if !auth.pass.is_empty() {
+                            out.push(auth.pass.as_str());
+                        }
+                    }
+                    Upstream::Hysteria2(hy2) => {
+                        if !hy2.auth.is_empty() {
+                            out.push(hy2.auth.as_str());
+                        }
+                        if let Some(obfs) = &hy2.obfs_salamander
+                            && !obfs.is_empty()
+                        {
+                            out.push(obfs.as_str());
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         out.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        out.dedup();
         out
     }
 
     pub fn parse(raw: &str) -> Result<Self, String> {
         let invalid = || {
-            "Неверная ссылка VPN или прокси (поддерживаются vless://, socks5://, http://, https://)"
+            "Неверная ссылка VPN или прокси (поддерживаются vless://, hysteria2://, hy2://, socks5://, http://, https://)"
                 .to_string()
         };
-        if raw.len() > 16 * 1024 {
+        let trimmed = raw.trim();
+        if trimmed.len() > 64 * 1024 {
             return Err(invalid());
         }
-        let url = url::Url::parse(raw).map_err(|_| invalid())?;
+        if trimmed.starts_with('{') {
+            return Self::parse_balancer(trimmed);
+        }
+        if trimmed.len() > 16 * 1024 {
+            return Err(invalid());
+        }
+        let url = url::Url::parse(trimmed).map_err(|_| invalid())?;
         match url.scheme() {
             "vless" => Self::parse_vless(url),
+            "hy2" | "hysteria2" => Self::parse_hysteria2(url),
             "socks5" | "socks5h" | "http" | "https" => Self::parse_proxy(url),
             _ => Err(invalid()),
         }
+    }
+
+    fn parse_balancer(raw: &str) -> Result<Self, String> {
+        let value: Value =
+            serde_json::from_str(raw).map_err(|_| "Неверный формат балансировщика VPN")?;
+        if value.get("type").and_then(Value::as_str) != Some("balancer") {
+            return Err("Неподдерживаемый JSON-профиль VPN".into());
+        }
+        let name: String = value
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("Автовыбор")
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
+        let strategy = match value.get("strategy").and_then(Value::as_str).unwrap_or("least_load") {
+            "fallback" => BalancerStrategy::Fallback,
+            _ => BalancerStrategy::LeastLoad,
+        };
+        let parse_list = |key: &str, budget: &mut usize| -> Result<Vec<Config>, String> {
+            let Some(arr) = value.get(key) else {
+                return Ok(Vec::new());
+            };
+            let arr = arr
+                .as_array()
+                .ok_or("Неверный список серверов балансировщика")?;
+            let mut out = Vec::new();
+            for item in arr {
+                let Some(link) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if link.starts_with('{') {
+                    return Err("Вложенные балансировщики не поддерживаются".into());
+                }
+                if *budget >= 64 {
+                    break;
+                }
+                if let Ok(cfg) = Self::parse(link) {
+                    *budget += 1;
+                    out.push(cfg);
+                }
+            }
+            Ok(out)
+        };
+        let mut budget = 0usize;
+        let primary = parse_list("primary", &mut budget)?;
+        let fallback = parse_list("fallback", &mut budget)?;
+        if primary.is_empty() && fallback.is_empty() {
+            return Err("В балансировщике нет ни одного поддерживаемого сервера".into());
+        }
+        let (primary, fallback) = if primary.is_empty() {
+            (fallback, Vec::new())
+        } else {
+            (primary, fallback)
+        };
+        let first = &primary[0];
+        Ok(Self {
+            host: first.host.clone(),
+            port: first.port,
+            uuid: [0; 16],
+            tls: false,
+            insecure: false,
+            server_name: String::new(),
+            pinned_sha256: Vec::new(),
+            verify_names: Vec::new(),
+            websocket: false,
+            xhttp: None,
+            ws_host: String::new(),
+            ws_path: String::new(),
+            name,
+            reality: None,
+            vision: false,
+            flow: String::new(),
+            fingerprint: Fingerprint::Rustls,
+            upstream: Upstream::Balancer(BalancerConfig {
+                strategy,
+                primary,
+                fallback,
+            }),
+        })
+    }
+
+    fn parse_hysteria2(url: url::Url) -> Result<Self, String> {
+        let invalid = || "Неверная ссылка Hysteria2".to_string();
+        if !matches!(url.path(), "" | "/") {
+            return Err("В ссылке Hysteria2 не должно быть пути".into());
+        }
+        let host = parse_host(&url, "Неверная ссылка Hysteria2")?;
+        let port = url
+            .port()
+            .or(Some(443))
+            .filter(|p| *p > 0)
+            .ok_or("В ссылке Hysteria2 нужен порт 1–65535")?;
+        let user = percent_decode_str(url.username())
+            .decode_utf8()
+            .map_err(|_| invalid())?;
+        let auth = match url.password() {
+            Some(p) => {
+                let pass = percent_decode_str(p).decode_utf8().map_err(|_| invalid())?;
+                format!("{user}:{pass}")
+            }
+            None => user.into_owned(),
+        };
+        if auth.is_empty() || auth.len() > 1024 || auth.chars().any(char::is_control) {
+            return Err("В ссылке Hysteria2 нужен пароль авторизации".into());
+        }
+        let query = parse_query_map(&url, "Повторяющийся параметр Hysteria2")?;
+        let get = |k: &str| query.get(k).map(String::as_str).unwrap_or("");
+        let insecure = parse_insecure_flag(get("allowInsecure"), get("insecure"))?;
+        let server_name = [get("sni"), get("peer"), host.as_str()]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap()
+            .to_string();
+        reality_tls::pki_types::ServerName::try_from(server_name.clone())
+            .map_err(|_| "Неверный SNI Hysteria2")?;
+        let pin_raw = [get("pinSHA256"), get("pcs")]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or("");
+        let pinned_sha256 = parse_hy2_pins(pin_raw)?;
+        let verify_names = parse_verify_names(get("vcn"))?;
+        let mut obfs_salamander = match get("obfs").to_ascii_lowercase().as_str() {
+            "" | "none" => None,
+            "salamander" => {
+                let pw = get("obfs-password");
+                if pw.is_empty() || pw.len() > 512 {
+                    return Err("Для obfs=salamander нужен obfs-password".into());
+                }
+                Some(pw.to_string())
+            }
+            _ => return Err("Hysteria2 поддерживает только obfs=salamander".into()),
+        };
+        if obfs_salamander.is_none() && !get("fm").is_empty() {
+            obfs_salamander = extract_fm_salamander(get("fm"))?;
+        }
+        let mport_raw = [get("mport"), get("ports")]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or("");
+        let mport = parse_mport(mport_raw)?;
+        let down_mbps = parse_mbps(get("downmbps")).or_else(|| parse_mbps(get("down"))).unwrap_or(0);
+        let name = parse_fragment_name(&url);
+        Ok(Self {
+            upstream: Upstream::Hysteria2(Hy2Config {
+                auth,
+                obfs_salamander,
+                mport,
+                down_mbps,
+            }),
+            host,
+            port,
+            uuid: [0; 16],
+            tls: true,
+            insecure,
+            server_name,
+            pinned_sha256,
+            verify_names,
+            websocket: false,
+            xhttp: None,
+            ws_host: String::new(),
+            ws_path: String::new(),
+            name,
+            reality: None,
+            vision: false,
+            flow: String::new(),
+            fingerprint: Fingerprint::Rustls,
+        })
     }
 
     fn parse_proxy(url: url::Url) -> Result<Self, String> {
@@ -952,24 +1204,25 @@ impl Config {
         let (websocket, xhttp) = match get("type") {
             "" | "tcp" | "raw" => (false, false),
             "ws" => (true, false),
-            "xhttp" => (false, true),
+            "xhttp" | "splithttp" => (false, true),
             _ => return Err("Rust VPN пока поддерживает только TCP, WebSocket и XHTTP".into()),
-        };
-        let stream_one = if xhttp {
-            match get("mode") {
-                "" | "auto" | "packet-up" => false,
-                "stream-one" => true,
-                "stream-up" => return Err("Режим XHTTP stream-up не поддерживается".into()),
-                _ => return Err("Неверный режим XHTTP".into()),
-            }
-        } else {
-            false
         };
         let tls = match get("security") {
             "" | "none" => false,
             "tls" => true,
             "reality" => true,
             _ => return Err("Неизвестный режим защиты VLESS".into()),
+        };
+        let stream_one = if xhttp {
+            match get("mode") {
+                "" | "auto" => get("security") == "reality",
+                "packet-up" => false,
+                "stream-one" => true,
+                "stream-up" => return Err("Режим XHTTP stream-up не поддерживается".into()),
+                _ => return Err("Неверный режим XHTTP".into()),
+            }
+        } else {
+            false
         };
         let vision = match get("flow") {
             "" => false,
@@ -986,9 +1239,6 @@ impl Config {
             };
             if websocket {
                 return Err("REALITY требует TCP".into());
-            }
-            if xhttp {
-                return Err("XHTTP требует обычный TLS".into());
             }
             if get("sni").is_empty() && get("peer").is_empty() {
                 return Err("Для REALITY нужен SNI".into());
@@ -1020,14 +1270,11 @@ impl Config {
             None
         };
         if xhttp {
-            if !tls || reality.is_some() {
-                return Err("XHTTP требует обычный TLS".into());
+            if !tls {
+                return Err("XHTTP требует TLS или REALITY".into());
             }
             if !get("serviceName").is_empty() {
                 return Err("serviceName не используется в XHTTP".into());
-            }
-            if !get("pbk").is_empty() || !get("sid").is_empty() || !get("pqv").is_empty() {
-                return Err("Параметры REALITY нельзя использовать с XHTTP".into());
             }
             if !get("ed").is_empty() {
                 return Err("Параметр ed не поддерживается в XHTTP".into());
@@ -1067,7 +1314,9 @@ impl Config {
             return Err("Неподдерживаемые параметры защиты или заголовка VLESS".into());
         }
         let has_transport_metadata = !get("serviceName").is_empty() || !get("mode").is_empty();
-        if has_transport_metadata && (websocket || get("security") != "tls") {
+        if has_transport_metadata
+            && (websocket || (get("security") != "tls" && !(xhttp && reality.is_some())))
+        {
             return Err("Этот транспорт VLESS ещё не перенесён в Rust VPN".into());
         }
         // WebSocket needs HTTP/1.1; a raw byte tunnel must not negotiate an outer HTTP/2 session.
@@ -1193,7 +1442,7 @@ impl Config {
             {
                 return Err("Неверный путь XHTTP".into());
             }
-            let extra = parse_xhttp_extra(get("extra"), stream_one)?;
+            let extra = parse_xhttp_extra(get("extra"), stream_one, get("x_padding_bytes"))?;
             Some(XhttpConfig {
                 authority,
                 path,
@@ -1250,6 +1499,42 @@ impl Config {
                 }
                 info
             }
+            Upstream::Hysteria2(hy2) => {
+                let mut info = json!({
+                    "host": self.host,
+                    "port": self.port,
+                    "name": self.name,
+                    "network": "hysteria2",
+                    "security": "tls",
+                    "flow": "",
+                    "fingerprint": "",
+                });
+                if hy2.obfs_salamander.is_some() {
+                    info["obfs"] = json!("salamander");
+                }
+                info
+            }
+            Upstream::Balancer(b) => {
+                let mut protocols: Vec<&'static str> = b
+                    .primary
+                    .iter()
+                    .chain(&b.fallback)
+                    .map(Config::probe_mode)
+                    .collect();
+                protocols.sort_unstable();
+                protocols.dedup();
+                json!({
+                    "host": self.host,
+                    "port": self.port,
+                    "name": self.name,
+                    "network": "balancer",
+                    "security": "auto",
+                    "flow": "",
+                    "fingerprint": "",
+                    "candidates": b.primary.len() + b.fallback.len(),
+                    "protocols": protocols,
+                })
+            }
             Upstream::Socks5 { auth } => json!({
                 "host": self.host,
                 "port": self.port,
@@ -1272,12 +1557,110 @@ impl Config {
     }
 }
 
+fn parse_hy2_pins(raw: &str) -> Result<Vec<[u8; 32]>, String> {
+    let mut pins = Vec::new();
+    for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let stripped = item
+            .strip_prefix("sha256/")
+            .or_else(|| item.strip_prefix("SHA256/"))
+            .unwrap_or(item);
+        let hex_only = stripped.replace(':', "");
+        let mut hash = [0u8; 32];
+        if hex::decode_to_slice(&hex_only, &mut hash).is_ok() {
+            pins.push(hash);
+            continue;
+        }
+        use base64::{
+            Engine,
+            engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
+        };
+        let bytes = STANDARD
+            .decode(stripped)
+            .or_else(|_| STANDARD_NO_PAD.decode(stripped))
+            .or_else(|_| URL_SAFE.decode(stripped))
+            .or_else(|_| URL_SAFE_NO_PAD.decode(stripped))
+            .map_err(|_| "Неверный pinSHA256 Hysteria2".to_string())?;
+        let arr: [u8; 32] = bytes
+            .try_into()
+            .map_err(|_| "pinSHA256 Hysteria2 должен быть 32 байта".to_string())?;
+        pins.push(arr);
+    }
+    Ok(pins)
+}
+
+fn parse_mport(raw: &str) -> Result<Vec<(u16, u16)>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((a, b)) = part.split_once('-') {
+            let start: u16 = a
+                .trim()
+                .parse()
+                .map_err(|_| "Неверный диапазон mport Hysteria2")?;
+            let end: u16 = b
+                .trim()
+                .parse()
+                .map_err(|_| "Неверный диапазон mport Hysteria2")?;
+            if start == 0 || end == 0 || start > end {
+                return Err("Неверный диапазон mport Hysteria2".into());
+            }
+            out.push((start, end));
+        } else {
+            let p: u16 = part
+                .parse()
+                .map_err(|_| "Неверный порт mport Hysteria2")?;
+            if p == 0 {
+                return Err("Неверный порт mport Hysteria2".into());
+            }
+            out.push((p, p));
+        }
+        if out.len() >= 16 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn parse_mbps(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let digits: String = trimmed.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse::<u64>().ok().filter(|v| *v > 0)
+}
+
+fn extract_fm_salamander(raw: &str) -> Result<Option<String>, String> {
+    let Ok(val) = serde_json::from_str::<Value>(raw) else {
+        return Ok(None);
+    };
+    let Some(udp) = val.get("udp").and_then(Value::as_array) else {
+        return Ok(None);
+    };
+    for entry in udp {
+        let kind = entry
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if kind == "salamander"
+            && let Some(pw) = entry
+                .get("settings")
+                .and_then(|s| s.get("password"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && s.len() <= 512)
+        {
+            return Ok(Some(pw.to_string()));
+        }
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod xhttp_extra_tests {
     use super::*;
 
     fn assert_xhttp_error_category(raw: &str, category: XhttpExtraErrorCategory) {
-        let error = match parse_xhttp_extra(raw, true) {
+        let error = match parse_xhttp_extra(raw, true, "") {
             Ok(_) => panic!("invalid XHTTP extras accepted"),
             Err(error) => error,
         };
@@ -1293,6 +1676,7 @@ mod xhttp_extra_tests {
         let extra = parse_xhttp_extra(
             r#"{"HEADERS":{"x-test":"ok"},"X_Padding_Bytes":{"FROM":128,"TO":"256"},"NoGRPCHeader":true,"uplinkHTTPMethod":"POST","uplinkDataPlacement":"body"}"#,
             true,
+            "",
         )
         .unwrap();
         assert_eq!(extra.headers[0].0, HeaderName::from_static("x-test"));
@@ -1329,6 +1713,7 @@ mod xhttp_extra_tests {
                 "xPaddingPlacement": "queryInHeader"
             }"#,
             true,
+            "",
         )
         .unwrap();
         assert_eq!(extra.padding_bytes, (100, 1000));
@@ -1350,9 +1735,9 @@ mod xhttp_extra_tests {
             ),
             Ok((i32::MIN as i64, i32::MIN as i64))
         );
-        assert!(parse_xhttp_extra(r#"{"sessionIDLength":-1}"#, true).is_ok());
+        assert!(parse_xhttp_extra(r#"{"sessionIDLength":-1}"#, true, "").is_ok());
         assert_eq!(
-            parse_xhttp_extra(r#"{"xPaddingBytes":0}"#, true)
+            parse_xhttp_extra(r#"{"xPaddingBytes":0}"#, true, "")
                 .unwrap()
                 .padding_bytes,
             (100, 1000)
@@ -1463,15 +1848,21 @@ mod xhttp_extra_tests {
     }
 
     #[test]
-    fn packet_up_rejects_explicit_extras_as_before() {
+    fn packet_up_accepts_valid_extras_and_rejects_mismatched_mode() {
         for extra in [
             "null",
             "{}",
             r#"{"headers":{"x-test":"ok"}}"#,
             r#"{"xPaddingBytes":0}"#,
+            r#"{"mode":"auto","xPaddingBytes":"100-1000","xmux":{"maxConnections":"2"}}"#,
         ] {
-            assert!(parse_xhttp_extra(extra, false).is_err(), "accepted {extra}");
+            assert!(parse_xhttp_extra(extra, false, "").is_ok(), "rejected {extra}");
         }
+        assert!(parse_xhttp_extra(r#"{"mode":"stream-one"}"#, false, "").is_err());
+        assert_eq!(
+            parse_xhttp_extra("", false, "128-256").unwrap().padding_bytes,
+            (128, 256)
+        );
     }
 
     #[test]
@@ -1490,7 +1881,7 @@ mod xhttp_extra_tests {
         ] {
             let extra = format!(r#"{{"headers":{{"{header}":"value"}}}}"#);
             assert!(
-                parse_xhttp_extra(&extra, true).is_err(),
+                parse_xhttp_extra(&extra, true, "").is_err(),
                 "forbidden header accepted"
             );
         }
@@ -1498,6 +1889,7 @@ mod xhttp_extra_tests {
             parse_xhttp_extra(
                 r#"{"xPaddingObfsMode":true,"headers":{"x-padding":"user"}}"#,
                 true,
+                "",
             )
             .is_err()
         );
@@ -1505,12 +1897,14 @@ mod xhttp_extra_tests {
             parse_xhttp_extra(
                 r#"{"xPaddingObfsMode":true,"xPaddingHeader":"Content-Type"}"#,
                 true,
+                "",
             )
             .is_err()
         );
         let content_type = parse_xhttp_extra(
             r#"{"headers":{"Content-Type":"application/custom"},"noGRPCHeader":true}"#,
             true,
+            "",
         )
         .unwrap();
         assert!(content_type.no_grpc_header);
@@ -1529,6 +1923,7 @@ mod xhttp_extra_tests {
                 }
             }"#,
             true,
+            "",
         )
         .unwrap();
         assert_eq!(extra.headers.len(), 1);

@@ -90,7 +90,7 @@
     if (adding) return;
     const source = (manual ? linkList : url).trim();
     if (!source) {
-      toast(manual ? "Вставьте ссылки VLESS, по одной на строку" : "Вставьте URL подписки", true);
+      toast(manual ? "Вставьте ссылки VLESS или Hysteria2, по одной на строку" : "Вставьте URL подписки", true);
       return;
     }
     adding = true;
@@ -240,14 +240,14 @@
           Подписка
         </button>
         <button type="button" role="tab" aria-selected={manual} class:on={manual} disabled={adding} onclick={() => (manual = true)}>
-          Ссылки VLESS
+          Ссылки
         </button>
       </div>
     </div>
     <div class={styles.addRow}>
       {#if manual}
-        <textarea bind:value={linkList} rows="3" maxlength="16384" placeholder="По одной ссылке VLESS на строку"
-          autocomplete="off" spellcheck="false" aria-label="Ссылки VLESS" disabled={adding}></textarea>
+        <textarea bind:value={linkList} rows="3" maxlength="16384" placeholder="По одной ссылке VLESS или Hysteria2 на строку"
+          autocomplete="off" spellcheck="false" aria-label="Ссылки VPN" disabled={adding}></textarea>
       {:else}<input
         type="text"
         bind:value={url}
@@ -302,7 +302,7 @@
             <div class={styles.subInfo}>
               <div class={styles.subTitle}>
                 <b>{sub.name}</b>
-                <span class={styles.pill}>{sub.supported ?? nodes.length} / {sub.count ?? nodes.length} VLESS</span>
+                <span class={styles.pill}>{sub.supported ?? nodes.length} / {sub.count ?? nodes.length}</span>
               </div>
               <small class={styles.subMeta}>
                 {#if sub.manual}Свои ссылки{:else}{sub.url_masked}{#if sub.updated_at} · обновлено {formatUpdated(sub.updated_at)}{/if}{/if}
@@ -395,7 +395,11 @@
                       {/if}
                     </div>
                     <small class={styles.nodeMeta}>
-                      {node.host}:{node.port} · {node.network || "tcp"} + {node.security || "none"}{#if node.sni} · {node.sni}{/if}
+                      {#if node.network === "balancer"}
+                        Автовыбор · {node.host}
+                      {:else}
+                        {node.host}:{node.port} · {node.network || "tcp"} + {node.security || "none"}{#if node.sni} · {node.sni}{/if}
+                      {/if}
                     </small>
                     {#if !node.supported && node.error}
                       <span class={styles.nodeErr}>{node.error}</span>

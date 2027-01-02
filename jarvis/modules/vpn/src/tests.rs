@@ -1,6 +1,7 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const UUID: &str = "00112233-4455-6677-8899-aabbccddeeff";
+mod hy2_and_balancer;
 mod peer;
 mod pinning;
 mod proxy;
@@ -161,7 +162,8 @@ fn xhttp_parses_supported_tls_h2_modes() {
     let default_xhttp = default.xhttp.as_ref().unwrap();
     assert_eq!(default_xhttp.path, "/");
     assert_eq!(default_xhttp.authority, "vpn.example.org");
-    assert!(Config::parse(&format!("{base}&extra=%7B%7D")).is_err());
+    assert!(Config::parse(&format!("{base}&extra=%7B%7D")).is_ok());
+    assert!(Config::parse(&format!("{base}&extra=not-json")).is_err());
 
     let standard_extra = "%7B%22futureExtraFieldForTest%22%3A%7B%22opaque%22%3Atrue%7D%2C%22NoSSEHeader%22%3Atrue%2C%22Xmux%22%3A%7B%22futureXmuxOptionForTest%22%3A%22opaque%22%2C%22MaxConcurrency%22%3A%7B%22from%22%3A2%2C%22to%22%3A4%7D%7D%2C%22downloadSettings%22%3Anull%7D";
     let stream_one_with_extra =

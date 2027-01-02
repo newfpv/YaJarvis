@@ -302,7 +302,7 @@ pub async fn add_subscription(State(app): State<App>, Json(input): Json<Value>) 
     let links = input["links"].as_str().unwrap_or("").trim();
     let manual = !links.is_empty();
     if manual && !url.is_empty() {
-        return bad("Укажите URL подписки или список ссылок VLESS");
+        return bad("Укажите URL подписки или список ссылок VLESS / Hysteria2");
     }
     let custom_name = input
         .get("name")
@@ -747,6 +747,12 @@ async fn probe_sub_node(
             }
             Err(_) => {}
         }
+    }
+    if matches!(node.network.as_str(), "hysteria2" | "balancer") || node.port == 0 {
+        return (
+            node.id,
+            json!({"ok": false, "error": "плагин VPN не запущен"}),
+        );
     }
     let res = tcp_latency(&node.host, node.port, Duration::from_secs(4)).await;
     (node.id, res)

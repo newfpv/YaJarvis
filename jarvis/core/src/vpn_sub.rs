@@ -198,9 +198,480 @@ fn decode_sub_base64(text: &str) -> Option<String> {
 }
 
 fn is_other_scheme(line_lower: &str) -> bool {
-    ["vmess://", "trojan://", "ss://", "ssr://", "hy2://", "hysteria2://", "hysteria://", "tuic://", "wireguard://", "wg://"]
+    ["vmess://", "trojan://", "ss://", "ssr://", "hysteria://", "tuic://", "wireguard://", "wg://"]
         .iter()
         .any(|p| line_lower.starts_with(p))
+}
+
+fn is_stub_host_str(raw: &str) -> bool {
+    let host = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_unspecified() || ip.is_loopback())
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if clean.contains(':') {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
+}
+
+fn pct_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            let hex = b"0123456789ABCDEF";
+            out.push(hex[(b >> 4) as usize] as char);
+            out.push(hex[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn push_qp(params: &mut Vec<(String, String)>, key: &str, val: &str) {
+    if !val.is_empty() {
+        params.push((key.to_string(), val.to_string()));
+    }
+}
+
+fn build_query(params: &[(String, String)]) -> String {
+    params
+        .iter()
+        .map(|(k, v)| format!("{}={}", pct_encode(k), pct_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn encode_fragment(name: &str) -> String {
+    if name.trim().is_empty() {
+        return String::new();
+    }
+    let clean: String = name.chars().filter(|c| !c.is_control()).take(120).collect();
+    format!("#{}", pct_encode(clean.trim()))
+}
+
+fn xray_vless_uri(outbound: &Value, remark: &str) -> Option<String> {
+    let vnext = outbound.pointer("/settings/vnext/0")?;
+    let host = vnext.get("address").and_then(Value::as_str)?.trim();
+    let port = vnext.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok())?;
+    if is_stub_host_str(host) || matches!(port, 0 | 1) {
+        return None;
+    }
+    let user = vnext.pointer("/users/0")?;
+    let uuid = user.get("id").and_then(Value::as_str)?.trim();
+    if uuid.is_empty() || is_dummy_user(uuid) {
+        return None;
+    }
+    let enc = user.get("encryption").and_then(Value::as_str).unwrap_or("none");
+    if !enc.is_empty() && enc != "none" {
+        return None;
+    }
+    let flow = user.get("flow").and_then(Value::as_str).unwrap_or("");
+    let ss = outbound.get("streamSettings");
+    let net_raw = ss.and_then(|s| s.get("network")).and_then(Value::as_str).unwrap_or("tcp");
+    let net = match net_raw.to_ascii_lowercase().as_str() {
+        "" | "tcp" | "raw" => "tcp",
+        "ws" | "websocket" => "ws",
+        "xhttp" | "splithttp" => "xhttp",
+        _ => return None,
+    };
+    let sec_raw = ss.and_then(|s| s.get("security")).and_then(Value::as_str).unwrap_or("none");
+    let sec = sec_raw.to_ascii_lowercase();
+    if !matches!(sec.as_str(), "" | "none" | "tls" | "reality") {
+        return None;
+    }
+    let mut params = Vec::new();
+    push_qp(&mut params, "encryption", "none");
+    push_qp(&mut params, "flow", flow);
+    push_qp(&mut params, "type", net);
+    push_qp(&mut params, "security", if sec.is_empty() { "none" } else { sec.as_str() });
+
+    if sec == "tls" && let Some(tls) = ss.and_then(|s| s.get("tlsSettings")) {
+        push_qp(&mut params, "sni", tls.get("serverName").and_then(Value::as_str).unwrap_or(""));
+        push_qp(&mut params, "fp", tls.get("fingerprint").and_then(Value::as_str).unwrap_or(""));
+        if tls.get("allowInsecure").and_then(Value::as_bool).unwrap_or(false) {
+            push_qp(&mut params, "allowInsecure", "1");
+        }
+        if let Some(alpn) = tls.get("alpn").and_then(Value::as_array) {
+            let joined: Vec<&str> = alpn.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).collect();
+            if !joined.is_empty() {
+                push_qp(&mut params, "alpn", &joined.join(","));
+            }
+        }
+        if let Some(pcs) = tls.get("pinnedPeerCertSha256").and_then(Value::as_str) {
+            push_qp(&mut params, "pcs", pcs);
+        }
+        if let Some(vcn) = tls.get("verifyPeerCertByName").and_then(Value::as_str) {
+            push_qp(&mut params, "vcn", vcn);
+        }
+    } else if sec == "reality" && let Some(rs) = ss.and_then(|s| s.get("realitySettings")) {
+        push_qp(&mut params, "sni", rs.get("serverName").and_then(Value::as_str).unwrap_or(""));
+        push_qp(&mut params, "fp", rs.get("fingerprint").and_then(Value::as_str).unwrap_or(""));
+        let pbk = rs.get("publicKey").and_then(Value::as_str).unwrap_or("");
+        if pbk.is_empty() {
+            return None;
+        }
+        push_qp(&mut params, "pbk", pbk);
+        push_qp(&mut params, "sid", rs.get("shortId").and_then(Value::as_str).unwrap_or(""));
+        push_qp(&mut params, "spx", rs.get("spiderX").and_then(Value::as_str).unwrap_or(""));
+    }
+
+    if net == "ws" && let Some(ws) = ss.and_then(|s| s.get("wsSettings")) {
+        let host_hdr = ws.get("host").and_then(Value::as_str)
+            .or_else(|| ws.pointer("/headers/Host").and_then(Value::as_str))
+            .or_else(|| ws.pointer("/headers/host").and_then(Value::as_str))
+            .unwrap_or("");
+        push_qp(&mut params, "host", host_hdr);
+        push_qp(&mut params, "path", ws.get("path").and_then(Value::as_str).unwrap_or(""));
+    } else if net == "xhttp" && let Some(xh) = ss.and_then(|s| s.get("xhttpSettings").or_else(|| s.get("splithttpSettings"))) {
+        push_qp(&mut params, "host", xh.get("host").and_then(Value::as_str).unwrap_or(""));
+        push_qp(&mut params, "path", xh.get("path").and_then(Value::as_str).unwrap_or(""));
+        push_qp(&mut params, "mode", xh.get("mode").and_then(Value::as_str).unwrap_or(""));
+        if let Some(extra) = xh.get("extra").filter(|v| !v.is_null()) {
+            let extra_str = if let Some(s) = extra.as_str() {
+                s.to_string()
+            } else {
+                serde_json::to_string(extra).unwrap_or_default()
+            };
+            push_qp(&mut params, "extra", &extra_str);
+        }
+    }
+
+    let qs = build_query(&params);
+    Some(format!(
+        "vless://{}@{}?{}{}",
+        pct_encode(uuid),
+        format_host_port(host, port),
+        qs,
+        encode_fragment(remark)
+    ))
+}
+
+fn xray_hysteria2_uri(outbound: &Value, remark: &str) -> Option<String> {
+    let settings = outbound.get("settings")?;
+    let host = settings.get("address").and_then(Value::as_str)?.trim();
+    let port = settings.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).unwrap_or(443);
+    let version = settings.get("version").and_then(Value::as_u64).unwrap_or(2);
+    if version != 2 || is_stub_host_str(host) || matches!(port, 0 | 1) {
+        return None;
+    }
+    let ss = outbound.get("streamSettings")?;
+    let hs = ss.get("hysteriaSettings")?;
+    let auth = hs.get("auth").and_then(Value::as_str)?.trim();
+    if auth.is_empty() {
+        return None;
+    }
+    let mut params = Vec::new();
+    if let Some(tls) = ss.get("tlsSettings") {
+        push_qp(&mut params, "sni", tls.get("serverName").and_then(Value::as_str).unwrap_or(""));
+        if tls.get("allowInsecure").and_then(Value::as_bool).unwrap_or(false) {
+            push_qp(&mut params, "insecure", "1");
+        }
+        if let Some(alpn) = tls.get("alpn").and_then(Value::as_array) {
+            let joined: Vec<&str> = alpn.iter().filter_map(Value::as_str).filter(|s| !s.is_empty()).collect();
+            if !joined.is_empty() {
+                push_qp(&mut params, "alpn", &joined.join(","));
+            }
+        }
+        if let Some(pcs) = tls.get("pinnedPeerCertSha256").and_then(Value::as_str) {
+            push_qp(&mut params, "pinSHA256", pcs);
+        }
+        if let Some(vcn) = tls.get("verifyPeerCertByName").and_then(Value::as_str) {
+            push_qp(&mut params, "vcn", vcn);
+        }
+    }
+    if let Some(udphop) = hs.get("udphop").and_then(|u| u.get("port")).and_then(Value::as_str) {
+        push_qp(&mut params, "mport", udphop);
+    }
+    if let Some(udp_masks) = ss.pointer("/finalmask/udp").and_then(Value::as_array) {
+        for mask in udp_masks {
+            if mask.get("type").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("salamander"))
+                && let Some(pw) = mask.pointer("/settings/password").and_then(Value::as_str).filter(|s| !s.is_empty())
+            {
+                push_qp(&mut params, "obfs", "salamander");
+                push_qp(&mut params, "obfs-password", pw);
+                break;
+            }
+        }
+    }
+    let qs = if params.is_empty() { String::new() } else { format!("?{}", build_query(&params)) };
+    Some(format!(
+        "hysteria2://{}@{}{}{}",
+        pct_encode(auth),
+        format_host_port(host, port),
+        qs,
+        encode_fragment(remark)
+    ))
+}
+
+fn xray_outbound_uri(outbound: &Value, tag_override: Option<&str>) -> Option<(String, String)> {
+    let proto = outbound.get("protocol").and_then(Value::as_str)?.to_ascii_lowercase();
+    if matches!(proto.as_str(), "direct" | "freedom" | "blackhole" | "dns" | "loopback") {
+        return None;
+    }
+    let tag = outbound.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
+    let remark = tag_override.unwrap_or(&tag);
+    let uri = match proto.as_str() {
+        "vless" => xray_vless_uri(outbound, remark)?,
+        "hysteria" | "hysteria2" => xray_hysteria2_uri(outbound, remark)?,
+        _ => return None,
+    };
+    Some((tag, uri))
+}
+
+fn parse_xray_entry(entry: &Value) -> Option<(String, usize)> {
+    let outs = entry.get("outbounds")?.as_array()?;
+    let remark = entry.get("remarks").and_then(Value::as_str).unwrap_or("").trim();
+    let mut converted = Vec::new();
+    let mut skipped = 0usize;
+    for out in outs {
+        let proto = out.get("protocol").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+        if matches!(proto.as_str(), "" | "direct" | "freedom" | "blackhole" | "dns" | "loopback") {
+            continue;
+        }
+        if let Some(pair) = xray_outbound_uri(out, None) {
+            converted.push(pair);
+        } else {
+            skipped += 1;
+        }
+    }
+    if converted.is_empty() {
+        return None;
+    }
+    if converted.len() == 1 {
+        let out = outs.iter().find(|o| xray_outbound_uri(o, None).is_some())?;
+        let (_, uri) = xray_outbound_uri(out, (!remark.is_empty()).then_some(remark))?;
+        return Some((uri, skipped));
+    }
+    let mut primary = Vec::new();
+    let mut fallback = Vec::new();
+    let mut strategy = "least_load";
+    if let Some(bal) = entry.pointer("/routing/balancers/0") {
+        if let Some(st) = bal.pointer("/strategy/type").and_then(Value::as_str)
+            && !matches!(st.to_ascii_lowercase().as_str(), "leastload" | "leastping")
+        {
+            strategy = "fallback";
+        }
+        let selectors: Vec<&str> = bal
+            .get("selector")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let fb_tag = bal.get("fallbackTag").and_then(Value::as_str).unwrap_or("");
+        for (tag, uri) in &converted {
+            if !selectors.is_empty() && selectors.iter().any(|p| tag.starts_with(p)) {
+                if !primary.contains(uri) {
+                    primary.push(uri.clone());
+                }
+            } else if !fb_tag.is_empty() && (tag == fb_tag || tag.starts_with(fb_tag)) {
+                if !fallback.contains(uri) && !primary.contains(uri) {
+                    fallback.push(uri.clone());
+                }
+            }
+        }
+    }
+    if primary.is_empty() && fallback.is_empty() {
+        for (_, uri) in converted {
+            if !primary.contains(&uri) {
+                primary.push(uri);
+            }
+        }
+    } else if primary.is_empty() {
+        primary = std::mem::take(&mut fallback);
+    }
+    if primary.len() + fallback.len() == 1 {
+        let only = primary.into_iter().next().or_else(|| fallback.into_iter().next())?;
+        return Some((only, skipped));
+    }
+    let bal_json = json!({
+        "type": "balancer",
+        "name": if remark.is_empty() { "Автовыбор" } else { remark },
+        "strategy": strategy,
+        "primary": primary,
+        "fallback": fallback,
+    });
+    Some((serde_json::to_string(&bal_json).ok()?, skipped))
+}
+
+fn singbox_outbound_uri(out: &Value) -> Option<(String, String)> {
+    let kind = out.get("type").and_then(Value::as_str)?.to_ascii_lowercase();
+    let tag = out.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
+    match kind.as_str() {
+        "vless" => {
+            let host = out.get("server").and_then(Value::as_str)?.trim();
+            let port = out.get("server_port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok())?;
+            let uuid = out.get("uuid").and_then(Value::as_str)?.trim();
+            if is_stub_host_str(host) || matches!(port, 0 | 1) || uuid.is_empty() || is_dummy_user(uuid) {
+                return None;
+            }
+            let mut params = Vec::new();
+            push_qp(&mut params, "encryption", "none");
+            push_qp(&mut params, "flow", out.get("flow").and_then(Value::as_str).unwrap_or(""));
+            let transport_type = out.pointer("/transport/type").and_then(Value::as_str).unwrap_or("tcp");
+            let net = match transport_type {
+                "" | "tcp" => "tcp",
+                "ws" => "ws",
+                "xhttp" | "http" => "xhttp",
+                _ => return None,
+            };
+            push_qp(&mut params, "type", net);
+            let tls_on = out.pointer("/tls/enabled").and_then(Value::as_bool).unwrap_or(false);
+            let reality_on = out.pointer("/tls/reality/enabled").and_then(Value::as_bool).unwrap_or(false);
+            let sec = if reality_on { "reality" } else if tls_on { "tls" } else { "none" };
+            push_qp(&mut params, "security", sec);
+            if tls_on {
+                push_qp(&mut params, "sni", out.pointer("/tls/server_name").and_then(Value::as_str).unwrap_or(""));
+                push_qp(&mut params, "fp", out.pointer("/tls/utls/fingerprint").and_then(Value::as_str).unwrap_or(""));
+                if out.pointer("/tls/insecure").and_then(Value::as_bool).unwrap_or(false) {
+                    push_qp(&mut params, "allowInsecure", "1");
+                }
+                if reality_on {
+                    let pbk = out.pointer("/tls/reality/public_key").and_then(Value::as_str).unwrap_or("");
+                    if pbk.is_empty() {
+                        return None;
+                    }
+                    push_qp(&mut params, "pbk", pbk);
+                    push_qp(&mut params, "sid", out.pointer("/tls/reality/short_id").and_then(Value::as_str).unwrap_or(""));
+                }
+            }
+            if net == "ws" {
+                push_qp(&mut params, "path", out.pointer("/transport/path").and_then(Value::as_str).unwrap_or(""));
+                push_qp(&mut params, "host", out.pointer("/transport/headers/Host").and_then(Value::as_str).unwrap_or(""));
+            }
+            Some((
+                tag.clone(),
+                format!(
+                    "vless://{}@{}?{}{}",
+                    pct_encode(uuid),
+                    format_host_port(host, port),
+                    build_query(&params),
+                    encode_fragment(&tag)
+                ),
+            ))
+        }
+        "hysteria2" => {
+            let host = out.get("server").and_then(Value::as_str)?.trim();
+            let port = out.get("server_port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).unwrap_or(443);
+            let auth = out.get("password").and_then(Value::as_str)?.trim();
+            if is_stub_host_str(host) || matches!(port, 0 | 1) || auth.is_empty() {
+                return None;
+            }
+            let mut params = Vec::new();
+            push_qp(&mut params, "sni", out.pointer("/tls/server_name").and_then(Value::as_str).unwrap_or(""));
+            if out.pointer("/tls/insecure").and_then(Value::as_bool).unwrap_or(false) {
+                push_qp(&mut params, "insecure", "1");
+            }
+            if out.pointer("/obfs/type").and_then(Value::as_str).is_some_and(|t| t.eq_ignore_ascii_case("salamander")) {
+                push_qp(&mut params, "obfs", "salamander");
+                push_qp(&mut params, "obfs-password", out.pointer("/obfs/password").and_then(Value::as_str).unwrap_or(""));
+            }
+            let qs = if params.is_empty() { String::new() } else { format!("?{}", build_query(&params)) };
+            Some((
+                tag.clone(),
+                format!(
+                    "hysteria2://{}@{}{}{}",
+                    pct_encode(auth),
+                    format_host_port(host, port),
+                    qs,
+                    encode_fragment(&tag)
+                ),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn parse_json_body(trimmed: &str) -> Option<Result<ParsedSubscription, String>> {
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    let mut links = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut skipped_other = 0usize;
+
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                if item.get("outbounds").is_none() {
+                    continue;
+                }
+                if let Some((link, sk)) = parse_xray_entry(&item) {
+                    if seen.insert(link.clone()) {
+                        links.push(link);
+                        if links.len() >= MAX_NODES_PER_SUB {
+                            break;
+                        }
+                    }
+                    let _ = sk;
+                } else {
+                    skipped_other += 1;
+                }
+            }
+        }
+        Value::Object(ref map) if map.contains_key("outbounds") => {
+            let outs = map.get("outbounds").and_then(Value::as_array)?;
+            let is_xray = outs.iter().any(|o| o.get("protocol").is_some());
+            if is_xray {
+                if let Some((link, sk)) = parse_xray_entry(&val) {
+                    links.push(link);
+                    skipped_other = sk;
+                }
+            } else {
+                // Sing-box config JSON
+                let mut by_tag = std::collections::HashMap::new();
+                for out in outs {
+                    let tp = out.get("type").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                    if matches!(tp.as_str(), "selector" | "urltest" | "direct" | "block" | "dns" | "") {
+                        continue;
+                    }
+                    if let Some((tag, uri)) = singbox_outbound_uri(out) {
+                        by_tag.insert(tag, uri.clone());
+                        if seen.insert(uri.clone()) {
+                            links.push(uri);
+                            if links.len() >= MAX_NODES_PER_SUB {
+                                break;
+                            }
+                        }
+                    } else {
+                        skipped_other += 1;
+                    }
+                }
+                for out in outs {
+                    if out.get("type").and_then(Value::as_str) != Some("urltest") {
+                        continue;
+                    }
+                    let name = out.get("tag").and_then(Value::as_str).unwrap_or("Автовыбор");
+                    let members: Vec<String> = out
+                        .get("outbounds")
+                        .and_then(Value::as_array)
+                        .map(|a| a.iter().filter_map(Value::as_str).filter_map(|t| by_tag.get(t).cloned()).collect())
+                        .unwrap_or_default();
+                    if members.len() >= 2 && links.len() < MAX_NODES_PER_SUB {
+                        let bal = json!({"type": "balancer", "name": name, "strategy": "least_load", "primary": members, "fallback": []});
+                        if let Ok(s) = serde_json::to_string(&bal) && seen.insert(s.clone()) {
+                            links.insert(0, s);
+                        }
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+
+    if links.is_empty() {
+        return Some(Err(if skipped_other > 0 {
+            format!("В JSON-подписке нет поддерживаемых узлов vless/hysteria2 (пропущено: {skipped_other})")
+        } else {
+            "В JSON-подписке не найдено ни одного рабочего узла".into()
+        }));
+    }
+    Some(Ok(ParsedSubscription { links, skipped_other }))
 }
 
 pub fn parse_body(raw: &[u8]) -> Result<ParsedSubscription, String> {
@@ -211,6 +682,11 @@ pub fn parse_body(raw: &[u8]) -> Result<ParsedSubscription, String> {
     let trimmed = text.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err("Подписка пустая".into());
+    }
+    if (trimmed.starts_with('[') || trimmed.starts_with('{'))
+        && let Some(res) = parse_json_body(trimmed)
+    {
+        return res;
     }
     let expanded = if contains_proxy_scheme(trimmed) {
         trimmed.to_string()
@@ -229,14 +705,22 @@ pub fn parse_body(raw: &[u8]) -> Result<ParsedSubscription, String> {
             continue;
         }
         let lower = line.to_ascii_lowercase();
-        if lower.starts_with("vless://") {
-            let normalized = if line.starts_with("vless://") {
+        let normalized = if lower.starts_with("vless://") {
+            Some(if line.starts_with("vless://") {
                 line.to_string()
             } else {
                 format!("vless://{}", &line["vless://".len()..])
-            };
-            if seen.insert(normalized.clone()) {
-                links.push(normalized);
+            })
+        } else if lower.starts_with("hysteria2://") {
+            Some(format!("hysteria2://{}", &line["hysteria2://".len()..]))
+        } else if lower.starts_with("hy2://") {
+            Some(format!("hy2://{}", &line["hy2://".len()..]))
+        } else {
+            None
+        };
+        if let Some(link) = normalized {
+            if seen.insert(link.clone()) {
+                links.push(link);
                 if links.len() >= MAX_NODES_PER_SUB {
                     break;
                 }
@@ -247,9 +731,9 @@ pub fn parse_body(raw: &[u8]) -> Result<ParsedSubscription, String> {
     }
     if links.is_empty() {
         return Err(if skipped_other > 0 {
-            format!("В подписке нет ссылок vless:// (найдены только другие протоколы: {skipped_other})")
+            format!("В подписке нет ссылок vless:// или hysteria2:// (найдены только другие протоколы: {skipped_other})")
         } else {
-            "В подписке не найдено ни одной ссылки vless://".into()
+            "В подписке не найдено ни одной ссылки vless:// или hysteria2://".into()
         });
     }
     Ok(ParsedSubscription { links, skipped_other })
@@ -367,8 +851,8 @@ pub async fn fetch_subscription(
 }
 
 /// Клиенты, под которых панели (Remnawave, Marzban и подобные) охотно отдают список
-/// ссылок. Незнакомому User-Agent часть панелей отвечает 403 или страницей для браузера.
-const SUB_CLIENT_AGENTS: [&str; 2] = ["v2rayNG/1.10.5", "Happ/3.2.1"];
+/// ссылок или JSON с балансировщиками. Незнакомому User-Agent часть панелей отвечает 403 или заглушкой.
+const SUB_CLIENT_AGENTS: [&str; 2] = ["Happ/3.2.1", "v2rayNG/1.10.5"];
 
 /// Ответ похож на отказ незнакомому клиенту, а не на неверную ссылку или сбой сети.
 fn rejected_client(err: &str) -> bool {
@@ -398,22 +882,52 @@ fn is_dummy_user(raw: &str) -> bool {
 /// Узел-заглушка «в никуда». Такими Remnawave отвечает неподдерживаемому приложению,
 /// а также истёкшей, отключённой или исчерпанной подписке: текст — в названии узла.
 fn is_stub_link(link: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(link) else {
+    let trimmed = link.trim_start();
+    if trimmed.starts_with('{') {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
         return false;
     };
     let host = url.host_str().unwrap_or("").trim_start_matches('[').trim_end_matches(']');
     let ip = host.parse::<std::net::IpAddr>().ok();
     let is_unspec = ip.is_some_and(|ip| ip.is_unspecified());
     let is_loopback = host.eq_ignore_ascii_case("localhost") || ip.is_some_and(|ip| ip.is_loopback());
+    let bad_port = matches!(url.port(), Some(0 | 1));
+    if matches!(url.scheme(), "hy2" | "hysteria2") {
+        return is_unspec || bad_port || is_loopback;
+    }
     let security = url
         .query_pairs()
         .find(|(k, _)| k.eq_ignore_ascii_case("security"))
         .map(|(_, v)| v.to_ascii_lowercase())
         .unwrap_or_default();
     let no_tls = security.is_empty() || security == "none";
-    let bad_port = matches!(url.port(), Some(0 | 1));
     let dummy_user = is_dummy_user(url.username());
     is_unspec || bad_port || dummy_user || (is_loopback && no_tls)
+}
+
+fn has_loopback_placeholder(link: &str) -> bool {
+    let trimmed = link.trim_start();
+    if trimmed.starts_with('{') {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or("");
+    is_stub_host_str(host) || matches!(url.port(), Some(0 | 1))
+}
+
+fn has_any_balancer(parsed: &ParsedSubscription) -> bool {
+    parsed.links.iter().any(|l| l.trim_start().starts_with('{'))
+}
+
+fn subscription_quality(parsed: &ParsedSubscription) -> (bool, usize, usize) {
+    let bal = has_any_balancer(parsed);
+    let real = parsed.links.iter().filter(|l| !has_loopback_placeholder(l)).count();
+    let total = parsed.links.len();
+    (bal, real, total)
 }
 
 /// Все узлы — заглушки. Отдельные заглушки среди настоящих узлов (срок, трафик) не мешают.
@@ -453,6 +967,7 @@ async fn fetch_as_clients(
     let own = format!("YaJarvis/{}", crate::version());
     let mut first: Option<String> = None;
     let mut stub: Option<String> = None;
+    let mut fallback: Option<(String, Option<String>, ParsedSubscription)> = None;
     for agent in std::iter::once(own.as_str()).chain(SUB_CLIENT_AGENTS) {
         let client = build_client(tunnel, agent).map_err(|e| (false, e))?;
         let err = match send_fetch(&client, url, headers).await {
@@ -467,6 +982,19 @@ async fn fetch_as_clients(
                     continue;
                 }
                 Ok(parsed) => {
+                    let needs_upgrade = agent == own
+                        && !has_any_balancer(&parsed)
+                        && (parsed.skipped_other > 0
+                            || parsed.links.iter().any(|l| has_loopback_placeholder(l)));
+                    if needs_upgrade {
+                        fallback = Some((agent.to_string(), title, parsed));
+                        continue;
+                    }
+                    if let Some((_, _, ref prev)) = fallback {
+                        if subscription_quality(&parsed) < subscription_quality(prev) {
+                            continue;
+                        }
+                    }
                     if agent != own {
                         log::info!("VPN-подписка: сервер отдал список только как {agent}");
                     }
@@ -475,9 +1003,29 @@ async fn fetch_as_clients(
                 Err(e) => e,
             },
             Err((false, e)) if rejected_client(&e) => e,
-            Err(e) => return Err(e),
+            Err(e) => {
+                if let Some((_, title, parsed)) = fallback {
+                    return Ok((title, parsed));
+                }
+                return Err(e);
+            }
         };
         first.get_or_insert(err);
+    }
+    if let Some((agent, title, mut parsed)) = fallback {
+        let real_only: Vec<String> = parsed
+            .links
+            .iter()
+            .filter(|l| !has_loopback_placeholder(l))
+            .cloned()
+            .collect();
+        if !real_only.is_empty() {
+            parsed.links = real_only;
+        }
+        if agent != own {
+            log::info!("VPN-подписка: использован ответ как {agent}");
+        }
+        return Ok((title, parsed));
     }
     // Другому приложению могли ответить точнее, например что серверов vless в подписке нет.
     if let Some(text) = stub && first.as_ref().is_none_or(|e| rejected_client(e)) {
@@ -545,6 +1093,21 @@ pub fn effective_link(link: &str, fingerprint: crate::settings::SubscriptionFing
         Chrome => "chrome",
         Firefox => "firefox",
     };
+    if link.trim_start().starts_with('{') {
+        let Ok(mut val) = serde_json::from_str::<Value>(link) else {
+            return link.into();
+        };
+        for key in ["primary", "fallback"] {
+            if let Some(arr) = val.get_mut(key).and_then(Value::as_array_mut) {
+                for item in arr.iter_mut() {
+                    if let Some(s) = item.as_str() {
+                        *item = Value::String(effective_link(s, fingerprint).into_owned());
+                    }
+                }
+            }
+        }
+        return serde_json::to_string(&val).map(Into::into).unwrap_or_else(|_| link.into());
+    }
     let Ok(mut url) = reqwest::Url::parse(link) else { return link.into() };
     if url.scheme() != "vless"
         || !url.query_pairs().any(|(key, value)| key == "security" && value.eq_ignore_ascii_case("reality"))
@@ -1741,5 +2304,144 @@ vless://22222222-2222-2222-2222-222222222222@fi.example.org:8443?type=ws&securit
             assert!(!model.is_empty());
             assert!(model.chars().all(|ch| ch.is_ascii() && !ch.is_control()));
         }
+    }
+
+    #[test]
+    fn parses_xray_json_balancers_hysteria2_and_singbox_json() {
+        let pbk = URL_SAFE_NO_PAD.encode([3u8; 32]);
+        let xray = json!([
+            {
+                "remarks": "EU Auto",
+                "routing": {
+                    "balancers": [{
+                        "tag": "balancer_group",
+                        "selector": ["proxy"],
+                        "strategy": {"type": "leastLoad"},
+                        "fallbackTag": "bridge"
+                    }]
+                },
+                "outbounds": [
+                    {"tag": "direct", "protocol": "freedom"},
+                    {
+                        "tag": "proxy-1",
+                        "protocol": "vless",
+                        "settings": {"vnext": [{"address": "a.example.org", "port": 443, "users": [{"id": "11111111-1111-4111-8111-111111111111", "flow": "xtls-rprx-vision"}]}]},
+                        "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverName": "cover.example.org", "publicKey": pbk, "fingerprint": "firefox"}}
+                    },
+                    {
+                        "tag": "proxy-2",
+                        "protocol": "hysteria",
+                        "settings": {"address": "b.example.org", "port": 30443, "version": 2},
+                        "streamSettings": {
+                            "network": "hysteria",
+                            "security": "tls",
+                            "hysteriaSettings": {"version": 2, "auth": "hy-pw"},
+                            "tlsSettings": {"serverName": "cover.example.org", "alpn": ["h3"]},
+                            "finalmask": {"udp": [{"type": "salamander", "settings": {"password": "sal"}}]}
+                        }
+                    },
+                    {
+                        "tag": "proxy-stub",
+                        "protocol": "vless",
+                        "settings": {"vnext": [{"address": "127.0.0.1", "port": 443, "users": [{"id": "22222222-2222-4222-8222-222222222222"}]}]},
+                        "streamSettings": {"network": "tcp", "security": "reality", "realitySettings": {"serverName": "s.example.org", "publicKey": pbk}}
+                    },
+                    {
+                        "tag": "bridge",
+                        "protocol": "vless",
+                        "settings": {"vnext": [{"address": "c.example.org", "port": 8443, "users": [{"id": "33333333-3333-4333-8333-333333333333"}]}]},
+                        "streamSettings": {"network": "xhttp", "security": "reality", "xhttpSettings": {"mode": "auto", "host": "c.example.org"}, "realitySettings": {"serverName": "c.example.org", "publicKey": pbk}}
+                    }
+                ]
+            },
+            {
+                "remarks": "Single Hy2",
+                "outbounds": [
+                    {
+                        "tag": "proxy",
+                        "protocol": "hysteria",
+                        "settings": {"address": "d.example.org", "port": 443, "version": 2},
+                        "streamSettings": {"network": "hysteria", "security": "tls", "hysteriaSettings": {"version": 2, "auth": "pw2"}, "tlsSettings": {"serverName": "d.example.org"}}
+                    }
+                ]
+            }
+        ]);
+        let parsed = parse_body(xray.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed.links.len(), 2);
+        let bal: Value = serde_json::from_str(&parsed.links[0]).unwrap();
+        assert_eq!(bal["type"], "balancer");
+        assert_eq!(bal["name"], "EU Auto");
+        assert_eq!(bal["primary"].as_array().unwrap().len(), 2);
+        assert_eq!(bal["fallback"].as_array().unwrap().len(), 1);
+        assert!(parsed.links[0].contains("obfs=salamander"));
+        assert!(parsed.links[1].starts_with("hysteria2://"));
+
+        // effective_link updates fp inside balancer candidates too.
+        let rewritten = effective_link(&parsed.links[0], crate::settings::SubscriptionFingerprint::Chrome);
+        assert!(rewritten.contains("fp=chrome"));
+
+        // vless_view never leaks passwords or candidate hosts for balancers.
+        let view = crate::web::state::vless_view(&parsed.links[0]);
+        assert_eq!(view["network"], "balancer");
+        assert_eq!(view["candidates"], 3);
+        assert!(!view.to_string().contains("hy-pw"));
+        assert!(!view.to_string().contains("a.example.org"));
+
+        let hy_view = crate::web::state::vless_view(&parsed.links[1]);
+        assert_eq!(hy_view["network"], "hysteria2");
+        assert_eq!(hy_view["host"], "d.example.org");
+        assert!(!hy_view.to_string().contains("pw2"));
+
+        // Sing-box JSON with urltest
+        let singbox = json!({
+            "outbounds": [
+                {"type": "urltest", "tag": "Auto", "outbounds": ["n1", "n2"]},
+                {"type": "vless", "tag": "n1", "server": "sb1.example.org", "server_port": 443, "uuid": "11111111-1111-4111-8111-111111111111", "tls": {"enabled": true, "server_name": "sb1.example.org"}},
+                {"type": "hysteria2", "tag": "n2", "server": "sb2.example.org", "server_port": 443, "password": "pw", "tls": {"server_name": "sb2.example.org"}}
+            ]
+        });
+        let sb_parsed = parse_body(singbox.to_string().as_bytes()).unwrap();
+        assert_eq!(sb_parsed.links.len(), 3);
+        assert!(sb_parsed.links[0].starts_with('{'));
+    }
+
+    #[tokio::test]
+    async fn upgrades_partial_stub_response_to_happ_json_balancers() {
+        use axum::{Router, http::HeaderMap, routing::get};
+        let uri_with_stub = "ss://stub@127.0.0.1:1234#Auto\nvless://11111111-1111-4111-8111-111111111111@127.0.0.1:443?security=reality&sni=a.example.org#Stub\nvless://22222222-2222-4222-8222-222222222222@real.example.org:443?security=tls#Real\n";
+        let happ_json = json!([{
+            "remarks": "RealGroup",
+            "outbounds": [
+                {"tag": "proxy-1", "protocol": "hysteria", "settings": {"address": "h1.example.org", "port": 443, "version": 2}, "streamSettings": {"network": "hysteria", "security": "tls", "hysteriaSettings": {"version": 2, "auth": "a1"}, "tlsSettings": {"serverName": "h1.example.org"}}},
+                {"tag": "proxy-2", "protocol": "hysteria", "settings": {"address": "h2.example.org", "port": 443, "version": 2}, "streamSettings": {"network": "hysteria", "security": "tls", "hysteriaSettings": {"version": 2, "auth": "a2"}, "tlsSettings": {"serverName": "h2.example.org"}}}
+            ]
+        }]).to_string();
+        let app = Router::new().route(
+            "/sub",
+            get(move |h: HeaderMap| {
+                let happ_json = happ_json.clone();
+                async move {
+                    let ua = h.get("user-agent").and_then(|v| v.to_str().ok()).unwrap_or("");
+                    if ua.starts_with("Happ/") {
+                        happ_json
+                    } else {
+                        uri_with_stub.to_string()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+        let dir = std::env::temp_dir().join(format!("jarvis-sub-upgrade-{}", rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proxy = crate::vpn::Proxy::new(crate::settings::Store::open(dir.join("settings.json")).unwrap());
+        let (_, _, parsed) = fetch_subscription(&format!("http://{addr}/sub"), &proxy, None)
+            .await
+            .unwrap();
+        assert_eq!(parsed.links.len(), 1);
+        assert!(parsed.links[0].contains("\"type\":\"balancer\""));
+        srv.abort();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

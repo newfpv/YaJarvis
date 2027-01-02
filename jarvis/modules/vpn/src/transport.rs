@@ -119,6 +119,11 @@ pub(crate) async fn dial_command(
         .set_nodelay(true)
         .map_err(|e| sanitize_err("tcp", &e, &redact))?;
     match &config.upstream {
+        Upstream::Hysteria2(_) | Upstream::Balancer(_) => {
+            return Err(io::Error::other(
+                "[vpn] unexpected TCP dial for QUIC/balancer upstream",
+            ));
+        }
         Upstream::Socks5 { auth } => {
             return crate::proxy::connect_socks5(
                 Box::new(socket),
@@ -154,6 +159,12 @@ pub(crate) async fn dial_command(
             .handshake()
             .await
             .map_err(|e| sanitize_err(stage, &e, &redact))?;
+        if config.xhttp.is_some() {
+            if stream.alpn_protocol().is_some_and(|alpn| alpn != b"h2") {
+                return Err(io::Error::other("[xhttp] server did not negotiate HTTP/2"));
+            }
+            return crate::xhttp::connect(config, target, Box::new(stream)).await;
+        }
         let mut header = if udp && config.vision {
             // XUDP uses VLESS command Mux. Its first frame supplies the destination.
             let mut mux = vec![0];

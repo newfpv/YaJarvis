@@ -79,9 +79,31 @@ pub(crate) fn vless_view(link: &str) -> Value {
     if trimmed.lines().any(|s| s.trim().trim_start_matches('\u{feff}').eq_ignore_ascii_case("[Interface]")) {
         return json!({"set":true,"name":"WireGuard","network":"udp","security":"WireGuard"});
     }
+    if trimmed.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        && val.get("type").and_then(Value::as_str) == Some("balancer")
+    {
+        let name = val
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("Автовыбор");
+        let count = val.get("primary").and_then(Value::as_array).map_or(0, Vec::len)
+            + val.get("fallback").and_then(Value::as_array).map_or(0, Vec::len);
+        return json!({
+            "set": true,
+            "name": name,
+            "host": format!("{count} серв."),
+            "port": 0,
+            "network": "balancer",
+            "security": "auto",
+            "sni": "",
+            "candidates": count,
+            "error": Value::Null,
+        });
+    }
     let Some((scheme, rest)) = trimmed.split_once("://") else { return v };
     let scheme = scheme.to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "vless" | "socks5" | "socks5h" | "http" | "https") {
+    if !matches!(scheme.as_str(), "vless" | "hysteria2" | "hy2" | "socks5" | "socks5h" | "http" | "https") {
         return v;
     }
     let (rest, name) = rest.split_once('#').unwrap_or((rest, ""));
@@ -111,6 +133,15 @@ pub(crate) fn vless_view(link: &str) -> Value {
     };
     let (port_val, network, security, sni) = match scheme.as_str() {
         "vless" => (parse_port(None), q("type"), q("security"), q("sni")),
+        "hysteria2" | "hy2" => (
+            parse_port(Some(443)),
+            "hysteria2".into(),
+            "tls".into(),
+            {
+                let s = q("sni");
+                if s.is_empty() { q("peer") } else { s }
+            },
+        ),
         "socks5" | "socks5h" => (
             parse_port(None),
             "socks5".into(),

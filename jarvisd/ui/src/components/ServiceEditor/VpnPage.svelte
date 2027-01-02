@@ -24,6 +24,7 @@
     if (!vpn.set) return "Сейчас все сервисы подключаются напрямую. Алиса всегда подключается напрямую.";
     const parts = [];
     if (wireguard) parts.push(vpn.handshake ? "Сервер подтвердил соединение · UDP" : "Ожидаем ответ сервера · UDP");
+    else if (vpn.network === "balancer") parts.push(`Автовыбор · ${vpn.candidates || vpn.host || "несколько серверов"}${vpn.active_network ? ` · ${vpn.active_network}` : ""}`);
     else if (vpn.host) parts.push(`${vpn.host}:${vpn.port} · ${[vpn.network, vpn.security].filter(Boolean).join(" · ")}`);
     if (health) {
       const text = { traffic_ok: "Получен ответ через туннель", setup_ok: "Ожидаем первый ответ", setup_failed: "Ошибка соединения", setup_timeout: "Время подключения истекло" }[health.status] || "Связь ещё не проверена";
@@ -119,7 +120,7 @@
     {:else if selected === "link"}
       <div class="f wide">
         <label for="vless">Ссылка VPN или прокси</label>
-        <textarea id="vless" class="code" rows="2" placeholder="vless://… · socks5://… · http://… · https://…" spellcheck="false" autocomplete="off" bind:value={vpnLink}></textarea>
+        <textarea id="vless" class="code" rows="2" placeholder="vless://… · hysteria2://… · socks5://… · http://… · https://…" spellcheck="false" autocomplete="off" bind:value={vpnLink}></textarea>
         <div class="vpn-actions">
           <small>Ссылка из приложения VPN или адрес прокси.</small>
           <button type="button" class="btn primary" id="vless-save" disabled={!vpnLink.trim()} onclick={action}>{vpn.set ? "Заменить ссылку" : "Сохранить"}</button>
@@ -133,7 +134,7 @@
   <section class="sec vpn-page">
     <div class="sec-h">
       <h2>Серверы VPN</h2>
-      <p>Подписка провайдера или свой список ссылок VLESS. Выберите сервер, через который пойдут сервисы.</p>
+      <p>Подписка провайдера или свой список ссылок VLESS / Hysteria2. Выберите сервер, через который пойдут сервисы.</p>
     </div>
     <div class="sec-b vpn-subs">
       <VpnSubscriptions state={snapshot} {refresh} flat />

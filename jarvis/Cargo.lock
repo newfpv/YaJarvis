@@ -1407,6 +1407,7 @@ dependencies = [
  "http",
  "ml-kem",
  "percent-encoding",
+ "quinn",
  "rand_core 0.6.4",
  "rcgen",
  "ring",

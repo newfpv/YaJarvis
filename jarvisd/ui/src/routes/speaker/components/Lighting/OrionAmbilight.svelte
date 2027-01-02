@@ -1,5 +1,6 @@
 <script>
   import { onMount, untrack } from "svelte";
+  import { ask } from "#helpers/ask.js";
   import { api } from "#helpers/core.js";
   import { createPreview } from "./orion-preview.js";
   import OrionEditor from "./OrionEditor.svelte";
@@ -204,7 +205,7 @@
     observer.observe(node);
     return { destroy() { cancelled = true; observer.disconnect(); } };
   }
-  let menu = $state("");
+  let menu = $state(""), newName = $state("");
   function palette(item) {
     if (!item) return "var(--line2),var(--raise)";
     if (item.music_shape === "rainbow") return "#f00,#ff0,#0f0,#0ff,#00f,#f0f";
@@ -262,8 +263,8 @@
     });
   }
   function rename(name) {
-    const next = prompt("Новое имя эффекта", name)?.trim();
-    if (next == null || next === name) return;
+    const next = newName.trim();
+    if (!next || next === name) return;
     void library(async () => {
       validate(next);
       await rpc.send("preset-rename", { name, new_name: next });
@@ -273,8 +274,8 @@
       await list();
     });
   }
-  function remove(name) {
-    if (!confirm(`Удалить эффект «${name}»?`)) return;
+  async function remove(name) {
+    if (!await ask(`Удалить эффект «${name}»?`)) return;
     void library(async () => {
       await rpc.send("preset-delete", { name });
       if (chosen?.name === name) chosen = null;
@@ -438,14 +439,25 @@
 
 {#snippet operations(name, builtin)}
   {@const id = `${builtin ? "builtin" : "saved"}:${name}`}
-  <button class="more" aria-label={`Действия: ${name}`} aria-expanded={menu === id}
-    onclick={() => menu = menu === id ? "" : id}>⋯</button>
-  {#if menu === id}
+  {@const renaming = menu === `rename:${id}`}
+  <button class="more" aria-label={`Действия: ${name}`} aria-expanded={menu === id || renaming}
+    onclick={() => menu = menu === id || renaming ? "" : id}>⋯</button>
+  {#if renaming}
+    <div class="operations">
+      <input aria-label="Новое имя эффекта" type="text" disabled={busy} bind:value={newName}
+        onkeydown={e => {
+          if (e.key === "Escape") menu = "";
+          if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); rename(name); }
+        }}>
+      <button disabled={busy || !newName.trim() || newName.trim() === name} onclick={() => rename(name)}>Сохранить</button>
+      <button disabled={busy} onclick={() => menu = ""}>Отмена</button>
+    </div>
+  {:else if menu === id}
     <div class="operations">
       <button disabled={busy} onclick={() => { menu = ""; builtin ? openEditor(builtin) : load(name, "edit"); }}>Изменить</button>
       {#if !builtin}
         <button disabled={busy} onclick={() => { menu = ""; load(name, "copy"); }}>Копия</button>
-        <button disabled={busy} onclick={() => { menu = ""; rename(name); }}>Переименовать</button>
+        <button disabled={busy} onclick={() => { newName = name; menu = `rename:${id}`; }}>Переименовать</button>
         <button disabled={busy} onclick={() => { menu = ""; remove(name); }}>Удалить</button>
       {/if}
     </div>
@@ -691,6 +703,7 @@
   .card-effect { display: grid; grid-template-columns: minmax(0, 1fr) 34px; gap: 2px; align-content: start; }
   .card-effect .more { background: var(--raise); font-size: 19px; }
   .operations { grid-column: 1 / -1; display: grid; font-size: 12px; }
+  .operations input { min-width: 0; width: 100%; }
   .name { flex: 1; }
   footer { position: sticky; bottom: 0; z-index: 2; background: var(--card); padding: 8px 0; }
   footer button { flex: auto; }

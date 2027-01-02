@@ -6,10 +6,50 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::Receiver,
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError},
     },
     time::{Duration, Instant},
 };
+
+// Only count frames successfully sent, including one between recv and cut_output.
+// The producer serializes interruption and new audio under the same lock.
+#[derive(Default)]
+pub(crate) struct ReplyAudio {
+    pub(crate) tx: Option<SyncSender<Vec<i16>>>,
+    pub(crate) queued: usize,
+    pub(crate) cut: Option<usize>,
+}
+
+impl ReplyAudio {
+    pub(crate) fn send(&mut self, pcm: Vec<i16>) -> Result<(), TrySendError<Vec<i16>>> {
+        if let Some(tx) = &self.tx {
+            tx.try_send(pcm)?;
+            self.queued += 1;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn interrupt(&mut self) {
+        // Даже при пустом канале у динамика ещё может оставаться звук.
+        self.cut = Some(self.queued);
+    }
+
+    pub(crate) fn consume(&mut self, out: &Receiver<Vec<i16>>, frame: &mut Result<Vec<i16>, RecvTimeoutError>) -> bool {
+        if frame.is_ok() {
+            self.queued -= 1;
+        }
+        let Some(mut pending) = self.cut.take() else { return false };
+        if pending > 0 && frame.is_ok() {
+            *frame = Err(RecvTimeoutError::Timeout);
+            pending -= 1;
+        }
+        while pending > 0 && out.try_recv().is_ok() {
+            pending -= 1;
+            self.queued -= 1;
+        }
+        true
+    }
+}
 
 /// Открытый голосовой разговор с моделью. Микрофон — в feed, голос модели — из канала take_audio.
 pub trait Session: Send + Sync {
@@ -60,6 +100,8 @@ pub trait Session: Send + Sync {
     fn cut_output(&self, _out: &Receiver<Vec<i16>>, _frame: &mut Result<Vec<i16>, std::sync::mpsc::RecvTimeoutError>) -> bool {
         false
     }
+    /// Перебивание могло прийти во время открытия звукового устройства.
+    fn cut_pending(&self) -> bool { false }
     /// Модель сама услышала, что её перебили (сбрасывается при чтении).
     fn interrupted(&self) -> bool {
         false
@@ -114,6 +156,7 @@ struct DState {
     last_mic: Option<Instant>,
     last_speech: Option<Instant>,
     delegations: i32,
+    responses: std::collections::BTreeMap<String, Instant>,
     turn: i64,
     turn_user: String,
     recent: Vec<String>,
@@ -159,9 +202,18 @@ pub struct UserTurnSnapshot {
     pub has_recent_input: bool,
 }
 
+impl DState {
+    fn busy_at(&self, now: Instant) -> bool {
+        self.delegations > 0 || self.responses.values().any(|&until| now < until)
+    }
+}
+
 /// Учёт хода разговора; есть в сессии каждого движка.
 pub struct Dialog {
+    pub(crate) trace: Option<crate::lat::LiveTrace>,
+    pub(crate) flow: crate::flow::Flow,
     pub(crate) deferred: crate::deferred::Inbox,
+    pub(crate) provider_managed: bool,
     journal: Arc<Journal>,
     route: String,
     plugin_opening: bool,
@@ -171,6 +223,7 @@ pub struct Dialog {
     followups_blocked: AtomicBool,
     stop_requested: AtomicBool,
     stop_all_requested: AtomicBool,
+    pub(crate) log_settings: std::sync::OnceLock<crate::settings::Store>,
     /// Запись отправленного в облако звука (0 — ещё ничего не отправляли).
     tape: std::sync::atomic::AtomicU64,
 }
@@ -199,7 +252,10 @@ pub fn last_sentence(s: &str) -> &str {
 impl Dialog {
     pub fn new(journal: Arc<Journal>, route: &str, model: &str) -> Dialog {
         Dialog {
+            trace: None,
+            flow: Default::default(),
             deferred: Default::default(),
+            provider_managed: false,
             journal,
             route: route.into(),
             plugin_opening: false,
@@ -209,6 +265,7 @@ impl Dialog {
             followups_blocked: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
             stop_all_requested: AtomicBool::new(false),
+            log_settings: Default::default(),
             tape: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -283,7 +340,7 @@ impl Dialog {
 
     /// Плагин просит закончить разговор (#236). Обычно даём договорить ответ, `now` обрывает сразу.
     pub fn close_by_plugin(&self, now: bool, sounding: bool) {
-        if now || (!sounding && self.is_turn_complete() && self.delegations() == 0) {
+        if now || (!sounding && self.is_turn_complete() && !self.busy()) {
             self.request_close();
         } else {
             self.request_close_after_reply();
@@ -426,6 +483,7 @@ impl Dialog {
 
     /// Отметить, что живая модель уже вызвала инструмент в текущем ходе.
     pub fn note_tool_call(&self) {
+        self.flow.hit(crate::flow::Event::Tool);
         let mut st = self.st.lock().unwrap();
         if st.turn == 0 || (st.turn_complete && !st.dictation) {
             self.next_turn(&mut st);
@@ -445,6 +503,9 @@ impl Dialog {
 
     fn finish_turn_locked(&self, st: &mut DState) {
         if st.turn != 0 {
+            if let Some(trace) = &self.trace {
+                trace.finish_turn(st.turn_user.chars().count(), st.turn_bot.chars().count());
+            }
             if let Some(row) = st.addressed.back_mut().filter(|row| row.journal == st.turn) {
                 row.seal(&st.turn_bot);
             }
@@ -468,9 +529,12 @@ impl Dialog {
         // sentences. Keep the pending recipient until the local handler commits.
         if st.dictation {
             st.turn_complete = false;
-        } else if st.turn == 0 || st.turn_complete || st.turn_bot_t0.is_some_and(|t| now - t > Duration::from_millis(1500)) {
+        } else if st.turn == 0 || st.turn_complete || (self.provider_managed && st.user_finalized)
+            || st.turn_bot_t0.is_some_and(|t| now - t > Duration::from_millis(1500))
+        {
             self.next_turn(st);
         }
+        if let Some(trace) = &self.trace { trace.transcript(); }
         if st.turn_user.is_empty() {
             st.user_turns += 1;
         }
@@ -503,6 +567,7 @@ impl Dialog {
 
     /// Очередной кусочек расшифровки речи человека.
     pub fn on_user(&self, d: &str) {
+        if !d.is_empty() { self.flow.hit(crate::flow::Event::LiveInput); }
         let mut st = self.st.lock().unwrap();
         if st.reading_saved_answer && self.followups_blocked() {
             return;
@@ -533,7 +598,20 @@ impl Dialog {
         self.finish_transcript(d, true);
     }
 
+    fn diagnostic_text(&self, d: &str) -> Option<String> {
+        let text = d.trim();
+        if text.is_empty() || !self.log_settings.get()?.with(|s| s.log_stt_text) {
+            return None;
+        }
+        // One bounded, quoted line even if the transcript contains control characters.
+        let mut chars = text.chars();
+        let mut line: String = chars.by_ref().take(512).collect();
+        if chars.next().is_some() { line.push('…'); }
+        Some(format!("{line:?}"))
+    }
+
     fn finish_transcript(&self, d: &str, streamed: bool) {
+        let diagnostic = self.diagnostic_text(d);
         let mut st = self.st.lock().unwrap();
         if st.reading_saved_answer && self.followups_blocked() {
             return;
@@ -546,9 +624,13 @@ impl Dialog {
             st.user_finalized = true;
             return;
         }
-        let correcting = streamed && st.turn != 0 && !st.user_finalized && !st.turn_user.is_empty();
+        let correcting = streamed && st.turn != 0 && !st.user_finalized && !st.turn_user.is_empty()
+            && !(self.provider_managed && st.turn_complete);
         if !correcting {
             self.begin_user_fragment(&mut st, now);
+        }
+        if let Some(line) = diagnostic {
+            log::info!("{} turn={} {}", crate::logkeep::TRANSCRIPT, st.turn, line);
         }
         let d_trim = d.trim();
         if !d_trim.is_empty() {
@@ -579,6 +661,7 @@ impl Dialog {
     }
 
     pub fn provider_turn_complete(&self) {
+        self.flow.hit(crate::flow::Event::LiveDone);
         // Keep the text visible to the command handler until the next input arrives.
         let mut st = self.st.lock().unwrap();
         st.turn_complete = true;
@@ -598,6 +681,7 @@ impl Dialog {
 
     /// Очередной кусочек текста ответа модели.
     pub fn on_bot(&self, d: &str) {
+        if !d.is_empty() { self.flow.hit(crate::flow::Event::LiveText); }
         let mut st = self.st.lock().unwrap();
         if self.plugin_opening && st.last_mic.is_none() { return; }
         st.last_activity = Some(Instant::now());
@@ -606,6 +690,7 @@ impl Dialog {
             self.next_turn(&mut st);
         }
         if st.turn_bot_t0.is_none() {
+            if let Some(trace) = &self.trace { trace.output_text(); }
             st.turn_bot_t0 = Some(Instant::now());
             // модель начала отвечать: дальше в записи — уже следующая реплика человека
             if let Some((_, pos)) = self.heard_pos() {
@@ -650,6 +735,23 @@ impl Dialog {
         } else if delta < 0 && st.delegations == 0 && st.awaiting_tool_reply {
             st.tool_finished_at = Some(Instant::now());
         }
+    }
+
+    // Ответы могут пересекаться. Повторное событие не продлевает ожидание.
+    pub(crate) fn provider_response(&self, id: &str, timeout: Option<Duration>, now: Instant) {
+        let mut st = self.st.lock().unwrap();
+        st.responses.retain(|_, until| *until > now);
+        if let Some(wait) = timeout {
+            if id.len() > 256 || st.responses.len() >= 16 || st.responses.contains_key(id) { return; }
+            st.responses.insert(id.to_owned(), now + wait);
+        } else if st.responses.remove(id).is_none() {
+            return;
+        }
+        st.last_activity = st.last_activity.max(Some(now));
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.st.lock().unwrap().busy_at(Instant::now())
     }
 
     pub fn delegations(&self) -> i32 {
@@ -766,6 +868,7 @@ impl Dialog {
 
     /// Закрыть текущую реплику; err — что пошло не так (покажется в переписке).
     pub fn finish_turn(&self, err: &str) {
+        if !err.is_empty() { self.flow.hit(crate::flow::Event::Error); }
         let mut st = self.st.lock().unwrap();
         if !err.is_empty() {
             if st.turn == 0 {
@@ -786,11 +889,11 @@ impl Dialog {
         let st = self.st.lock().unwrap();
         // Человек договорил, а модель ещё не начала отвечать: короткая «тишина» из
         // настроек (2 с) не должна закрывать разговор, пока Grok или Gemini думает.
-        if st.turn != 0 && !st.turn_complete && !st.turn_user.trim().is_empty() && turn_answer(&st).is_empty() {
+        if !self.provider_managed && st.turn != 0 && !st.turn_complete && !st.turn_user.trim().is_empty() && turn_answer(&st).is_empty() {
             idle_s = idle_s.max(REPLY_WAIT_S);
         }
         let bot = st.turn_bot.trim();
-        if !bot.is_empty() && !bot.contains('?') {
+        if !self.provider_managed && !bot.is_empty() && !bot.contains('?') {
             let last = last_sentence(bot).to_lowercase();
             if PROMISES.iter().any(|p| last.contains(p)) {
                 idle_s = idle_s.max(25.0);
@@ -804,8 +907,11 @@ impl Dialog {
             }
             (_, input) => input,
         };
-        st.delegations == 0
-            && st.last_activity.max(last_input).max(st.last_speech).is_none_or(|t| now.saturating_duration_since(t).as_secs_f64() > idle_s)
+        !st.busy_at(now)
+            && st.last_activity.max(last_input).max(st.last_speech).is_none_or(|t| {
+                let quiet = now.saturating_duration_since(t).as_secs_f64();
+                if self.provider_managed { quiet >= idle_s } else { quiet > idle_s }
+            })
     }
 
     /// Local microphone activity can arrive well before the provider's transcription.
@@ -904,6 +1010,22 @@ fn turn_answer(st: &DState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transcript_toggle_applies_to_open_dialog() {
+        let dir = std::env::temp_dir().join(format!("voice-log-{}-{}", std::process::id(), crate::settings::rand_hex(8)));
+        std::fs::create_dir(&dir).unwrap();
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let d = Dialog::new(Arc::new(Journal::default()), "test", "test");
+        assert!(d.log_settings.set(store.clone()).is_ok());
+        assert_eq!(d.diagnostic_text("тест"), None);
+        for on in [true, false] {
+            store.update::<std::io::Error>(|s| { s.log_stt_text = on; Ok(()) }).unwrap();
+            assert_eq!(d.diagnostic_text("раз\nдва").as_deref(), on.then_some("\"раз\\nдва\""));
+            assert_eq!(d.diagnostic_text("  "), None);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn explicit_stop_is_a_clean_end_even_before_first_audio() {
@@ -1058,6 +1180,66 @@ mod tests {
         let (second, text, _) = dialog.utterance();
         assert_ne!(first, second);
         assert!(crate::fastcmd::is_stop(&text));
+    }
+
+    #[test]
+    fn continuous_dot_counts_quiet_time_only_after_activity() {
+        let mut d = Dialog::new(Default::default(), "test", "test");
+        d.provider_managed = true;
+        let sec = Duration::from_secs;
+        let start = Instant::now();
+        for turn in 0..=48 {
+            let at = start + sec(20 * turn);
+            d.confirmed_speech(at);
+            d.on_streamed_user_final(if turn % 2 == 0 { "включи свет" } else { "что дальше" });
+            d.on_bot("Готово");
+            d.heard_voice();
+            assert!(!d.idle_at(60.0, at + sec(20)));
+            assert!(!d.close_requested() && !d.close_after_reply_requested() && !d.followups_blocked());
+        }
+        assert_eq!(d.user_turns(), 49);
+        let last = start + sec(960);
+        assert!(!d.idle_at(60.0, last + sec(59)));
+        assert!(d.idle_at(60.0, last + sec(60)));
+        d.working(1);
+        assert!(!d.idle_at(60.0, last + sec(600)));
+        d.working(-1);
+        d.confirmed_speech(last + sec(601));
+        d.on_streamed_user_final("стоп");
+        assert_eq!(d.utterance().1, "стоп");
+        assert!(!d.idle_at(60.0, last + sec(660)));
+        assert!(d.idle_at(60.0, last + sec(661)));
+    }
+
+    #[test]
+    fn provider_wait_is_bounded_and_keeps_final_only_turns_separate() {
+        let mut d = Dialog::new(Default::default(), "test", "test");
+        d.provider_managed = true;
+        d.on_user("включи свет");
+        d.heard_voice();
+        d.provider_turn_complete();
+        let sec = Duration::from_secs;
+        let at = Instant::now();
+        let wait = Some(sec(60));
+        d.provider_response("a", wait, at);
+        d.on_streamed_user_final("стоп");
+        assert_eq!(d.user_turn_snapshot().recent, ["включи свет"]);
+        assert_eq!(d.utterance().1, "стоп");
+        d.provider_response("a", wait, at + sec(10));
+        d.provider_response("b", wait, at + sec(20));
+        d.provider_response("b", None, at + sec(30));
+        d.provider_response("b", None, at + sec(40));
+        assert!(!d.idle_at(2.0, at + sec(59)));
+        assert!(d.idle_at(25.0, at + sec(60)));
+        assert!(d.idle_at(60.0, at + sec(3600)));
+        // Запоздалый done не оживляет сессию. Новый ответ возвращает таймаут профиля.
+        d.provider_response("a", None, at + sec(3601));
+        assert!(d.idle_at(2.0, at + sec(3601)));
+        assert!(d.st.lock().unwrap().responses.is_empty());
+        d.provider_response("c", wait, at + sec(3602));
+        d.provider_response("c", None, at + sec(3603));
+        assert!(!d.idle_at(2.0, at + sec(3604)));
+        assert!(d.idle_at(2.0, at + sec(3605)));
     }
 
     #[test]

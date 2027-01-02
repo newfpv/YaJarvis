@@ -643,6 +643,28 @@ impl Music {
         self.state.lock().unwrap().playing
     }
 
+    /// У телефона и Алисы остаётся штатное управление громкостью.
+    pub(crate) fn step_channel(&self) -> Option<crate::speakervol::Channel> {
+        use crate::speakervol::Channel;
+        if self.phone.playing() || self.alice_playing() {
+            None
+        } else if self.plugin_playing() || self.voice_pause.lock().unwrap().is_some() {
+            // Пауза на время ответа сохраняет цель до остановки или смены трека.
+            Some(Channel::Music)
+        } else {
+            Some(Channel::Voice)
+        }
+    }
+
+    pub(crate) fn volume_action(&self, text: &str) -> Option<crate::speakervol::VolumeAction> {
+        use crate::speakervol::{ChannelVolume, VolumeAction, parse_volume_command};
+        let action = parse_volume_command(text)?;
+        if let VolumeAction::Step(dir) = action && let Some(channel) = self.step_channel() {
+            return Some(VolumeAction::Channel(ChannelVolume::Step(channel, dir)));
+        }
+        Some(action)
+    }
+
     pub(crate) fn alice_playing(&self) -> bool {
         self.alice.lock().unwrap().playing()
     }
@@ -788,11 +810,17 @@ impl Music {
         // Independent processes may hold the PCM device. In-process streams use
         // the normal mixer and ducking, so never pause them for a conversation.
         // On Bluetooth the mixer is ours (bluetooth::mix).
-        if provider_id == "youtube" || !matches!(&target.runtime, crate::plugins::Runtime::Process(_))
-            || self.state.lock().unwrap().mixed
-        {
+        // Официальный youtube api:2 — такой же RPC-провайдер, как Process api:2;
+        // старый api:1 и встроенные/Lua остаются исключением.
+        let pausable = match &target.runtime {
+            crate::plugins::Runtime::Process(_) => true,
+            crate::plugins::Runtime::Official(official) => official.is_api2(),
+            _ => false,
+        };
+        if !pausable || self.state.lock().unwrap().mixed {
             return None;
         }
+        if !host.source_allows_pause(&provider_id) { return None; }
         let track = {
             let st = self.state.lock().unwrap();
             if !st.playing { return None; }
@@ -942,9 +970,6 @@ impl Music {
 
     pub(crate) fn resolve_provider(&self, host: &Host, requested: Option<&str>) -> Result<MusicProvider, String> {
         let providers = host.music_providers();
-        if providers.is_empty() {
-            return Err("Установите и включите музыкальный плагин на странице «Плагины».".into());
-        }
         if let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(exact) = providers
                 .iter()
@@ -954,6 +979,15 @@ impl Music {
             }
             if let Some(matched) = providers.iter().find(|p| matches_requested_source(p, raw)) {
                 return Ok(matched.clone());
+            }
+            if let Some(id) = self.active_provider_id()
+                && id.eq_ignore_ascii_case(raw) && self.state().active
+                && let Some(receiver) = host.music_provider(&id).filter(|p| p.hidden)
+            {
+                return Ok(receiver);
+            }
+            if providers.is_empty() {
+                return Err("Установите и включите музыкальный плагин на странице «Плагины».".into());
             }
             let avail: Vec<String> = providers
                 .iter()
@@ -968,9 +1002,12 @@ impl Music {
         let is_active = self.state.lock().unwrap().active;
         if let Some(id) = active_id
             && is_active
-            && let Some(active) = providers.iter().find(|p| p.id == id)
+            && let Some(active) = host.music_provider(&id)
         {
-            return Ok(active.clone());
+            return Ok(active);
+        }
+        if providers.is_empty() {
+            return Err("Установите и включите музыкальный плагин на странице «Плагины».".into());
         }
         let preferred = self.preferred.get().map(|f| f()).unwrap_or_default();
         Ok(default_provider(providers, &preferred))
@@ -986,7 +1023,16 @@ impl Music {
         {
             return Ok(main);
         }
-        self.resolve_provider(host, requested)
+        let provider = self.resolve_provider(host, requested)?;
+        if !provider.hidden {
+            return Ok(provider);
+        }
+        let sources = host.music_providers();
+        if requested.is_some_and(|s| !s.trim().is_empty()) || sources.is_empty() {
+            return Err("Приёмник звука не поддерживает поиск музыки.".into());
+        }
+        let preferred = self.preferred.get().map(|f| f()).unwrap_or_default();
+        Ok(default_provider(sources, &preferred))
     }
 
     /// Play при пустом плеере. Обычный play с текстом остаётся совместимым со
@@ -1150,7 +1196,7 @@ impl Music {
             if let Some(target) = active_target {
                 let _ = self.call_resolved(host, target, "pause", Value::Null, false).await;
             } else {
-                let providers = host.music_providers();
+                let providers = host.all_music_providers();
                 futures_util::future::join_all(providers.into_iter().map(|p| async move {
                     let _ = p.runtime
                         .request("music", json!({"op": "pause", "args": Value::Null}), Duration::from_secs(3))
@@ -1170,7 +1216,7 @@ impl Music {
         }
         self.bump_transport_seq();
         let stop_alice = self.alice.lock().unwrap().active();
-        let providers = host.music_providers();
+        let providers = host.all_music_providers();
         self.cancel.send_modify(|n| *n = n.wrapping_add(1));
         *self.active_provider.lock().unwrap() = None;
         self.set_remote(Remote::default());
@@ -4608,6 +4654,46 @@ mod tests {
     }
 
     #[test]
+    fn volume_targets_follow_playback_without_changing_the_speaker() {
+        use crate::speakervol::{Channel::{Music as Song, Voice}, ChannelVolume::{Step, Set}, VolumeAction::{Channel, StationStep, Mute}};
+        let music = Music::default();
+        let dir = std::env::temp_dir().join(format!("jarvis-volume-{}", crate::settings::rand_hex(6)));
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        assert_eq!(music.volume_action("тише"), Some(Channel(Step(Voice, -1))));
+        music.event_from("demo", "music.state", json!({"active":true,"playing":true,"mixed":true}));
+        assert_eq!(music.volume_action("сделай потише"), Some(Channel(Step(Song, -1))));
+        assert_eq!(music.volume_action("говори тише"), Some(Channel(Step(Voice, -1))));
+        assert_eq!(music.volume_action("громче на колонке"), Some(StationStep(1)));
+        assert_eq!(music.volume_action("выключи звук"), Some(Mute(true)));
+        music.event_from("demo", "music.state", json!({"active":true,"paused":true}));
+        assert_eq!(music.volume_action("тише"), Some(Channel(Step(Voice, -1))));
+        assert_eq!(music.volume_action("музыку погромче"), Some(Channel(Step(Song, 1))));
+        let voice = store.voice_volume();
+        for (action, expected) in [
+            (Set(Song, 25), 25), (Step(Song, -1), 20), (Set(Song, 10), 10),
+            (Step(Song, -1), 10), (Set(Song, 100), 100), (Step(Song, 1), 100),
+        ] {
+            assert_eq!(action.apply(&store).unwrap(), expected);
+            assert_eq!(store.with(|s| s.music_volume), expected);
+            assert_eq!(store.voice_volume(), voice);
+        }
+        store.update::<std::io::Error>(|s| {
+            s.profiles[0].volume = 0;
+            s.profiles.push(crate::settings::Profile { id: "second".into(), volume: 35, ..Default::default() });
+            Ok(())
+        }).unwrap();
+        Set(Voice, 45).apply(&store).unwrap();
+        assert_eq!(store.with(|s| (s.volume, s.profiles[0].volume)), (45, 0));
+        store.set_dialog_profile(Some("second".into()));
+        assert_eq!(Step(Voice, -1).apply(&store).unwrap(), 30);
+        assert_eq!(Step(Song, -1).apply(&store).unwrap(), 95);
+        let saved = crate::settings::Store::open(dir.join("settings.json")).unwrap().get();
+        // При загрузке штатная миграция заполняет нулевой уровень общим.
+        assert_eq!((saved.volume, saved.profiles[0].volume, saved.profiles[1].volume, saved.music_volume), (45, 45, 30, 95));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn music_gain_scales_with_user_volume_and_ducking() {
         assert!((music_gain(50, false) - 0.475).abs() < 1e-6);
         assert!((music_gain(100, false) - 0.95).abs() < 1e-6);
@@ -4951,9 +5037,81 @@ mod tests {
             name: "VK Музыка".into(),
             pushes_state: false,
             ready: false,
+            hidden: false,
             runtime: providers[0].runtime.clone(),
         });
         assert_eq!(default_provider(with_vk, "vk-music").id, "vk-music");
+
+        host.stop_all().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn passive_music_provider_is_hidden_from_sources_but_active_when_playing() {
+        let dir = std::env::temp_dir().join(format!("jarvis-hidden-music-{}", crate::settings::rand_hex(6)));
+        for (id, name, category, types) in [
+            ("audio-bridge", "Аудиомост", "system", json!(["other", "widget"])),
+            ("radio", "Радио", "media", json!(["other"])),
+        ] {
+            let pdir = dir.join("plugins").join(id);
+            std::fs::create_dir_all(&pdir).unwrap();
+            std::fs::write(
+                pdir.join("plugin.json"),
+                json!({
+                    "id": id,
+                    "name": name,
+                    "version": "0.6.0",
+                    "description": name,
+                    "kind": "lua",
+                    "category": category,
+                    "types": types,
+                    "music_receiver": id == "audio-bridge",
+                    "main": "main.lua",
+                    "provides": ["music"],
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                pdir.join("main.lua"),
+                "return { music = function() return { value = { playing = true } } end }",
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            dir.join("plugins.json"),
+            r#"{"audio-bridge":{"enabled":true},"radio":{"enabled":true}}"#,
+        )
+        .unwrap();
+
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+
+        let visible: Vec<_> = host.music_providers().into_iter().map(|p| p.id).collect();
+        assert_eq!(visible, vec!["radio"]);
+        assert!(host.music_provider("audio-bridge").is_some_and(|p| p.hidden));
+
+        let music = Music::default();
+        assert_eq!(music.resolve_provider(&host, None).unwrap().id, "radio");
+
+        music.event_from("audio-bridge", "music.state", json!({
+            "playing": true,
+            "active": true,
+            "cur": {"ID": "bridge:pc", "Title": "Звук с ПК", "Author": "Аудиомост"}
+        }));
+        assert_eq!(music.resolve_provider(&host, None).unwrap().id, "audio-bridge");
+        assert_eq!(music.resolve_start(&host, None, false).unwrap().id, "radio");
+        assert!(music.resolve_start(&host, Some("audio-bridge"), false).is_err());
+
+        let snap = music.snapshot(&host).await;
+        assert_eq!(snap["source"], "audio-bridge");
+        let source_ids: Vec<&str> = snap["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["id"].as_str())
+            .collect();
+        assert_eq!(source_ids, vec!["radio"]);
 
         host.stop_all().await;
         let _ = std::fs::remove_dir_all(dir);
@@ -5342,11 +5500,14 @@ mod tests {
         let seq0 = m.transport_seq.load(Ordering::Acquire);
         let tok = VoicePauseToken { provider: "vkpymusic".into(), track_id: "trk-1".into(), seq: seq0 };
         *m.voice_pause.lock().unwrap() = Some(tok.clone());
+        m.set_remote(Remote { active: true, paused: true, cur: json!({"ID":"trk-1"}), ..Default::default() });
+        assert_eq!(m.step_channel(), Some(crate::speakervol::Channel::Music));
 
         // User stops/pauses -> seq bumps and token clears
         let seq1 = m.bump_transport_seq();
         assert!(seq1 > seq0);
         assert!(m.voice_pause.lock().unwrap().is_none());
+        assert_eq!(m.step_channel(), Some(crate::speakervol::Channel::Voice));
 
         // Re-arm token, then simulate plugin reporting another track
         *m.voice_pause.lock().unwrap() = Some(VoicePauseToken { provider: "vkpymusic".into(), track_id: "trk-1".into(), seq: seq1 });

@@ -388,7 +388,13 @@ export function jelly(root, o) {
   const span = () => Math.max(W - 2 * R, 1);
   const toX = (v) => R + ((v - min) / Math.max(max - min, 1e-9)) * span();
   const toV = (x) => min + Motion.clamp((x - R) / span(), 0, 1) * (max - min);
-  const snap = (v) => o.step ? Math.round(v / o.step) * o.step : v;
+  const snap = (v) => {
+    if (!o.step) return v;
+    if (!o.snapFromMin) return Math.round(v / o.step) * o.step;
+    if (v >= max) return max;
+    const stepped = min + Math.round((v - min) / o.step) * o.step;
+    return Motion.clamp(Number(stepped.toPrecision(14)), min, max);
+  };
   const X = Motion.S(toX(o.value ?? min), 900, 50), DX = Motion.S(X.x, 260, 18), DY = Motion.S(CY, 420, 22), DS = Motion.S(REST, 420, 22), PS = Motion.S(1, 520, 16);
   const tune = (s, k, c) => { s.k = k; s.c = Motion.reduce ? 2 * Math.sqrt(k) : c; };
   const rubber = (x, a, b, d = 18) => x < a ? a - (1 - 1 / ((a - x) * 0.55 / d + 1)) * d : x > b ? b + (1 - 1 / ((x - b) * 0.55 / d + 1)) * d : x;

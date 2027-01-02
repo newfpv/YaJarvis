@@ -84,8 +84,7 @@ impl Detector {
     }
 
     /// Основное слово слушает модель, обученная хозяином. Её уверенность в другой шкале: обычная речь даёт
-    /// 0,3–0,7 (Мини 2, 31.12), а у штатной посторонние слова не выше 0,22. Поэтому пороги ниже обычного,
-    /// подобранные под штатную (шёпот, «почти услышал», проверка у ИИ), к ней не подходят: хватит её собственного.
+    /// 0,3–0,7, а у штатной посторонние слова не выше 0,22. Пороги шёпота подобраны под штатную.
     pub fn own_model(&self) -> bool {
         self.multi_oww.iter().flat_map(|(_, slots)| slots).any(|slot| slot.is_default)
     }
@@ -578,8 +577,8 @@ impl WakeTrace {
     }
 }
 
-/// Имя почти узнали, но ни один канал не дотянул: наибольшая уверенность за попытку по каналам
-/// (основной, с подавлением фона, усиленный). Без этого в журнале не видно, что человека не услышали.
+/// Имя почти узнали, но ни один канал до порога не дотянул: наибольшая уверенность за попытку по каналам
+/// (основной, с подавлением фона, усиленный).
 #[derive(Default)]
 pub struct Misses {
     best: Option<(Instant, [f32; 3])>,
@@ -590,6 +589,7 @@ impl Misses {
     /// Ниже этого похожи и посторонние слова. В усиленном канале уверенность выше у всех слов.
     const WORTH: [f32; 3] = [0.25, 0.25, 0.5];
 
+    /// Отдаёт попытку, когда слово кончилось и другим каналам хватило времени сработать.
     pub fn observe(&mut self, now: Instant, probs: [f32; 3], woke: bool) -> Option<[f32; 3]> {
         if woke {
             self.best = None;
@@ -603,7 +603,6 @@ impl Misses {
             let (_, best) = self.best.get_or_insert((now, [0.0; 3]));
             best.iter_mut().zip(probs).for_each(|(best, prob)| *best = best.max(prob));
         }
-        // Слово кончилось, и другим каналам хватило времени сработать.
         let (_, best) = self.best.filter(|(since, _)| !worth && now.duration_since(*since) >= Duration::from_millis(600))?;
         self.best = None;
         self.ignore_until = Some(now + Duration::from_secs(2));
@@ -611,48 +610,28 @@ impl Misses {
     }
 }
 
-/// Вторая ступень, как у Алисы: она засчитывает имя с 0,44, а сомнительное проверяет на сервере.
-/// Наш порог вдвое выше, и далёкий голос до него не дотягивает. Здесь проверяет модель: слышит всю
-/// фразу и молча заканчивает разговор, если звали не её.
+/// Сомнительное имя проверяет Gemini (`wake_cloud_check`, выключено). Каждая проверка — сессия и звук
+/// из комнаты, поэтому после пустой следующая нескоро.
 #[derive(Default)]
 pub struct Doubt {
-    /// У голоса и у шёпота паузы свои: ложный шёпот не должен глушить настоящий зов издалека.
-    until: [Option<Instant>; 2],
+    until: Option<Instant>,
     /// Сколько проверок подряд оказались зря.
-    strikes: [u32; 2],
+    strikes: u32,
     asked: Option<Instant>,
-    /// Когда имя после тишины засчитали без проверки.
-    trusted: Option<Instant>,
 }
 
 impl Doubt {
-    /// Имя, до порога не дотянувшее, модель проверяет только с такой чувствительности: кто поставил ниже, просит срабатывать реже.
-    pub const FROM_SENSITIVITY: i64 = 5;
-    /// Чужой разговор в комнате поднимает уверенность не выше 0,22, другие слова шёпотом — до 0,17.
+    /// Настоящий зов издалека на двух колонках давал 0,56–0,64. Чужой разговор обычно до 0,22, но бывало и 0,73:
+    /// поэтому порог только открывает проверку, а решает расшифровка.
     const ENOUGH: [f32; 3] = [0.45, 0.45, 0.8];
 
-    /// Стоит ли спросить модель. До ответа считаем, что зря: следующая проверка через 30 с, дальше реже.
+    /// Стоит ли спросить. До ответа считаем, что зря: следующая проверка через 30 с, дальше реже, до раза в 10 минут.
     pub fn ask(&mut self, now: Instant, best: [f32; 3]) -> bool {
-        best.iter().zip(Self::ENOUGH).any(|(prob, enough)| *prob >= enough) && self.allow(now, 0)
-    }
-
-    /// Имя услышал только усиленный микрофон, пусть и с полной уверенностью: усиление поднимает её
-    /// у любых слов, поэтому решает модель. Пауза общая с остальными проверками голоса.
-    pub fn ask_far(&mut self, now: Instant) -> bool {
-        self.allow(now, 0)
-    }
-
-    /// То же для шёпота: его уверенность проверили по своему порогу.
-    pub fn ask_whispered(&mut self, now: Instant) -> bool {
-        self.allow(now, 1)
-    }
-
-    fn allow(&mut self, now: Instant, how: usize) -> bool {
-        if self.until[how].is_some_and(|until| now < until) {
+        if !best.iter().zip(Self::ENOUGH).any(|(prob, enough)| *prob >= enough) || self.until.is_some_and(|until| now < until) {
             return false;
         }
-        self.until[how] = Some(now + Duration::from_secs((30 << self.strikes[how].min(5)).min(600)));
-        self.strikes[how] += 1;
+        self.until = Some(now + Duration::from_secs((30 << self.strikes.min(5)).min(600)));
+        self.strikes += 1;
         self.asked = Some(now);
         true
     }
@@ -660,30 +639,6 @@ impl Doubt {
     /// Начинающийся разговор — проверка? Не начался сразу (звонок, будильник) — вопрос снят.
     pub fn take(&mut self, now: Instant) -> bool {
         self.asked.take().is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1))
-    }
-
-    /// Имя чуть ниже порога после тишины засчитываем без проверки. Но не во время паузы после зряшных
-    /// срабатываний: телевизор или разговор о Джарвисе не должны будить колонку раз за разом.
-    pub fn trust(&mut self, now: Instant) -> bool {
-        if self.until[0].is_some_and(|until| now < until) {
-            return false;
-        }
-        self.trusted = Some(now);
-        true
-    }
-
-    /// Начинающийся разговор открыт таким именем? Не начался сразу — вопрос снят, как у `take`.
-    pub fn take_trusted(&mut self, now: Instant) -> bool {
-        self.trusted.take().is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(1))
-    }
-
-    /// Разговор, открытый именем без проверки, кончился впустую: считаем как зряшную проверку.
-    /// Вернёт, сколько секунд такие имена теперь не засчитываются.
-    pub fn wasted(&mut self, now: Instant) -> u64 {
-        let pause = (30 << self.strikes[0].min(5)).min(600);
-        self.until[0] = Some(now + Duration::from_secs(pause));
-        self.strikes[0] += 1;
-        pause
     }
 
     /// Звали действительно нас.
@@ -792,41 +747,8 @@ mod tests {
         assert!(d.ask(at(92), [0.6; 3]));
         d.confirmed();
         assert!(d.ask(at(93), [0.6; 3]), "нас звали: снова слушаем внимательно");
-        for _ in 0..40 { d.until[0] = None; assert!(d.ask(at(100), [0.6; 3])); }
-        assert_eq!(d.until[0], Some(at(700)), "реже раза в 10 минут не бывает");
-        assert!(d.ask_whispered(at(101)) && !d.ask_whispered(at(102)), "у шёпота пауза своя");
-    }
-
-    #[test]
-    fn a_name_trusted_without_check_is_known_only_to_its_own_talk() {
-        let now = Instant::now();
-        let at = |ms| now + Duration::from_millis(ms);
-        let mut d = Doubt::default();
-        assert!(d.trust(at(0)));
-        assert!(!d.take(at(100)), "это не сомнительный разговор");
-        assert!(d.take_trusted(at(100)) && !d.take_trusted(at(100)));
-        assert!(d.trust(at(0)));
-        assert!(!d.take_trusted(at(1500)), "разговор так и не начался");
-        assert!(d.ask(at(1600), [0.6; 3]), "пауза проверок не тронута");
-    }
-
-    #[test]
-    fn a_wasted_trusted_name_is_not_trusted_again_at_once() {
-        let now = Instant::now();
-        let at = |s| now + Duration::from_secs(s);
-        let mut d = Doubt::default();
-        // Телевизор: имя после паузы открыло разговор, а спросить никто ничего не спросил.
-        assert!(d.trust(at(0)) && d.take_trusted(at(0)));
-        assert_eq!(d.wasted(at(5)), 30);
-        assert!(!d.trust(at(20)), "полминуты такие имена не засчитываются");
-        assert!(!d.ask(at(20), [0.85; 3]), "и модель в это время не спрашиваем");
-        assert!(d.trust(at(36)) && d.take_trusted(at(36)));
-        assert_eq!(d.wasted(at(40)), 60, "снова зря — пауза вдвое дольше");
-        assert!(!d.trust(at(90)) && d.trust(at(101)));
-        // Настоящий разговор возвращает всё как было.
-        d.confirmed();
-        assert!(d.trust(at(102)));
-        assert_eq!(d.wasted(at(103)), 30);
+        for _ in 0..40 { d.until = None; assert!(d.ask(at(100), [0.6; 3])); }
+        assert_eq!(d.until, Some(at(700)), "реже раза в 10 минут не бывает");
     }
 
     #[test]
@@ -838,8 +760,8 @@ mod tests {
         assert_eq!(m.observe(at(100), [0.3, 0.1, 0.2], false), None);
         assert_eq!(m.observe(at(300), [0.2, 0.4, 0.7], false), None, "слово ещё звучит");
         assert_eq!(m.observe(at(800), [0.0; 3], false), Some([0.3, 0.4, 0.7]));
-        assert_eq!(m.observe(at(900), [0.4; 3], false), None, "пауза, чтобы не засорять журнал");
-        // Имя сработало: о нём не пишем.
+        assert_eq!(m.observe(at(900), [0.4; 3], false), None, "сразу второй раз о том же не сообщаем");
+        // Имя сработало: проверять нечего.
         let mut m = Misses::default();
         m.observe(at(0), [0.4; 3], false);
         assert_eq!(m.observe(at(200), [0.9; 3], true), None);

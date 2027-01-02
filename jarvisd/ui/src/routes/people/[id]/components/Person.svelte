@@ -104,6 +104,31 @@
     });
   }
 
+  function setChild(enabled) {
+    if (!person) return Promise.resolve();
+    return run("child", async () => {
+      await api("POST", `/api/people/${encodeURIComponent(person.id)}/settings`, { child: !!enabled });
+      await load();
+      changed();
+      toast(enabled ? "Детский режим включится со следующего разговора" : "Детский режим выключен");
+    });
+  }
+
+  function pickChildVolume(event) {
+    const select = event.currentTarget;
+    void setChildVolume(select.value).finally(() => { select.value = String(person?.child_volume || 5); });
+  }
+
+  function setChildVolume(value) {
+    if (!person) return Promise.resolve();
+    return run("child-volume", async () => {
+      await api("POST", `/api/people/${encodeURIComponent(person.id)}/settings`, { child_volume: Number(value) });
+      await load();
+      changed();
+      toast(`Громкость ребёнка не выше ${value} из 10`);
+    });
+  }
+
   function pickCharacter(event) {
     const select = event.currentTarget;
     // Колонка могла отказать (характер удалили в другой вкладке): список показывает то, что действует.
@@ -169,7 +194,7 @@
 
   async function removeSample(sampleId) {
     if (!person) return;
-    const last = person.samples <= 1;
+    const last = person.samples <= 1 && !person.keep_without_samples;
     if (!await ask(last ? `Удалить человека «${person.name}»?` : "Удалить этот образец?")) return;
     return run("sample", async () => {
       await api("DELETE", `/api/bio/${encodeURIComponent(person.id)}/samples/${encodeURIComponent(sampleId)}`);
@@ -343,6 +368,19 @@
           </select>
           <small>Характеры пишутся в разделе <a href="/characters">Характеры</a>. Выбор начнёт действовать со следующего разговора.</small>
         </div>
+        <div class="f">
+          <label for="person-child">Это ребёнок {@html tip("Когда разговор начинает этот человек и колонка уверенно узнала его голос: громкость не выше выбранной, ИИ может только менять громкость, включать музыку, ставить таймеры и зажигать лампу колонки. Умного дома, Алисы, Bluetooth, отложенных действий и плагинов у него нет. Ночью ИИ музыку не включает и предлагает спать. Сказки и детский тон — через поле «Характер».")}</label>
+          <SettingSelect id="person-child" label="Это ребёнок" value={!!person.child} disabled={!!busy || person.recognize === false} onchange={setChild} />
+          <small>Это не родительский замок. Работает, только когда колонка уверенно узнала голос в начале разговора. Без ограничений: неузнанный или взрослый голос, кнопки, Алиса, быстрые команды без ИИ (свет, умный дом, объявления на все колонки), продолжение разговора, который начал взрослый, ChatGPT Dot и помощник-плагин в GPT-Live.</small>
+        </div>
+        {#if person.child}
+          <div class="f">
+            <label for="person-child-volume">Громкость не выше {@html tip("Предел для голосовых команд и ИИ в разговоре ребёнка. Громкость из панели, кнопками и из плагинов не ограничивается.")}</label>
+            <select id="person-child-volume" value={String(person.child_volume || 5)} disabled={!!busy} onchange={pickChildVolume}>
+              {#each [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as n (n)}<option value={String(n)}>{n} из 10</option>{/each}
+            </select>
+          </div>
+        {/if}
         <div class="f">
           <label for="person-recognize">Узнавать по голосу {@html tip("Если выключить, голос этого человека не узнаётся, пока не включите снова. Образцы сохраняются.")}</label>
           <SettingSelect id="person-recognize" label="Узнавать по голосу" value={person.recognize !== false} disabled={!!busy} onchange={setRecognize} />

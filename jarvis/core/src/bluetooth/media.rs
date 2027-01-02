@@ -9,6 +9,12 @@ const STALE: Duration = Duration::from_secs(8);
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(unix, test))]
+mod sink_volume;
+
+#[cfg(unix)]
+pub(crate) use sink_volume::local_change;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Remote {
     device: String,
@@ -39,6 +45,8 @@ pub(super) fn read_remote(raw: &str, preferred: Option<&str>) -> Option<Remote> 
     let mut active = false;
     let mut volume = None;
     let mut selected = std::collections::BTreeSet::new();
+    let mut idle = std::collections::BTreeMap::new();
+    let mut paused_transport = false;
     for line in raw.lines().map(str::trim) {
         if let Some(new) = line
             .strip_prefix("object path \"")
@@ -69,6 +77,7 @@ pub(super) fn read_remote(raw: &str, preferred: Option<&str>) -> Option<Remote> 
                 key = "";
                 sink = false;
                 active = false;
+                paused_transport = false;
                 volume = None;
             } else {
                 key = s;
@@ -120,7 +129,10 @@ pub(super) fn read_remote(raw: &str, preferred: Option<&str>) -> Option<Remote> 
                 ("org.bluez.MediaTransport1", "UUID") => {
                     sink = text.to_ascii_lowercase().starts_with("0000110b")
                 }
-                ("org.bluez.MediaTransport1", "State") => active = text == "active",
+                ("org.bluez.MediaTransport1", "State") => {
+                    active = text == "active";
+                    paused_transport = text == "idle";
+                }
                 ("org.bluez.MediaTransport1", "Volume") => {
                     volume = val.strip_prefix("uint16 ").and_then(|v| v.parse::<u8>().ok()).filter(|v| *v <= 127);
                 }
@@ -129,8 +141,15 @@ pub(super) fn read_remote(raw: &str, preferred: Option<&str>) -> Option<Remote> 
             if sink && active {
                 r.stream = true;
                 if let Some(level) = volume { r.transport_volume = Some((path.to_owned(), level)); }
+            } else if sink && paused_transport && let Some(level) = volume {
+                idle.insert(device, (path, level));
             }
             key = "";
+        }
+    }
+    for (device, (path, level)) in idle {
+        if let Some(r) = phones.get_mut(device) && !r.stream && !r.playing {
+            r.transport_volume = Some((path.to_owned(), level));
         }
     }
     phones
@@ -154,6 +173,8 @@ struct Focus {
     paused_at: Option<Instant>,
     // После выбора локальной музыки ждём, пока телефон подтвердит паузу.
     yielding: Option<Instant>,
+    #[cfg(unix)]
+    sync_volume: bool,
 }
 
 #[derive(Default)]
@@ -281,7 +302,11 @@ impl Phone {
             };
             if let Some((path, old)) = remote.transport_volume {
                 let next = next_phone_volume(old, delta);
-                if next == old { return Some(PhoneStep::Absolute(phone_level(old))); }
+                if next == old {
+                    // Приставка уже на 100%: следующий шаг относится к самой колонке.
+                    if old == 127 && self.0.lock().unwrap().sync_volume { return None; }
+                    return Some(PhoneStep::Absolute(phone_level(old)));
+                }
                 let value = format!("variant:uint16:{next}");
                 let result = query(&[&path, "org.freedesktop.DBus.Properties.Set",
                     "string:org.bluez.MediaTransport1", "string:Volume", &value]).await?;
@@ -462,6 +487,7 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
     let mut last_pause = None;
     let mut last_link = None;
     let mut last_monitor_poll: Option<Instant> = None;
+    let mut volume = sink_volume::Session::default();
     let mut idle = super::adapter::IdleTimer::default();
     loop {
         let Some(e) = engine.upgrade() else { break };
@@ -506,7 +532,18 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
         if let Some(next) = next {
             let connected = next.is_some();
             let playing = next.as_ref().is_some_and(Remote::active);
-            e.music.phone.0.lock().unwrap().update(next, Instant::now());
+            let sync = e.store.with(|s| s.bt_sync_volume && s.bt_mode == "sink") && !super::is_source_mode();
+            let link = next.as_ref().filter(|_| sync).and_then(sink_volume::Link::from_remote);
+            {
+                let mut focus = e.music.phone.0.lock().unwrap();
+                focus.sync_volume = sync;
+                focus.update(next, Instant::now());
+            }
+            if sync {
+                volume.update(link, connected, &e).await;
+            } else {
+                volume = sink_volume::Session::default();
+            }
             let previous = last.replace((connected, playing));
             if playing && !previous.is_some_and(|(_, p)| p) {
                 e.music.cancel_voice_resume();
@@ -566,11 +603,17 @@ pub(crate) async fn watch(engine: std::sync::Weak<crate::engine::Engine>) {
         } else {
             Duration::from_secs(3)
         };
+        let sync_paused = last == Some((true, false))
+            && e.store.with(|s| s.bt_sync_volume && s.bt_mode == "sink");
         drop(e);
         // Старые прошивки без dbus-monitor опрашиваем чаще при воспроизведении.
         tokio::select! {
             _ = tokio::time::sleep(delay) => {},
             changed = local.changed() => if changed.is_err() { break; },
+            _ = sink_volume::CHANGED.notified(), if sync_paused => {
+                // Колесо и быстрые нажатия объединяем в один запрос состояния.
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            },
             live = async {
                 let Some((_, lines)) = &mut monitor else { return std::future::pending().await };
                 while let Ok(Some(line)) = lines.next_line().await {

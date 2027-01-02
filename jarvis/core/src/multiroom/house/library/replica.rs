@@ -21,7 +21,7 @@ fn invalid() -> io::Error {
     io::Error::other("invalid speaker library")
 }
 
-fn fingerprint(bytes: &[u8]) -> String {
+pub(super) fn fingerprint(bytes: &[u8]) -> String {
     hex::encode(&Sha256::digest(bytes)[..16])
 }
 
@@ -176,8 +176,11 @@ fn facts(source: &str) -> BTreeMap<String, String> {
     source.lines().map(|s| (fingerprint(s.as_bytes()), s.to_owned())).collect()
 }
 
-fn ordered(source: &str, mut next: BTreeMap<String, String>) -> String {
-    let mut lines: Vec<_> = source.lines().filter_map(|s| next.remove(&fingerprint(s.as_bytes()))).collect();
+pub(super) fn ordered(source: &str, mut next: BTreeMap<String, String>) -> String {
+    let mut lines: Vec<_> = source
+        .lines()
+        .filter_map(|s| next.remove(&fingerprint(s.as_bytes())))
+        .collect();
     lines.extend(next.into_values());
     lines.join("\n")
 }
@@ -272,6 +275,10 @@ impl Replica {
             facts: merge(&local.facts, remote.facts),
             characters: merge(&local.characters, remote.characters),
         };
+        self.commit(allow, local, merged, true)
+    }
+
+    fn commit(&self, allow: Flags, local: Data, merged: Data, pair: bool) -> io::Result<()> {
         if serde_json::to_vec(&merged)?.len() > MAX_BYTES {
             return Err(invalid());
         }
@@ -288,7 +295,9 @@ impl Replica {
             if next != source {
                 memory.copy_profile(Some(&source), &next).map_err(|_| invalid())?;
             }
-            persist(&self.path("facts"), &index(&merged.facts)?)?;
+            if pair {
+                persist(&self.path("facts"), &index(&merged.facts)?)?;
+            }
         }
         if local.characters != merged.characters {
             let before = live(&local.characters);
@@ -310,9 +319,66 @@ impl Replica {
                     }
                 }
             }
-            persist(&self.path("characters"), &index(&merged.characters)?)?;
+            if pair {
+                persist(&self.path("characters"), &index(&merged.characters)?)?;
+            }
         }
         Ok(())
+    }
+
+    // V2 использует те же правила проверки и записи. Версии хранятся
+    // отдельно для всей группы, V1 сохраняет старый индекс каждой пары.
+    pub fn values(&self, flags: Flags) -> io::Result<super::versions::Values> {
+        if self.allowed().intersection(flags) != flags {
+            return Err(invalid());
+        }
+        if flags.facts {
+            Ok(facts(&self.memory()?.facts())
+                .into_iter()
+                .map(|(key, line)| (key, serde_json::Value::String(line)))
+                .collect())
+        } else {
+            self.store
+                .with(characters)
+                .into_iter()
+                .map(|(key, c)| Ok((key, serde_json::to_value(c)?)))
+                .collect()
+        }
+    }
+
+    pub fn commit_values(
+        &self,
+        flags: Flags,
+        before: super::versions::Values,
+        next: super::versions::Values,
+    ) -> io::Result<()> {
+        if self.allowed().intersection(flags) != flags {
+            return Err(invalid());
+        }
+        let decode = |rows: super::versions::Values| -> io::Result<Data> {
+            let mut data = Data::default();
+            for (key, value) in rows {
+                if flags.facts {
+                    data.facts.insert(
+                        key,
+                        Record {
+                            v: [0; 2],
+                            value: Some(serde_json::from_value(value)?),
+                        },
+                    );
+                } else {
+                    data.characters.insert(
+                        key,
+                        Record {
+                            v: [0; 2],
+                            value: Some(serde_json::from_value(value)?),
+                        },
+                    );
+                }
+            }
+            Ok(data)
+        };
+        self.commit(flags, decode(before)?, decode(next)?, false)
     }
 }
 

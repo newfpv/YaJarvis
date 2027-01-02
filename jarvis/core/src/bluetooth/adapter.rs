@@ -1,5 +1,8 @@
 //! BlueZ keeps controller power, discovery, pairing and connections separate.
 //! Only a positive Powered=false reading confirms a successful power-off.
+#[cfg(any(target_os = "linux", test))]
+mod radio;
+
 use super::{BtStatus, norm};
 #[cfg(unix)]
 use super::{dbus_prop_get_all, dbus_prop_set, is_source_mode};
@@ -155,16 +158,55 @@ pub(crate) async fn status_reply() -> String {
 #[cfg(unix)]
 fn set_flag(name: &str, value: bool, fallback: &str) {
     if !dbus_prop_set(name, "boolean", if value { "true" } else { "false" }) {
-        let _ = Command::new("bluetoothctl")
+        // bluetoothctl без выбора устройства работает с адаптером по умолчанию.
+        // Когда их несколько, используем только адресный вызов BlueZ выше.
+        #[cfg(target_os = "linux")]
+        if !radio::only_hci0(std::path::Path::new("/sys/class/bluetooth")) {
+            return;
+        }
+        use std::process::Stdio;
+        let Ok(mut child) = Command::new("bluetoothctl")
             .args(["--timeout", "3", fallback, if value { "on" } else { "off" }])
-            .output();
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+        else { return };
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if start.elapsed() < Duration::from_secs(3) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn power_on() -> bool {
+    set_flag("Powered", true, "power");
+    for attempt in 0..3 {
+        if attempt != 0 { std::thread::sleep(Duration::from_millis(100)); }
+        let st = properties();
+        if st.supported && st.powered { return true; }
+        if !st.supported { break; }
+    }
+    false
 }
 
 pub fn enable_pairing(alias: Option<&str>) -> Result<String, String> {
     #[cfg(unix)]
     {
         let mut opened = PAIRING.lock().unwrap();
+        #[cfg(target_os = "linux")]
+        if !radio::power_for_pairing(power_on) {
+            return Err("Не удалось включить Bluetooth. Сопряжение не открыто.".into());
+        }
+        #[cfg(not(target_os = "linux"))]
         set_flag("Powered", true, "power");
         super::ensure_pairing_agent();
         if let Some(name) = alias.and_then(super::clean_name) {

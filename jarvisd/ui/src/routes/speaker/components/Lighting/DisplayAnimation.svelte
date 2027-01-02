@@ -442,7 +442,7 @@
       <div class="surface">
         <div class="display" role="group" aria-label="Сегменты дисплея Миди">
           {#each segments as part, index (part.id)}
-            <button class="segment" class:degree={part.id === "deg"} type="button"
+            <button class="segment" type="button"
               data-midi-segment={index} aria-label={part.label} aria-pressed={current[index] > 0}
               title={`${part.label} · ${part.id}`} disabled={localPlaying}
               style={part.style} style:--intensity={shown[index] / 100}
@@ -572,7 +572,6 @@
     box-shadow: 0 0 .85rem rgb(255 153 68 / calc(var(--intensity) * .4));
     cursor: crosshair;
   }
-  .segment.degree { background: transparent; border: clamp(2px, .55vw, 5px) solid currentColor; }
   .segment:hover:not(:disabled), .segment:focus-visible { outline: 1px solid var(--acc); outline-offset: 2px; z-index: 1; }
   .segment:disabled { cursor: default; }
   .timeline { display: flex; min-width: 0; gap: 6px; overflow-x: auto; padding: 2px; scrollbar-width: thin; }

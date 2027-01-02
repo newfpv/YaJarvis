@@ -30,25 +30,6 @@ fn volume(params: &Value, night_cap: Option<i64>) -> Option<i64> {
     Some(night_cap.map_or(asked, |cap| asked.min(cap.max(1))))
 }
 
-/// Вернуть прежнюю громкость, если за время фразы её не поменял человек.
-struct VolumeBack { asked: i64, before: i64 }
-
-impl VolumeBack {
-    fn set(asked: i64) -> Option<Self> {
-        let before = crate::speakervol::speaker_volume().filter(|&now| now != asked)?;
-        crate::speakervol::set_alice_volume_quiet(asked).ok()?;
-        Some(Self { asked, before })
-    }
-}
-
-impl Drop for VolumeBack {
-    fn drop(&mut self) {
-        if crate::speakervol::speaker_volume() == Some(self.asked) {
-            let _ = crate::speakervol::set_alice_volume_quiet(self.before);
-        }
-    }
-}
-
 impl Engine {
     /// Почему голосу плагина сейчас не место. Плагин отменить эти запреты не может.
     pub(super) fn plugin_voice_blocked(&self) -> Option<&'static str> {
@@ -70,7 +51,7 @@ impl Engine {
         }
         if too_late(params, self.store.is_night(), &self.store.now(), self.leds.brightness_percent()) { return Ok(false); }
         let cap = self.store.with(|s| s.is_night().then_some(s.night.speaker));
-        let _volume = volume(params, cap).and_then(VolumeBack::set);
+        let _volume = volume(params, cap).and_then(crate::speakervol::announce_vol_begin);
         let owner = params["owner"].as_str().unwrap_or_default();
         self.say_ready_text(
             params["text"].as_str().unwrap_or_default(), Duration::from_secs(30),

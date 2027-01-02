@@ -149,7 +149,8 @@ impl Engine {
                     if p.is_classic() && p.effective_llm_engine() == "local" {
                         return Ok("Локальный режим: команда не распознана.".into());
                     }
-                    let (context, defs) = self.tools.prepare_except(skip_plugin.as_deref()).await;
+                    // Чат и Telegram детским режимом не ограничены, даже если рядом идёт голосовой разговор.
+                    let (context, defs) = crate::tools::ASKED.scope(text.to_string(), self.tools.prepare_except(skip_plugin.as_deref())).await;
                     let instructions = format!(
                         "{}{}{}\n{context}",
                         self.instructions(&s, &p),
@@ -183,8 +184,9 @@ impl Engine {
                     crate::bluetooth::disable().unwrap_or_else(|e| format!("Bluetooth: {e}"))
                 });
             }
-            if let Some(va) = crate::speakervol::parse_volume_command(command) {
+            if !text.trim_end().ends_with('?') && let Some(va) = self.music.volume_action(command) {
                 return Ok(match va {
+                    crate::speakervol::VolumeAction::Channel(change) => change.reply(change.apply(&self.store)),
                     crate::speakervol::VolumeAction::Mute(m) => {
                         if crate::speakervol::set_mute(m).is_err() {
                             "Не удалось переключить звук.".into()
@@ -233,7 +235,7 @@ impl Engine {
             if p.is_classic() && p.effective_llm_engine() == "local" {
                 return Ok("Локальный режим: команда не распознана.".into());
             }
-            let (context, defs) = self.tools.prepare_except(skip_plugin.as_deref()).await;
+            let (context, defs) = crate::tools::ASKED.scope(text.to_string(), self.tools.prepare_except(skip_plugin.as_deref())).await;
             let instructions = format!(
                 "{}{}{}\n{context}",
                 self.instructions(&s, &p),

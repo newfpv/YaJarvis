@@ -4,7 +4,8 @@
   import { icon, plural } from "#helpers/core.js";
   import { availableTypes, keepType, pluginShown, pluginTypes as types, typesOf } from "#helpers/pluginCatalog.js";
   import { matchesPlugin } from "#helpers/pluginSearch.js";
-  import { plIcon, plSize } from "#state/plugins.js";
+  import { pluginDepends } from "#helpers/pluginDepends.js";
+  import { PL, plIcon, plSize } from "#state/plugins.js";
   import PluginName from "./PluginName.svelte";
 
   const categories = [
@@ -128,12 +129,16 @@
   <div class="sec-b cat-list">
     {#each items as plugin (plugin.key)}
       {@const x = plugin.x}
+      {@const deps = pluginDepends(x.inst?.depends, PL.data?.installed, x.inst?.id)}
       <div class="cat-row">
         <span class="cat-ic" class:installed={!!x.inst}>{@html plIcon(plugin.icon, x.inst ? x.id : "")}</span>
         <div class="cat-t">
           <b><PluginName plugin={x} /><span class="cat-badge">{x.official ? "официальный" : "сообщество"}</span>{#if plugin.hasUpdate}<span class="cat-badge cat-upd">{x.inst?.version ? `${x.inst.version} → ${plugin.nextVersion}` : `доступно ${plugin.nextVersion}`}</span>{/if}</b>
           <small>{plugin.about || "Без описания"}</small>
           <small class="cat-meta">{[typeNames(x), x.author, typeof x.stars === "number" ? `★ ${x.stars}` : "", (x.inst?.size || x.size) ? plSize(x.inst?.size || x.size) : "", x.updated ? ago(x.updated) : ""].filter(Boolean).join(" · ")}</small>
+          {#each deps as dep (dep.id)}
+            <a class="lnk cat-dep" href={dep.href}>{dep.text}</a>
+          {/each}
         </div>
         {#if x.inst && plugin.hasUpdate}
           <div class="cat-actions">
@@ -172,6 +177,7 @@
   .cat-t b {font-size:14px;font-weight:620;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
   .cat-t small {font-size:12.5px;line-height:1.45;color:var(--fg2)}
   .cat-t .cat-meta {font-size:12px;color:var(--fg3)}
+  .cat-dep {font-size:12.5px;width:fit-content}
   .cat-badge {font-size:11px;font-weight:550;color:var(--fg3);border:1px solid var(--line2);border-radius:999px;padding:0 7px}
   .cat-upd {color:var(--acc-ink);border-color:var(--acc);background:var(--acc-soft)}
   .cat-actions {display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}

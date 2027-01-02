@@ -177,6 +177,10 @@ impl Native {
         )
     }
 
+    pub(super) fn listens_for_events(&self) -> bool {
+        self.events && !*self.stopped.borrow()
+    }
+
     /// Отправить событие жизненного цикла диалога без блокировки вызывающего потока.
     pub fn emit_event(self: &Arc<Self>, payload: Value) {
         if !self.events || *self.stopped.borrow() {

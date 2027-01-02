@@ -1,9 +1,23 @@
 //! Разрешение плагину первым начать разговор. Хранится отдельно от настроек самого плагина.
-use super::{Host, Manifest};
+use super::{Host, Manifest, Runtime};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Максимальное время одного захвата голосовых команд плагином.
+pub(crate) const MAX_CAPTURE_SECS: u64 = 300;
+const CAPTURE_REPLY_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// Временный приоритет голосовых команд для активного сценария плагина.
+#[derive(Clone, Debug)]
+pub(crate) struct CaptureLease {
+    pub plugin: String,
+    runtime: u64,
+    pub id: String,
+    pub expires: Instant,
+}
 
 /// Дополнительные возможности одного разговора с инструкциями плагина.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -81,6 +95,44 @@ fn listen_declared(m: &Manifest) -> bool {
 
 fn prompt_declared(m: &Manifest) -> bool {
     declared(m) && m.permissions.iter().any(|p| p == "dialog.prompt")
+}
+
+/// Плагин может временно перехватывать голосовые команды во время своего сценария.
+fn capture_declared(m: &Manifest) -> bool {
+    (m.kind == "lua" || (m.kind == "rust" && m.api == 2))
+        && has(m, "dialog.capture")
+        && has(m, "commands")
+}
+
+enum Recipient {
+    Rpc(jarvis_plugin_sdk::process::rpc::Peer),
+    #[cfg(feature = "lua")]
+    Lua(Arc<super::lua::Script>),
+}
+
+// Pin the connection before dispatch. A Process may reconnect between any two calls.
+fn recipient(g: &super::Inner, plugin: &str) -> Option<(u64, Recipient)> {
+    let p = g.plugins.get(plugin)?;
+    let st = g.state.get(plugin)?;
+    if !st.enabled || st.removed || !st.dialog_capture_allowed || !capture_declared(&p.manifest) {
+        return None;
+    }
+    match p.rt.as_ref().filter(|rt| rt.running())? {
+        Runtime::Process(rt) => {
+            let (peer, session) = rt.peer()?;
+            peer.running().then(|| (session.runtime_id(), Recipient::Rpc(peer)))
+        }
+        Runtime::Official(rt) if rt.is_api2() && st.official => Some((rt.runtime_id, Recipient::Rpc(rt.peer()))),
+        #[cfg(feature = "lua")]
+        Runtime::Lua(rt) => Some((rt.ring.runtime_id(), Recipient::Lua(rt.clone()))),
+        _ => None,
+    }
+}
+
+fn current(g: &super::Inner, lease: &CaptureLease) -> Option<Recipient> {
+    if Instant::now() >= lease.expires { return None; }
+    let (runtime, target) = recipient(g, &lease.plugin)?;
+    (runtime == lease.runtime).then_some(target)
 }
 
 impl Host {
@@ -165,6 +217,97 @@ impl Host {
             state.dialog_tools_allowed = false;
         }
         self.save_voice_access(&mut g, id, state)
+    }
+
+    /// Отдельное согласие владельца на временный приоритет голосовых команд (`dialog.capture`).
+    pub fn dialog_capture_allowed(&self, id: &str) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.plugins.get(id).is_some_and(|p| capture_declared(&p.manifest))
+            && g.state.get(id).is_some_and(|s| s.enabled && !s.removed && s.dialog_capture_allowed)
+    }
+
+    pub fn set_dialog_capture_allowed(&self, id: &str, allowed: bool) -> Result<(), String> {
+        let mut g = self.inner.lock().unwrap();
+        let plugin = g.plugins.get(id).ok_or("Плагин удалён")?;
+        let mut state = g.state.get(id).cloned().ok_or("Нет состояния плагина")?;
+        if allowed && (!capture_declared(&plugin.manifest) || !state.enabled || state.removed) {
+            return Err("Включите плагин с разрешениями dialog.capture и commands".into());
+        }
+        state.dialog_capture_allowed = allowed;
+        self.save_voice_access(&mut g, id, state)?;
+        if !allowed && g.capture.as_ref().is_some_and(|c| c.plugin == id) {
+            g.capture = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_runtime_capture(&self, runtime: u64) {
+        let mut g = self.inner.lock().unwrap();
+        if g.capture.as_ref().is_some_and(|c| c.runtime == runtime) {
+            g.capture = None;
+        }
+    }
+
+    pub(super) fn dialog_capture(&self, plugin: &str, runtime: u64, id: &str, timeout_s: u64) -> Result<bool, String> {
+        if id.trim().is_empty() || id.len() > 160 || id.chars().any(char::is_control) {
+            return Err("Нужен идентификатор захвата до 160 байт".into());
+        }
+        if !(1..=MAX_CAPTURE_SECS).contains(&timeout_s) {
+            return Err(format!("timeout_s должен быть от 1 до {MAX_CAPTURE_SECS} секунд"));
+        }
+        let mut g = self.inner.lock().unwrap();
+        if recipient(&g, plugin).is_none_or(|(owner, _)| owner != runtime) {
+            return Ok(false);
+        }
+        if g.capture.as_ref().is_some_and(|c| c.runtime != runtime && current(&g, c).is_some()) {
+            return Ok(false);
+        }
+        g.capture = Some(Arc::new(CaptureLease {
+            plugin: plugin.into(), runtime, id: id.into(),
+            expires: Instant::now() + Duration::from_secs(timeout_s),
+        }));
+        Ok(true)
+    }
+
+    pub(super) fn dialog_release(&self, plugin: &str, runtime: u64, id: Option<&str>) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        if g.capture.as_ref().is_some_and(|c| {
+            c.plugin == plugin && c.runtime == runtime && id.is_none_or(|wanted| c.id == wanted)
+        }) {
+            g.capture = None;
+        }
+        true
+    }
+
+    pub async fn voice_captured_command(&self, text: &str, profile: &str) -> Option<(String, String)> {
+        let (lease, target) = {
+            let mut g = self.inner.lock().unwrap();
+            let lease = g.capture.clone()?;
+            let Some(target) = current(&g, &lease) else {
+                g.capture = None;
+                return None;
+            };
+            (lease, target)
+        };
+        let req = json!({
+            "source": "assistant", "capture_id": lease.id,
+            "text": crate::fastcmd::norm_text(text), "profile": profile,
+        });
+        let reply = match target {
+            Recipient::Rpc(peer) => peer.call("voice.command", req, CAPTURE_REPLY_TIMEOUT).await,
+            #[cfg(feature = "lua")]
+            Recipient::Lua(vm) => vm.voice_command(req, CAPTURE_REPLY_TIMEOUT).await,
+        }.ok()?;
+        // A release/reacquire with the same scenario id also invalidates the old answer.
+        let g = self.inner.lock().unwrap();
+        if !g.capture.as_ref().is_some_and(|c| Arc::ptr_eq(c, &lease)) { return None; }
+        current(&g, &lease)?;
+        let fallback = match reply["status"].as_str()? {
+            "handled" => "Выполнено",
+            "failed" => "Команда не выполнена",
+            _ => return None,
+        };
+        Some((lease.plugin.clone(), reply["answer"].as_str().unwrap_or(fallback).chars().take(250).collect()))
     }
 }
 
@@ -290,6 +433,83 @@ mod tests {
         assert!(!host.dialog_start_allowed("talker"));
         host.uninstall("talker").await.unwrap();
         host.uninstall("plain").await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn capture_routes_handled_declined_and_cleans_up_on_revoke_or_stop() {
+        let dir = std::env::temp_dir().join(format!("dialog-capture-{}", crate::settings::rand_hex(8)));
+        for (id, body) in [
+            ("game", r#"return {
+                voice_command=function(req)
+                    if req.text == "который час" then return {status="declined"} end
+                    return {status="handled", answer=(req.capture_id or "") .. ":" .. (req.profile or "") .. ":" .. req.text}
+                end
+            }"#),
+            ("rival", r#"return {
+                voice_command=function(req) return {status="handled", answer="rival"} end
+            }"#),
+        ] {
+            let path = dir.join("plugins").join(id);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("plugin.json"), json!({
+                "id": id, "name": id, "kind": "lua", "category": "fun",
+                "main": "main.lua", "permissions": ["commands", "dialog.capture"]
+            }).to_string()).unwrap();
+            std::fs::write(path.join("main.lua"), body).unwrap();
+        }
+        let host = Host::new(dir.clone(), Hooks::default());
+        host.load().await;
+
+        let owner = |id: &str| {
+            let g = host.inner.lock().unwrap();
+            let Some(Runtime::Lua(vm)) = &g.plugins[id].rt else { panic!("missing runtime") };
+            vm.ring.runtime_id()
+        };
+        // По умолчанию выключено.
+        assert!(!host.dialog_capture_allowed("game"));
+        assert_eq!(host.dialog_capture("game", owner("game"), "c1", 30), Ok(false));
+        assert!(host.voice_captured_command("сделай ход", "p2").await.is_none());
+
+        // Включаем согласие для обоих плагинов.
+        host.set_dialog_capture_allowed("game", true).unwrap();
+        host.set_dialog_capture_allowed("rival", true).unwrap();
+        assert!(host.dialog_capture_allowed("game"));
+        assert_eq!(host.dialog_capture("game", owner("game"), "c1", 30), Ok(true));
+        // Другой плагин не может перехватить активный захват.
+        assert_eq!(host.dialog_capture("rival", owner("rival"), "r1", 30), Ok(false));
+        // Своя команда обрабатывается, посторонняя — declined (идёт дальше).
+        assert_eq!(
+            host.voice_captured_command("Сделай ход", "p2").await,
+            Some(("game".into(), "c1:p2:сделай ход".into()))
+        );
+        assert!(host.voice_captured_command("который час", "p2").await.is_none());
+        // Несовпадающий id не сбрасывает чужой/активный захват.
+        host.dialog_release("game", owner("game"), Some("wrong"));
+        assert!(host.voice_captured_command("ход два", "p1").await.is_some());
+        // Совпадающий id снимает захват, после чего rival может взять свой.
+        host.dialog_release("game", owner("game"), Some("c1"));
+        assert!(host.voice_captured_command("ход три", "p1").await.is_none());
+        assert_eq!(host.dialog_capture("rival", owner("rival"), "r1", 30), Ok(true));
+        assert_eq!(host.voice_captured_command("привет", "p1").await, Some(("rival".into(), "rival".into())));
+
+        // Отзыв разрешения немедленно сбрасывает захват.
+        host.set_dialog_capture_allowed("rival", false).unwrap();
+        assert!(host.voice_captured_command("привет", "p1").await.is_none());
+
+        // Отключение плагина сбрасывает активный захват.
+        assert_eq!(host.dialog_capture("game", owner("game"), "c2", 30), Ok(true));
+        host.set_enabled("game", false).await.unwrap();
+        assert!(host.voice_captured_command("ход четыре", "p1").await.is_none());
+
+        // Валидация границ timeout_s и id.
+        host.set_enabled("game", true).await.unwrap();
+        assert!(host.dialog_capture("game", owner("game"), "", 30).is_err());
+        assert!(host.dialog_capture("game", owner("game"), "c3", 0).is_err());
+        assert!(host.dialog_capture("game", owner("game"), "c3", MAX_CAPTURE_SECS + 1).is_err());
+
+        host.uninstall("game").await.unwrap();
+        host.uninstall("rival").await.unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

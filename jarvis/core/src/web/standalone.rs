@@ -8,7 +8,7 @@ use crate::timers::{
 };
 use axum::{
     Json,
-    extract::{Path, Query, State},
+    extract::{FromRequest, Path, Query, Request, State},
     http::StatusCode,
     response::Response,
 };
@@ -801,6 +801,7 @@ pub async fn bt_post(State(app): State<App>, Json(v): Json<Value>) -> Response {
                 if let Some(val) = v["music"].as_bool() { s.bt_route_music = val; }
                 if let Some(val) = v["sounds"].as_bool() { s.bt_route_sounds = val; }
                 if let Some(val) = v["auto_connect"].as_bool() { s.bt_auto_connect = val; }
+                if let Some(val) = v["sync_volume"].as_bool() { s.bt_sync_volume = val; }
                 if let Some(q) = v["codec_quality"].as_str() {
                     let q = q.trim();
                     if matches!(q, "auto" | "xq+" | "xq" | "high" | "medium") && s.bt_codec_quality != q {
@@ -989,38 +990,120 @@ pub async fn bt_post(State(app): State<App>, Json(v): Json<Value>) -> Response {
     }
 }
 
-pub async fn wifi_get() -> Json<Value> {
-    let (status, networks) = tokio::task::spawn_blocking(|| {
-        (
-            crate::wifi::status(),
-            crate::wifi::list_networks().unwrap_or_default(),
-        )
-    })
-    .await
-    .unwrap_or_default();
-    Json(json!({"status": status, "networks": networks}))
+pub async fn wifi_get(State(app): State<App>, req: Request) -> Json<Value> {
+    let https = super::tls::is_https(&req);
+    let result = tokio::task::spawn_blocking(|| {
+        let s = crate::wifi_manager::snapshot()?;
+        let (add_supported, policy) = crate::wifi_manager::view_features(&s);
+        Ok::<_, String>((s, add_supported, policy))
+    }).await;
+    let operation = app.wifi_setup.wifi_manager.operation();
+    match result {
+        Ok(Ok((s, add_supported, policy))) => Json(json!({"status":s.status,"networks":s.networks,"revision":s.revision(),"manager_supported":true,"add_supported":add_supported && https,"add_https_required":add_supported && !https,"policy":policy,"operation":operation})),
+        _ => Json(json!({"status":crate::wifi::WifiStatus::default(),"networks":[],"revision":"","manager_supported":false,"add_supported":false,"add_https_required":false,"policy":crate::wifi_manager::PolicyView::unsupported(),"operation":operation})),
+    }
 }
 
-pub async fn wifi_scan() -> Response {
-    match tokio::task::spawn_blocking(crate::wifi::scan).await {
+pub async fn wifi_policy_reconcile(State(app):State<App>,Json(v):Json<crate::wifi_manager::PolicyRequest>)->Response {
+    let guard=match app.wifi_setup.reserve_wifi(){Ok(x)=>x,Err(e)=>return reply(StatusCode::CONFLICT,json!({"error":e}))};
+    match tokio::task::spawn_blocking(move || {let _guard=guard;crate::wifi_manager::reconcile_policy(&v)}).await {
+        Ok(Ok(()))=>ok(),
+        Ok(Err(e))=>reply(StatusCode::CONFLICT,json!({"error":e})),
+        Err(_)=>bad("Не удалось подтвердить изменение автоподключения"),
+    }
+}
+
+pub async fn wifi_scan(State(app): State<App>) -> Response {
+    let guard=match app.wifi_setup.reserve_wifi(){Ok(x)=>x,Err(e)=>return reply(StatusCode::CONFLICT,json!({"error":e}))};
+    match tokio::task::spawn_blocking(move || {let _guard=guard;crate::wifi::scan()}).await {
         Ok(Ok(list)) => reply(StatusCode::OK, json!({"networks": list})),
         Ok(Err(e)) => bad(e),
         Err(e) => bad(e.to_string()),
     }
 }
 
-pub async fn wifi_connect(Json(v): Json<Value>) -> Response {
-    let ssid = v["ssid"].as_str().unwrap_or("").to_string();
-    let psk = v["psk"].as_str().unwrap_or("").to_string();
-    match tokio::task::spawn_blocking(move || crate::wifi::connect(&ssid, &psk)).await {
-        Ok(Ok(msg)) => reply(StatusCode::OK, json!({"ok": true, "message": msg})),
-        Ok(Err(e)) => bad(e),
-        Err(e) => bad(e.to_string()),
+#[derive(serde::Deserialize)]
+pub struct WifiSelect { id:u32, revision:String }
+#[derive(serde::Deserialize)]
+pub struct WifiForget { revision:String, confirm:bool }
+
+pub async fn wifi_select(State(app): State<App>, Json(v):Json<WifiSelect>)->Response {
+    match app.wifi_setup.select_saved(v.id,v.revision).await {
+        Ok(op)=>reply(StatusCode::ACCEPTED,json!({"ok":true,"operation":op})),
+        Err(e)=>reply(StatusCode::CONFLICT,json!({"error":e})),
+    }
+}
+pub async fn wifi_confirm(State(app): State<App>,Path(id):Path<u64>)->Response {
+    match app.wifi_setup.wifi_manager.decide(id,true){Ok(op)=>reply(StatusCode::OK,json!({"ok":true,"operation":op})),Err(e)=>bad(e)}
+}
+pub async fn wifi_cancel(State(app): State<App>,Path(id):Path<u64>)->Response {
+    match app.wifi_setup.wifi_manager.decide(id,false){Ok(op)=>reply(StatusCode::OK,json!({"ok":true,"operation":op})),Err(e)=>bad(e)}
+}
+
+// Only the actual TLS listener can set this request extension. Deny before
+// reading or deserializing a password-bearing body; forwarded headers are not TLS.
+async fn decode_direct_wifi_request(req: Request) -> Result<crate::wifi_manager::AddRequest, Response> {
+    if !super::tls::is_https(&req) {
+        return Err(reply(StatusCode::UPGRADE_REQUIRED, json!({"error":"Для добавления Wi-Fi откройте панель по HTTPS или используйте YaJarvis-Setup"})));
+    }
+    match Json::<crate::wifi_manager::AddRequest>::from_request(req, &()).await {
+        Ok(Json(v)) => Ok(v),
+        Err(e) => Err(reply(e.status(), json!({"error":"Некорректный запрос добавления Wi-Fi"}))),
     }
 }
 
-pub async fn wifi_delete(Path(id): Path<u32>) -> Response {
-    match tokio::task::spawn_blocking(move || crate::wifi::remove(id)).await {
+pub async fn wifi_connect(State(app): State<App>, req: Request) -> Response {
+    let v = match decode_direct_wifi_request(req).await {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    match app.wifi_setup.add_saved(v).await {
+        Ok(op) => reply(StatusCode::ACCEPTED, json!({"ok":true,"operation":op})),
+        Err(e) => reply(StatusCode::CONFLICT, json!({"error":e})),
+    }
+}
+
+#[cfg(test)]
+mod wifi_transport_tests {
+    use super::*;
+    use axum::body::Body;
+
+    fn request(tls: Option<bool>, body: &'static str) -> Request {
+        let mut req = Request::builder()
+            .method("POST")
+            .header("content-type", "application/json")
+            .header("x-forwarded-proto", "https")
+            .header("forwarded", "proto=https")
+            .body(Body::from(body)).unwrap();
+        if let Some(tls) = tls {
+            req.extensions_mut().insert(super::super::tls::IsHttps(tls));
+        }
+        req
+    }
+
+    #[tokio::test]
+    async fn direct_wifi_refuses_plain_transport_before_json() {
+        for tls in [None, Some(false)] {
+            let response = decode_direct_wifi_request(request(tls, "not-json")).await.err().unwrap();
+            assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+            let response = decode_direct_wifi_request(request(tls, r#"{"ssid":"fixture","psk":"fixture-secret","revision":"x","security":"wpa-psk"}"#)).await.err().unwrap();
+            assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_wifi_real_tls_marker_reaches_typed_json_without_hardware() {
+        let good = decode_direct_wifi_request(request(Some(true), r#"{"ssid":"fixture","psk":"","revision":"x","security":"open"}"#)).await;
+        assert!(good.is_ok());
+        let malformed = decode_direct_wifi_request(request(Some(true), "not-json")).await.err().unwrap();
+        assert_ne!(malformed.status(), StatusCode::UPGRADE_REQUIRED);
+        assert!(malformed.status().is_client_error());
+    }
+}
+
+pub async fn wifi_delete(State(app):State<App>,Path(id): Path<u32>,Json(v):Json<WifiForget>) -> Response {
+    let guard=match app.wifi_setup.reserve_wifi(){Ok(x)=>x,Err(e)=>return reply(StatusCode::CONFLICT,json!({"error":e}))};
+    match tokio::task::spawn_blocking(move || {let _guard=guard;crate::wifi_manager::forget(id,&v.revision,v.confirm)}).await {
         Ok(Ok(())) => ok(),
         Ok(Err(e)) => bad(e),
         Err(e) => bad(e.to_string()),
@@ -1036,21 +1119,12 @@ pub async fn wifi_setup_start(State(app): State<App>) -> Response {
         return bad("Точка доступа Wi-Fi доступна только на колонке");
     }
     if app.wifi_setup.is_active() {
-        return reply(
-            StatusCode::OK,
-            json!({"ok": true, "ssid": crate::wifi_ap::AP_SSID, "already_active": true}),
-        );
+        return reply(StatusCode::OK,json!({"ok":true,"ssid":crate::wifi_ap::AP_SSID,"already_active":true}));
     }
-    let mgr = app.wifi_setup.clone();
-    let eng = app.engine.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(350)).await;
-        if let Err(e) = mgr.start_ap(true).await {
-            log::warn!("wifi_ap: не удалось запустить точку доступа из панели: {e}");
-            eng.leds.flash_error();
-        }
-    });
-    reply(StatusCode::OK, json!({"ok": true, "ssid": crate::wifi_ap::AP_SSID}))
+    match app.wifi_setup.start_ap_from_panel(){
+        Ok(())=>reply(StatusCode::OK,json!({"ok":true,"ssid":crate::wifi_ap::AP_SSID})),
+        Err(e)=>reply(StatusCode::CONFLICT,json!({"error":e})),
+    }
 }
 
 pub async fn wifi_setup_stop(State(app): State<App>) -> Response {

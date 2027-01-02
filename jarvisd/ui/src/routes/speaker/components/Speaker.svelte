@@ -88,6 +88,7 @@
   import SystemSounds from "./SystemSounds.svelte";
   import HearingWizard from "./HearingWizard.svelte";
   import BluetoothCard from "./BluetoothCard/BluetoothCard.svelte";
+  import WifiManager from "./WifiManager.svelte";
   import { untilText } from "#helpers/clock.js";
   import { api, toast } from "#helpers/core.js";
   import { S, reload } from "#state/panelState.js";
@@ -242,21 +243,9 @@
   }
 
   let rebooting = $state(false);
-  let wifiApStarting = $state(false);
-  async function startWifiAp() {
-    if (wifiApStarting) return;
-    if (!await ask("Включить точку доступа YaJarvis-Setup? Колонка временно отключится от текущего Wi-Fi (до 10 минут или до выбора новой сети).")) {
-      return;
-    }
-    wifiApStarting = true;
-    try {
-      const res = await api("POST", "/api/wifi/setup/start");
-      toast(`Точка доступа ${res?.ssid || "YaJarvis-Setup"} запускается — подключитесь с телефона к ней`);
-    } catch (error) {
-      toast(error.message, true);
-    } finally {
-      wifiApStarting = false;
-    }
+  async function saveCloudCheck(value) {
+    if (value && !await ask("Проверять неясное имя у Gemini? Когда колонке послышится имя, звук из комнаты уйдёт в Gemini, даже если её не звали. Каждая проверка расходует квоту.")) return;
+    saveToggle("wake_cloud_check", value, "Неясное имя проверит Gemini", "Неясное имя больше не отправляется в Gemini");
   }
   async function saveNoAlice(value) {
     if (value && !await ask("Выключить Алису? Таймеры и громкость перейдут к Джарвису. Вместе с Алисой на колонке остановится хаб умного дома Яндекса: устройства Zigbee и Matter, подключённые через эту колонку, будут не в сети, пока режим включён. Джарвис перезапустится, это займёт около 20 секунд.")) {
@@ -471,6 +460,13 @@
   {#if state.standalone?.offline_commands_available === false}
     <p class="muted">Офлайн-команды умного дома недоступны на этой прошивке.</p>
   {:else}
+    {#if settings.standalone_no_alice}
+      {@render toggle("Экономить процессор в тишине", "standalone_idle_save", !!settings.standalone_idle_save,
+        (value) => saveToggle("standalone_idle_save", value, "Экономия включена", "Экономия выключена"),
+        settings.offline_home_commands
+          ? "Пока включены офлайн-команды умного дома, распознаватель продолжает слушать."
+          : "В тишине для коротких команд понадобится имя. При музыке, недавней паузе, разговоре и звонке таймера команды работают как обычно.")}
+    {/if}
     {@render toggle("Офлайн-команды умного дома", "offline_home_commands", !!settings.offline_home_commands,
       (value) => saveToggle("offline_home_commands", value, "Офлайн-команды умного дома включены", "Офлайн-команды умного дома выключены"),
       "«Включи свет», «закрой шторы» — без слова активации и без интернета.")}
@@ -479,6 +475,7 @@
 
 
 {#snippet wifiSetupFields()}
+  <WifiManager localDomain={state.speaker?.local_domain || ""} panelPort={state.speaker?.panel_port || 0} />
   <div class="f">
     <label for="s-local-domain">Локальный домен (.local)</label>
     <input id="s-local-domain" type="text" value={settings.local_domain || ""} disabled={pending.has("local_domain")}
@@ -543,13 +540,6 @@
     <input id="s-dns-servers" type="text" value={settings.dns_servers || ""} disabled={pending.has("dns_servers") || dnsBackend === "none"}
       placeholder={dnsDoh ? "1.1.1.1, tls://1.1.1.1#cloudflare-dns.com или https://cloudflare-dns.com/dns-query" : dnsDot ? "1.1.1.1 или tls://1.1.1.1#cloudflare-dns.com" : "1.1.1.1, 8.8.8.8"} autocomplete="off" spellcheck="false" onchange={(event) => saveText(event, "dns_servers")}>
   </div>
-  <div class="f">
-    <label for="wifi-ap">Другая сеть Wi-Fi</label>
-    <button id="wifi-ap" type="button" class="btn" disabled={wifiApStarting} onclick={startWifiAp}>
-      {wifiApStarting ? "Включаю…" : "Включить точку доступа"}
-    </button>
-    <small>Колонка включит сеть YaJarvis-Setup для настройки. То же — 5 нажатий кнопки микрофона.</small>
-  </div>
 {/snippet}
 
 {#snippet locationFields()}
@@ -590,7 +580,7 @@
     (value) => saveToggle("voice_barge_in", value, "Джарвиса можно перебить голосом", "Перебивание голосом выключено"),
     bargePaused
       ? `Колонка три раза оборвала ответ сама, поэтому до ${untilText(bargePaused, new Date(), timezone)} её прерывают только «стоп» и имя. Чтобы вернуть сразу, выключите и включите этот пункт.`
-      : "Начните говорить во время ответа — Джарвис замолчит и выслушает. Если колонка обрывает себя, она сама отключит это на время.")}
+      : "Начните говорить во время ответа — Джарвис замолчит и выслушает. Если колонка обрывает себя, она сама отключит это на время. Когда ответы звучат из внешней Bluetooth-колонки, их прерывают только «стоп» и имя.")}
   {@render toggle("Не отвечать, когда говорят о нём", "ignore_mentions", settings.ignore_mentions !== false,
     (value) => saveToggle("ignore_mentions", value, "Джарвис не вмешивается, когда говорят о нём", "Джарвис отвечает на любое упоминание"),
     "Имя прозвучало в чужом разговоре («Джарвис вчера не понял») — колонка промолчит.")}
@@ -629,7 +619,9 @@
     "Если голосовой движок недоступен, Алиса коротко назовёт причину. Ночью молчит.")}
   {@render toggle("Проверять имя перед ответом", "wake_check", !!settings.wake_check,
     (value) => saveToggle("wake_check", value, "Сначала проверяю имя, потом отвечаю", "Отклик сразу, как у Алисы"),
-    "Меньше ложных срабатываний: если имя расслышано неуверенно и в расшифровке его нет, колонка промолчит. Для Gemini, OpenAI, Grok и ElevenLabs.")}
+    "Меньше ложных срабатываний: если имя расслышано неуверенно, колонка молчит, пока не найдёт его в расшифровке. Для Gemini, OpenAI, Grok и ElevenLabs.")}
+  {@render toggle("Проверять неясное имя у Gemini", "wake_cloud_check", !!settings.wake_cloud_check, saveCloudCheck,
+    "Помогает дозваться издалека. Если имя слышно неуверенно, колонка отправляет в Gemini последние 3 секунды звука и то, что сказано следом. Так туда может попасть и чужой разговор в комнате, а каждая проверка расходует квоту. Если имени в расшифровке нет, колонка молчит. Только для слова «Джарвис» и ассистента на Gemini Live.")}
   {#each ranges as range (range.key)}
     <div class="f">
       <label for={"speaker-" + range.key}>{range.label}</label>
@@ -674,6 +666,12 @@
 {/snippet}
 
 {#snippet diagnosticsFields()}
+  {@render toggle("Текст распознанных фраз в логах", "log_stt_text", !!settings.log_stt_text,
+    (value) => saveToggle("log_stt_text", value, "Запись распознанных фраз включена", "Запись распознанных фраз выключена"),
+    "В «Логи → Джарвис» по фильтру STT будут видны слова, которые услышал ассистент, в том числе случайные разговоры. В отчёт для баг-репорта эти строки не попадут. Выключение не удаляет старые записи из текущего журнала.")}
+  {@render toggle("Проверять речь перед распознаванием", "classic_native_vad", !!settings.classic_native_vad,
+    (value) => saveToggle("classic_native_vad", value, "Проверка речи со следующего диалога включена", "Проверка речи со следующего диалога выключена"),
+    "В классическом режиме детектор Станции отсеивает шум перед распознаванием. Может пропустить тихие слова. При сбое или отсутствии детектора звук обрабатывается как обычно. Действует со следующего диалога.")}
   {@render toggle("Защита от ложных срабатываний", "counteractivation_enabled", !!settings.counteractivation_enabled,
     (value) => saveToggle("counteractivation_enabled", value, "Защита от ложных срабатываний включена", "Защита от ложных срабатываний выключена"),
     "Отличает живой голос от телевизора. Нужен модуль jarvis-bio.")}

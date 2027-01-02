@@ -802,7 +802,13 @@ impl Mp3StreamPlayer {
     }
 }
 
-// Short, low-level left and right notes through the same decoder, resampler
+// The embedded clip peaks at -41 dBFS. Raise only these notes to about
+// -20 dBFS before the channels split, leaving user volume and music alone.
+fn check_note(l: f32, r: f32) -> (f32, f32) {
+    (l * 12.0, r * 12.0)
+}
+
+// Short left and right notes through the same decoder, resampler
 // and output path as jarvis.audio.play. No change to music gain or queue.
 pub async fn check_channels(data_dir: &Path) -> Result<(), String> {
     stream_mp3(None, 0., 2.1, mini1_helper(data_dir).as_deref(),
@@ -876,6 +882,7 @@ async fn stream_mp3(
     };
     let mut first_audio = true;
     let mut group = crate::multiroom::Lead::connected();
+    let mut music_tap = crate::audio_tap::MusicTap::default();
 
     loop {
         while !eof && buf.len() < MIN_BUFFER_BYTES {
@@ -995,7 +1002,11 @@ async fn stream_mp3(
             }
         } else {
             for pair in pcm_f32[..sample_count].chunks_exact(2) {
-                stereo_buf.push((pair[0], pair[1]));
+                stereo_buf.push(if source.is_none() {
+                    check_note(pair[0], pair[1])
+                } else {
+                    (pair[0], pair[1])
+                });
             }
         }
         resampler.push_stereo(info.sample_rate, &stereo_buf, &mut resampled);
@@ -1032,7 +1043,32 @@ async fn stream_mp3(
             out_bytes.extend_from_slice(&rs.to_le_bytes());
         }
 
-        // Follow a newly connected headset without restarting the track.
+        // Follow a newly connected headset or external audio.tap route without restarting the track.
+        let tap_music = crate::audio_tap::music_route();
+        if !tap_music.local && group.is_none() {
+            if stdin.is_some() {
+                stdin = None;
+                drop(player_guard.take());
+                device = None;
+            }
+            if tap_music.tap {
+                music_tap.send(&out_bytes, 0);
+            }
+            if !first_audio
+                && let Some(deadline) = next_write.checked_sub(LEAD)
+            {
+                tokio::time::sleep_until(deadline.into()).await;
+            }
+            first_audio = false;
+            next_write = next_write.max(Instant::now())
+                + Duration::from_secs_f64(out_bytes.len() as f64 / BYTES_PER_SEC);
+            let est_dur = if known_dur > 0.0 { known_dur } else { decoded_secs };
+            progress(decoded_secs.min(est_dur.max(decoded_secs)), est_dur);
+            if fading.is_some_and(|(pos, total)| pos >= total) {
+                break;
+            }
+            continue;
+        }
         let route = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
         if route != device {
             stdin = None;
@@ -1054,16 +1090,22 @@ async fn stream_mp3(
         }
         first_audio = false;
         if let Some(lead)=group.as_mut() {
-            lead.push(&out_bytes,&mut eq,mono,writer).await.map_err(|e|format!("Вывод в группу: {e}"))?;
+            lead.push(&out_bytes,&mut eq,mono,writer,&mut music_tap).await.map_err(|e|format!("Вывод в группу: {e}"))?;
             // Lead already paces these frames. Never carry a local prebuffer
             // deadline across a group change, reconnect or return to solo.
             next_write = Instant::now();
         } else if mono {
+            if tap_music.tap {
+                music_tap.send(&out_bytes, 0);
+            }
             downmix(&out_bytes, &mut mono_bytes);
             write_audio(writer, &mono_bytes)
                 .await
                 .map_err(|e| format!("Аудио вывод: {e}"))?;
         } else {
+            if tap_music.tap {
+                music_tap.send(&out_bytes, 0);
+            }
             if device.is_none() {
                 crate::audio::send_vqe_ref_stereo_48k(&out_bytes);
             }
@@ -1088,6 +1130,7 @@ async fn stream_mp3(
     if let (Some(lead),Some(pipe))=(group.as_mut(),stdin.as_mut()) {
         lead.finish(pipe).await.map_err(|e|e.to_string())?;
     }
+    drop(music_tap);
     drop(stdin);
     if let Some(output) = player_guard {
         output.finish().await;
@@ -1103,7 +1146,7 @@ mod tests {
     /// получает отказ, а колонка освобождается не сразу. Маршрут, PATH и микшер общие на весь процесс,
     /// поэтому `play` выполняется в отдельном. Возвращает, что прозвучало: отсчёты слева и справа.
     #[cfg(target_os = "linux")]
-    fn on_bluetooth_speaker(play: impl Fn(&Path)) -> Option<Vec<(i16, i16)>> {
+    fn on_bluetooth_speaker(master: &str, play: impl Fn(&Path)) -> Option<Vec<(i16, i16)>> {
         use std::{fs, os::unix::fs::PermissionsExt, process::Command};
         const DIR: &str = "JARVIS_TEST_BLUETOOTH_DIR";
         if Path::new("/usr/bin/aplay").exists() { return None; } // настоящий звук тесту не нужен
@@ -1117,7 +1160,9 @@ mod tests {
         }
         let dir = std::env::temp_dir().join(format!("jarvis-bt-{}", crate::settings::rand_hex(6)));
         fs::create_dir(&dir).unwrap();
+        let mixer = format!("echo 'Playback {master}'\n");
         for (name, script) in [
+            ("amixer", mixer.as_str()),
             ("dbus-send", "[ -e \"${0%/*}/gone\" ] || echo 'object path \"/org/bluealsa/hci0/dev_AA_BB_CC_DD_EE_FF/a2dpsrc/sink\"'\n"),
             ("aplay", r#"cd "${0%/*}"
 trap : INT
@@ -1153,13 +1198,18 @@ rmdir busy
         }
     }
 
-    /// 0,2 с голоса: ровно 1000 в обоих каналах.
+    // A test note now crosses 1000 on its own. Use a voice marker above
+    // either note's peak in the mixing test, without changing production gain.
     #[cfg(target_os = "linux")]
-    fn answer(dir: &Path) -> Arc<crate::audio::Player> {
+    const VOICE_MARKER: i16 = 8000;
+
+    /// 0,2 с голоса с постоянным уровнем в обоих каналах.
+    #[cfg(target_os = "linux")]
+    fn answer(dir: &Path, marker: i16) -> Arc<crate::audio::Player> {
         let player = crate::audio::Player::new(dir, Box::new(|| 50), Box::new(|| 1.0));
         player.start(48_000).unwrap();
         player.set_direct(true);
-        for _ in 0..10 { player.write(&[1000; 960]).unwrap(); }
+        for _ in 0..10 { player.write(&[marker; 960]).unwrap(); }
         assert!(!player.moved());
         assert_eq!(player.delay(), crate::bluetooth::mix::DELAY);
         player.finish_checked(Duration::from_secs(3)).unwrap();
@@ -1169,13 +1219,13 @@ rmdir busy
     #[cfg(target_os = "linux")]
     #[test]
     fn answer_sounds_over_music_on_a_bluetooth_speaker() {
-        let Some(frames) = on_bluetooth_speaker(|dir| {
+        let Some(frames) = on_bluetooth_speaker("255 [100%] [0.00dB]", |dir| {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
             let data = dir.to_owned();
             let music = rt.spawn(async move { check_channels(&data).await });
             speaker_busy(dir, true);
             std::thread::sleep(Duration::from_millis(500));
-            let player = answer(dir);
+            let player = answer(dir, VOICE_MARKER);
             rt.block_on(music).unwrap().unwrap();
             // Колонку отключили посреди разговора: следующая реплика должна открыть другой выход.
             player.start(48_000).unwrap();
@@ -1185,9 +1235,9 @@ rmdir busy
         }) else { return };
         // Музыка — ноты то слева, то справа.
         let near = |v: i16, level: i32| (i32::from(v) - level).abs() <= 8;
-        let voice: Vec<usize> = (0..frames.len()).filter(|&i| near(frames[i].0, 1000) || near(frames[i].1, 1000)).collect();
+        let voice: Vec<usize> = (0..frames.len()).filter(|&i| near(frames[i].0, i32::from(VOICE_MARKER)) || near(frames[i].1, i32::from(VOICE_MARKER))).collect();
         assert!((9_000..11_000).contains(&voice.len()), "голоса {} отсчётов из 9600", voice.len());
-        let mixed = voice.iter().filter(|&&i| !near(frames[i].0, 1000) || !near(frames[i].1, 1000)).count();
+        let mixed = voice.iter().filter(|&&i| !near(frames[i].0, i32::from(VOICE_MARKER)) || !near(frames[i].1, i32::from(VOICE_MARKER))).count();
         assert!(mixed > 4_000, "музыка под голосом молчит: {mixed}");
         let after = frames[voice[voice.len() - 1]..].iter().filter(|f| !near(f.0, 0) || !near(f.1, 0)).count();
         assert!(after > 10_000, "музыка не продолжилась: {after}");
@@ -1198,7 +1248,8 @@ rmdir busy
     #[test]
     fn answer_sounds_over_a_plugin_stream_on_a_bluetooth_speaker() {
         use base64::{Engine, engine::general_purpose::STANDARD as B64};
-        let Some(frames) = on_bluetooth_speaker(|dir| {
+        // −6,02 дБ: голос и музыка должны ослабнуть вдвое, ровно один раз.
+        let Some(frames) = on_bluetooth_speaker("225 [88%] [-6.02dB]", |dir| {
             let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
             let music = rt.spawn(async {
                 let block = B64.encode([300i16.to_le_bytes(), 500i16.to_le_bytes()].concat().repeat(960));
@@ -1211,16 +1262,16 @@ rmdir busy
             });
             speaker_busy(dir, true);
             std::thread::sleep(Duration::from_millis(400));
-            answer(dir);
+            answer(dir, 1000);
             rt.block_on(music).unwrap();
         }) else { return };
         let count = |frame| frames.iter().filter(|&&f| f == frame).count();
-        assert_eq!(count((1300, 1500)), 9_600, "голос поверх музыки");
-        assert_eq!(count((300, 500)), 75 * 960 - 9_600, "музыка без голоса");
+        assert_eq!(count((650, 750)), 9_600, "голос поверх музыки");
+        assert_eq!(count((150, 250)), 75 * 960 - 9_600, "музыка без голоса");
     }
 
     #[test]
-    fn channel_check_has_separate_quiet_left_then_right_notes() {
+    fn channel_check_has_separate_audible_left_then_right_notes() {
         let mut bytes = &include_bytes!("../assets/stereo-check.mp3")[..];
         bytes = &bytes[nanomp3::id3v2_len(bytes)..];
         let mut decoder = Box::new(nanomp3::Decoder::new());
@@ -1235,6 +1286,8 @@ rmdir busy
             assert_eq!(frame.sample_rate, 44100);
             assert_eq!(frame.channels.num(), 2);
             for pair in pcm[..2 * frame.samples_produced].chunks_exact(2) {
+                let (l, r) = check_note(pair[0], pair[1]);
+                let pair = [l, r];
                 let half = usize::from(n >= 44100);
                 for i in 0..2 {
                     peaks[half][i] = peaks[half][i].max(pair[i].abs());
@@ -1244,8 +1297,8 @@ rmdir busy
         }
         assert!((90_000..100_000).contains(&n));
         for (i, peak) in peaks.iter().enumerate() {
-            assert!((0.005..0.012).contains(&peak[i]), "{peaks:?}");
-            assert!(peak[1-i] < 0.0005, "{peaks:?}");
+            assert!((0.08..0.13).contains(&peak[i]), "{peaks:?}");
+            assert!(peak[1-i] < 0.006, "{peaks:?}");
         }
     }
 

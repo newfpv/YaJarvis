@@ -50,15 +50,20 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "wake_enabled",
         "wake_interrupt",
         "voice_barge_in",
+        "log_stt_text",
+        "classic_native_vad",
         "ignore_mentions",
         "keep_assistant",
         "whisper_reply",
+        "character_rotation",
+        "character_rotation_time",
         "end_chime",
         "wake_reply_enabled",
         "wake_reply_instant",
         "wake_reply_sound",
         "voice_error_alice",
         "wake_check",
+        "wake_cloud_check",
         "vpn",
         "vpn_auto_switch",
         "chatgpt_voice_transport",
@@ -112,6 +117,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "backup_include_sensitive",
         "music_source",
         "offline_home_commands",
+        "standalone_idle_save",
         "bio_thresholds",
         "counteractivation_enabled",
         "gemini_voice_likes",
@@ -219,7 +225,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         } else if k == "led" {
             let obj = v.as_object().ok_or_else(|| invalid("Ожидался объект led"))?;
             let mut updated = false;
-            for key in ["enabled", "music", "eyes", "moods", "auto_brightness", "alice_animations"] {
+            for key in ["enabled", "music", "eyes", "mini2_eyes", "moods", "auto_brightness", "alice_animations"] {
                 if let Some(value) = obj.get(key) {
                     let enabled = value.as_bool().ok_or_else(|| invalid(format!("led.{key} должен быть true/false")))?;
                     out[k][key] = enabled.into();
@@ -280,6 +286,19 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
                 let preset: crate::settings::AliceSpectrum = serde_json::from_value(value.clone())
                     .map_err(|_| invalid("Неизвестный эффект подсветки Алисы"))?;
                 out[k]["alice_preset"] = json!(preset);
+                updated = true;
+            }
+            if let Some(value) = obj.get("brightness_calibration") {
+                let calibration: crate::settings::BrightnessCalibration = if value.is_null() {
+                    Default::default()
+                } else {
+                    serde_json::from_value(value.clone())
+                        .map_err(|_| invalid("Калибровка яркости — объект {dark, bright} или null"))?
+                };
+                if !calibration.valid() {
+                    return Err(invalid("Светлая точка калибровки должна быть заметно выше тёмной: включите самое яркое обычное освещение комнаты и повторите замер"));
+                }
+                out[k]["brightness_calibration"] = json!(calibration);
                 updated = true;
             }
             if let Some(value) = obj.get("music_display") {
@@ -387,6 +406,12 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
             return Err(invalid("Время ночного режима — HH:MM"));
         }
     }
+    if input.contains_key("character_rotation_time") {
+        let Some(minutes) = crate::settings::hhmm(&next.character_rotation_time) else {
+            return Err(invalid("Время смены характера должно быть в формате ЧЧ:ММ"));
+        };
+        next.character_rotation_time = format!("{:02}:{:02}", minutes / 60, minutes % 60);
+    }
     if crate::settings::hhmm(&next.modes.from).is_none() || crate::settings::hhmm(&next.modes.to).is_none()
         || next.modes.brightness > 100
         {
@@ -477,6 +502,7 @@ fn save_profile_in_store(
     data_dir: &std::path::Path,
     p: &mut Profile,
 ) -> Result<(), std::io::Error> {
+    p.dot_continuous_dialog = p.provider_managed();
     p.normalize_wake_words();
     p.wake_words = crate::wake_profiles::validate_wake_words(data_dir, &p.wake_words)
         .map_err(invalid)?;
@@ -878,6 +904,21 @@ mod tests {
     }
 
     #[test]
+    fn character_rotation_rejects_bad_time_and_protects_the_day() {
+        let mut s = Settings::default();
+        assert!(!s.character_rotation);
+        assert_eq!(s.character_rotation_time, "04:00");
+        assert!(patch_settings(&mut s, &json!({"character_rotation":true,"character_rotation_time":"25:99"})).is_err());
+        assert!(!s.character_rotation);
+        patch_settings(&mut s, &json!({"character_rotation":true,"character_rotation_time":"2:30"})).unwrap();
+        assert!(s.character_rotation);
+        assert_eq!(s.character_rotation_time, "02:30");
+        assert!(patch_settings(&mut s, &json!({"character_rotation":"да"})).is_err());
+        assert!(patch_settings(&mut s, &json!({"character_rotation_day":"2030-01-01"})).is_err());
+        assert!(s.character_rotation_day.is_empty());
+    }
+
+    #[test]
     fn alarm_prep_takes_only_lights_and_covers() {
         let mut s = Settings::default();
         assert!(s.alarm_prep.devices.is_empty() && !s.alarm_prep.summary, "по умолчанию выключено");
@@ -987,6 +1028,43 @@ mod tests {
         patch_settings(&mut s, &json!({"echo_raw_mic": true, "alice_wake_channels": true})).unwrap();
         let s: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
         assert_eq!(on(&s), [true; 2]);
+    }
+
+    #[test]
+    fn transcript_logging_is_opt_in_and_reversible() {
+        let mut s = Settings::default();
+        assert!(!s.log_stt_text);
+        for enabled in [true, false] {
+            patch_settings(&mut s, &json!({"log_stt_text": enabled})).unwrap();
+            s = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+            assert_eq!(s.log_stt_text, enabled);
+        }
+        let mut old = serde_json::to_value(s).unwrap();
+        old.as_object_mut().unwrap().remove("log_stt_text");
+        assert!(!serde_json::from_value::<Settings>(old).unwrap().log_stt_text);
+    }
+
+    #[test]
+    fn calibration_can_be_saved_and_reset_but_invalid_pairs_are_rejected() {
+        let mut s = Settings::default();
+        for bad in [json!({"dark":-1}), json!({"dark":20,"bright":10}), json!("bad")] {
+            assert!(patch_settings(&mut s, &json!({"led":{"brightness_calibration":bad}})).is_err());
+        }
+        patch_settings(&mut s, &json!({"led":{"brightness_calibration":{"dark":1,"bright":100}}})).unwrap();
+        assert_eq!(s.led.brightness_calibration.complete(), Some((1.0, 100.0)));
+        patch_settings(&mut s, &json!({"led":{"brightness_calibration":null}})).unwrap();
+        assert!(s.led.brightness_calibration.is_empty());
+    }
+
+    #[test]
+    fn classic_vad_is_opt_in_for_new_and_existing_profiles() {
+        let mut s = Settings::default();
+        assert!(!s.classic_native_vad);
+        patch_settings(&mut s, &json!({"classic_native_vad":true})).unwrap();
+        assert!(s.classic_native_vad);
+        let mut old = serde_json::to_value(&s).unwrap();
+        old.as_object_mut().unwrap().remove("classic_native_vad");
+        assert!(!serde_json::from_value::<Settings>(old).unwrap().classic_native_vad);
     }
 
     #[test]

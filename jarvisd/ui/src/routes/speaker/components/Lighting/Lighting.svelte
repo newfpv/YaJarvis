@@ -45,6 +45,11 @@
     ["big", "Большие глаза"],
     ["wave", "Волна из тирешек"],
   ];
+  // Мини 2: что показывают часы, пока Джарвис слушает, думает и говорит.
+  const mini2Talk = [
+    ["alice", "Как у Алисы"],
+    ["eyes", "Глазки Джарвиса"],
+  ];
   const lamps = [["night", "Ночник"], ["lava", "Лава-лампа"], ["candle", "Свеча"]];
   const percent = (value) => value + "%";
 </script>
@@ -56,7 +61,10 @@
   import { api, toast } from "#helpers/core.js";
   import { S, reload, speaker } from "#state/panelState.js";
   import DisplayAnimation from "./DisplayAnimation.svelte";
+  import OrionAmbilight from "./OrionAmbilight.svelte";
   import styles from "./Lighting.module.css";
+
+  let ambilightRetry = $state(0);
 
   let { clockFields, clockOn, brightness } = $props();
   let available = $derived(($speaker?.speaker || S.speaker).leds);
@@ -87,7 +95,11 @@
   let eyes = $state(led.eyes !== false);
   let eyeStyle = $state(eyeStyles.some(([id]) => id === led.eye_style) ? led.eye_style : "small");
   let moodsOn = $state(led.moods !== false);
+  let mini2Eyes = $state(led.mini2_eyes === true);
+  let mini2 = $derived(($speaker?.speaker || S.speaker).model_id === "mini2");
   let autoBrightness = $state(led.auto_brightness !== false);
+  let calibration = $state(led.brightness_calibration || {});
+  let calibrating = $state("");
   let aliceAnimations = $state(led.alice_animations !== false);
   let withAlice = $derived(!S.settings.standalone_no_alice);
   let lamp = $state(null);
@@ -191,6 +203,52 @@
     if (value) void changePlan({ [key]: value });
   }
 
+  const rawText = (value) => value == null ? "не задана" : Number(value).toLocaleString("ru-RU", { maximumFractionDigits: 2 });
+
+  /** Замер точки калибровки: медиана показаний датчика за 5 секунд. */
+  async function captureCalibration(kind) {
+    if (saving || calibrating) return;
+    calibrating = kind;
+    try {
+      const samples = [];
+      for (let i = 0; i < 10; i++) {
+        const state = await api("GET", "/api/leds/lamp", undefined, { signal });
+        if (signal.aborted) return;
+        if (Number.isFinite(state?.ambient?.lux)) samples.push(state.ambient.lux);
+        ambient = state?.ambient;
+        if (i < 9) await new Promise((resolve) => setTimeout(resolve, 500));
+      }
+      if (samples.length < 5) throw new Error("Датчик не дал показаний, попробуйте ещё раз");
+      samples.sort((a, b) => a - b);
+      const mid = Math.floor(samples.length / 2);
+      const median = samples.length % 2 ? samples[mid] : (samples[mid - 1] + samples[mid]) / 2;
+      const next = { ...calibration, [kind]: median };
+      await api("PUT", "/api/settings", { led: { brightness_calibration: next } }, { signal });
+      calibration = next;
+      await reload();
+      toast(kind === "dark" ? "Тёмная точка сохранена для 1%" : "Светлая точка сохранена для 100%");
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      calibrating = "";
+    }
+  }
+
+  async function resetCalibration() {
+    if (saving || calibrating) return;
+    calibrating = "reset";
+    try {
+      await api("PUT", "/api/settings", { led: { brightness_calibration: null } }, { signal });
+      calibration = {};
+      await reload();
+      toast("Калибровка сброшена, действует стандартная шкала");
+    } catch (error) {
+      if (!signal.aborted) toast(error.message, true);
+    } finally {
+      calibrating = "";
+    }
+  }
+
   async function preview(mode) {
     if (saving) return;
     saving = "preview";
@@ -210,7 +268,22 @@
       <label for="led-auto-brightness">Автояркость</label>
       <SettingSelect id="led-auto-brightness" label="Автояркость" value={autoBrightness} disabled={!!saving}
         onchange={(next) => toggle(next, "auto_brightness", (v) => autoBrightness = v)} />
-      <small>{#if autoBrightness}{ambient ? `${ambient.lux.toLocaleString("ru-RU", {maximumFractionDigits: 1})} лк · ${ambient.percent < 1 ? "минимальная яркость" : "яркость " + ambient.percent + "%"}` : "Нет показаний датчика"}{". "}{/if}{station2 ? "Подсветка подстраивается под освещение." : "Часы и подсветка подстраиваются под освещение."}</small>
+      <small>{#if ambient}{`${rawText(ambient.lux)} лк`}{#if autoBrightness && ambient.percent != null}{ambient.percent < 1 ? " · минимальная яркость" : ` · яркость ${ambient.percent}%`}{/if}{". "}{:else}Нет показаний датчика. {/if}{station2 ? "Подсветка подстраивается под освещение." : "Часы и подсветка подстраиваются под освещение."}</small>
+    </div>
+    <div class="f">
+      <label for="led-calibration-dark">Калибровка автояркости</label>
+      <span class={["ctl", styles.calibration]}>
+        <button id="led-calibration-dark" type="button" class="btn" disabled={!!saving || !!calibrating}
+          onclick={() => captureCalibration("dark")}>{calibrating === "dark" ? "Замеряю…" : "Темнота — 1%"}</button>
+        <button type="button" class="btn" disabled={!!saving || !!calibrating}
+          onclick={() => captureCalibration("bright")}>{calibrating === "bright" ? "Замеряю…" : "Свет — 100%"}</button>
+        {#if calibration.dark != null || calibration.bright != null}
+          <button type="button" class="btn" disabled={!!saving || !!calibrating} onclick={resetCalibration}>Сброс</button>
+        {/if}
+      </span>
+      <small>Темнота — {rawText(calibration.dark)} · Свет — {rawText(calibration.bright)}.
+        Замер идёт 5 секунд. Тёмную точку снимайте в самой тёмной обычной обстановке, светлую — при самом ярком обычном освещении комнаты, не фонариком в датчик.
+        Пока заданы не обе точки, действует стандартная шкала.</small>
     </div>
   {/if}
 {/snippet}
@@ -274,6 +347,46 @@
               <small>Глаза появляются вместо часов, когда экраном управляет Джарвис. Громкость и таймер остаются поверх мимики.</small>
             </div>
           {/if}
+          {#if ($speaker?.speaker || S.speaker).model_id === "lite2"}
+            <div class="f">
+              <label for="lite2-eyes">Глазки на часах во время разговора</label>
+              <SettingSelect id="lite2-eyes" label="Глазки на часах во время разговора" value={eyes} disabled={!!saving}
+                onchange={(next) => toggle(next, "eyes", (v) => eyes = v)} />
+            </div>
+            {#if eyes}
+              <div class="f">
+                <label for="lite2-eye-style">Вид глазок</label>
+                <SettingSelect id="lite2-eye-style" label="Вид глазок" options={eyeStyles} value={eyeStyle} disabled={!!saving}
+                  onchange={(id) => change("eye_style", { eye_style: id }, () => eyeStyle = id)} />
+                <small>Громкость и таймер видны поверх глазок. После разговора вернётся время.</small>
+              </div>
+            {/if}
+          {/if}
+          {#if mini2 && enabled}
+            <div class="f">
+              <label for="mini2-eyes">Анимация во время разговора</label>
+              <SettingSelect id="mini2-eyes" label="Анимация во время разговора" options={mini2Talk} value={mini2Eyes ? "eyes" : "alice"} disabled={!!saving}
+                onchange={(id) => change("mini2_eyes", { mini2_eyes: id === "eyes" }, () => mini2Eyes = id === "eyes")} />
+              <small>{#if mini2Eyes}Пока Джарвис слушает, думает и говорит, на часах его глазки: моргают, смотрят по сторонам, щурятся, когда он думает. Будильник звенит как обычно. После разговора снова видно время.{:else}На часах те же анимации, что и у Алисы.{/if}</small>
+            </div>
+            {#if mini2Eyes}
+              <div class="f">
+                <label for="mini2-eye-style">Вид глазок</label>
+                <span class="ctl">
+                  <SettingSelect id="mini2-eye-style" label="Вид глазок" options={eyeStyles} value={eyeStyle} disabled={!!saving}
+                    onchange={(id) => change("eye_style", { eye_style: id }, () => eyeStyle = id)} />
+                  <button type="button" class="btn" disabled={!!saving} title="Показать на колонке" aria-label="Показать на колонке" onclick={() => preview("eyes")}>Показать</button>
+                </span>
+                <small>Глазки появятся на часах на 3 секунды, яркость — как у часов.</small>
+              </div>
+              <div class="f">
+                <label for="mini2-moods">Настроение на часах</label>
+                <SettingSelect id="mini2-moods" label="Настроение на часах" value={moodsOn} disabled={!!saving}
+                  onchange={(next) => toggle(next, "moods", (v) => moodsOn = v)} />
+                <small>{eyeStyle === "wave" ? "У волны из тирешек настроений нет: выберите глазки или человечка." : "Джарвис может на несколько секунд показать глазками радость, удивление, грусть и другие настроения, потом вернётся время."}</small>
+              </div>
+            {/if}
+          {/if}
           <div class="f">
             <label for="led-clock-music-display">Во время воспроизведения</label>
             <SettingSelect id="led-clock-music-display" label="Во время воспроизведения" options={clockOptions} value={clockMusicDisplay} disabled={!!saving}
@@ -291,8 +404,22 @@
   {#if !available && (station2 || S.speaker.model_id === "mini3pro")}
     <p class="note">Прошивка не предоставила доступ к подсветке. Для проверки откройте «Логи» и скачайте отчёт об оборудовании.</p>
   {/if}
-  {#if S.speaker.model_id === "station3" && !supportsMusic && !supportsClockDisplay}
-    <p class="note">Для Станции 3 передняя матрица и фоновая подсветка зависят от драйверов прошивки. Откройте «Логи» и скачайте отчёт об оборудовании — в нём сохранится список устройств подсветки для добавления поддержки.</p>
+  {#if ($speaker?.speaker || S.speaker).model_id === "station3"}
+    <section class="sec">
+      <div class="sec-h"><h2>Фоновая подсветка</h2></div>
+      <div class="sec-b">
+        {#key ambilightRetry}
+          {#await api("GET", "/api/ambilight", undefined, { signal })}
+            <p class="note">Загружаем настройки подсветки…</p>
+          {:then result}
+            <OrionAmbilight values={result.values} />
+          {:catch error}
+            <p role="alert">Не удалось загрузить подсветку: {error.message}</p>
+            <button type="button" class="btn" onclick={() => ambilightRetry++}>Повторить</button>
+          {/await}
+        {/key}
+      </div>
+    </section>
   {/if}
   {#if available}
     {#if withAlice && !station2}
@@ -345,7 +472,7 @@
           </div>
           {#if station2}
             {@render autoBrightnessField()}
-          {:else}
+          {:else if !mini2}
             <div class="f">
               <label for="led-moods">{S.speaker.model_id === "station3" ? "Эмоции на экране" : "Цвет по настроению ответа"}</label>
               <SettingSelect id="led-moods" label={S.speaker.model_id === "station3" ? "Эмоции на экране" : "Цвет по настроению ответа"} value={moodsOn} disabled={!!saving}

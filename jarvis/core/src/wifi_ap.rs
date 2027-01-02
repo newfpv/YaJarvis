@@ -100,6 +100,21 @@ impl Default for Inner {
     }
 }
 
+// Only the internal AP timeout may wait for the interface operation lock.
+#[cfg(target_os = "linux")]
+async fn reserve_expired_ap<'a>(
+    op_lock: &'a tokio::sync::Mutex<()>,
+    inner: &Mutex<Inner>,
+    generation: u64,
+) -> Option<tokio::sync::MutexGuard<'a, ()>> {
+    let guard = op_lock.lock().await;
+    let still_same = {
+        let st = inner.lock().unwrap();
+        st.phase == SetupPhase::ApActive && st.generation == generation
+    };
+    still_same.then_some(guard)
+}
+
 fn resolve_wpa_path(inner: &Mutex<Inner>) -> PathBuf {
     if let Some(p) = inner.lock().unwrap().wpa_conf_path.clone() {
         return p;
@@ -153,12 +168,19 @@ impl NoWifiTracker {
     }
 }
 
+fn reserve_ap_active(op_lock:&Arc<tokio::sync::Mutex<()>>, phase:impl FnOnce()->SetupPhase)->Result<tokio::sync::OwnedMutexGuard<()>,String>{
+    let guard=op_lock.clone().try_lock_owned().map_err(|_|"Уже выполняется операция Wi-Fi")?;
+    if phase()!=SetupPhase::ApActive{return Err("Точка доступа уже не активна".into());}
+    Ok(guard)
+}
+
 pub struct WifiSetupManager {
     engine: Arc<Engine>,
     mdns: Arc<MdnsResponder>,
     maintenance: crate::web::sale_prep::MaintenanceCtx,
     inner: Mutex<Inner>,
-    op_lock: tokio::sync::Mutex<()>,
+    op_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) wifi_manager: crate::wifi_manager::Manager,
 }
 
 impl WifiSetupManager {
@@ -172,7 +194,8 @@ impl WifiSetupManager {
             mdns,
             maintenance,
             inner: Mutex::default(),
-            op_lock: tokio::sync::Mutex::new(()),
+            op_lock: Arc::new(tokio::sync::Mutex::new(())),
+            wifi_manager: crate::wifi_manager::Manager::default(),
         })
     }
 
@@ -286,8 +309,59 @@ impl WifiSetupManager {
         }
     }
 
+    pub(crate) fn reserve_wifi(&self) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+        let guard = self.op_lock.clone().try_lock_owned().map_err(|_| "Уже выполняется операция Wi-Fi")?;
+        if self.is_active() { return Err("Сначала завершите настройку Wi-Fi".into()); }
+        Ok(guard)
+    }
+
+    pub(crate) async fn select_saved(self: &Arc<Self>, id:u32, revision:String) -> Result<crate::wifi_manager::Operation,String> {
+        let guard=self.reserve_wifi()?;
+        let original=tokio::task::spawn_blocking(crate::wifi_manager::snapshot).await.map_err(|_|"Не удалось прочитать Wi-Fi")??;
+        let op=self.wifi_manager.begin(&original,&revision,id)?;
+        if op.phase==crate::wifi_manager::Phase::Connecting {
+            let mgr=self.clone();
+            tokio::task::spawn_blocking(move || {
+                let _guard=guard;
+                mgr.wifi_manager.run(original,id,|_ip| mgr.mdns.notify_network_change());
+            });
+        }
+        Ok(op)
+    }
+
+    pub(crate) async fn add_saved(self:&Arc<Self>, request:crate::wifi_manager::AddRequest)->Result<crate::wifi_manager::Operation,String>{
+        let guard=self.reserve_wifi()?;
+        let original = tokio::task::spawn_blocking(|| -> Result<_, String> {
+            let original = crate::wifi_manager::snapshot()?;
+            if !crate::wifi_manager::add_supported(&original) {
+                return Err("Добавление через панель недоступно; используйте YaJarvis-Setup".into());
+            }
+            Ok(original)
+        })
+        .await
+        .map_err(|_| "Не удалось прочитать Wi-Fi")??;
+        let op=self.wifi_manager.begin_add(&original,&request)?;
+        let mgr=self.clone();
+        tokio::task::spawn_blocking(move || {let _guard=guard;mgr.wifi_manager.run_add(original,request,|_ip|mgr.mdns.notify_network_change());});
+        Ok(op)
+    }
+
+    pub(crate) fn start_ap_from_panel(self:&Arc<Self>)->Result<(),String> {
+        let guard=self.reserve_wifi()?;
+        let mgr=self.clone();
+        tokio::spawn(async move {
+            let _guard=guard;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            if let Err(e)=mgr.start_ap_locked(true).await {
+                log::warn!("wifi_ap: не удалось запустить точку доступа из панели: {e}");
+                mgr.engine.leds.flash_error();
+            }
+        });
+        Ok(())
+    }
+
     pub async fn start_ap(self: &Arc<Self>, play_prompt: bool) -> Result<(), String> {
-        let _guard = self.op_lock.lock().await;
+        let _guard = self.reserve_wifi()?;
         self.start_ap_locked(play_prompt).await
     }
 
@@ -394,13 +468,12 @@ impl WifiSetupManager {
             let mgr = self.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(AP_TIMEOUT).await;
-                let still_same = {
-                    let st = mgr.inner.lock().unwrap();
-                    st.phase == SetupPhase::ApActive && st.generation == generation
+                let Some(_guard) = reserve_expired_ap(&mgr.op_lock, &mgr.inner, generation).await else {
+                    return;
                 };
-                if still_same {
-                    log::info!("wifi_ap: таймаут 10 минут — возвращаюсь в обычный Wi-Fi");
-                    let _ = mgr.stop_ap().await;
+                log::info!("wifi_ap: таймаут 10 минут — возвращаюсь в обычный Wi-Fi");
+                if let Err(e) = mgr.stop_ap_locked().await {
+                    log::warn!("wifi_ap: не удалось отключить точку доступа по таймауту: {e}");
                 }
             });
 
@@ -409,7 +482,12 @@ impl WifiSetupManager {
     }
 
     pub async fn stop_ap(self: &Arc<Self>) -> Result<(), String> {
-        let _guard = self.op_lock.lock().await;
+        let _guard = self.op_lock.try_lock().map_err(|_| "Уже выполняется операция Wi-Fi")?;
+        if !self.is_active() { return Ok(()); }
+        self.stop_ap_locked().await
+    }
+
+    async fn stop_ap_locked(self:&Arc<Self>)->Result<(),String>{
         self.teardown_servers().await;
         #[cfg(target_os = "linux")]
         {
@@ -487,8 +565,7 @@ impl WifiSetupManager {
         Ok(vec![h_dhcp, h_dns, h_http])
     }
 
-    async fn apply_credentials(self: &Arc<Self>, ssid: String, psk: String, forget_old: bool) {
-        let _guard = self.op_lock.lock().await;
+    async fn apply_credentials(self: &Arc<Self>, ssid: String, psk: String, forget_old: bool, _guard:tokio::sync::OwnedMutexGuard<()>) {
         // Небольшая пауза, чтобы HTTP-ответ успел дойти до телефона до смены режима wlan0
         tokio::time::sleep(Duration::from_millis(600)).await;
 
@@ -1476,6 +1553,14 @@ async fn portal_status_handler(State(mgr): State<Arc<WifiSetupManager>>) -> Json
 }
 
 async fn portal_rescan_handler(State(mgr): State<Arc<WifiSetupManager>>) -> Json<Value> {
+    let _guard=match reserve_ap_active(&mgr.op_lock,||mgr.inner.lock().unwrap().phase){
+        Ok(guard)=>guard,
+        Err(e)=>{
+            let st=mgr.inner.lock().unwrap();
+            // Keep the existing cached list readable, but never start a late rescan.
+            return Json(json!({"phase":st.phase,"networks":st.cached_scan,"error":e,"rescanned":false}));
+        }
+    };
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut rescanned = false;
     #[cfg(target_os = "linux")]
@@ -1519,24 +1604,27 @@ async fn portal_connect_handler(State(mgr): State<Arc<WifiSetupManager>>, Json(v
         return (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response();
     }
 
-    let phase = mgr.inner.lock().unwrap().phase;
-    if phase == SetupPhase::Connecting {
-        return (StatusCode::CONFLICT, Json(json!({"error": "Уже подключаюсь к сети"}))).into_response();
-    }
-
+    let guard=match reserve_ap_active(&mgr.op_lock,||mgr.inner.lock().unwrap().phase){
+        Ok(guard)=>guard,Err(e)=>return (StatusCode::CONFLICT,Json(json!({"error":e}))).into_response(),
+    };
+    mgr.inner.lock().unwrap().phase=SetupPhase::Connecting;
     let mgr_bg = mgr.clone();
     tokio::spawn(async move {
-        mgr_bg.apply_credentials(ssid, psk, forget_old).await;
+        mgr_bg.apply_credentials(ssid, psk, forget_old,guard).await;
     });
 
     (StatusCode::OK, Json(json!({"ok": true}))).into_response()
 }
 
 async fn portal_cancel_handler(State(mgr): State<Arc<WifiSetupManager>>) -> Response {
+    let guard=match reserve_ap_active(&mgr.op_lock,||mgr.inner.lock().unwrap().phase){
+        Ok(guard)=>guard,Err(e)=>return (StatusCode::CONFLICT,Json(json!({"error":e}))).into_response(),
+    };
     let mgr_bg = mgr.clone();
     tokio::spawn(async move {
+        let _guard=guard;
         tokio::time::sleep(Duration::from_millis(400)).await;
-        let _ = mgr_bg.stop_ap().await;
+        let _ = mgr_bg.stop_ap_locked().await;
     });
     (StatusCode::OK, Json(json!({"ok": true}))).into_response()
 }
@@ -2658,5 +2746,69 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0], ScanEntry { ssid: "HomeNet".into(), signal: -46, secured: true, freq: 5180 });
         assert_eq!(merged[1], ScanEntry { ssid: "GuestOpen".into(), signal: -60, secured: false, freq: 2437 });
+    }
+}
+
+#[cfg(test)]
+mod saved_manager_portal_reservation_tests {
+    use super::*;
+    #[test]
+    fn ap_requests_reserve_and_do_not_queue_behind_saved_switch(){
+        let lock=Arc::new(tokio::sync::Mutex::new(()));
+        let first=reserve_ap_active(&lock,||SetupPhase::ApActive).unwrap();
+        assert!(reserve_ap_active(&lock,||SetupPhase::ApActive).is_err());
+        assert!(lock.clone().try_lock_owned().is_err());
+        drop(first);
+        assert!(reserve_ap_active(&lock,||SetupPhase::Idle).is_err());
+        assert!(reserve_ap_active(&lock,||SetupPhase::Connecting).is_err());
+        let saved=lock.clone().try_lock_owned().unwrap();
+        assert!(reserve_ap_active(&lock,||SetupPhase::ApActive).is_err());
+        drop(saved);
+        assert!(reserve_ap_active(&lock,||SetupPhase::ApActive).is_ok());
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod ap_timeout_tests {
+    use super::*;
+    use std::{future::Future, task::{Context, Poll, Waker}};
+
+    fn active(generation: u64) -> Mutex<Inner> {
+        Mutex::new(Inner { phase: SetupPhase::ApActive, generation, ..Inner::default() })
+    }
+
+    #[tokio::test]
+    async fn expired_ap_waits_for_scan_then_keeps_reservation() {
+        let op_lock = tokio::sync::Mutex::new(());
+        let inner = active(7);
+        let scan = op_lock.lock().await;
+        let wait = reserve_expired_ap(&op_lock, &inner, 7);
+        tokio::pin!(wait);
+        assert!(matches!(wait.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Pending));
+        drop(scan);
+        let expiration = tokio::time::timeout(Duration::from_secs(1), wait).await.unwrap().unwrap();
+        assert!(op_lock.try_lock().is_err());
+        drop(expiration);
+        assert!(op_lock.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn expired_ap_rechecks_generation_and_phase_after_wait() {
+        for (next_phase, next_generation) in [(SetupPhase::ApActive, 8), (SetupPhase::Idle, 7), (SetupPhase::Connecting, 7)] {
+            let op_lock = tokio::sync::Mutex::new(());
+            let inner = active(7);
+            let operation = op_lock.lock().await;
+            let wait = reserve_expired_ap(&op_lock, &inner, 7);
+            tokio::pin!(wait);
+            assert!(matches!(wait.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Pending));
+            {
+                let mut st = inner.lock().unwrap();
+                st.phase = next_phase;
+                st.generation = next_generation;
+            }
+            drop(operation);
+            assert!(tokio::time::timeout(Duration::from_secs(1), wait).await.unwrap().is_none());
+            assert!(op_lock.try_lock().is_ok());
+        }
     }
 }

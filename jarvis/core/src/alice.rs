@@ -611,7 +611,16 @@ fn is_voice_daemon(cmdline: &[u8]) -> bool {
         && args.any(jarvis_station::quasar::is_voice_role)
 }
 
-fn voice_daemon_processes() -> impl Iterator<Item = (std::path::PathBuf, bool)> {
+// Legacy Lite uses the older launcher; do not assume the modern restart sequence is safe.
+fn is_legacy_voice_daemon(cmdline: &[u8]) -> bool {
+    is_voice_daemon(cmdline)
+        && cmdline.split(|&byte| byte == 0).skip(1).any(|arg| arg == b"--yandexmicro")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Launcher { Modern, FactoryMidi, LegacyLite }
+
+fn voice_daemon_processes() -> impl Iterator<Item = (std::path::PathBuf, Launcher)> {
     std::fs::read_dir("/proc").into_iter().flatten().flatten().filter_map(|entry| {
         let path = entry.path();
         if !path.file_name().is_some_and(|name| name.to_string_lossy().bytes().all(|c| c.is_ascii_digit())) {
@@ -621,8 +630,14 @@ fn voice_daemon_processes() -> impl Iterator<Item = (std::path::PathBuf, bool)> 
         if !is_voice_daemon(&cmd) {
             return None;
         }
-        let factory_midi = cmd.split(|&byte| byte == 0).skip(1).any(|arg| arg == b"--cucumber");
-        Some((path, factory_midi))
+        let launcher = if is_legacy_voice_daemon(&cmd) {
+            Launcher::LegacyLite
+        } else if cmd.split(|&byte| byte == 0).skip(1).any(|arg| arg == b"--cucumber") {
+            Launcher::FactoryMidi
+        } else {
+            Launcher::Modern
+        };
+        Some((path, launcher))
     })
 }
 
@@ -644,7 +659,7 @@ pub(crate) fn present() -> bool {
 
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn is_factory_midi_running() -> bool {
-    voice_daemon_processes().any(|(_, factory)| factory)
+    voice_daemon_processes().any(|(_, launcher)| launcher == Launcher::FactoryMidi)
 }
 
 const CLOCK_SETTINGS: &str = "/data/quasar/data/clock_display_settings.dat";
@@ -745,9 +760,9 @@ fn stalled_capture_daemon(mic: &crate::audio::Mic, model_id: &str) -> Option<i32
     if fs::read_to_string("/proc/asound/card0/pcm1c/sub0/status").ok()?.trim() != "closed" {
         return None;
     }
-    voice_daemon_processes().find_map(|(path, factory_midi)| {
+    voice_daemon_processes().find_map(|(path, launcher)| {
         let cmdline = fs::read(path.join("cmdline")).ok()?;
-        if factory_midi || !fs::read_to_string(path.join("maps")).ok()?.lines()
+        if launcher != Launcher::Modern || !fs::read_to_string(path.join("maps")).ok()?.lines()
             .any(|line| line.ends_with("/vqe_tap.so"))
             || !cmdline.split(|byte| *byte == 0).any(|arg| arg == b"--platformd")
         {
@@ -782,8 +797,12 @@ pub fn watch_mic(mic: std::sync::Arc<crate::audio::Mic>) {
             return;
         }
         // The restart sequence below is for the current Quasar launcher.
-        if voice_daemon_processes().any(|(_, factory_midi)| factory_midi) {
-            log::info!("микрофон: на заводской прошивке Миди подключение завершится после перезагрузки колонки");
+        if let Some((_, launcher)) = voice_daemon_processes().find(|(_, l)| *l != Launcher::Modern) {
+            if launcher == Launcher::LegacyLite {
+                log::info!("микрофон: на старой прошивке Лайт автоперезапуск Алисы отключён, нужна перезагрузка колонки");
+            } else {
+                log::info!("микрофон: на заводской прошивке Миди подключение завершится после перезагрузки колонки");
+            }
             return;
         }
         if skip_mic_restart(model_id) {
@@ -877,6 +896,11 @@ mod tests {
     fn voice_daemon_match_requires_the_stock_daemon_and_exact_argument() {
         assert!(is_voice_daemon(b"/system/vendor/quasar/maind\0--platformd\0"));
         assert!(is_voice_daemon(b"/system/vendor/quasar/maind\0--cucumber\0"));
+        assert!(is_voice_daemon(b"/system/vendor/quasar/maind\0--yandexmicro\0"));
+        assert!(is_legacy_voice_daemon(b"/system/vendor/quasar/maind\0--yandexmicro\0"));
+        assert!(!is_legacy_voice_daemon(b"/system/vendor/quasar/maind\0--platformd\0"));
+        assert!(!is_voice_daemon(b"/system/vendor/quasar/maind\0--yandexmicro-test\0"));
+        assert!(!is_legacy_voice_daemon(b"/bin/sh\0--yandexmicro\0"));
         assert!(!is_voice_daemon(b"/system/vendor/quasar/maind\0--cucumber-test\0"));
         assert!(!is_voice_daemon(b"/system/vendor/quasar/maind\0--mediad\0"));
         assert!(!is_voice_daemon(b"/bin/sh\0-c\0maind --platformd\0"));

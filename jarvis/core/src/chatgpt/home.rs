@@ -268,6 +268,7 @@ mod tests {
             Open {
                 plugin_started: false,
                 dot_id: String::new(),
+                provider_managed: false,
                 speaker: None,
                 host,
                 voice: "cove".into(),

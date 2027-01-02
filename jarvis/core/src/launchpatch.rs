@@ -77,6 +77,22 @@ mod tests {
         }
     }
     #[test]
+    fn legacy_lite_profile_keeps_stock_tasks_and_is_idempotent() {
+        let mut profile: Value = serde_json::from_str(
+            include_str!("../../station-runtime/tests/fixtures/legacy-lite-launch.json")
+        ).unwrap();
+        let mut expected = profile.clone();
+        expected["nodes"][0]["tasks"][3]["envs"] = json!([
+            "LD_PRELOAD=/data/vqe_tap.so",
+            "JARVIS_MIC_SOCKET=/tmp/mic.sock",
+            "JARVIS_RAW_MIC_SOCKET=/tmp/raw_mic.sock"
+        ]);
+        assert_eq!(rewrite(&mut profile, "/data/vqe_tap.so", "/tmp/mic.sock", None), 1);
+        assert_eq!(profile, expected);
+        assert_eq!(rewrite(&mut profile, "/data/vqe_tap.so", "/tmp/mic.sock", None), 1);
+        assert_eq!(profile, expected);
+    }
+    #[test]
     fn replaces_only_platform_tap_and_is_idempotent() {
         let mut doc = json!({"nodes":[{"tasks":[
             {"path":"/system/vendor/quasar/maind","arg":["--mediad"],"envs":["A=1"]},

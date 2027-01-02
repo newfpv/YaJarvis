@@ -1233,7 +1233,7 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
 
     for (title, body) in &data.sections {
         let _ = writeln!(out, "[{title}]");
-        let _ = writeln!(out, "{}", redact_secrets(body.trim_end(), extra_secrets));
+        let _ = writeln!(out, "{}", redact_secrets(&crate::logkeep::without_transcripts(body.trim_end()), extra_secrets));
         let _ = writeln!(out);
     }
 
@@ -1299,7 +1299,9 @@ pub(crate) fn render_report(data: &ReportData, extra_secrets: &[String]) -> Stri
         match lines {
             Ok(items) if !items.is_empty() => {
                 for line in items {
-                    let _ = writeln!(out, "{}", redact_secrets(line, extra_secrets));
+                    if !crate::logkeep::contains_transcript(line) {
+                        let _ = writeln!(out, "{}", redact_secrets(line, extra_secrets));
+                    }
                 }
             }
             Ok(_) => {
@@ -1860,5 +1862,113 @@ openai: [REDACTED]"));
         // Старый diag из прошлого запуска Алисы не выглядит свежим.
         assert!(report_text.contains("diag (обновлён 90 с назад):\ninit vqe_sym=1"), "{report_text}");
         assert!(report_text.contains("в режиме без Алисы файл не обновляется"));
+    }
+
+    #[tokio::test]
+    async fn http_report_handler_omits_synthetic_secrets_and_preserves_sections() {
+        use std::sync::Arc;
+        use axum::body::to_bytes;
+        use crate::{
+            audio::{Mic, Player, RawMicBuf},
+            bio::BioStore,
+            engine::Engine,
+            journal::Journal,
+            led::Leds,
+            music::Music,
+            plugins::{Hooks, Host},
+            settings::{Store, default_led, rand_hex},
+            timers::Timers,
+            tools::Tools,
+            vpn::Proxy,
+            wake::Listener,
+        };
+
+        let dir = std::env::temp_dir().join(format!("jarvis-diag-http-{}", rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+
+        let markers = [
+            "sk-synth-openai-marker-9911",
+            "AIzaSynthGeminiMarker8822",
+            "xai-synth-grok-marker-7733",
+            "el-synth-eleven-marker-6644",
+            "ha-bridge-synth-marker-5555",
+            "y0-synth-yandex-marker-4466",
+            "ha-long-lived-marker-3377",
+            "vless-uuid-synth-marker-2288",
+            "СинтетическийГород99",
+            "СинтетическаяКомната88",
+        ];
+
+        store
+            .update(|s| -> std::io::Result<()> {
+                s.openai_key = markers[0].into();
+                s.gemini_key = markers[1].into();
+                s.grok_key = markers[2].into();
+                s.elevenlabs_key = markers[3].into();
+                s.ha_bridge_token = markers[4].into();
+                s.yandex_token = markers[5].into();
+                s.home_assistant = json!({"url": "http://198.51.100.20:8123", "token": markers[6]});
+                s.vless = format!("vless://{}@198.51.100.10:443?security=reality#TestNode", markers[7]);
+                s.city = markers[8].into();
+                s.speaker_room = markers[9].into();
+                Ok(())
+            })
+            .unwrap();
+
+        let host = Host::new(dir.clone(), Hooks::default());
+        let proxy = Proxy::new(store.clone());
+        let mic = Mic::new(dir.join("mic.sock"), Box::new(|| 0));
+        let player = Player::new(std::path::Path::new(""), Box::new(|| 40), Box::new(|| 1.0));
+        let leds = Leds::new(Box::new(default_led));
+        let journal = Arc::new(Journal::default());
+        let tools = Arc::new(Tools::new(host.clone(), store.clone()));
+        let (listener, _) = Listener::new(&dir, &store, false);
+        let music = Arc::new(Music::default());
+        let timers = Timers::open(dir.join("timers.json"));
+        let bio = Arc::new(BioStore::open(&dir));
+        let raw_mic = RawMicBuf::new(16000 * 3);
+        let engine = Engine::new(
+            tokio::runtime::Handle::current(),
+            store.clone(),
+            host.clone(),
+            proxy.clone(),
+            mic,
+            player,
+            leds,
+            journal,
+            tools,
+            listener,
+            dir.clone(),
+            music,
+            timers.clone(),
+            bio.clone(),
+            raw_mic,
+        );
+        let app = super::super::Web::new(store, host, proxy, dir.clone(), engine, timers, bio);
+
+        let transcript = "STT elapsed_ms=233\ninfo STT [transcript] turn=2 test-transcript-19\nДжарвис: «test-legacy-42» — голосовая команда плагина (перехват до модели)\n";
+        std::fs::create_dir_all(dir.join("journal")).unwrap();
+        std::fs::write(dir.join("journal/jarvis.log"), transcript).unwrap();
+        std::fs::write(dir.join("jarvisd.log"), transcript).unwrap();
+        let resp = report(State(app)).await;
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+
+        assert!(text.contains("[profiles]"));
+        assert!(text.contains("[keys]"));
+        assert!(text.contains("[settings_all]"));
+        assert!(!text.contains("test-transcript-19"));
+        assert!(!text.contains("test-legacy-42"));
+        assert!(text.contains("elapsed_ms=233"));
+        for marker in markers {
+            assert!(
+                !text.contains(marker),
+                "diagnostic HTTP report leaked sensitive marker: {marker}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

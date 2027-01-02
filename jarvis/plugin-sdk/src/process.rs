@@ -157,6 +157,57 @@ impl HostLink {
             .await.map(|_| ())
     }
 
+    /// Зарегистрировать внешний источник (право `system.source`).
+    pub async fn source_register(&self, source: Value) -> Result<Value, String> {
+        self.call("system.source.register", source, std::time::Duration::from_secs(5)).await
+    }
+    /// Обновить зарегистрированный источник (право `system.source`).
+    pub async fn source_update(&self, source: Value) -> Result<Value, String> {
+        self.call("system.source.update", source, std::time::Duration::from_secs(5)).await
+    }
+    /// Захватить эксклюзивное владение источником (право `system.source`).
+    pub async fn source_claim(&self, id: Option<&str>) -> Result<Value, String> {
+        let params = id.map_or(Value::Null, |id| json!({"id": id}));
+        self.call("system.source.claim", params, std::time::Duration::from_secs(5)).await
+    }
+    /// Освободить источник и снять его из реестра (право `system.source`).
+    pub async fn source_release(&self, id: Option<&str>) -> Result<Value, String> {
+        let params = id.map_or(Value::Null, |id| json!({"id": id}));
+        self.call("system.source.release", params, std::time::Duration::from_secs(5)).await
+    }
+    /// Состояние источников/preemption (право `system.source`).
+    pub async fn source_status(&self) -> Result<Value, String> {
+        self.call("system.source.status", Value::Null, std::time::Duration::from_secs(3)).await
+    }
+    /// Системная громкость (право `system.volume`): `{percent, muted, ducked}`.
+    pub async fn volume_get(&self) -> Result<Value, String> {
+        self.call("system.volume.get", Value::Null, std::time::Duration::from_secs(3)).await
+    }
+    /// Выставить системную громкость 0..100 (право `system.volume`); `origin` — для эхо-подавления.
+    pub async fn volume_set(&self, percent: i64, origin: &str) -> Result<Value, String> {
+        self.call("system.volume.set", json!({"percent": percent, "origin": origin}), std::time::Duration::from_secs(8)).await
+    }
+    /// Переключить mute колонки (право `system.volume`).
+    pub async fn volume_mute(&self, muted: bool, origin: &str) -> Result<Value, String> {
+        self.call("system.volume.mute", json!({"muted": muted, "origin": origin}), std::time::Duration::from_secs(8)).await
+    }
+    /// Опубликовать сервис в общем mDNS-ответчике (право `system.mdns`).
+    pub async fn mdns_advertise(&self, service: &str, instance: &str, port: u16, txt: Value, host: Option<&str>) -> Result<Value, String> {
+        self.call("mdns.advertise", json!({
+            "service": service, "instance": instance, "port": port, "txt": txt, "host": host,
+        }), std::time::Duration::from_secs(5)).await
+    }
+
+    /// Снять сервис из mDNS-ответчика (право `system.mdns`).
+    pub async fn mdns_withdraw(&self, service: &str, instance: &str) -> Result<Value, String> {
+        self.call("mdns.withdraw", json!({"service": service, "instance": instance}), std::time::Duration::from_secs(5)).await
+    }
+
+    /// Текущий адрес/подсеть (право `network` или `system.mdns`).
+    pub async fn net_status(&self) -> Result<Value, String> {
+        self.call("net.status", Value::Null, std::time::Duration::from_secs(3)).await
+    }
+
     /// Событие Realtime-разговора (`provides: ["realtime"]`).
     pub async fn realtime_event(&self, id: &str, kind: &str, value: Value, last: bool) -> Result<(), String> {
         self.call("realtime.event", json!({"id": id, "kind": kind, "value": value, "final": last}), std::time::Duration::from_secs(5))
@@ -169,6 +220,26 @@ impl HostLink {
             .call("realtime.tool", json!({"id": id, "name": name, "arguments": arguments}), std::time::Duration::from_secs(110))
             .await?;
         Ok(reply["result"].as_str().unwrap_or_default().to_owned())
+    }
+    /// Открыть приватный UNIX-сокет внешнего аудио (`provides: ["audio_tap"]`, `permissions: ["audio.tap"]`).
+    pub async fn audio_tap_open(&self) -> Result<String, String> {
+        let reply = self
+            .call("audio.tap.open", Value::Null, std::time::Duration::from_secs(5))
+            .await?;
+        reply["socket"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "Ядро не вернуло путь сокета audio.tap".into())
+    }
+    /// Задать маршруты каналов (`voice`, `cue`, `music`: `{local?: bool, tap?: bool}`).
+    pub async fn audio_tap_route(&self, routes: Value) -> Result<Value, String> {
+        self.call("audio.tap.route", routes, std::time::Duration::from_secs(5)).await
+    }
+    /// Закрыть сессию `audio.tap` и вернуть воспроизведение на локальный динамик.
+    pub async fn audio_tap_close(&self) -> Result<(), String> {
+        self.call("audio.tap.close", Value::Null, std::time::Duration::from_secs(5))
+            .await
+            .map(|_| ())
     }
 }
 
@@ -232,6 +303,69 @@ pub async fn serve_rpc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn source_commands_keep_the_id_and_propagate_refusals() {
+        let (client, server) = tokio::io::duplex(1024);
+        let (rx, tx) = tokio::io::split(client);
+        let host = HostLink(rpc::Peer::open(
+            rx, tx, Box::new(|_, _, _| Box::pin(async { Err("unexpected event".into()) })),
+        ));
+        let (rx, tx) = tokio::io::split(server);
+        let core = rpc::Peer::open(
+            rx, tx,
+            Box::new(|_, method, params| Box::pin(async move {
+                match method.as_str() {
+                    "system.source.register" if params == json!({"kind":"dlna","id":"room"}) => Ok(json!("room")),
+                    "system.source.update" if params == json!({"state":"playing"}) => Ok(json!(true)),
+                    "system.source.claim" if params == json!({"id":"room"}) => Err("Занято".into()),
+                    "system.source.release" if params.is_null() => Ok(json!({"released":true})),
+                    "system.source.status" if params.is_null() => Ok(json!({"sources":[]})),
+                    _ => Err("unexpected source command".into()),
+                }
+            })),
+        );
+        assert_eq!(host.source_register(json!({"kind":"dlna","id":"room"})).await.unwrap(), "room");
+        assert_eq!(host.source_update(json!({"state":"playing"})).await.unwrap(), true);
+        assert_eq!(host.source_claim(Some("room")).await.unwrap_err(), "Занято");
+        assert_eq!(host.source_release(None).await.unwrap()["released"], true);
+        assert_eq!(host.source_status().await.unwrap()["sources"], json!([]));
+        core.close();
+    }
+
+    #[tokio::test]
+    async fn volume_commands_keep_the_remote_tag_and_report_a_refusal() {
+        let (client, server) = tokio::io::duplex(1024);
+        let (rx, tx) = tokio::io::split(client);
+        let host = HostLink(rpc::Peer::open(
+            rx,
+            tx,
+            Box::new(|_, _, _| Box::pin(async { Err("unexpected event".into()) })),
+        ));
+        let (rx, tx) = tokio::io::split(server);
+        let core = rpc::Peer::open(
+            rx,
+            tx,
+            Box::new(|_, method, params| Box::pin(async move {
+                match method.as_str() {
+                    "system.volume.get" if params.is_null() => {
+                        Ok(json!({"percent":30, "muted":true, "ducked":false}))
+                    }
+                    "system.volume.set" if params == json!({"percent":34,"origin":"dial"}) => {
+                        Ok(json!({"percent":35}))
+                    }
+                    "system.volume.mute" if params == json!({"muted":false,"origin":"dial"}) => {
+                        Err("Громкость занята".into())
+                    }
+                    _ => Err("unexpected volume command".into()),
+                }
+            })),
+        );
+        assert_eq!(host.volume_get().await.unwrap()["muted"], true);
+        assert_eq!(host.volume_set(34, "dial").await.unwrap()["percent"], 35);
+        assert_eq!(host.volume_mute(false, "dial").await.unwrap_err(), "Громкость занята");
+        core.close();
+    }
 
     #[tokio::test]
     async fn roundtrip_and_reject_oversized_frame() {

@@ -112,6 +112,13 @@ enum Look {
 
 const LETTERS: &str = "abcdefg";
 const DEGREE: usize = 44;
+/// Черта посередине (на Мини 2 — между точками двоеточия).
+const DASH: usize = 28;
+
+/// Есть ли сегмент на часах Мини 2: 28 сегментов цифр, черта, две точки двоеточия и градус.
+pub fn mini2_has(i: usize) -> bool {
+    i < 28 || matches!(i, DASH | 36 | 41 | DEGREE)
+}
 
 fn seg(digit: usize, letter: char) -> usize {
     digit * 7 + LETTERS.find(letter).unwrap_or(0)
@@ -201,6 +208,8 @@ pub struct Face {
     seed: u32,
     /// Маленький человечек: глазки в средних цифрах, ручки в крайних.
     pub small: bool,
+    /// Рисуем на часах Мини 2: только её сегменты, свой прищур и черта-голос.
+    pub mini2: bool,
 }
 
 impl Default for Face {
@@ -215,6 +224,7 @@ impl Default for Face {
             clock: 0.0,
             seed: 0x2545_f491,
             small: false,
+            mini2: false,
         }
     }
 }
@@ -236,7 +246,7 @@ impl Face {
 
     /// Кадр лица 0..100. `since` — секунд с начала выражения, `voice` — громкость голоса Джарвиса
     /// (None — сейчас не говорит), `hear` — громкость в микрофоне, `brightness` — 0..1.
-    pub fn frame(&mut self, expr: Expression, since: f64, dt: f64, _voice: Option<f64>, hear: f64, brightness: f64) -> Frame {
+    pub fn frame(&mut self, expr: Expression, since: f64, dt: f64, voice: Option<f64>, hear: f64, brightness: f64) -> Frame {
         let dt = dt.clamp(0.001, 0.1);
         self.clock += dt;
         let now = self.clock;
@@ -306,9 +316,14 @@ impl Face {
             // спит, но иногда приоткрывает один глаз — тут оба: медленно и ненадолго
             open = smooth(((since % 4.0) - 2.6) / 0.5) * smooth((3.8 - (since % 4.0)) / 0.4);
         }
+        if self.mini2 && expr == Expression::Mode(Mode::Thinking) && since % 2.2 > 1.4 {
+            // Мини 2 думает с прищуром: глаза на время сужаются до верхней половинки (у человечка — до чёрточки)
+            open = open.min(0.45);
+        }
 
         if self.small {
-            let target = self.little(expr, look, since, now, open, hear);
+            let mut target = self.little(expr, look, since, now, open, hear);
+            self.mini2_voice(&mut target, expr, voice);
             return self.show(target, dt, brightness);
         }
 
@@ -345,7 +360,16 @@ impl Face {
             }
         }
 
+        self.mini2_voice(&mut target, expr, voice);
         self.show(target, dt, brightness)
+    }
+
+    /// На Мини 2, пока Джарвис говорит, черта между точками двоеточия дышит в такт голосу.
+    /// На Миди рта нет по задумке: там черта не трогается.
+    fn mini2_voice(&self, target: &mut [f64; SEGMENTS.len()], expr: Expression, voice: Option<f64>) {
+        if self.mini2 && expr == Expression::Mode(Mode::Speaking) {
+            target[DASH] = voice.map_or(0.0, |v| ((v - 0.05) / 0.45).clamp(0.0, 1.0));
+        }
     }
 
     pub fn music_frame(&mut self, since: f64, dt: f64, beat: f64, brightness: f64) -> Frame {
@@ -362,7 +386,15 @@ impl Face {
     }
 
     /// Плавно, но быстро: моргание за ~3 кадра, без рывков.
-    fn show(&mut self, target: [f64; SEGMENTS.len()], dt: f64, brightness: f64) -> Frame {
+    fn show(&mut self, mut target: [f64; SEGMENTS.len()], dt: f64, brightness: f64) -> Frame {
+        if self.mini2 {
+            // точек q1/q5 и прочих значков Миди на Мини 2 нет: не зажигаем то, чего нет
+            for (i, v) in target.iter_mut().enumerate() {
+                if !mini2_has(i) {
+                    *v = 0.0;
+                }
+            }
+        }
         let ease = 1.0 - (-dt / 0.03).exp();
         for (shown, &want) in self.shown.iter_mut().zip(&target) {
             *shown += (want - *shown) * ease;
@@ -706,6 +738,46 @@ mod tests {
                 assert!(f[28..34].iter().all(|&v| v == 0), "{mood:?}: рот на дисплее");
             }
         }
+    }
+
+    #[test]
+    fn mini2_face_lights_only_mini2_segments() {
+        let mut all: Vec<Expression> = Mood::ALL.map(Expression::Mood).to_vec();
+        all.extend([Mode::Listening, Mode::Thinking, Mode::Speaking, Mode::Alarm, Mode::Error, Mode::Bluetooth].map(Expression::Mode));
+        for small in [false, true] {
+            for &expr in &all {
+                let mut face = Face { small, mini2: true, ..Face::default() };
+                let mut lit = false;
+                for i in 0..240 {
+                    let f = face.frame(expr, i as f64 / 60.0, 1.0 / 60.0, Some((i % 7) as f64 / 6.0), 0.5, 1.0);
+                    for (n, &v) in f.iter().enumerate() {
+                        assert!(v == 0 || mini2_has(n), "{expr:?}: на Мини 2 нет сегмента {}", SEGMENTS[n]);
+                    }
+                    lit |= f.iter().any(|&v| v > 0);
+                }
+                assert!(lit, "{expr:?}: лицо не видно");
+            }
+        }
+    }
+
+    #[test]
+    fn mini2_talks_with_the_dash_and_squints_while_thinking() {
+        // говорит — черта между точками двоеточия горит в такт голосу
+        let talk = |voice: f64| {
+            let mut face = Face { mini2: true, ..Face::default() };
+            (0..60).map(|i| face.frame(Expression::Mode(Mode::Speaking), i as f64 / 60.0, 1.0 / 60.0, Some(voice), 0.0, 1.0)).last().unwrap()
+        };
+        assert!(talk(1.0)[DASH] > 50);
+        assert_eq!(talk(0.0)[DASH], 0);
+        // думает — то и дело щурится: от глаза остаётся верхняя половинка
+        let squints = |mini2: bool| {
+            let mut face = Face { mini2, ..Face::default() };
+            (0..240).map(|i| face.frame(Expression::Mode(Mode::Thinking), i as f64 / 60.0, 1.0 / 60.0, None, 0.0, 1.0))
+                .filter(|f| f[seg(0, 'a')] > 50 && f[seg(0, 'g')] > 50 && f[seg(0, 'd')] < 10)
+                .count()
+        };
+        assert!(squints(true) > 30, "Мини 2 не щурится: {}", squints(true));
+        assert!(squints(false) < 15, "на Миди «думаю» как раньше");
     }
 
     #[test]

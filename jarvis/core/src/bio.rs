@@ -62,7 +62,7 @@ pub async fn speaker_note(speaker: Option<Speaker>, first_turn: bool) -> String 
 }
 
 /// Имя попадает в инструкции модели, поэтому только буквы, пробел, дефис и апостроф.
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     name.chars().count() <= 40
         && name.chars().any(char::is_alphabetic)
         && name.chars().all(|c| c.is_alphabetic() || matches!(c, ' ' | '-' | '\'' | '’'))
@@ -94,6 +94,15 @@ fn default_true() -> bool {
     true
 }
 
+/// Слепок для другой модели распознавания. В сравнении участвует только активный набор.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchivedSample {
+    pub id: String,
+    pub model: String,
+    pub emb: Vec<f32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Voiceprint {
     pub id: String,
@@ -106,6 +115,12 @@ pub struct Voiceprint {
     /// Какой моделью записаны образцы. Пусто — до того, как ядро стало это запоминать.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
+    /// Some после обмена голосами. При записи другой моделью сохраняем старый набор для соседей.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) archive: Option<Vec<ArchivedSample>>,
+    /// Удалённый соседом профиль с данными, на обмен которыми не давали разрешения.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) local_only: bool,
     /// Не узнавать этого человека по голосу (его голосовые образцы игнорируются при совпадении).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
@@ -121,6 +136,19 @@ pub struct Voiceprint {
     /// Начинать первый ответ ИИ с имени, когда голос узнан уверенно.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub say_name: bool,
+    /// Это ребёнок: в разговоре, который он начал, только безопасные инструменты и громкость не выше предела.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub child: bool,
+    /// Предел громкости ребёнка, 1..10. 0 — по умолчанию (CHILD_VOLUME).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub child_volume: u8,
+}
+
+/// Громкость ребёнка, если предел не выбран.
+pub const CHILD_VOLUME: u8 = 5;
+
+fn is_zero(n: &u8) -> bool {
+    *n == 0
 }
 
 impl Default for Voiceprint {
@@ -132,16 +160,62 @@ impl Default for Voiceprint {
             embeddings: Vec::new(),
             sample_ids: Vec::new(),
             model: String::new(),
+            archive: None,
+            local_only: false,
             disabled: false,
             memory: true,
             auto_assistant: false,
             character: String::new(),
             say_name: false,
+            child: false,
+            child_volume: 0,
         }
     }
 }
 
 impl Voiceprint {
+    /// Выбранный предел громкости ребёнка, 1..10.
+    fn child_volume(&self) -> u8 {
+        if self.child_volume == 0 { CHILD_VOLUME } else { self.child_volume.min(10) }
+    }
+
+    pub(crate) fn has_samples(&self) -> bool {
+        !self.embeddings.is_empty()
+            || self
+                .archive
+                .as_ref()
+                .is_some_and(|samples| !samples.is_empty())
+    }
+
+    /// Переключаем набор целиком, не смешивая слепки разных распознавателей.
+    fn select_model(&mut self, model: &str) {
+        let Some(archive) = &mut self.archive else {
+            return;
+        };
+        if self.model == model {
+            return;
+        }
+        let old_model = std::mem::replace(&mut self.model, model.to_owned());
+        archive.extend(
+            self.sample_ids
+                .drain(..)
+                .zip(self.embeddings.drain(..))
+                .map(|(id, emb)| ArchivedSample {
+                    id,
+                    model: old_model.clone(),
+                    emb,
+                }),
+        );
+        archive.retain_mut(|sample| {
+            if sample.model != model {
+                return true;
+            }
+            self.sample_ids.push(std::mem::take(&mut sample.id));
+            self.embeddings.push(std::mem::take(&mut sample.emb));
+            false
+        });
+    }
+
     /// Слепки разных моделей сравнивать нельзя: числа значат разное.
     fn fits(&self, voice: &BioAnalysis) -> bool {
         // До меток программа знала только модель прошивки.
@@ -219,6 +293,16 @@ pub struct SpeakerMatch {
     /// Характер человека (id): плагинам не отдаём.
     #[serde(skip)]
     pub character: String,
+    /// Предел громкости, если человек отмечен ребёнком; 0 — не ребёнок. Плагинам не отдаём.
+    #[serde(skip)]
+    pub child: u8,
+}
+
+impl SpeakerMatch {
+    /// Предел громкости детского разговора: только когда ребёнок узнан уверенно.
+    pub fn child_limit(&self) -> Option<i64> {
+        (self.confident && self.child > 0).then_some(self.child as i64)
+    }
 }
 
 #[derive(Debug)]
@@ -343,6 +427,27 @@ impl BioStore {
         cfg!(unix) && self.bin.exists()
     }
 
+    pub(crate) fn snapshot(&self) -> Vec<Voiceprint> {
+        self.prints.lock().unwrap().clone()
+    }
+
+    /// За время сетевого обмена в панели могли записать новый образец.
+    pub(crate) fn replace_if_current(
+        &self,
+        before: &[Voiceprint],
+        next: Vec<Voiceprint>,
+    ) -> std::io::Result<()> {
+        let mut current = self.prints.lock().unwrap();
+        if *current != before {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        if *current != next {
+            self.commit(&mut current, next)
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }
+
     /// Сначала диск, потом память: при ошибке записи панель не покажет несохранённое.
     fn commit(&self, current: &mut Vec<Voiceprint>, next: Vec<Voiceprint>) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?;
@@ -355,17 +460,27 @@ impl BioStore {
     }
 
     pub fn has_prints(&self) -> bool {
-        self.prints.lock().unwrap().iter().any(|p| !p.embeddings.is_empty())
+        self.prints
+            .lock()
+            .unwrap()
+            .iter()
+            .any(Voiceprint::has_samples)
     }
 
-    /// Есть ли человек, чей голос выбирает ассистента.
-    pub fn picks_assistant(&self) -> bool {
-        self.prints.lock().unwrap().iter().any(|p| p.auto_assistant && !p.disabled && !p.embeddings.is_empty() && !p.profile_id.is_empty())
+    /// Может ли голос выбрать указанный профиль (None — любой).
+    pub fn picks_assistant(&self, profile: Option<&str>) -> bool {
+        self.prints.lock().unwrap().iter().any(|p| p.auto_assistant && !p.disabled && p.has_samples()
+            && !p.profile_id.is_empty() && profile.is_none_or(|id| id == p.profile_id))
     }
 
     /// Есть ли человек, которому отвечают своим характером.
     pub fn picks_character(&self) -> bool {
         self.prints.lock().unwrap().iter().any(|p| !p.disabled && !p.embeddings.is_empty() && !p.character.is_empty())
+    }
+
+    /// Есть ли ребёнок, которого узнаём по голосу.
+    pub fn picks_child(&self) -> bool {
+        self.prints.lock().unwrap().iter().any(|p| p.child && !p.disabled && !p.embeddings.is_empty())
     }
 
     /// Выбран ли этот характер у кого-то из людей.
@@ -393,7 +508,11 @@ impl BioStore {
 
     /// Есть ли хоть один человек, которого сейчас реально узнаём по голосу.
     pub fn has_recognizable(&self) -> bool {
-        self.prints.lock().unwrap().iter().any(|p| !p.disabled && !p.embeddings.is_empty())
+        self.prints
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| !p.disabled && p.has_samples())
     }
 
     pub fn list_view(&self) -> Value {
@@ -406,12 +525,15 @@ impl BioStore {
                 "profile_id": p.profile_id,
                 "samples": p.embeddings.len(),
                 "sample_ids": p.sample_ids,
+                "keep_without_samples": p.archive.is_some(),
                 "recognize": !p.disabled,
                 "memory": p.memory,
                 "auto_assistant": p.auto_assistant,
                 "character": p.character,
                 "say_name": p.say_name,
                 "other_model": self.outdated(p),
+                "child": p.child,
+                "child_volume": p.child_volume(),
             }))
             .collect();
         let error = self.failure.lock().unwrap().as_ref().map(|(f, _)| f.text.clone());
@@ -457,6 +579,9 @@ impl BioStore {
         };
         let person = &mut next[i];
         if !person.fits(&voice) {
+            person.select_model(&voice.model);
+        }
+        if !person.fits(&voice) {
             // Прежние образцы с этой моделью ни на что не годны.
             person.embeddings.clear();
             person.sample_ids.clear();
@@ -473,6 +598,11 @@ impl BioStore {
                 person.sample_ids[at] = sample;
             }
             None => {
+                if person.embeddings.len() >= MAX_SAMPLES {
+                    return Err(format!(
+                        "Уже {MAX_SAMPLES} образцов. Перезапишите или удалите один из них"
+                    ));
+                }
                 person.embeddings.push(emb);
                 person.sample_ids.push(sample);
             }
@@ -509,6 +639,18 @@ impl BioStore {
     /// Называть ли человека по имени в начале ответа.
     pub fn set_say_name(&self, id: &str, enabled: bool) -> Result<(), String> {
         self.update_person(id, |p| p.say_name = enabled)
+    }
+
+    /// Отметка «ребёнок» и предел его громкости (1..10). `None` — не менять.
+    pub fn set_child(&self, id: &str, child: Option<bool>, volume: Option<u8>) -> Result<(), String> {
+        self.update_person(id, |p| {
+            if let Some(child) = child {
+                p.child = child;
+            }
+            if let Some(v) = volume {
+                p.child_volume = v.clamp(1, 10);
+            }
+        })
     }
 
     fn update_person(&self, id: &str, f: impl FnOnce(&mut Voiceprint)) -> Result<(), String> {
@@ -588,7 +730,7 @@ impl BioStore {
         self.commit(&mut current, next)
     }
 
-    /// Удалить один образец. Человек без образцов удаляется целиком.
+    /// Общая карточка остаётся после удаления последнего слепка этой модели.
     pub fn remove_sample(&self, id: &str, sample: &str) -> Result<(), String> {
         let mut current = self.prints.lock().unwrap();
         let mut next = current.clone();
@@ -596,7 +738,8 @@ impl BioStore {
         let at = person.sample_ids.iter().position(|s| s == sample).ok_or("Образец не найден")?;
         person.embeddings.remove(at);
         person.sample_ids.remove(at);
-        next.retain(|p| !p.embeddings.is_empty());
+        // Сосед мог прислать профиль без образцов или с образцами другой модели.
+        next.retain(|p| p.id != id || !p.embeddings.is_empty() || p.archive.is_some());
         self.commit(&mut current, next)
     }
 
@@ -663,14 +806,31 @@ impl BioStore {
 
     /// Прежние образцы записаны моделью прошивки, другой программа тогда не знала. Запоминаем это, пока она та же.
     fn adopt(&self, voice: &BioAnalysis) {
-        if !voice.stock || voice.model.is_empty() {
+        if voice.model.is_empty() {
             return;
         }
         let mut current = self.prints.lock().unwrap();
-        if !current.iter().any(|p| p.model.is_empty() && p.fits(voice)) { return; }
+        let archived = |p: &Voiceprint| {
+            p.model != voice.model
+                && p.archive.as_ref().is_some_and(|samples| {
+                    samples
+                        .iter()
+                        .any(|s| s.model == voice.model && s.emb.len() == voice.emb.len())
+                })
+        };
+        if !current
+            .iter()
+            .any(|p| archived(p) || (voice.stock && p.model.is_empty() && p.fits(voice)))
+        {
+            return;
+        }
         let mut next = current.clone();
-        for p in next.iter_mut().filter(|p| p.model.is_empty() && p.fits(voice)) {
-            p.model.clone_from(&voice.model);
+        for p in &mut next {
+            if archived(p) {
+                p.select_model(&voice.model);
+            } else if voice.stock && p.model.is_empty() && p.fits(voice) {
+                p.model.clone_from(&voice.model);
+            }
         }
         if let Err(e) = self.commit(&mut current, next) {
             log::warn!("биометрия: {e}");
@@ -818,6 +978,7 @@ pub fn match_embedding(prints: &[Voiceprint], emb: &[f32], threshold: f32) -> Op
         memory: best_vp.memory,
         auto_assistant: best_vp.auto_assistant,
         character: best_vp.character.clone(),
+        child: if best_vp.child { best_vp.child_volume() } else { 0 },
     })
 }
 
@@ -833,7 +994,42 @@ mod tests {
         BioAnalysis { emb: emb.to_vec(), ..Default::default() }
     }
     fn heard_by(model: &str, stock: bool, emb: &[f32]) -> BioAnalysis {
-        BioAnalysis { model: model.into(), stock, ..voice(emb) }
+        BioAnalysis {
+            model: model.into(),
+            stock,
+            ..voice(emb)
+        }
+    }
+
+    #[test]
+    fn shared_samples_switch_only_to_the_matching_model_after_restart() {
+        let (dir, st) = store();
+        let a = heard_by("a", false, &[1.0, 0.0]);
+        let b = heard_by("b", false, &[0.0, 1.0]);
+        st.enroll("Анна", "", a.clone(), None).unwrap();
+        let before = st.snapshot();
+        let mut shared = before.clone();
+        shared[0].archive = Some(Vec::new());
+        st.replace_if_current(&before, shared).unwrap();
+        st.enroll("Анна", "", b.clone(), None).unwrap();
+        assert!(st.hear(&a, 0.8).0.is_none());
+        assert!(st.hear(&b, 0.8).0.unwrap().confident);
+        let reopened = BioStore::open(&dir);
+        let current = reopened.snapshot();
+        assert_eq!(
+            reopened.list_view()["voiceprints"][0]["keep_without_samples"],
+            true
+        );
+        reopened
+            .remove_sample(&current[0].id, &current[0].sample_ids[0])
+            .unwrap();
+        assert!(reopened.has_recognizable());
+        assert_eq!(reopened.snapshot().len(), 1);
+        reopened.adopt(&a);
+        assert!(reopened.hear(&a, 0.8).0.unwrap().confident);
+        assert!(reopened.hear(&b, 0.8).0.is_none());
+        assert_eq!(reopened.snapshot()[0].sample_ids, before[0].sample_ids);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Ответы программы с Мини 1 (отчёт от 28.12): раньше причина терялась.
@@ -1148,6 +1344,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn child_mark_is_off_by_default_and_needs_a_confident_voice() {
+        let old: Voiceprint = serde_json::from_str(r#"{"id":"1","name":"Маша","profile_id":"","embeddings":[]}"#).unwrap();
+        assert!(!old.child && old.child_volume == 0);
+        let text = serde_json::to_string(&old).unwrap();
+        assert!(!text.contains("child"), "{text}");
+        let (dir, st) = store();
+        st.enroll("Иван", "", voice(&[1.0, 0.0, 0.0]), None).unwrap();
+        st.enroll("Маша", "", voice(&[0.0, 1.0, 0.0]), None).unwrap();
+        assert!(!st.picks_child());
+        let id = st.list_view()["voiceprints"][1]["id"].as_str().unwrap().to_owned();
+        st.set_child(&id, Some(true), None).unwrap();
+        assert!(st.picks_child());
+        let masha = [0.1, 0.8, 0.591_6];
+        assert_eq!(st.hear(&voice(&masha), 0.75).0.unwrap().child_limit(), Some(CHILD_VOLUME as i64));
+        st.set_child(&id, Some(true), Some(30)).unwrap();
+        let view = BioStore::open(&dir).list_view();
+        assert_eq!((&view["voiceprints"][1]["child"], &view["voiceprints"][1]["child_volume"]), (&json!(true), &json!(10)));
+        st.set_child(&id, Some(true), Some(3)).unwrap();
+        assert_eq!(st.hear(&voice(&masha), 0.75).0.unwrap().child_limit(), Some(3));
+        // Неуверенное узнавание и взрослый ограничений не дают.
+        assert_eq!(st.hear(&voice(&masha), 0.9).0.unwrap().child_limit(), None);
+        assert_eq!(st.hear(&voice(&[1.0, 0.0, 0.0]), 0.75).0.unwrap().child_limit(), None);
+        // Предел остаётся, если отметку сняли и вернули.
+        st.set_child(&id, Some(false), None).unwrap();
+        assert_eq!(st.hear(&voice(&masha), 0.75).0.unwrap().child_limit(), None);
+        st.set_child(&id, Some(true), None).unwrap();
+        assert_eq!(st.hear(&voice(&masha), 0.75).0.unwrap().child_limit(), Some(3));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn speaker_note_never_blocks_the_dialog() {
         assert!(speaker_note(None, true).await.is_empty());
@@ -1182,6 +1409,7 @@ mod tests {
             memory: true,
             auto_assistant: true,
             character: String::new(),
+            child: 0,
         };
         assert_eq!(voice_profile_target(&s, "main", Some(&matched)).map(|p| p.id.as_str()), Some("p1"));
         // Выключенный у человека выбор ассистента по голосу не переключает профиль.

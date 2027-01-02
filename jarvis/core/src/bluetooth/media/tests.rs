@@ -156,9 +156,12 @@ async fn phone_start_pauses_youtube_without_losing_position_or_auto_resuming() {
     status(&player(DEVICE, "paused"));
     m.pause_for_phone(&host).await;
     assert!(m.local_playing());
+    assert_eq!(m.step_channel(), Some(crate::speakervol::Channel::Music));
     status(&player(DEVICE, "playing"));
     m.pause_for_phone(&host).await;
     assert!(!m.local_playing() && m.playing() && m.state().paused);
+    assert_eq!(m.volume_action("тише"), Some(crate::speakervol::VolumeAction::Step(-1)));
+    assert_eq!(m.volume_action("громче на колонке"), Some(crate::speakervol::VolumeAction::StationStep(1)));
     assert_eq!(m.state().pos, 42.);
     assert_eq!(m.active_provider_id().as_deref(), Some("youtube"));
     assert_eq!(
@@ -176,6 +179,7 @@ async fn phone_start_pauses_youtube_without_losing_position_or_auto_resuming() {
     assert_eq!(m.state().pos, 42.);
     status("");
     assert!(!m.playing() && m.state().paused);
+    assert_eq!(m.step_channel(), Some(crate::speakervol::Channel::Voice));
     assert_eq!(
         m.control(&host, "продолжи").await.as_deref(),
         Some("Продолжаю.")
@@ -201,6 +205,23 @@ fn phone_volume_limits_do_not_wrap_or_claim_an_unknown_level() {
     assert_eq!(phone.volume_percent(), Some(100));
     phone.0.lock().unwrap().update(None, Instant::now());
     assert_eq!(phone.volume_percent(), None);
+}
+
+#[test]
+fn paused_volume_never_overrides_an_active_transport() {
+    let paused = player(DEVICE, "paused");
+    let idle = stream("110b", "idle").replace("/sep1/", "/sep2/") + "string \"Volume\"\nvariant uint16 127";
+    let active = stream("110b", "active") + "string \"Volume\"\nvariant uint16 32";
+    let r = read_remote(&format!("{paused}{idle}"), None).unwrap();
+    assert_eq!(r.transport_volume, Some((format!("{DEVICE}/sep2/fd0"), 127)));
+    assert!(!r.active());
+    for snapshot in [format!("{active}{idle}"), format!("{idle}{active}")] {
+        let r = read_remote(&snapshot, None).unwrap();
+        assert_eq!(r.transport_volume, Some((format!("{DEVICE}/sep1/fd0"), 32)));
+        assert!(r.active());
+    }
+    let missing = stream("110b", "active") + &idle;
+    assert_eq!(read_remote(&missing, None).unwrap().transport_volume, None);
 }
 
 #[test]

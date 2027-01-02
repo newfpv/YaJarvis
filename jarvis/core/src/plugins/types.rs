@@ -45,7 +45,7 @@ fn infer(provides: &[String], widgets: bool) -> Vec<String> {
             "tts" | "elevenlabs" => "tts",
             "stt" | "local_stt" | "vosk" => "stt",
             "music" | "youtube" | "yandex-music" => "music",
-            "homeassistant" | "xiaomi" | "smartlife" | "yandexhome" => "home",
+            "home" | "homeassistant" | "xiaomi" | "smartlife" | "yandexhome" => "home",
             "vpn" => "network",
             "training" => "wake",
             _ => continue,
@@ -130,6 +130,7 @@ mod tests {
             (&["stt", "local_stt"], &["stt"]),
             (&["llm", "commands"], &["llm"]),
             (&["commands"], &["tools"]),
+            (&["tools", "home"], &["home"]),
             (&["yandexhome"], &["home"]),
             (&["vpn"], &["network"]),
             (&["realtime"], &["voice"]),
@@ -158,6 +159,15 @@ mod tests {
         assert_eq!(community(&json!({"provides": ["stt"], "min_core": "1.0.0"})), ["stt"]);
         assert_eq!(community(&json!({"types": ["tts"], "provides": ["stt"]})), ["tts"]);
         assert_eq!(community(&json!({"types": ["нет"], "provides": ["stt"]})), ["stt"]);
+    }
+
+    #[test]
+    fn depends_is_optional_and_kept_from_manifest() {
+        let old: Manifest = serde_json::from_value(json!({"id": "old", "kind": "lua"})).unwrap();
+        assert!(old.depends.is_empty());
+        let manifest: Manifest = serde_json::from_value(json!({"id": "soulbeet", "kind": "rust", "depends": ["soulbeet-navidrome"]})).unwrap();
+        assert_eq!(manifest.depends, ["soulbeet-navidrome"]);
+        assert!(serde_json::to_value(old).unwrap().get("depends").is_none());
     }
 
     /// Каждая запись каталога и каждый пример называют тип явно: так же, как требуем от авторов.

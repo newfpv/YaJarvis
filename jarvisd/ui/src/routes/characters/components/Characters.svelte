@@ -3,6 +3,7 @@
   import { ask } from "#helpers/ask.js";
   import { api, icon, setDirty, toast } from "#helpers/core.js";
   import { S, reload } from "#state/panelState.js";
+  import SettingSelect from "#components/SettingSelect.svelte";
   import styles from "./Characters.module.css";
 
   const presets = [
@@ -15,6 +16,7 @@
 
   let prompts = $state.raw(S.prompts);
   let query = $state("");
+  let queryInput = $state(null);
   let filtered = $derived(prompts.filter(item => (item.name+" "+item.text).toLowerCase().includes(query.trim().toLowerCase())));
   let profiles = $state.raw(S.profiles);
   let editing = $state.raw(null);
@@ -108,12 +110,65 @@
     const url = "/api/prompt?id=" + encodeURIComponent(editing.id);
     void changeCharacter(() => api("DELETE", url), "Удалено");
   }
+
+  // Ночная смена: тумблер и время в /api/settings, панель после сохранения перечитывает /api/state.
+  let rotationOn = $state.raw(Boolean(S.character_rotation));
+  let rotationTime = $state.raw(S.character_rotation_time || "04:00");
+  let rotationBusy = $state(false);
+
+  async function saveRotation(key, value) {
+    if (rotationBusy) return;
+    rotationBusy = true;
+    try {
+      await api("PUT", "/api/settings", { [key]: value });
+      await reload();
+      if (disposed) return;
+      rotationOn = S.character_rotation;
+      rotationTime = S.character_rotation_time;
+    } catch (error) {
+      if (!disposed) toast(error.message, true);
+    } finally {
+      rotationBusy = false;
+    }
+  }
+
+  function changeRotationTime(event) {
+    const input = event.currentTarget;
+    const value = input.value;
+    input.value = rotationTime;
+    if (value) void saveRotation("character_rotation_time", value);
+  }
 </script>
 
 <header class="ph"><h1>Характеры</h1><p class="sub">Стиль общения. Выбирается в профиле ассистента или у человека в разделе «Люди».</p></header>
 
+<section class="sec">
+  <div class="sec-h"><h2>Смена по ночам</h2></div>
+  <div class="sec-b">
+    <div class="f">
+      <label for="character-rotation">Менять характер каждую ночь</label>
+      <SettingSelect id="character-rotation" label="Менять характер каждую ночь" value={rotationOn}
+        disabled={rotationBusy} onchange={(next) => saveRotation("character_rotation", next)} />
+      <small>Раз в сутки активный ассистент меняет свой характер на другой из списка.
+        Время учитывает часовой пояс профиля. Если включить после указанного времени, характер может смениться сразу.</small>
+    </div>
+    {#if rotationOn}
+      <div class="f">
+        <label for="character-rotation-time">Время смены</label>
+        <input type="time" id="character-rotation-time" value={rotationTime} disabled={rotationBusy}
+          onchange={changeRotationTime}>
+        {#if prompts.length < 2}
+          <small>Для смены нужны хотя бы два характера.</small>
+        {:else if !profiles.find((profile) => profile.id === S.active)?.prompt}
+          <small>Сначала выберите характер в профиле активного ассистента.</small>
+        {/if}
+      </div>
+    {/if}
+  </div>
+</section>
+
 {#if prompts.length > 4 || query}
-  <label class="service-search">{@html icon("search")}<input type="search" aria-label="Поиск по характерам" placeholder="Найти характер" bind:value={query}/></label>
+  <div class="service-search">{@html icon("search")}<input type="search" aria-label="Поиск по характерам" placeholder="Найти характер" bind:value={query} bind:this={queryInput}/>{#if query}<button type="button" class="pref-clear" aria-label="Очистить поиск" title="Очистить поиск" onclick={()=>{query="";queryInput?.focus()}}>{@html icon("x")}</button>{/if}</div>
 {/if}
 
 <section class="sec">

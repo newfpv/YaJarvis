@@ -2,7 +2,13 @@
 //! (по умолчанию `yajarvis.local`) и опционального HTTP-редиректа с порта 80 на порт панели.
 //! Не требует внешних демонов вроде avahi-daemon и дополнительных зависимостей Cargo.
 
+mod network;
+mod services;
+
 use crate::settings::Store;
+use network::{Network, current_network};
+use services::{Services, announce_changes};
+pub(crate) use services::Registration;
 use std::{
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
@@ -69,6 +75,9 @@ pub struct MdnsResponder {
     ap_active: AtomicBool,
     started: AtomicBool,
     notify: Notify,
+    services: RwLock<Services>,
+    services_changed: Notify,
+    network: RwLock<Network>,
 }
 
 impl MdnsResponder {
@@ -81,6 +90,9 @@ impl MdnsResponder {
             ap_active: AtomicBool::new(false),
             started: AtomicBool::new(false),
             notify: Notify::new(),
+            services: Default::default(),
+            services_changed: Notify::new(),
+            network: Default::default(),
         })
     }
 
@@ -110,18 +122,18 @@ impl MdnsResponder {
         self.notify.notify_one();
     }
 
-    pub fn start(self: &Arc<Self>, panel_port: u16) {
+    pub fn start(self: &Arc<Self>, panel_port: u16, plugins: std::sync::Weak<crate::plugins::Host>) {
         self.panel_port.store(panel_port, Ordering::Release);
         if self.started.swap(true, Ordering::AcqRel) {
             return;
         }
         let me = Arc::clone(self);
         tokio::spawn(async move {
-            me.run_loop().await;
+            me.run_loop(plugins).await;
         });
     }
 
-    async fn run_loop(self: Arc<Self>) {
+    async fn run_loop(self: Arc<Self>, plugins: std::sync::Weak<crate::plugins::Host>) {
         let mut active_ip: Option<Ipv4Addr> = None;
         let mut active_base = self.configured_base();
         let mut claimed_label = active_base.clone();
@@ -138,15 +150,28 @@ impl MdnsResponder {
         let mut lan_ip: Option<Ipv4Addr> = None;
         let mut lan_checked: Option<Instant> = None;
         let mut bind_failed = false;
+        let mut published = Services::default();
+        let mut last_update = Instant::now() - Duration::from_secs(1);
+        let mut service_update = false;
 
         loop {
             let ap = self.ap_active.load(Ordering::Acquire);
             let want_base = self.configured_base();
-            if ap {
-                (lan_ip, lan_checked) = (None, None);
-            } else if lan_checked.is_none_or(|at| at.elapsed() >= if lan_ip.is_some() { Duration::from_secs(15) } else { Duration::from_secs(2) }) {
-                lan_ip = tokio::task::spawn_blocking(current_lan_ipv4).await.ok().flatten();
-                lan_checked = Some(Instant::now());
+            let mut network_changed = false;
+            if ap || lan_checked.is_none_or(|at| at.elapsed() >= if lan_ip.is_some() { Duration::from_secs(15) } else { Duration::from_secs(2) }) {
+                let info = if ap {
+                    Network::default()
+                } else {
+                    tokio::task::spawn_blocking(current_network).await.unwrap_or_default()
+                };
+                lan_checked = (!ap).then(Instant::now);
+                lan_ip = info.ip;
+                if let Some(status) = self.set_network(info) {
+                    network_changed = true;
+                    if let Some(host) = plugins.upgrade() {
+                        host.publish_net_changed(status);
+                    }
+                }
             }
             let port = self.panel_port();
 
@@ -166,7 +191,7 @@ impl MdnsResponder {
             }
 
             // Пересоздаём mDNS-сокет и переанонсируемся при смене IP, базового имени или режима AP.
-            if lan_ip != active_ip || want_base != active_base {
+            if network_changed || lan_ip != active_ip || want_base != active_base {
                 if let (Some(s), Some(old_ip)) = (sock.as_ref(), active_ip) {
                     let old_host = format!("{claimed_label}.local");
                     let goodbye = build_announcement(
@@ -180,7 +205,10 @@ impl MdnsResponder {
                     );
                     let mcast = SocketAddr::V4(SocketAddrV4::new(MDNS_ADDR, MDNS_PORT));
                     let _ = s.send_to(&goodbye, mcast).await;
+                    announce_changes(s, &old_host, old_ip, &published, &Services::default(), false).await;
                 }
+                published = Services::default();
+                service_update = true;
                 sock = None;
                 active_ip = lan_ip;
                 active_base = want_base;
@@ -227,16 +255,28 @@ impl MdnsResponder {
             let host_fqdn = format!("{claimed_label}.local");
             let inst_fqdn = instance_fqdn(&claimed_label);
 
+            // Не запускаем ip на операции плагина. Объединяем частые обновления,
+            // а периодический анонс не зависит от того, стих ли входящий трафик.
+            let refresh = last_reannounce.elapsed() >= Duration::from_secs(60);
+            if refresh {
+                let pkt = build_announcement(&host_fqdn, &inst_fqdn, ip, port, TTL_DEFAULT, &model_id, &version);
+                let mcast = SocketAddr::V4(SocketAddrV4::new(MDNS_ADDR, MDNS_PORT));
+                let _ = active_sock.send_to(&pkt, mcast).await;
+                last_reannounce = Instant::now();
+            }
+            let delay = Duration::from_millis(250).saturating_sub(last_update.elapsed());
+            if refresh || (service_update && delay.is_zero()) {
+                let current = self.snapshot();
+                announce_changes(active_sock, &host_fqdn, ip, &published, &current, refresh).await;
+                published = current;
+                service_update = false;
+                last_update = Instant::now();
+            }
+
             tokio::select! {
                 _ = self.notify.notified() => lan_checked = None,
-                _ = tokio::time::sleep(Duration::from_secs(4)) => {
-                    if last_reannounce.elapsed() >= Duration::from_secs(60) {
-                        let pkt = build_announcement(&host_fqdn, &inst_fqdn, ip, port, TTL_DEFAULT, &model_id, &version);
-                        let mcast = SocketAddr::V4(SocketAddrV4::new(MDNS_ADDR, MDNS_PORT));
-                        let _ = active_sock.send_to(&pkt, mcast).await;
-                        last_reannounce = Instant::now();
-                    }
-                }
+                _ = self.services_changed.notified(), if !service_update => service_update = true,
+                _ = tokio::time::sleep(if service_update { delay } else { Duration::from_secs(4) }) => {}
                 res = active_sock.recv_from(&mut buf) => {
                     let Ok((n, peer)) = res else {
                         sock = None;
@@ -251,6 +291,9 @@ impl MdnsResponder {
                             let goodbye = build_announcement(&host_fqdn, &inst_fqdn, ip, port, 0, &model_id, &version);
                             let mcast = SocketAddr::V4(SocketAddrV4::new(MDNS_ADDR, MDNS_PORT));
                             let _ = active_sock.send_to(&goodbye, mcast).await;
+                            announce_changes(active_sock, &host_fqdn, ip, &published, &Services::default(), false).await;
+                            published = Services::default();
+                            service_update = true;
                             let next = probe_and_claim_from(active_sock, &active_base, ip, &claimed_label).await;
                             claimed_label = next;
                             *self.active_label.write().unwrap() = claimed_label.clone();
@@ -284,6 +327,7 @@ impl MdnsResponder {
                         port,
                         &model_id,
                         &version,
+                        &published,
                     ) else {
                         continue;
                     };
@@ -411,21 +455,7 @@ async fn announce_twice(
 pub(crate) fn current_lan_ipv4() -> Option<Ipv4Addr> {
     #[cfg(target_os = "linux")]
     {
-        if let Some(s) = crate::wifi::has_ipv4_on_wlan0()
-            && let Ok(ip) = s.parse::<Ipv4Addr>()
-        {
-            return Some(ip);
-        }
-        if let Ok(out) = std::process::Command::new("ip")
-            .args(["-4", "-o", "addr", "show"])
-            .output()
-            && out.status.success()
-            && let Some(s) = crate::wifi::parse_wlan0_ipv4(&String::from_utf8_lossy(&out.stdout))
-            && let Ok(ip) = s.parse::<Ipv4Addr>()
-        {
-            return Some(ip);
-        }
-        None
+        current_network().ip
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -864,8 +894,75 @@ pub fn build_announcement(
     buf
 }
 
+// UDP-пакет для MTU 1500 без заголовков IPv4 и UDP.
+const MAX_MDNS_PACKET: usize = 1472;
+
+struct Packet(Vec<u8>);
+
+impl Packet {
+    fn new(id: u16) -> Self {
+        let mut buf = vec![0; 12];
+        buf[..2].copy_from_slice(&id.to_be_bytes());
+        buf[2] = 0x84;
+        Self(buf)
+    }
+
+    // Считаем только целые записи, которые действительно попали в пакет.
+    fn append(&mut self, offset: usize, write: impl FnOnce(&mut Vec<u8>)) {
+        let start = self.0.len();
+        write(&mut self.0);
+        if self.0.len() > MAX_MDNS_PACKET {
+            self.0.truncate(start);
+            self.0[2] |= 0x02; // TC
+        } else {
+            let count = u16::from_be_bytes([self.0[offset], self.0[offset + 1]]);
+            self.0[offset..offset + 2].copy_from_slice(&(count + 1).to_be_bytes());
+        }
+    }
+    fn question(&mut self, q: &DnsQuestion) {
+        self.append(4, |b| {
+            encode_name(b, &q.qname);
+            b.extend_from_slice(&q.qtype.to_be_bytes());
+            b.extend_from_slice(&q.qclass.to_be_bytes());
+        });
+    }
+    fn answer(&mut self, write: impl FnOnce(&mut Vec<u8>)) {
+        self.append(6, write);
+    }
+    fn additional(&mut self, write: impl FnOnce(&mut Vec<u8>)) {
+        self.append(10, write);
+    }
+    fn finish(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Requested {
+    ptr: bool,
+    srv: bool,
+    txt: bool,
+}
+
+impl Requested {
+    fn record(&mut self, q: &DnsQuestion, kind: &str, name: &str) -> bool {
+        if q.qname == kind && matches!(q.qtype, TYPE_PTR | TYPE_ANY) {
+            self.ptr = true;
+            return true;
+        }
+        if !q.qname.eq_ignore_ascii_case(name) {
+            return false;
+        }
+        let srv = matches!(q.qtype, TYPE_SRV | TYPE_ANY);
+        let txt = matches!(q.qtype, TYPE_TXT | TYPE_ANY);
+        self.srv |= srv;
+        self.txt |= txt;
+        srv || txt
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn build_response(
+fn build_response(
     query_id: u16,
     legacy_unicast: bool,
     questions: &[DnsQuestion],
@@ -875,125 +972,103 @@ pub fn build_response(
     port: u16,
     model_id: &str,
     version: &str,
+    services: &[Arc<services::Service>],
 ) -> Option<BuiltResponse> {
     let host_l = host_fqdn.to_ascii_lowercase();
-    let inst_l = inst_fqdn.to_ascii_lowercase();
     let mut add_a = false;
-    let mut add_enum_ptr = false;
-    let mut add_http_ptr = false;
-    let mut add_srv = false;
-    let mut add_txt = false;
+    let mut enumerate = false;
+    let mut http = Requested::default();
+    let mut requested = vec![Requested::default(); services.len()];
     let mut want_unicast = legacy_unicast;
-    let mut matched_questions: Vec<&DnsQuestion> = Vec::new();
-    let mut has_host = false;
     let mut has_service = false;
-
+    let mut packet = Packet::new(if legacy_unicast { query_id } else { 0 });
     for q in questions {
         if q.qclass != CLASS_IN && q.qclass != CLASS_ANY {
             continue;
         }
-        let mut matched = false;
-        if q.qname == host_l && matches!(q.qtype, TYPE_A | TYPE_ANY) {
-            add_a = true;
-            has_host = true;
-            matched = true;
-        } else if q.qname == SERVICE_ENUM && matches!(q.qtype, TYPE_PTR | TYPE_ANY) {
-            add_enum_ptr = true;
-            has_service = true;
-            matched = true;
-        } else if q.qname == SERVICE_HTTP && matches!(q.qtype, TYPE_PTR | TYPE_ANY) {
-            add_http_ptr = true;
-            has_service = true;
-            matched = true;
-        } else if q.qname == inst_l {
-            if matches!(q.qtype, TYPE_SRV | TYPE_ANY) {
-                add_srv = true;
-                has_service = true;
-                matched = true;
-            }
-            if matches!(q.qtype, TYPE_TXT | TYPE_ANY) {
-                add_txt = true;
-                has_service = true;
-                matched = true;
-            }
+        let host = q.qname == host_l && matches!(q.qtype, TYPE_A | TYPE_ANY);
+        add_a |= host;
+        let list = q.qname == SERVICE_ENUM && matches!(q.qtype, TYPE_PTR | TYPE_ANY);
+        enumerate |= list;
+        let mut service = list || http.record(q, SERVICE_HTTP, inst_fqdn);
+        for (r, svc) in requested.iter_mut().zip(services) {
+            service |= r.record(q, &svc.kind, &svc.name);
         }
-        if matched {
+        has_service |= service;
+        if host || service {
             want_unicast |= q.unicast_requested;
             if legacy_unicast {
-                matched_questions.push(q);
+                packet.question(q);
             }
         }
     }
-
-    if !(add_a || add_enum_ptr || add_http_ptr || add_srv || add_txt) {
+    if !add_a && !has_service {
         return None;
     }
-
     let ttl = if legacy_unicast { TTL_LEGACY } else { TTL_DEFAULT };
-    let flush_class = if legacy_unicast { CLASS_IN } else { CLASS_CACHE_FLUSH };
-    let extra_srv = add_http_ptr && !add_srv;
-    let extra_txt = add_http_ptr && !add_txt;
-    let extra_a = (add_http_ptr || add_srv || extra_srv) && !add_a;
-
-    let ancount = u16::from(add_a)
-        + u16::from(add_enum_ptr)
-        + u16::from(add_http_ptr)
-        + u16::from(add_srv)
-        + u16::from(add_txt);
-    let arcount = u16::from(extra_srv) + u16::from(extra_txt) + u16::from(extra_a);
-
-    let mut buf = Vec::with_capacity(256);
-    let hdr_id = if legacy_unicast { query_id } else { 0 };
-    let qdcount = if legacy_unicast {
-        matched_questions.len() as u16
+    let class = if legacy_unicast {
+        CLASS_IN
     } else {
-        0
+        CLASS_CACHE_FLUSH
     };
-    buf.extend_from_slice(&hdr_id.to_be_bytes());
-    buf.extend_from_slice(&0x8400u16.to_be_bytes()); // QR=1, AA=1
-    buf.extend_from_slice(&qdcount.to_be_bytes());
-    buf.extend_from_slice(&ancount.to_be_bytes());
-    buf.extend_from_slice(&0u16.to_be_bytes());
-    buf.extend_from_slice(&arcount.to_be_bytes());
-
-    if legacy_unicast {
-        for q in matched_questions {
-            encode_name(&mut buf, &q.qname);
-            buf.extend_from_slice(&q.qtype.to_be_bytes());
-            buf.extend_from_slice(&q.qclass.to_be_bytes());
+    if add_a {
+        packet.answer(|b| push_rr_a(b, &host_l, class, ttl, ip));
+    }
+    if enumerate {
+        let mut kinds = std::collections::BTreeSet::new();
+        for kind in std::iter::once(SERVICE_HTTP).chain(services.iter().map(|s| s.kind.as_str())) {
+            if kinds.insert(kind) {
+                packet.answer(|b| push_rr_ptr(b, SERVICE_ENUM, CLASS_IN, ttl, kind));
+            }
         }
     }
-
-    if add_a {
-        push_rr_a(&mut buf, &host_l, flush_class, ttl, ip);
+    if http.ptr {
+        packet.answer(|b| push_rr_ptr(b, SERVICE_HTTP, CLASS_IN, ttl, inst_fqdn));
     }
-    if add_enum_ptr {
-        push_rr_ptr(&mut buf, SERVICE_ENUM, CLASS_IN, ttl, SERVICE_HTTP);
+    if http.srv {
+        packet.answer(|b| push_rr_srv(b, inst_fqdn, class, ttl, port, &host_l));
     }
-    if add_http_ptr {
-        push_rr_ptr(&mut buf, SERVICE_HTTP, CLASS_IN, ttl, inst_fqdn);
+    if http.txt {
+        packet.answer(|b| push_rr_txt(b, inst_fqdn, class, ttl, model_id, version));
     }
-    if add_srv {
-        push_rr_srv(&mut buf, inst_fqdn, flush_class, ttl, port, &host_l);
+    // Сначала отвечаем на все PTR. Большая TXT-запись первого сервиса
+    // не должна вытеснять из ответа имена остальных.
+    for (r, s) in requested.iter().zip(services) {
+        if r.ptr {
+            packet.answer(|b| push_rr_ptr(b, &s.kind, CLASS_IN, ttl, &s.name));
+        }
     }
-    if add_txt {
-        push_rr_txt(&mut buf, inst_fqdn, flush_class, ttl, model_id, version);
+    for (r, s) in requested.iter().zip(services) {
+        if r.srv {
+            packet.answer(|b| push_rr_srv(b, &s.name, class, ttl, s.port, &host_l));
+        }
+        if r.txt {
+            packet.answer(|b| s.write_txt(b, class, ttl));
+        }
     }
-
-    if extra_srv {
-        push_rr_srv(&mut buf, inst_fqdn, flush_class, ttl, port, &host_l);
+    if http.ptr && !http.srv {
+        packet.additional(|b| push_rr_srv(b, inst_fqdn, class, ttl, port, &host_l));
     }
-    if extra_txt {
-        push_rr_txt(&mut buf, inst_fqdn, flush_class, ttl, model_id, version);
+    if http.ptr && !http.txt {
+        packet.additional(|b| push_rr_txt(b, inst_fqdn, class, ttl, model_id, version));
     }
-    if extra_a {
-        push_rr_a(&mut buf, &host_l, flush_class, ttl, ip);
+    if !add_a && (http.ptr || http.srv || requested.iter().any(|r| r.ptr || r.srv)) {
+        packet.additional(|b| push_rr_a(b, &host_l, class, ttl, ip));
     }
-
+    for (r, s) in requested.iter().zip(services) {
+        if r.ptr && !r.srv {
+            packet.additional(|b| push_rr_srv(b, &s.name, class, ttl, s.port, &host_l));
+        }
+    }
+    for (r, s) in requested.iter().zip(services) {
+        if r.ptr && !r.txt {
+            packet.additional(|b| s.write_txt(b, class, ttl));
+        }
+    }
     Some(BuiltResponse {
-        packet: buf,
+        packet: packet.finish(),
         want_unicast,
-        has_host,
+        has_host: add_a,
         has_service,
     })
 }
@@ -1072,6 +1147,7 @@ mod tests {
             8080,
             "lite",
             "0.10.36",
+            &[],
         )
         .unwrap();
         assert!(resp.want_unicast);
@@ -1093,6 +1169,7 @@ mod tests {
             8080,
             "lite",
             "0.10.36",
+            &[],
         )
         .unwrap();
         assert_eq!(&legacy.packet[0..2], &0xABCDu16.to_be_bytes());
@@ -1112,6 +1189,7 @@ mod tests {
             8080,
             "midi",
             "0.10.36",
+            &[],
         )
         .unwrap();
         assert!(ptr_resp.has_service);
@@ -1122,7 +1200,7 @@ mod tests {
         let foreign_pkt = build_query(0, &[("other.local", TYPE_A, CLASS_IN)]);
         let (_, _, f_qs) = parse_questions(&foreign_pkt).unwrap();
         assert!(
-            build_response(0, false, &f_qs, "jarvis.local", "yajarvis._http._tcp.local", ip, 8080, "lite", "0.10.36")
+            build_response(0, false, &f_qs, "jarvis.local", "yajarvis._http._tcp.local", ip, 8080, "lite", "0.10.36", &[])
                 .is_none()
         );
     }

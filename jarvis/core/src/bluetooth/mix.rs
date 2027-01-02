@@ -32,6 +32,26 @@ const FAILED: u8 = 3;
 /// Звук, отданный микшеру. Если его бросить, он смолкнет.
 pub(crate) struct Input(Arc<AtomicU8>);
 
+#[cfg(any(unix, test))]
+fn render(sum: &[i32], out: &mut [u8], gain: u32) {
+    for (dst, &v) in out.chunks_exact_mut(2).zip(sum) {
+        let sample = v.clamp(-32768, 32767) * gain.min(32768) as i32 / 32768;
+        dst.copy_from_slice(&(sample as i16).to_le_bytes());
+    }
+}
+
+#[test]
+fn a2dp_gain_is_applied_once_to_the_complete_mix() {
+    let sum = [1000 + 100, -1000 - 100, i32::MIN, i32::MAX];
+    let mut out = [0xff; 8];
+    for (gain, expected) in [(0, [0; 4]), (16384, [550, -550, -16384, 16383]),
+        (32768, [1100, -1100, -32768, 32767])] {
+        render(&sum, &mut out, gain);
+        let samples: Vec<_> = out.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        assert_eq!(samples, expected);
+    }
+}
+
 impl Input {
     pub(crate) fn cancel(&self) {
         let _ = self.0.compare_exchange(PLAYING, CANCELLED, Ordering::AcqRel, Ordering::Acquire);
@@ -286,6 +306,7 @@ mod imp {
     }
 
     fn run(pcm: &str, rx: &Receiver<Source>) {
+        crate::speakervol::refresh_bt_gain();
         let mut sources: Vec<Source> = vec![];
         let mut speaker: Option<Speaker> = None;
         let mut quiet_since = Instant::now();
@@ -335,9 +356,7 @@ mod imp {
             let mut sum = [0i32; PERIOD * 2];
             for source in &mut sources { source.mix(&mut sum); }
             let mut out = [0u8; PERIOD * 4];
-            for (dst, v) in out.chunks_exact_mut(2).zip(sum) {
-                dst.copy_from_slice(&(v.clamp(-32768, 32767) as i16).to_le_bytes());
-            }
+            render(&sum, &mut out, crate::speakervol::bt_output_gain());
             if speaker.is_none() {
                 match Speaker::open(pcm) {
                     Ok(opened) => speaker = Some(opened),

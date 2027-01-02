@@ -18,6 +18,7 @@
 
   let source = $state(preferences.source);
   let query = $state(preferences.query);
+  let queryInput = $state(null);
   let autoRefresh = $state(preferences.autoRefresh);
   let lines = $state.raw([]);
   let entries = $derived(lines.map(parseLogLine));
@@ -91,8 +92,8 @@
     void refresh(true);
   }
 
-  function search(event) {
-    query = preferences.query = event.currentTarget.value;
+  function search(value) {
+    query = preferences.query = value;
     request?.abort();
     const needle = query.trim().toLowerCase();
     lines = needle ? unfiltered.filter(line => line.toLowerCase().includes(needle)) : unfiltered;
@@ -226,10 +227,11 @@
 
 <section class={["card", styles.card]} data-surface="1">
   <div class={styles.toolbar}>
-    <label class={styles.search}>
+    <div class={styles.search}>
       {@html icon("search")}
-      <input type="search" aria-label="Найти в логе" placeholder="Найти в логе" value={query} oninput={search} autocomplete="off">
-    </label>
+      <input type="search" aria-label="Найти в логе" placeholder="Найти в логе" value={query} oninput={event => search(event.currentTarget.value)} autocomplete="off" bind:this={queryInput}>
+      {#if query}<button type="button" class="pref-clear" aria-label="Очистить поиск" title="Очистить поиск" onclick={()=>{search("");queryInput?.focus()}}>{@html icon("x")}</button>{/if}
+    </div>
     <label class="sw">
       <input type="checkbox" checked={autoRefresh} onchange={changeAutoRefresh}>
       <span class="tr"></span>

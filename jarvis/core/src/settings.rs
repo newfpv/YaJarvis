@@ -229,6 +229,42 @@ impl MusicDisplayStyle {
     }
 
 }
+/// Калибровка автояркости по окружению именно этой колонки: сырое показание
+/// датчика в самой тёмной обстановке соответствует 1 %, в самой светлой — 100 %.
+/// Точки можно сохранять по одной; шкала включается, когда заданы обе.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BrightnessCalibration {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dark: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bright: Option<f64>,
+}
+
+impl BrightnessCalibration {
+    pub fn is_empty(&self) -> bool {
+        self.dark.is_none() && self.bright.is_none()
+    }
+
+    /// Отдельная точка допустима как промежуточное состояние мастера калибровки.
+    /// Пара должна давать широкий диапазон: иначе шум датчика превратится
+    /// в скачки яркости, а светлая точка почти не отличится от тёмной.
+    pub fn valid(self) -> bool {
+        let point = |v: Option<f64>| v.is_none_or(|v| v.is_finite() && v >= 0.0);
+        point(self.dark) && point(self.bright) && match (self.dark, self.bright) {
+            (Some(dark), Some(bright)) => bright >= dark * 4.0 + 0.5,
+            _ => true,
+        }
+    }
+
+    pub fn complete(self) -> Option<(f64, f64)> {
+        match (self.dark, self.bright) {
+            (Some(dark), Some(bright)) if self.valid() => Some((dark, bright)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LedSettings {
@@ -263,12 +299,18 @@ pub struct LedSettings {
     /// "wave" — волна из тирешек вместо глаз, как в 0.10.39.
     #[serde(default = "default_eye_style")]
     pub eye_style: String,
+    /// Мини 2: во время разговора и для настроений на часах свои глазки Джарвиса (вид — `eye_style`)
+    /// вместо анимаций Алисы из прошивки. По умолчанию выключено: как было до этой настройки.
+    pub mini2_eyes: bool,
     /// Джарвис может показывать настроение подсветкой (злой, добрый, похуист…).
     #[serde(default = "default_true")]
     pub moods: bool,
     /// Яркость часов и кольца по освещённости комнаты (датчик света Миди).
     #[serde(default = "default_true")]
     pub auto_brightness: bool,
+    /// Двухточечная калибровка автояркости; пустая — стандартная шкала 0–150 лк.
+    #[serde(default, skip_serializing_if = "BrightnessCalibration::is_empty")]
+    pub brightness_calibration: BrightnessCalibration,
     /// Пока работает Алиса, кольцо под её музыку, громкость и смену трека рисует она сама,
     /// а Джарвис показывает свой разговор и сигналы, на Миди ещё часы и эквалайзер. Иначе оба рисуют поверх друг друга.
     #[serde(default = "default_true")]
@@ -303,8 +345,10 @@ pub fn default_led() -> LedSettings {
         alice_preset: AliceSpectrum::default(),
         eyes: true,
         eye_style: default_eye_style(),
+        mini2_eyes: false,
         moods: true,
         auto_brightness: true,
+        brightness_calibration: BrightnessCalibration::default(),
         alice_animations: true,
     }
 }
@@ -413,6 +457,11 @@ pub fn hhmm(v: &str) -> Option<i64> {
     ((0..=23).contains(&h) && (0..=59).contains(&m)).then_some(h * 60 + m)
 }
 
+/// Время ночной смены характера по умолчанию: глубоко за ночью, до будильников.
+pub fn default_character_rotation_time() -> String {
+    "04:00".into()
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
@@ -424,6 +473,9 @@ pub struct Profile {
     /// Пустое значение сохраняет обычный GPT-Live у существующих профилей.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub chatgpt_dot_id: String,
+    /// В одном звонке команды обрабатывает сам Dot, кроме остановки разговора.
+    #[serde(skip_serializing_if = "is_false")]
+    pub dot_continuous_dialog: bool,
     /// Обработчик задач GPT-Live по подписке. Пусто — штатная модель ChatGPT.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub live_delegate_plugin: String,
@@ -519,6 +571,12 @@ impl Profile {
         if self.eleven_volume_boost.unwrap_or(true)
             && (self.engine == "eleven_realtime" || (self.is_classic() && self.effective_tts_engine() == "elevenlabs"))
         { 2 } else { 1 }
+    }
+
+    /// Команды выполняет только провайдер. Локально остаётся остановка разговора.
+    pub fn provider_managed(&self) -> bool {
+        self.dot_continuous_dialog && !self.single_reply && !self.is_classic()
+            && self.engine == "chatgpt" && crate::chatgpt::valid_dot_id(&self.chatgpt_dot_id)
     }
 
     pub fn live_delegate(&self) -> Option<&str> {
@@ -1056,12 +1114,27 @@ pub struct Settings {
     #[serde(deserialize_with = "nd")]
     pub live_voices: Vec<CustomVoice>,
 
+    /// Ночная смена характера: раз в сутки в заданное время активному ассистенту назначается
+    /// случайный сохранённый характер, кроме текущего. Выключено по умолчанию.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub character_rotation: bool,
+    /// Время ночной смены, «ЧЧ:ММ» по часовому поясу профиля.
+    #[serde(default = "default_character_rotation_time")]
+    pub character_rotation_time: String,
+    /// Дата последней смены. Сохраняется атомарно вместе с профилем.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub character_rotation_day: String,
+
     pub wake_enabled: bool,
     #[serde(default = "default_true")]
     pub wake_interrupt: bool,
     /// Перебивать ответ голосом: пока Джарвис говорит, в облако идёт настоящий микрофон, а не тишина.
     #[serde(default = "default_true")]
     pub voice_barge_in: bool,
+    #[serde(default)]
+    pub log_stt_text: bool,
+    #[serde(default)]
+    pub classic_native_vad: bool,
     /// Молчать, когда имя прозвучало в чужом разговоре: говорят об ассистенте, а не с ним.
     #[serde(default = "default_true")]
     pub ignore_mentions: bool,
@@ -1088,6 +1161,10 @@ pub struct Settings {
     #[serde(deserialize_with = "nd")]
     pub wake_profile_owner: String,
     pub wake_check: bool,
+    /// Имя, расслышанное неуверенно, проверять у Gemini: туда уходит звук комнаты, даже если колонку не звали.
+    /// Только с согласия хозяина.
+    #[serde(default)]
+    pub wake_cloud_check: bool,
     pub wake_sensitivity: i64,
     /// Ноль означает общую чувствительность.
     pub wake_sensitivity_music: i64,
@@ -1166,6 +1243,9 @@ pub struct Settings {
     pub bt_codec_quality: String,
     #[serde(default = "default_true")]
     pub bt_auto_connect: bool,
+    /// Следовать изменениям абсолютной громкости активного источника A2DP.
+    #[serde(default)]
+    pub bt_sync_volume: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bt_active_mac: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1212,6 +1292,9 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub alarm_stream_url: String,
     pub offline_home_commands: bool,
+    /// Без Алисы можно не слушать короткие команды в тишине. Явная настройка дома важнее.
+    #[serde(default)]
+    pub standalone_idle_save: bool,
     /// Устаревшее поле (до переноса в профиль человека): читается только для миграции.
     #[serde(default, skip_serializing)]
     pub bio_enabled: bool,
@@ -1319,9 +1402,14 @@ impl Default for Settings {
                 Prompt { id: "bro".into(), name: "Братишка".into(), text: BRO_PROMPT.into() },
             ],
             live_voices: vec![],
+            character_rotation: false,
+            character_rotation_time: default_character_rotation_time(),
+            character_rotation_day: String::new(),
             wake_enabled: true,
             wake_interrupt: true,
             voice_barge_in: true,
+            log_stt_text: false,
+            classic_native_vad: false,
             ignore_mentions: true,
             keep_assistant: true,
             whisper_reply: true,
@@ -1334,6 +1422,7 @@ impl Default for Settings {
             wake_profile_bound: false,
             wake_profile_owner: String::new(),
             wake_check: false,
+            wake_cloud_check: false,
             wake_sensitivity: 5,
             wake_sensitivity_music: 0,
             wake_sensitivity_reply: 0,
@@ -1375,6 +1464,7 @@ impl Default for Settings {
             bt_mode: default_bt_mode(),
             bt_codec_quality: default_bt_codec_quality(),
             bt_auto_connect: true,
+            bt_sync_volume: false,
             bt_active_mac: String::new(),
             bt_devices: Vec::new(),
             bt_route_mic: false,
@@ -1394,6 +1484,7 @@ impl Default for Settings {
             music_source: String::new(),
             alarm_stream_url: String::new(),
             offline_home_commands: false,
+            standalone_idle_save: false,
             bio_enabled: false,
             bio_auto_profile: false,
             people_auto_assistant: Vec::new(),
@@ -1599,6 +1690,30 @@ impl Settings {
     pub fn led_for(&self) -> LedSettings {
         let tz = jiff::tz::TimeZone::get(&self.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
         self.led_for_profile_in(self.active_profile_ref(), &tz)
+    }
+
+    /// Настройка голоса до ночного ограничения и усиления конкретного движка.
+    /// Если у ассистента нет своего уровня, меняем общий, сохраняя наследование.
+    pub fn voice_volume_target(&self, dialog: Option<&str>) -> (&str, i64) {
+        let profile = dialog.and_then(|id| self.profiles.iter().find(|p| p.id == id))
+            .or_else(|| self.active_profile_ref());
+        let level = profile.filter(|p| p.volume > 0).map_or(self.volume, |p| p.volume);
+        (profile.map_or("", |p| p.id.as_str()), level)
+    }
+
+    pub fn change_voice_volume(&mut self, dialog: Option<&str>, expected: Option<&str>,
+                               change: impl FnOnce(i64) -> i64) -> io::Result<i64> {
+        let (id, current) = self.voice_volume_target(dialog);
+        if expected.is_some_and(|shown| shown != id) {
+            return Err(io::Error::other("Профиль сменился. Повторите настройку громкости."));
+        }
+        let idx = self.profiles.iter().position(|p| p.id == id && p.volume > 0);
+        let value = change(current).clamp(10, 100);
+        match idx {
+            Some(i) => self.profiles[i].volume = value,
+            None => self.volume = value,
+        }
+        Ok(value)
     }
 
     pub fn voice_volume_for_in(&self, p: Option<&Profile>, tz: &jiff::tz::TimeZone) -> i64 {
@@ -2222,6 +2337,23 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn brightness_calibration_settings_roundtrip() {
+        let mut led = default_led();
+        // Без калибровки поле не пишется: старые настройки не меняются.
+        assert!(!serde_json::to_string(&led).unwrap().contains("brightness_calibration"));
+        led.brightness_calibration = BrightnessCalibration { dark: Some(0.0), bright: Some(1.7) };
+        let json = serde_json::to_string(&led).unwrap();
+        let back: LedSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.brightness_calibration, led.brightness_calibration);
+        // Одна точка сохраняется как промежуточное состояние.
+        let partial: LedSettings = serde_json::from_str(
+            r#"{"brightness_calibration":{"dark":0.5}}"#,
+        ).unwrap();
+        assert_eq!(partial.brightness_calibration.dark, Some(0.5));
+        assert_eq!(partial.brightness_calibration.bright, None);
+    }
 
     #[test]
     fn seed_survives_parse_and_write_errors_and_replays_idempotently() {

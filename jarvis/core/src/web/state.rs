@@ -309,13 +309,16 @@ pub async fn state(
         .iter()
         .map(|sub| crate::vpn_sub::subscription_view(sub, active_link))
         .collect();
+    let (voice_profile, voice_level) = s.voice_volume_target(app.store.dialog_profile_id().as_deref());
     let mut out = json!({
         "version": version(),
         "home_plugin": match app.plugins.provider("homeassistant") {
             Ok(_) => json!({"available": true}),
             Err(e) => json!({"available": false, "error": e}),
         },
+        "voice_volume_set": voice_level, "voice_volume_profile": voice_profile,
         "profiles": s.profiles, "active": s.active, "last_profile": app.engine.last_profile(), "prompts": s.prompts, "live_voices": s.live_voices,
+        "character_rotation": s.character_rotation, "character_rotation_time": s.character_rotation_time,
         "keys": {"openai": mask(&s.openai_key), "gemini": mask(&s.gemini_key), "grok": mask(&s.grok_key),
                  "elevenlabs": mask(&s.elevenlabs_key), "yandex": mask(&s.yandex_token)},
         "eleven_keys": eleven, "gemini_keys": gemini, "gemini_pool": gemini_pool_summary, "vpn": vpn,
@@ -355,8 +358,8 @@ pub async fn state(
                     "local_domain": app.mdns.active_domain(),
                     "panel_port": app.mdns.panel_port(),
                     "wake_model": app.engine.listener.ready.load(std::sync::atomic::Ordering::Relaxed), "talking": app.engine.talking(), "uptime_s": app.started.elapsed().as_secs(), "volume": vol_pair.0, "volume_pct": vol_pair.1},
-        "settings": {"wake_enabled": s.wake_enabled, "wake_interrupt": s.wake_interrupt, "voice_barge_in": s.voice_barge_in, "ignore_mentions": s.ignore_mentions, "keep_assistant": s.keep_assistant, "whisper_reply": s.whisper_reply, "chat_quiet_min": s.chat_quiet_min, "end_chime": s.end_chime, "wake_reply_enabled": s.wake_reply_enabled, "wake_reply_instant": s.wake_reply_instant, "wake_reply_sound": &s.wake_reply_sound, "voice_error_alice": s.voice_error_alice, "wake_word": wake_word, "wake_training": wake_training, "training_records": training_records, "wake_profile": if wake_training { &s.wake_profile } else { "" }, "wake_sensitivity": s.wake_sensitivity, "mic_boost_db": s.mic_boost_db,
-                     "mic_gain_db": s.mic_gain_db, "echo_raw_mic": s.echo_raw_mic, "alice_wake_channels": s.alice_wake_channels, "smart_volume": s.smart_volume, "smart_speaker_volume": s.smart_speaker_volume, "music_eq": s.music_eq, "room_eq":s.room_eq, "wake_check": s.wake_check, "follow_up_s": s.follow_up_s, "city": s.city,
+        "settings": {"classic_native_vad":s.classic_native_vad, "log_stt_text":s.log_stt_text, "wake_enabled": s.wake_enabled, "wake_interrupt": s.wake_interrupt, "voice_barge_in": s.voice_barge_in, "ignore_mentions": s.ignore_mentions, "keep_assistant": s.keep_assistant, "whisper_reply": s.whisper_reply, "chat_quiet_min": s.chat_quiet_min, "end_chime": s.end_chime, "wake_reply_enabled": s.wake_reply_enabled, "wake_reply_instant": s.wake_reply_instant, "wake_reply_sound": &s.wake_reply_sound, "voice_error_alice": s.voice_error_alice, "wake_word": wake_word, "wake_training": wake_training, "training_records": training_records, "wake_profile": if wake_training { &s.wake_profile } else { "" }, "wake_sensitivity": s.wake_sensitivity, "mic_boost_db": s.mic_boost_db,
+                     "mic_gain_db": s.mic_gain_db, "echo_raw_mic": s.echo_raw_mic, "alice_wake_channels": s.alice_wake_channels, "smart_volume": s.smart_volume, "smart_speaker_volume": s.smart_speaker_volume, "music_eq": s.music_eq, "room_eq":s.room_eq, "wake_check": s.wake_check, "wake_cloud_check": s.wake_cloud_check, "follow_up_s": s.follow_up_s, "city": s.city,
                      "context": &s.context,
                      "timezone": s.timezone, "volume": s.volume, "music_volume": s.music_volume, "alice_duck": s.alice_duck, "alice_duck_db": s.alice_duck_db, "stop_pauses_music": s.stop_pauses_music, "lan_only": s.lan_only, "backup_include_sensitive": s.backup_include_sensitive, "home_via": s.home_via,
                      "home_use": s.home_use_state(), "speaker_room": s.speaker_room, "double_tap_scene": &s.double_tap_scene, "alarm_prep": &s.alarm_prep, "local_domain": &s.local_domain, "dns_servers": &s.dns_servers, "dns_mode": crate::dns::Mode::effective(&s.dns_mode, &s.dns_servers).as_str(), "led": s.led, "train_mode": s.train_mode,
@@ -364,6 +367,7 @@ pub async fn state(
                      "standalone_no_alice": s.standalone_no_alice, "zigbee_enabled": s.zigbee_enabled, "native_timers": s.native_timers,
                      "alarm_button_only": s.alarm_button_only, "alarm_repeat": s.alarm_repeat, "reminder_repeat": s.reminder_repeat, "maintenance": s.maintenance, "watchdog": s.watchdog, "music_source": s.music_source,
                      "offline_home_commands": s.offline_home_commands,
+                     "standalone_idle_save": s.standalone_idle_save,
                      "bio_thresholds": &s.bio_thresholds, "gemini_voice_likes": &s.gemini_voice_likes, "gemini_tts_stream_allowed": s.gemini_tts_stream_allowed, "counteractivation_enabled": s.counteractivation_enabled,
                      "onboarded": s.onboarded},
         "panel": &s.panel,

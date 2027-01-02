@@ -164,6 +164,18 @@ pub fn receiving() -> bool {
             && (us() as u64).saturating_sub(g.last.load(Acquire)) < 600_000
     })
 }
+/// A2DP has its own delay. A reconnect must not redirect one side of a group.
+pub(crate) fn group_output_active() -> bool {
+    current().is_some_and(|g| {
+        if g.cfg.host.is_some() {
+            !g.is_detached() && g.peers.load(Acquire) > 0
+        } else {
+            let output = *g.output.lock().unwrap();
+            output == Output::Remote || (output != Output::Local && g.peers.load(Acquire) > 0)
+        }
+    })
+}
+
 pub fn follower_active() -> bool {
     current().is_some_and(|g| {
         g.cfg.host.is_some()
@@ -714,6 +726,7 @@ impl Group {
     fn is_music_source(&self) -> bool {
         self.cfg.host.is_none()
             && !crate::speakervol::is_alarm_vol_active()
+            && !crate::speakervol::is_announce_vol_active()
             && self.app.upgrade().is_some_and(|app| {
                 let e = &app.engine;
                 !e.timers.is_ringing() && !e.is_alarm_streaming() && !e.is_alarm_previewing()
@@ -750,6 +763,7 @@ impl Lead {
         eq: &mut MusicEq,
         mono: bool,
         writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+        music_tap: &mut crate::audio_tap::MusicTap,
     ) -> io::Result<()> {
         let g = &self.group;
         let buf = BUFFER;
@@ -767,6 +781,10 @@ impl Lead {
                     bytes: Arc::from(bytes),
                 })
                 .is_ok();
+        let tap_music = crate::audio_tap::music_route();
+        if tap_music.tap {
+            music_tap.send(bytes, at);
+        }
         if sent {
             let now = us() as u64;
             let last = g.last.swap(now, AcqRel);
@@ -776,7 +794,7 @@ impl Lead {
         }
         let side = if sent { local_side } else { Side::Both };
         let deadline = at + g.cfg.delay * 1000;
-        let mute_local = output == Output::Remote;
+        let mute_local = output == Output::Remote || !tap_music.local;
         let send_ref = !mono
             && !mute_local
             && crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music).is_none();
@@ -802,7 +820,8 @@ impl Lead {
         if let Some((at, mut data, send_ref)) = self.queue.pop_front() {
             wait_until(at).await;
             // A transfer can happen while older frames are still buffered.
-            let remote = frame_output(*self.group.output.lock().unwrap()) == Output::Remote;
+            let remote = frame_output(*self.group.output.lock().unwrap()) == Output::Remote
+                || !crate::audio_tap::music_route().local;
             if remote {
                 data.fill(0);
             } else if send_ref {
@@ -827,6 +846,7 @@ pub(crate) struct PluginOutput {
     lead: Option<Lead>,
     eq: MusicEq,
     speaker: Option<Speaker>,
+    tap: crate::audio_tap::MusicTap,
 }
 
 struct Speaker {
@@ -836,7 +856,28 @@ struct Speaker {
     output: crate::mp3_stream::Output,
 }
 
+// Gain is per packet, before EQ and fan-out. Never touch the speaker mixer.
+fn attenuate_pcm(bytes: &mut [u8], percent: i32) {
+    if percent == 100 { return; }
+    for sample in bytes.chunks_exact_mut(2) {
+        let v = i16::from_le_bytes([sample[0], sample[1]]);
+        sample.copy_from_slice(&((i32::from(v) * percent / 100) as i16).to_le_bytes());
+    }
+}
+
 impl PluginOutput {
+    pub(crate) fn route_info() -> Value {
+        let multiroom = Lead::connected().is_some();
+        let eq_active = crate::mp3_stream::eq_active();
+        let device = crate::bluetooth::output_pcm_for(crate::bluetooth::AudioRole::Music);
+        let bt_mixer = device.as_deref().is_some_and(crate::bluetooth::mix::mixes);
+        json!({
+            "needs_core_pcm": multiroom || eq_active || bt_mixer || crate::audio_tap::music_route().tap,
+            "multiroom": multiroom, "eq_active": eq_active, "bt_mixer": bt_mixer,
+            "device": device, "pcm_gain": true,
+        })
+    }
+
     /// Play on the Bluetooth speaker together with the voice. The pipe paces the plugin.
     async fn play(&mut self, device: &str, pcm: &[u8]) -> Result<(), String> {
         if self.speaker.as_ref().is_none_or(|s| s.device != device || s.pipe.is_none()) {
@@ -853,6 +894,10 @@ impl PluginOutput {
     pub(crate) async fn route(slot: &mut Option<Self>, request: Value) -> Result<Value, String> {
         use base64::{Engine, engine::general_purpose::STANDARD as B64};
         let raw = request["pcm"].as_str().filter(|s| s.len() <= 30720).ok_or("PCM")?;
+        let gain = match request.get("gain_percent") {
+            None => 100,
+            Some(v) => v.as_u64().filter(|&n| n <= 100).ok_or("gain_percent")? as i32,
+        };
         if request["first"] == true {
             *slot = None;
         }
@@ -862,6 +907,7 @@ impl PluginOutput {
         if mixer.is_none() && let Some(output) = slot {
             output.speaker = None;
         }
+        let tap_music = crate::audio_tap::music_route();
         if raw.is_empty() {
             if let Some(output) = slot {
                 let mut drained = true;
@@ -899,9 +945,9 @@ impl PluginOutput {
         }
         if slot.is_none() {
             if let Some(lead) = lead_now {
-                *slot = Some(Self { lead: Some(lead), eq: MusicEq::new(), speaker: None });
-            } else if mixer.is_some() || crate::mp3_stream::eq_active() {
-                *slot = Some(Self { lead: None, eq: MusicEq::new(), speaker: None });
+                *slot = Some(Self { lead: Some(lead), eq: MusicEq::new(), speaker: None, tap: Default::default() });
+            } else if gain != 100 || mixer.is_some() || crate::mp3_stream::eq_active() || tap_music.tap {
+                *slot = Some(Self { lead: None, eq: MusicEq::new(), speaker: None, tap: Default::default() });
             }
         }
         let Some(output) = slot else {
@@ -911,14 +957,21 @@ impl PluginOutput {
         if bytes.len() < 4 || bytes.len() % 4 != 0 {
             return Err("PCM".into());
         }
+        attenuate_pcm(&mut bytes, gain);
         let paced = if let Some(lead) = output.lead.as_mut() {
-            lead.push(&bytes, &mut output.eq, false, &mut local).await.map_err(|e| e.to_string())?;
+            lead.push(&bytes, &mut output.eq, false, &mut local, &mut output.tap).await.map_err(|e| e.to_string())?;
             true
         } else {
+            if tap_music.tap {
+                output.tap.send(&bytes, 0);
+            }
             output.eq.process_s16le(&mut bytes);
             local = bytes;
             false
         };
+        if !tap_music.local && output.lead.is_none() {
+            local.fill(0);
+        }
         if let Some(device) = &mixer {
             if !local.is_empty() { output.play(device, &local).await?; }
             return Ok(json!({"active": true, "paced": true, "pcm": ""}));
@@ -1087,5 +1140,52 @@ mod tests {
         group.last.store(0, Release);
         assert!(group.is_detached());
         assert_eq!(group.peers.load(Acquire), 1);
+    }
+}
+
+#[cfg(test)]
+mod plugin_gain_tests {
+    use super::*;
+
+    #[test]
+    fn stereo_gain_preserves_sign_and_full_scale() {
+        let original = [0, 128, 255, 127];
+        for (gain, expected) in [(0, [0; 4]), (50, [0, 192, 255, 63]), (100, original)] {
+            let mut data = original;
+            attenuate_pcm(&mut data, gain);
+            assert_eq!(data, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn independent_streams_do_not_share_gain_or_reset_each_other() {
+        let (mut a, mut b) = (None, None);
+        for (slot, gain, expected) in [
+            (&mut a, 50, "9AEM/g=="),
+            (&mut b, 0, "AAAAAA=="),
+        ] {
+            let req = json!({"first":true,"pcm":"6AMY/A==","gain_percent":gain});
+            assert_eq!(PluginOutput::route(slot, req).await.unwrap()["pcm"], expected);
+        }
+        let end = PluginOutput::route(&mut b, json!({"pcm":""})).await.unwrap();
+        assert_eq!(end["active"], false);
+        assert!(b.is_none() && a.is_some());
+        let next = PluginOutput::route(&mut a, json!({"pcm":"6AMY/A==","gain_percent":50})).await.unwrap();
+        assert_eq!(next["pcm"], "9AEM/g==");
+    }
+
+    #[tokio::test]
+    async fn gain_is_local_to_one_packet() {
+        let mut slot = None;
+        for gain in [-1, 101, 999] {
+            assert!(PluginOutput::route(&mut slot, json!({"pcm":"6AMY/A==","gain_percent":gain})).await.is_err());
+            assert!(slot.is_none());
+        }
+        for (gain, expected) in [(Some(50), "9AEM/g=="), (Some(0), "AAAAAA=="), (None, "6AMY/A==")] {
+            let mut request = json!({"pcm":"6AMY/A=="});
+            if let Some(gain) = gain { request["gain_percent"] = gain.into(); }
+            let response = PluginOutput::route(&mut slot, request).await.unwrap();
+            assert_eq!(response["pcm"], expected);
+        }
     }
 }

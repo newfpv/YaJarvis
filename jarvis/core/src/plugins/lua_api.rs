@@ -445,6 +445,7 @@ pub fn install(
     sockets: &ws::Sockets,
     ring: Arc<super::super::ring::Session>,
 ) -> mlua::Result<(Timers, Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>)> {
+    let runtime_id = ring.runtime_id();
     api.set(
         "now",
         lua.create_function(|_, ()| Ok(jiff::Timestamp::now().as_millisecond()))?,
@@ -841,7 +842,9 @@ pub fn install(
     }
     let dialog_control = m.permissions.iter().any(|p| p == "dialog");
     let dialog_start = m.permissions.iter().any(|p| p == "dialog.start");
-    if dialog_control || dialog_start {
+    let dialog_capture = m.permissions.iter().any(|p| p == "dialog.capture")
+        && m.permissions.iter().any(|p| p == "commands");
+    if dialog_control || dialog_start || dialog_capture {
         let table = lua.create_table()?;
         if dialog_control {
             let (h, id) = (host.clone(), m.id.clone());
@@ -941,6 +944,24 @@ pub fn install(
                         _ => return lua.to_value(&serde_json::json!({"ok":false,"reason":"invalid_quiet_hours"})),
                     };
                     lua.to_value(&host.dialog_start(&id, text.as_deref(), prompt.as_deref(), options.as_ref(), quiet.as_ref()))
+                })?,
+            )?;
+        }
+        if dialog_capture {
+            let (h, plugin_id) = (host.clone(), m.id.clone());
+            table.set(
+                "capture",
+                lua.create_function(move |_, (capture_id, timeout_s): (String, u64)| {
+                    let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                    host.dialog_capture(&plugin_id, runtime_id, &capture_id, timeout_s).map_err(fail)
+                })?,
+            )?;
+            let (h, plugin_id) = (host.clone(), m.id.clone());
+            table.set(
+                "release",
+                lua.create_function(move |_, capture_id: Option<String>| {
+                    let host = h.upgrade().ok_or_else(|| fail("хост завершился"))?;
+                    Ok(host.dialog_release(&plugin_id, runtime_id, capture_id.as_deref()))
                 })?,
             )?;
         }

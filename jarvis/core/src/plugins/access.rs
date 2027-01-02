@@ -59,12 +59,17 @@ pub struct Consent {
 
 fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static str, &'static str)> {
     Some(match right {
+        "home" if rust => ("home", Warn, "Устройства плагина", "Показывает свои устройства в умном доме и принимает команды из панели"),
+        "home-telemetry" if rust => ("home-telemetry", Info, "Измерения устройств", "Показывает объявленные измерения по запросу из панели, без команд управления"),
+        "home-observations" if rust => ("home-observations", Info, "Время наблюдения", "Показывает время последнего подтверждённого состояния своих устройств"),
+        "tools.skills" => ("tools.skills", Warn, "Справка для модели",
+            "Описание и краткие инструкции плагина могут отправляться внешней модели с первого хода. По запросу модель получит полный текст справки"),
         "tools" => ("tools", Info, "Новые умения ассистента", "Ассистент сможет вызывать функции плагина"),
         "commands" => ("commands", Warn, "Ваши команды", "Видит текст каждой фразы, сказанной Джарвису, и может выполнить её сам"),
         "events" => ("events", Warn, "Ход разговора", "Узнаёт, когда вы говорите с ассистентом, и может получить текст ваших фраз"),
         "say" => ("say", Warn, "Голос колонки", "Может говорить вслух и включать свои звуки"),
         "notify" => ("notify", Info, "Отложенные уведомления", "Может оставлять записи до вопроса «что нового». Сама колонка вслух не заговорит"),
-        "network" if rust => ("network", Warn, "Интернет", "Обменивается данными с сайтами. Адреса колонка не ограничивает"),
+        "network" if rust => ("network", Warn, "Интернет", "Обменивается данными с сайтами без ограничения адресов. Видит локальный адрес и подсеть колонки"),
         "network" => ("network", Warn, "Интернет", "Обменивается данными только с этими адресами"),
         "udp" => ("udp", Warn, "Устройства в домашней сети", "Отправляет им сообщения напрямую"),
         "storage" => ("storage", Info, "Своё хранилище", "Запоминает свои данные на колонке, до 256 КБ"),
@@ -78,7 +83,15 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "speaker.volume.sync" => ("speaker.volume.sync", Warn, "Управление громкостью колонки",
             "Может читать и менять общую громкость колонки, включая голос ассистента, с внешнего пульта"),
         "speaker.volume" => ("speaker.volume", Info, "Громкость колонки", "Узнаёт, когда вы меняете громкость"),
+        "system.mdns" => ("system.mdns", Warn, "Видимость в домашней сети",
+            "Видит адрес и подсеть колонки. Может объявлять свои сервисы другим устройствам в домашней сети"),
+        "system.source" => ("system.source", Warn, "Внешние плееры",
+            "Видит названия треков, состояние разговора и звонка. Может переключать воспроизведение между внешними плеерами"),
+        "system.volume" => ("system.volume", Warn, "Управление звуком колонки",
+            "Видит и меняет общую громкость колонки, может выключить и снова включить звук"),
         "led.rgb" => ("led.rgb", Info, "Подсветка колонки", "Может зажигать кольцо своим цветом"),
+        "led.mood" => ("led.mood", Info, "Эмоции колонки", "Узнаёт, какое настроение показывает колонка"),
+        "led.lamp" => ("led.lamp", Info, "Режим лампы", "Узнаёт, когда включают или выключают лампу колонки"),
         "display" => ("display", Info, "Часы колонки", "Может ненадолго показать на часах свой текст"),
         "station_diagnostics" => ("station_diagnostics", Warn, "Журналы колонки", "Видит состояние и часть настроек. Ключей и паролей там нет"),
         "dialog" => ("dialog", Info, "Окончание разговора", "Может закончить ваш разговор с ассистентом"),
@@ -89,10 +102,15 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "dialog.tools" => ("dialog.tools", Danger, "Инструменты ассистента", "Может использовать инструменты ассистента в разговоре со своим стилем, включая действия сторонних плагинов. Включается отдельно"),
         "dialog.persona" => ("dialog.persona", Danger, "Характер ассистента",
             "Может попросить модель отвечать в характере выбранного профиля. Модель получит описание характера и может повторить его в ответе плагину"),
+        "dialog.capture" => ("dialog.capture", Danger, "Временный приоритет команд",
+            "Во время своего сценария может перехватывать ваши голосовые фразы раньше основного ассистента. Заработает, только когда вы разрешите это на странице плагина"),
         "dialog.context" => ("dialog.context", Danger, "Ваши слова", "Получает текст ваших фраз и знает, узнала ли колонка ваш голос"),
         "dialog.complete" => ("dialog.complete", Info, "Ответ с задержкой", "Может вернуться с результатом позже"),
         "journal.write" => ("journal.write", Warn, "Записи в ленту чата", "Может добавлять в чат веб-панели заметки со своим именем. Они не попадают в историю и память ассистента"),
         "music.pcm" => ("music.pcm", Info, "Звук колонки", "Играет через колонку"),
+        "music.state" => ("music.state", Info, "Состояние плеера", "Узнаёт, играет ли музыка"),
+        "audio.tap" => ("audio.tap", Danger, "Звук и микрофон колонки",
+            "Получает звук воспроизведения, управляет плеером и выбирает выходы. Для внешнего микрофона нужно отдельное разрешение начинать диалог"),
         _ => return None,
     })
 }
@@ -259,6 +277,7 @@ fn needed(first: &str, second: Option<&str>) -> Option<&'static str> {
         ("audio", Some("speaker_volume" | "sync_volume")) => "speaker.volume.sync",
         ("music", Some("spectrum")) => "spectrum",
         ("dialog", Some("start")) => "dialog.start",
+        ("dialog", Some("capture" | "release")) => "dialog.capture",
         ("dialog", Some("close" | "active")) => "dialog",
         ("journal", Some("append")) => "journal.write",
         _ => return None,
@@ -326,7 +345,7 @@ const TRACES: &[(&str, Level, &str, &str, &[&str])] = &[
 /// Вызовы ядра, по которым видно необъявленное право.
 const CALLS: &[(&str, &str)] = &[
     ("plugins.call", "plugins"), ("profiles.list", "profiles.read"), ("dialog.start", "dialog.start"), ("dialog.listen", "dialog.listen"),
-    ("dialog.announce", "say"), ("dialog.rephrase", "dialog.rephrase"), ("led.rgb.set", "led.rgb"),
+    ("dialog.capture", "dialog.capture"), ("dialog.announce", "say"), ("dialog.rephrase", "dialog.rephrase"), ("led.rgb.set", "led.rgb"),
     ("journal.append", "journal.write"),
     ("notify.add", "notify"), ("notify.cancel", "notify"),
 ];
@@ -506,6 +525,46 @@ mod tests {
     }
 
     #[test]
+    fn mdns_requires_consent_even_with_network_access() {
+        let before = scan(&manifest("rust", &["network"]), &[]);
+        let after = scan(&manifest("rust", &["network", "system.mdns"]), &[]);
+        let extra = wider(&before, &after);
+        assert_eq!(ids(&extra.access), ["system.mdns"]);
+        assert_eq!(extra.access[0].level, Warn);
+        assert!(wider(&after, &after).is_empty());
+    }
+
+    #[test]
+    fn external_sources_require_separate_consent() {
+        let before = scan(&manifest("rust", &["music.pcm", "system.volume"]), &[]);
+        let after = scan(&manifest("rust", &["music.pcm", "system.volume", "system.source"]), &[]);
+        let extra = wider(&before, &after);
+        assert_eq!(ids(&extra.access), ["system.source"]);
+        assert_eq!(extra.access[0].level, Warn);
+        assert!(wider(&after, &after).is_empty());
+    }
+
+    #[test]
+    fn volume_control_requires_consent_even_for_a_volume_observer() {
+        let before = scan(&manifest("rust", &["speaker.volume"]), &[]);
+        let after = scan(&manifest("rust", &["speaker.volume", "system.volume"]), &[]);
+        let extra = wider(&before, &after);
+        assert_eq!(ids(&extra.access), ["system.volume"]);
+        assert_eq!(extra.access[0].level, Warn);
+        assert!(after.keys().contains(&"system.volume".to_owned()));
+        assert!(wider(&after, &after).is_empty());
+    }
+
+    #[test]
+    fn adding_an_audio_tap_requires_a_new_installation_consent() {
+        let before = scan(&manifest("rust", &["music.pcm"]), &[]);
+        let after = scan(&manifest("rust", &["music.pcm", "audio.tap", "music.state"]), &[]);
+        let extra = wider(&before, &after);
+        assert_eq!(ids(&extra.access), ["audio.tap"]);
+        assert_eq!(extra.access[0].level, Danger);
+    }
+
+    #[test]
     fn unknown_permission_is_shown_as_is() {
         let list = declared(&manifest("lua", &["root"]));
         assert_eq!((list[0].level, list[0].values.as_slice()), (Warn, &["root".to_string()][..]));
@@ -637,5 +696,34 @@ mod tests {
         assert_eq!(extra.access[0].level, Warn);
         let undeclared = scan(&old, &[("main.lua", b"local p = jarvis.profiles.list()")]);
         assert_eq!(ids(&undeclared.found), ["undeclared.profiles.read"]);
+    }
+
+    #[test]
+    fn adding_skill_guides_requires_new_consent() {
+        let old = scan(&manifest("lua", &["tools"]), &[]);
+        let new = scan(&manifest("lua", &["tools", "tools.skills"]), &[]);
+        let extra = wider(&old, &new);
+        assert_eq!(ids(&extra.access), ["tools.skills"]);
+        assert_eq!(extra.access[0].level, Warn);
+    }
+
+    #[test]
+    fn system_api_permissions_have_descriptions() {
+        for right in ["system.volume", "system.source", "system.mdns", "network", "music.pcm"] {
+            let list = declared(&manifest("rust", &[right]));
+            let item = list.iter().find(|i| i.id == right).unwrap_or_else(|| panic!("нет описания для {right}"));
+            assert_ne!(item.title, "Неизвестное разрешение", "{right}");
+            assert!(!item.detail.is_empty(), "{right}");
+        }
+    }
+
+    #[test]
+    fn capture_is_new_access_for_an_existing_commands_plugin() {
+        let old = manifest("rust", &["commands", "dialog"]);
+        let mut new = old.clone();
+        new.permissions.push("dialog.capture".into());
+        let extra = wider(&scan(&old, &[]), &scan(&new, &[]));
+        assert_eq!(ids(&extra.access), ["dialog.capture"]);
+        assert_eq!(extra.access[0].level, Danger);
     }
 }

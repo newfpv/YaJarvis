@@ -1,6 +1,7 @@
 <script>
   import CoverBackground from "#components/CoverBackground.svelte";
   import OutputPicker from "#components/OutputPicker.svelte";
+  import PlayerVolume from "#components/PlayerVolume.svelte";
   import { onMount } from "svelte";
   import { icon, toast } from "#helpers/core.js";
   import { speaker } from "#state/panelState.js";
@@ -9,7 +10,6 @@
     clockStr,
     idleMusicLabel,
     mountPlayback,
-    mountVolume,
     music,
     musicAct,
     musicLink,
@@ -27,8 +27,6 @@
   let cover = $state();
   let time = $state();
   let seek = $state();
-  let volume = $state();
-  let level = $state(null);
   let titleWidth = $state(0);
   let textWidth = $state(0);
   let pending = $state(false);
@@ -78,11 +76,9 @@
 
   onMount(() => {
     const releasePlayback = mountPlayback(seek, time, null, (snapshot) => { state = snapshot; });
-    const releaseVolume = mountVolume(volume, (value) => { level = value; });
     const releaseLikes = subscribeLikes((ids) => { likedSet = new Set(ids); });
     return () => {
       releasePlayback();
-      releaseVolume();
       releaseLikes();
     };
   });
@@ -310,9 +306,7 @@
         </button>
         {/if}
       </div>
-      <div class={styles.volume} class:hidden={level === null} id="np-vol" title="Громкость колонки">
-        {@html icon("speaker")}<div bind:this={volume}></div><b class="vol-big" id="vol-big" data-v={level ?? undefined}>{level ?? "–"}%</b>
-      </div>
+      <PlayerVolume {state} class={styles.volume} />
     </div>
   </div>
 </section>

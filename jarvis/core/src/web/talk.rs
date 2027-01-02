@@ -98,7 +98,7 @@ pub async fn stop(State(app): State<App>) -> Response {
     ok()
 }
 
-/// Громкость колонки из панели: `percent` 0..100 (шаг 5) или старое `level` 0..10.
+/// Без target — громкость колонки: `percent` 0..100 или старое `level` 0..10.
 pub async fn volume(State(app): State<App>, body: axum::body::Bytes) -> Response {
     let input: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
     let percent = match input.get("percent").and_then(|v| v.as_f64()) {
@@ -108,6 +108,21 @@ pub async fn volume(State(app): State<App>, body: axum::body::Bytes) -> Response
             None => return super::bad("пустой запрос"),
         },
     };
+    if let Some(target) = input.get("target") {
+        use crate::speakervol::{Channel, ChannelVolume};
+        let channel = match target.as_str() {
+            Some("music") => Channel::Music,
+            Some("voice") => Channel::Voice,
+            _ => return super::bad("неизвестный канал громкости"),
+        };
+        let result = tokio::task::spawn_blocking(move || {
+            ChannelVolume::Set(channel, percent).apply_for(&app.store, input["profile"].as_str())
+        }).await.unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        return match result {
+            Ok(level) => reply(StatusCode::OK, json!({"percent": level})),
+            Err(e) => super::bad(e.to_string()),
+        };
+    }
     let button = input["button"] == true;
     match tokio::task::spawn_blocking(move || {
         crate::speakervol::note_user_volume_change();
@@ -144,11 +159,16 @@ pub async fn journal(State(app): State<App>, axum::extract::Query(query): axum::
     let e = &app.engine;
     let talking = e.talking();
     let phase = if talking { e.leds.phase().name() } else { "" };
+    let (music, profile, voice) = app.store.with(|s| {
+        let (id, voice) = s.voice_volume_target(app.store.dialog_profile_id().as_deref());
+        (s.music_volume, id.to_owned(), voice)
+    });
     reply(
         StatusCode::OK,
         json!({"items": items, "has_more": has_more, "mic": e.mic.online(), "muted": e.mic.is_muted(), "mic_why": e.mic.why(), "talking": talking, "chat": talking && e.chat.on(), "phase": phase,
                "active": app.store.with(|s| s.active.clone()), "last_profile": e.last_profile(),
-               "sys": sys, "volume": vol, "volume_pct": pct, "theme_revision": app.store.with(|s| s.panel.theme.revision), "version": crate::version()}),
+               "sys": sys, "volume": vol, "volume_pct": pct, "music_volume": music, "voice_volume_set": voice, "voice_volume_profile": profile,
+               "theme_revision": app.store.with(|s| s.panel.theme.revision), "version": crate::version()}),
     )
 }
 

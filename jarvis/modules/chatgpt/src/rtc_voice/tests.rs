@@ -614,6 +614,18 @@ async fn call_mode(network:Value, fallback: bool, dot: bool, remote_tcp: bool){
             provider.request("voice.feed",json!({"id":"local-call","pcm":B64.encode(vec![0;6400])})).await.unwrap();
             let packet = audio_rx.recv().await.unwrap();
             assert_eq!(opus::Decoder::new().unwrap().decode(Some(&packet), false, 5760).unwrap().len(), 960);
+            let channel = channel_rx.recv().await.unwrap();
+            for kind in ["response.created", "response.created", "response.done", "response.done"] {
+                channel.send_text(&json!({"type":kind,"response":{"id":"r"}}).to_string()).await.unwrap();
+            }
+            channel.send_text(r#"{"type":"session.closed"}"#).await.unwrap();
+            // Транспорт сохраняет ID и порядок. Дубликаты отсекает ядро.
+            for kind in ["response.created", "response.created", "response.done", "response.done"] {
+                let event = event_rx.recv().await.unwrap();
+                assert_eq!(event["kind"], kind);
+                assert_eq!(event["value"], "r");
+            }
+            assert_eq!(event_rx.recv().await.unwrap()["kind"], "closed");
             provider.request("voice.close",json!({"id":"local-call"})).await.unwrap();
             server.await.unwrap();
             remote.close().await.unwrap();
@@ -1234,4 +1246,93 @@ async fn dot_call_uses_tbo_owner_account_and_codex_headers() {
         provider.shutdown().await;
         remote.close().await.unwrap();
     }).await.unwrap();
+}
+
+mod interruption {
+    use super::super::*;
+
+    #[test]
+    fn fence_includes_packets_after_a_loss_and_wraps() {
+        let packets = BTreeMap::from([(65534, vec![]), (0, vec![]), (1, vec![])]);
+        assert_eq!(after_interrupt(None, &packets), None);
+        assert_eq!(after_interrupt(Some(65534), &packets), Some(2));
+        assert_eq!(after_interrupt(Some(9), &BTreeMap::new()), Some(9));
+        assert_eq!(after_interrupt(Some(65535), &BTreeMap::from([(65535, vec![])])), Some(0));
+    }
+
+    #[tokio::test]
+    async fn interruption_orders_inflight_pcm_before_clear_and_discards_queued_epoch() {
+        let playout = Arc::new(AudioOrder::new());
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let first = Arc::new(AtomicBool::new(true));
+        let services: Callback = {
+            let events = events.clone(); let entered = entered.clone();
+            let release = release.clone();
+            Arc::new(move |_, params| {
+                let events = events.clone(); let entered = entered.clone();
+                let release = release.clone(); let first = first.clone();
+                Box::pin(async move {
+                    if params["kind"] == "audio" && first.swap(false, Ordering::SeqCst) {
+                        entered.notify_one();
+                        release.notified().await;
+                    }
+                    events.lock().unwrap().push(params);
+                    Ok(Value::Null)
+                })
+            })
+        };
+        let (_stop, stop) = tokio::sync::watch::channel(false);
+        let (audio, receiver) = tokio::sync::mpsc::channel(16);
+        audio.send((0, vec![1000])).await.unwrap();
+        audio.send((0, vec![2000])).await.unwrap();
+        let forward = tokio::spawn(forward_audio(services.clone(), "call".into(), stop, playout.clone(), receiver));
+        entered.notified().await;
+        let interruption = playout.interrupt(&services, "call");
+        tokio::pin!(interruption);
+        // Poll once to enqueue the delivery lock behind the in-flight callback.
+        tokio::select! {
+            biased;
+            _ = &mut interruption => panic!("in-flight PCM must finish first"),
+            _ = std::future::ready(()) => {}
+        }
+        release.notify_one();
+        interruption.await;
+        audio.send((1, vec![3000])).await.unwrap();
+        drop(audio);
+        forward.await.unwrap();
+        let events = events.lock().unwrap();
+        let delivered: Vec<_> = events.iter().filter(|event| event["kind"] != "heard").collect();
+        assert_eq!(delivered.len(), 3);
+        assert_eq!(delivered[0]["value"], B64.encode(1000i16.to_le_bytes()));
+        assert_eq!(delivered[1]["kind"], "speech_started");
+        assert_eq!(delivered[2]["value"], B64.encode(3000i16.to_le_bytes()));
+    }
+
+    #[tokio::test]
+    async fn first_user_turn_and_repeated_interruptions_keep_the_next_reply() {
+        let playout = Arc::new(AudioOrder::new());
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let services: Callback = {
+            let events = events.clone();
+            Arc::new(move |_, params| {
+                let events = events.clone();
+                Box::pin(async move { events.lock().unwrap().push(params); Ok(Value::Null) })
+            })
+        };
+        playout.interrupt(&services, "call").await;
+        playout.interrupt(&services, "call").await;
+        let (_stop, stop) = tokio::sync::watch::channel(false);
+        let (audio, receiver) = tokio::sync::mpsc::channel(16);
+        for _ in 0..16 { audio.send((1, vec![2000])).await.unwrap(); }
+        let forward = tokio::spawn(forward_audio(services, "call".into(), stop, playout, receiver));
+        audio.send((2, vec![3000])).await.unwrap();
+        drop(audio);
+        forward.await.unwrap();
+        let events = events.lock().unwrap();
+        let audio: Vec<_> = events.iter().filter(|event| event["kind"] == "audio").collect();
+        assert_eq!(audio.len(), 1);
+        assert_eq!(audio[0]["value"], B64.encode(3000i16.to_le_bytes()));
+    }
 }

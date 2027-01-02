@@ -3,6 +3,10 @@
   import { api, toast } from "#helpers/core.js";
   import { household } from "#state/house.js";
   let call=$derived($household?.call);
+  $effect(() => {
+    const name = $household?.name?.trim();
+    document.title = name && name !== "Колонка" ? name + " · Джарвис" : "Джарвис";
+  });
   onMount(()=>{
     const ac=new AbortController();
     let loading=false;
@@ -15,7 +19,13 @@
     }
     const timer=setInterval(poll,2300);
     poll(); document.addEventListener("visibilitychange",poll);
-    return ()=>{clearInterval(timer);ac.abort();document.removeEventListener("visibilitychange",poll)};
+    return ()=>{
+      clearInterval(timer);
+      ac.abort();
+      document.removeEventListener("visibilitychange",poll);
+      household.set(null);
+      document.title = "Джарвис";
+    };
   });
   async function act(op){
     try{household.set(await api("POST","/api/speaker/house",{op}))}

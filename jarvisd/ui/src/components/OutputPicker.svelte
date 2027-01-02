@@ -5,6 +5,7 @@
   let shared = null;
   let lastFetch = 0;
   let inflight = null;
+  let revision = 0;
   const listeners = new Set();
 
   function publish(next) {
@@ -15,22 +16,25 @@
   export async function refreshOutputs(force = false) {
     const now = Date.now();
     if (!force && now - lastFetch < 3500) return shared;
-    if (inflight) return inflight;
+    if (inflight && !force) return inflight;
+    const request = ++revision;
     lastFetch = now;
     inflight = api("GET", "/api/audio-bridge/outputs")
       .then((res) => {
-        if (res && typeof res === "object") publish(res);
+        if (request === revision && res && typeof res === "object") publish(res);
         return shared;
       })
       .catch(() => shared)
       .finally(() => {
-        inflight = null;
+        if (request === revision) inflight = null;
       });
     return inflight;
   }
 
   export function setSharedOutputs(next) {
     if (next && typeof next === "object") {
+      revision++;
+      inflight = null;
       lastFetch = Date.now();
       publish(next);
     }
@@ -53,6 +57,14 @@
   let open = $state(false);
   let busyId = $state("");
   let stereoView = $state(false);
+  let btView = $state(false);
+  let btState = $state.raw(null);
+  let btLoading = $state(false);
+  let btScanning = $state(false);
+  let btConnectingMac = $state("");
+  let btScanHint = $state("");
+  let btRevision = 0;
+  let btWriting = $state(false);
   let drag = $state.raw(null);
   let selectedPartnerId = $state("");
   let checkingAudio = $state(false);
@@ -91,20 +103,37 @@
   }
 
   function speakerModelHint(item) {
-    if (!item || item.group === "virtual") return "";
+    if (!item || item.group === "virtual" || item.group === "bluetooth") return "";
     const m = String(item.model || "").trim().toLowerCase();
     return MODEL_LABELS[m] || "";
   }
 
   let outputs = $derived(Array.isArray(data?.outputs) ? data.outputs : []);
-  let physicalOutputs = $derived(outputs.filter((o) => o.group !== "virtual"));
+  let physicalOutputs = $derived(outputs.filter((o) => o.group !== "virtual" && o.group !== "bluetooth"));
   let virtualOutputs = $derived(outputs.filter((o) => o.group === "virtual" && o.online));
+  let bluetoothOutputs = $derived(outputs.filter((o) => o.group === "bluetooth"));
+  let activeBluetooth = $derived(bluetoothOutputs.some((o) => o.online && o.active));
+  let btSourceMode = $derived(data?.bt_mode === "source");
   let physicalPeers = $derived(physicalOutputs.filter((o) => o.kind === "house"));
   let onlinePeers = $derived(physicalPeers.filter((o) => o.online));
   let activePhysicalStation = $derived(physicalOutputs.some((o) => o.kind === "station" && o.active));
   let activePhysicalPeers = $derived(physicalPeers.filter((o) => o.online && o.active));
-  let showGroupHeaders = $derived(physicalOutputs.length > 0 && virtualOutputs.length > 0);
-  let visible = $derived(Boolean(data?.available && (data?.online_count || 0) >= 2));
+  let showGroupHeaders = $derived(
+    [physicalOutputs.length > 0, virtualOutputs.length > 0, bluetoothOutputs.length > 0].filter(Boolean).length >= 2
+  );
+  let visible = $derived(Boolean(data?.available && ((data?.online_count || 0) >= 2 || bluetoothOutputs.length > 0 || btSourceMode)));
+  let btMode = $derived(btState?.mode === "source" ? "source" : "sink");
+  let btDevices = $derived(Array.isArray(btState?.devices) ? btState.devices : []);
+  let btSavedMacs = $derived(new Set((btState?.saved || []).map((d) => String(d.mac || "").toUpperCase())));
+  let btSavedDevices = $derived(btDevices.filter((d) => btSavedMacs.has(d.mac) || d.connected || d.paired));
+  let btNearbyDevices = $derived(btDevices.filter((d) => !btSavedMacs.has(d.mac) && !d.connected && !d.paired));
+  let btActiveDevice = $derived(btDevices.find((d) => d.connected && d.mac === btState?.active_mac && btState?.active_profile));
+  let btMusicReady = $derived(Boolean(btState?.active_profile?.includes("A2DP")));
+  let btAnyScanning = $derived(btScanning || Boolean(btState?.scanning));
+  let btActiveConnectingMac = $derived(btConnectingMac || String(btState?.connecting_mac || "").toUpperCase());
+  let btConnecting = $derived(Boolean(btActiveConnectingMac));
+  let btConnectLocked = $derived(btWriting || btAnyScanning || btConnecting || isFollower || Boolean(busyId));
+  let presetCount = $derived((canAll ? 1 : 0) + (canStereo ? 1 : 0) + 1);
   let activeLabel = $derived(data?.active_label || data?.local_name || "Колонка");
   let localName = $derived(data?.local_name || "Колонка");
   let canAll = $derived((data?.online_count || 0) >= 2);
@@ -142,6 +171,7 @@
     if (!visible && open) {
       open = false;
       stereoView = false;
+      btView = false;
     }
   });
   $effect(() => {
@@ -171,9 +201,22 @@
     };
   }
 
+  $effect(() => {
+    if (!open || btWriting || btScanning) return;
+    const needPoll =
+      (Boolean(btState?.scanning) && !btScanning) ||
+      (Boolean(btState?.connecting_mac) && !btConnectingMac);
+    if (!needPoll) return;
+    const timer = setTimeout(() => { void loadBt(true); }, 1500);
+    return () => clearTimeout(timer);
+  });
+
   function openSheet() {
     open = true;
     void refreshOutputs(true);
+    if (btSourceMode || bluetoothOutputs.length > 0) {
+      void loadBt(true);
+    }
   }
 
   function closeSheet() {
@@ -181,6 +224,86 @@
     cancelDrag();
     open = false;
     stereoView = false;
+    btView = false;
+  }
+
+  async function loadBt(silent = false) {
+    if (btWriting || btScanning) return;
+    const request = ++btRevision;
+    btLoading = !silent;
+    const wasBusy = Boolean(btState?.scanning || btState?.connecting_mac);
+    try {
+      const st = await api("GET", "/api/bluetooth");
+      if (request === btRevision && st && typeof st === "object") {
+        btState = st;
+        if (wasBusy && !st.scanning && !st.connecting_mac) {
+          void refreshOutputs(true);
+        }
+      }
+    } catch {
+      if (!silent) toast("Не удалось загрузить состояние Bluetooth", true);
+    } finally {
+      if (request === btRevision) btLoading = false;
+    }
+  }
+
+  function openBtTab() {
+    if (btView) {
+      btView = false;
+      return;
+    }
+    stereoView = false;
+    btView = true;
+    void loadBt();
+  }
+
+  async function btAct(action, extra = {}) {
+    if (btConnectLocked) return;
+    const mac = String(extra?.mac || "").toUpperCase();
+    if (action === "connect") btConnectingMac = mac;
+    btRevision++;
+    btLoading = false;
+    btWriting = true;
+    try {
+      const reply = await api("POST", "/api/bluetooth", { action, ...extra });
+      btScanHint = "";
+      if (reply?.status && typeof reply.status === "object") btState = reply.status;
+      await refreshOutputs(true);
+      toast(reply?.message || "Готово");
+    } catch (err) {
+      toast(err?.message || "Ошибка Bluetooth", true);
+      btWriting = false;
+      await loadBt(true);
+      await refreshOutputs(true);
+    } finally {
+      btWriting = false;
+      if (action === "connect") btConnectingMac = "";
+    }
+  }
+
+  async function btScan() {
+    if (btConnectLocked) return;
+    btRevision++;
+    btLoading = false;
+    btScanning = true;
+    btScanHint = "";
+    try {
+      const reply = await api("POST", "/api/bluetooth", { action: "scan" });
+      if (reply?.status && typeof reply.status === "object") btState = reply.status;
+      if (reply?.nearby_count === 0) {
+        btScanHint = reply?.message || "Новых устройств рядом не найдено.";
+      }
+      toast(reply?.message || "Поиск завершён");
+    } catch (err) {
+      toast(err?.message || "Не удалось выполнить поиск Bluetooth", true);
+    } finally {
+      btScanning = false;
+    }
+  }
+
+  function connectSavedFromMain(item) {
+    if (!item?.bt_mac || isFollower || btConnectLocked || busyId) return;
+    void btAct("connect", { mac: item.bt_mac, name: item.label });
   }
 
   function onKeydown(event) {
@@ -203,13 +326,14 @@
       setSharedOutputs(next);
     } catch (err) {
       toast(err?.message || "Не удалось переключить устройство", true);
+      await refreshOutputs(true);
     } finally {
       busyId = "";
     }
   }
 
   async function toggleItem(item) {
-    if (!item?.online || isFollower || busyId) return;
+    if (!item?.online || isFollower || busyId || btWriting || btConnecting) return;
     await sendPayload({ toggle: item.id }, item.id);
   }
 
@@ -239,16 +363,28 @@
     await sendPayload({ sync_volume: !syncVolume }, "__sync_vol");
   }
 
+  function listForGroup(group) {
+    if (group === "virtual") return virtualOutputs;
+    if (group === "bluetooth") return bluetoothOutputs;
+    return otherPhysicalOutputs;
+  }
+
   async function moveOutputTo(group, fromIdx, toIdx) {
     if (busyId || checkingAudio || fromIdx === toIdx) return;
     const physList = [...otherPhysicalOutputs];
     const virtList = [...virtualOutputs];
-    const list = group === "virtual" ? virtList : physList;
+    const btList = [...bluetoothOutputs];
+    const list = group === "virtual" ? virtList : group === "bluetooth" ? btList : physList;
     if (fromIdx < 0 || fromIdx >= list.length || toIdx < 0 || toIdx >= list.length) return;
     const moved = list.splice(fromIdx, 1)[0];
     list.splice(toIdx, 0, moved);
     const stereoHead = stereoPartnerItem ? ["station", `house:${stereoPartnerItem.house_id}`] : [];
-    const order = [...stereoHead, ...physList.map((o) => o.id), ...virtList.map((o) => o.id)];
+    const order = [
+      ...stereoHead,
+      ...physList.map((o) => o.id),
+      ...virtList.map((o) => o.id),
+      ...btList.map((o) => o.id),
+    ];
     const byId = new Map(outputs.map((o) => [o.id, o]));
     const nextOutputs = order.map((id) => byId.get(id)).filter(Boolean);
     for (const o of outputs) {
@@ -260,7 +396,7 @@
 
   function beginDrag(event, group, index) {
     if (busyId || checkingAudio || !event.isPrimary || event.button !== 0 || drag) return;
-    const listItems = group === "virtual" ? virtualOutputs : otherPhysicalOutputs;
+    const listItems = listForGroup(group);
     if (listItems.length < 2) return;
     const grip = event.currentTarget;
     const row = grip.closest(".op-row-wrap");
@@ -353,7 +489,7 @@
   function keyMoveOutput(event, group, index) {
     if (drag || busyId || checkingAudio) return;
     if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
-    const listItems = group === "virtual" ? virtualOutputs : otherPhysicalOutputs;
+    const listItems = listForGroup(group);
     const to = index + (event.key === "ArrowUp" ? -1 : 1);
     if (to < 0 || to >= listItems.length) return;
     event.preventDefault();
@@ -436,6 +572,20 @@
         <path d="M4 8.5V15c0 1.9 3.6 3.5 8 3.5s8-1.6 8-3.5V8.5c-1.5 1.8-4.5 2.7-8 2.7s-6.5-.9-8-2.7z" opacity="0.72"></path>
       </svg>
     {/if}
+  {:else if item.kind === "bluetooth"}
+    {#if item.icon === "headphones"}
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 14v-2a8 8 0 0 1 16 0v2"></path>
+        <rect x="3" y="13" width="4.2" height="7" rx="1.6"></rect>
+        <rect x="16.8" y="13" width="4.2" height="7" rx="1.6"></rect>
+      </svg>
+    {:else}
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="5" y="2.5" width="14" height="19" rx="2.8"></rect>
+        <circle cx="12" cy="14" r="3.6"></circle>
+        <circle cx="12" cy="7" r="1"></circle>
+      </svg>
+    {/if}
   {:else}
     {@const vk = virtualIconKey(item.icon)}
     {#if vk === "phone"}
@@ -514,7 +664,7 @@
       type="button"
       role="checkbox"
       aria-checked={Boolean(item.active)}
-      disabled={!item.online || isFollower || busyId === item.id}
+      disabled={!item.online || isFollower || Boolean(busyId) || btWriting || btConnecting}
       onclick={() => toggleItem(item)}>
       <span class="op-row-ic" aria-hidden="true" title={modelHint || undefined}>
         {@render deviceIcon(item)}
@@ -522,6 +672,13 @@
       <span class="op-row-text">
         <span class="op-row-label-line">
           <span class="op-row-label">{item.label}</span>
+          {#if item.kind === "bluetooth"}
+            <span class="op-bt-badge" aria-label="Bluetooth">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m7 7 10 10-5 5V2l5 5L7 17"></path>
+              </svg>
+            </span>
+          {/if}
           {#if item.channel === "L" || item.channel === "R"}
             <span class="op-ch-badge" aria-label={item.channel === "L" ? "Левый канал" : "Правый канал"}>{item.channel}</span>
           {/if}
@@ -552,8 +709,12 @@
     <button class="op-pill" type="button" onclick={openSheet} aria-haspopup="dialog" aria-expanded={open}
       title="Выбрать колонки для вывода музыки">
       <svg class="op-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M2 16.1A5 5 0 0 1 5.9 20M2 12.05A9 9 0 0 1 9.95 20M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"></path>
-        <line x1="2" y1="20" x2="2.01" y2="20"></line>
+        {#if activeBluetooth}
+          <path d="m7 7 10 10-5 5V2l5 5L7 17"></path>
+        {:else}
+          <path d="M2 16.1A5 5 0 0 1 5.9 20M2 12.05A9 9 0 0 1 9.95 20M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"></path>
+          <line x1="2" y1="20" x2="2.01" y2="20"></line>
+        {/if}
       </svg>
       <span class="op-prefix">Куда играет:</span>
       <span class="op-name">{activeLabel}</span>
@@ -565,8 +726,12 @@
     <button class="cbtn" type="button" onclick={openSheet} aria-haspopup="dialog" aria-expanded={open}
       data-tip="Выбрать колонки для вывода музыки" aria-label="Выбрать колонки для вывода музыки">
       <svg class="ic" viewBox="0 0 24 24" aria-hidden="true">
-        <path d="M2 16.1A5 5 0 0 1 5.9 20M2 12.05A9 9 0 0 1 9.95 20M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"></path>
-        <line x1="2" y1="20" x2="2.01" y2="20"></line>
+        {#if activeBluetooth}
+          <path d="m7 7 10 10-5 5V2l5 5L7 17"></path>
+        {:else}
+          <path d="M2 16.1A5 5 0 0 1 5.9 20M2 12.05A9 9 0 0 1 9.95 20M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6"></path>
+          <line x1="2" y1="20" x2="2.01" y2="20"></line>
+        {/if}
       </svg>
       <span>{activeLabel}</span>
     </button>
@@ -581,25 +746,38 @@
         <h3 class="op-title" id="op-sheet-title">Выберите устройство</h3>
       </div>
 
-      <div class="op-presets" class:single={!canStereo}>
-        <button
-          class="op-preset"
-          class:active={data?.all_active && !stereoView}
-          type="button"
-          disabled={!canAll || isFollower || Boolean(busyId)}
-          onclick={() => { stereoView = false; void sendPayload({ target: "all" }, "__all"); }}>
-          Все колонки
-        </button>
+      <div class="op-presets" class:single={presetCount === 1} class:triple={presetCount === 3}>
+        {#if canAll}
+          <button
+            class="op-preset"
+            class:active={data?.all_active && !stereoView && !btView}
+            type="button"
+            disabled={isFollower || Boolean(busyId)}
+            onclick={() => { stereoView = false; btView = false; void sendPayload({ target: "all" }, "__all"); }}>
+            Все колонки
+          </button>
+        {/if}
         {#if canStereo}
           <button
             class="op-preset"
-            class:active={stereoActive || stereoView}
+            class:active={(stereoActive || stereoView) && !btView}
             type="button"
             disabled={Boolean(busyId) || checkingAudio}
-            onclick={() => { stereoView = !stereoView; }}>
+            onclick={() => { btView = false; stereoView = !stereoView; }}>
             {stereoActive ? "Стереопара · L/R" : "Стереопара"}
           </button>
         {/if}
+        <button
+          class="op-preset op-preset-bt"
+          class:active={btView || activeBluetooth}
+          type="button"
+          disabled={Boolean(busyId) || checkingAudio || isFollower}
+          onclick={openBtTab}>
+          <svg class="op-preset-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="m7 7 10 10-5 5V2l5 5L7 17"></path>
+          </svg>
+          <span>Bluetooth</span>
+        </button>
       </div>
 
       {#if isFollower}
@@ -721,6 +899,136 @@
             </div>
           {/if}
         </div>
+      {:else if btView}
+        <div class="op-bt-panel">
+          <div class="op-stereo-head">Bluetooth ({localName})</div>
+          {#if btLoading && !btState}
+            <p class="op-stereo-hint">Загружаю состояние Bluetooth…</p>
+          {:else if btState && !btState.supported}
+            <p class="op-stereo-hint">Bluetooth недоступен на этой колонке.</p>
+          {:else if btState && btMode !== "source"}
+            <p class="op-stereo-hint">Сейчас колонка работает в режиме приёма звука с телефона. Включите режим передачи, чтобы подключаться к внешним Bluetooth-колонкам и наушникам.</p>
+            <button
+              class="op-action-btn"
+              type="button"
+              disabled={btConnectLocked}
+              onclick={() => btAct("mode", { mode: "source" })}>
+              Включить режим передачи
+            </button>
+          {:else if btState}
+            <div class="op-bt-toolbar">
+              <button
+                class="op-action-btn"
+                type="button"
+                disabled={btConnectLocked}
+                onclick={btScan}>
+                {btAnyScanning ? "Ищу…" : "Найти устройства"}
+              </button>
+              <label class="op-bt-toggle">
+                <input
+                  type="checkbox"
+                  disabled={btConnectLocked}
+                  checked={Boolean(btState.auto_connect)}
+                  onchange={(e) => {
+                    const next = e.currentTarget.checked;
+                    e.currentTarget.checked = Boolean(btState.auto_connect);
+                    void btAct("routes", { auto_connect: next });
+                  }} />
+                <span>Автоподключение</span>
+              </label>
+            </div>
+            {#if btScanHint}
+              <p class="op-stereo-hint">{btScanHint}</p>
+            {/if}
+
+            {#if btSavedDevices.length > 0}
+              <div class="op-group-label">Сохранённые устройства</div>
+              <div class="op-bt-cards">
+                {#each btSavedDevices as dev (dev.mac)}
+                  {@const isAct = btActiveDevice?.mac === dev.mac}
+                  <div class="op-bt-card" class:active={isAct}>
+                    <div class="op-bt-card-head">
+                      <span class="op-bt-card-name">{dev.name || dev.mac}</span>
+                      <span class="op-bt-card-sub">
+                        {#if isAct}
+                          {btMusicReady ? `подключено через «${localName}»` : "только гарнитура"}
+                        {:else if dev.connected}
+                          без аудиовыхода
+                        {:else if dev.paired}
+                          сопряжено
+                        {:else}
+                          {dev.mac}
+                        {/if}
+                      </span>
+                    </div>
+                    <div class="op-bt-card-acts">
+                      <label class="op-bt-toggle small">
+                        <input
+                          type="checkbox"
+                          disabled={btConnectLocked}
+                          checked={dev.auto_connect !== false}
+                          onchange={(e) => {
+                            const next = e.currentTarget.checked;
+                            e.currentTarget.checked = dev.auto_connect !== false;
+                            void btAct("device_auto", { mac: dev.mac, name: dev.name, auto_connect: next });
+                          }} />
+                        <span>Авто</span>
+                      </label>
+                      {#if !isAct || !btMusicReady}
+                        <button
+                          class="op-bt-btn primary"
+                          type="button"
+                          disabled={btConnectLocked}
+                          onclick={() => btAct("connect", { mac: dev.mac, name: dev.name })}>
+                          {btActiveConnectingMac === dev.mac ? "Подключаю…" : "Подключить"}
+                        </button>
+                      {/if}
+                      {#if dev.connected}
+                        <button
+                          class="op-bt-btn"
+                          type="button"
+                          disabled={btConnectLocked}
+                          onclick={() => btAct("disconnect", { mac: dev.mac })}>
+                          Отключить
+                        </button>
+                      {/if}
+                      <button
+                        class="op-bt-btn danger"
+                        type="button"
+                        disabled={btConnectLocked}
+                        onclick={() => btAct("forget", { mac: dev.mac })}>
+                        Забыть
+                      </button>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+
+            {#if btNearbyDevices.length > 0}
+              <div class="op-group-label">Найденные устройства ({btNearbyDevices.length})</div>
+              <div class="op-bt-cards op-bt-nearby">
+                {#each btNearbyDevices as dev (dev.mac)}
+                  <div class="op-bt-card op-bt-card-compact">
+                    <div class="op-bt-card-head">
+                      <span class="op-bt-card-name">{dev.name || dev.mac}</span>
+                      <span class="op-bt-card-sub">
+                        {dev.mac}{dev.a2dp_sink ? " · A2DP" : ""}{typeof dev.rssi === "number" ? ` · ${dev.rssi} дБм` : ""}
+                      </span>
+                    </div>
+                    <button
+                      class="op-bt-btn primary"
+                      type="button"
+                      disabled={btConnectLocked}
+                      onclick={() => btAct("connect", { mac: dev.mac, name: dev.name })}>
+                      {btActiveConnectingMac === dev.mac ? "Подключаю…" : "Подключить"}
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          {/if}
+        </div>
       {:else}
         <div class="op-groups">
           {#if physicalOutputs.length > 0}
@@ -812,12 +1120,79 @@
               {/each}
             </div>
           {/if}
+
+          {#if bluetoothOutputs.length > 0}
+            {#if showGroupHeaders}
+              <div class="op-group-label">Bluetooth</div>
+            {/if}
+            <div
+              class="op-list"
+              class:op-sorting={drag?.group === "bluetooth"}
+              style:--slot={drag?.group === "bluetooth" ? drag.to * drag.step + "px" : null}
+              role="group"
+              aria-label="Bluetooth">
+              {#each bluetoothOutputs as item, idx (item.id)}
+                {#if item.online}
+                  {@render deviceRow(item, "bluetooth", idx, bluetoothOutputs.length)}
+                {:else}
+                  {@const isDraggingBt = drag && drag.group === "bluetooth"}
+                  <div
+                    class="op-row-wrap op-offline"
+                    class:op-lifted={isDraggingBt && drag.index === idx}
+                    class:op-move-up={isDraggingBt && drag.index < idx && idx <= drag.to}
+                    class:op-move-down={isDraggingBt && drag.to <= idx && idx < drag.index}>
+                    {#if bluetoothOutputs.length > 1}
+                      <button
+                        class="op-grip"
+                        type="button"
+                        aria-label={`Переместить «${item.label}»`}
+                        aria-keyshortcuts="ArrowUp ArrowDown"
+                        disabled={Boolean(busyId) || checkingAudio}
+                        onpointerdown={(e) => beginDrag(e, "bluetooth", idx)}
+                        onpointermove={dragOver}
+                        onpointerup={dropDrag}
+                        onlostpointercapture={cancelDrag}
+                        onpointercancel={cancelDrag}
+                        onkeydown={(e) => keyMoveOutput(e, "bluetooth", idx)}>
+                        <svg width="14" height="20" viewBox="0 0 16 22" fill="currentColor" aria-hidden="true">
+                          {#each [5, 11, 17] as y}<circle cx="5" cy={y} r="1.6" /><circle cx="11" cy={y} r="1.6" />{/each}
+                        </svg>
+                      </button>
+                    {/if}
+                    <div class="op-row op-offline op-bt-saved-row" class:with-grip={bluetoothOutputs.length > 1}>
+                      <span class="op-row-ic" aria-hidden="true">
+                        {@render deviceIcon(item)}
+                      </span>
+                      <span class="op-row-text">
+                        <span class="op-row-label-line">
+                          <span class="op-row-label">{item.label}</span>
+                          <span class="op-bt-badge" aria-label="Bluetooth">
+                            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                              <path d="m7 7 10 10-5 5V2l5 5L7 17"></path>
+                            </svg>
+                          </span>
+                        </span>
+                        <span class="op-row-sub">{item.sub}</span>
+                      </span>
+                      <button
+                        class="op-bt-connect-btn"
+                        type="button"
+                        disabled={btConnectLocked || isFollower || Boolean(busyId)}
+                        onclick={() => connectSavedFromMain(item)}>
+                        {btActiveConnectingMac === item.bt_mac ? "Подключаю…" : "Подключиться"}
+                      </button>
+                    </div>
+                  </div>
+                {/if}
+              {/each}
+            </div>
+          {/if}
         </div>
       {/if}
 
-      {#if stereoView}
+      {#if stereoView || btView}
         <div class="op-footer-row">
-          <button class="op-done secondary" type="button" disabled={Boolean(busyId) || checkingAudio} onclick={() => { stereoView = false; }}>Назад к колонкам</button>
+          <button class="op-done secondary" type="button" disabled={Boolean(busyId) || checkingAudio} onclick={() => { stereoView = false; btView = false; }}>Назад к колонкам</button>
           <button class="op-done" type="button" onclick={closeSheet}>Готово</button>
         </div>
       {:else}
@@ -947,6 +1322,177 @@
   }
   .op-presets.single {
     grid-template-columns: 1fr;
+  }
+  .op-presets.triple {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  @media (max-width: 430px) {
+    .op-presets.triple .op-preset {
+      min-width: 0;
+      padding-inline: 3px;
+      font-size: 11px;
+      white-space: normal;
+    }
+  }
+  .op-preset-bt {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+  }
+  .op-preset-ic {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+  }
+  .op-bt-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .op-bt-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .op-bt-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    color: var(--fg2);
+    cursor: pointer;
+    user-select: none;
+  }
+  .op-bt-toggle.small {
+    font-size: 12px;
+    margin-right: auto;
+  }
+  .op-bt-cards {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .op-bt-nearby {
+    max-height: 216px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding: 4px;
+    border-radius: 14px;
+    background: color-mix(in srgb, var(--raise) 55%, transparent);
+    border: 1px solid var(--soft-line);
+    scrollbar-width: thin;
+    scrollbar-color: var(--line3) transparent;
+  }
+  .op-bt-nearby::-webkit-scrollbar {
+    width: 5px;
+  }
+  .op-bt-nearby::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .op-bt-nearby::-webkit-scrollbar-thumb {
+    background: var(--line3);
+    border-radius: 999px;
+  }
+  .op-bt-card {
+    background: var(--raise);
+    border: 1px solid var(--soft-line);
+    border-radius: 14px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .op-bt-card.op-bt-card-compact {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 11px;
+    flex-shrink: 0;
+  }
+  .op-bt-card.op-bt-card-compact .op-bt-card-head {
+    flex: 1;
+  }
+  .op-bt-card.op-bt-card-compact .op-bt-btn {
+    flex-shrink: 0;
+  }
+  .op-bt-card.active {
+    border-color: color-mix(in srgb, var(--acc) 55%, transparent);
+  }
+  .op-bt-card-head {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    min-width: 0;
+  }
+  .op-bt-card-name {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--fg);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .op-bt-card-sub {
+    font-size: 12px;
+    color: var(--fg2);
+  }
+  .op-bt-card-acts {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .op-bt-btn {
+    padding: 6px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--soft-line);
+    background: var(--raise2);
+    color: var(--fg);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .op-bt-btn.primary {
+    background: var(--acc);
+    color: var(--on-acc);
+    border-color: var(--acc);
+  }
+  .op-bt-btn.danger {
+    border-color: color-mix(in srgb, var(--bad) 40%, transparent);
+    background: var(--bad-soft);
+    color: var(--bad);
+  }
+  .op-bt-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .op-bt-saved-row {
+    cursor: default;
+  }
+  .op-bt-saved-row:hover {
+    background: transparent !important;
+  }
+  .op-bt-connect-btn {
+    padding: 6px 10px;
+    border-radius: 10px;
+    border: 1px solid color-mix(in srgb, var(--acc) 45%, transparent);
+    background: color-mix(in srgb, var(--acc) 16%, var(--raise2));
+    color: var(--fg);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .op-bt-connect-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
   }
   .op-follower-banner {
     display: flex;
@@ -1261,6 +1807,20 @@
     place-items: center;
     flex-shrink: 0;
     opacity: 0.9;
+  }
+  .op-bt-badge {
+    display: inline-grid;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--acc) 16%, var(--raise2));
+    color: var(--acc);
+    flex-shrink: 0;
+  }
+  .op-bt-badge svg {
+    width: 12px;
+    height: 12px;
   }
   .op-row.op-offline .op-row-ic {
     opacity: 0.5;

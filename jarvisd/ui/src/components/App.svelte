@@ -13,6 +13,7 @@
   import { applyThemeCss } from "#state/panelTheme.js";
   import { S, access, coreUpdated, readJournal, readOrb, readSidebar, reload, routeRequests, showGate, speaker } from "#state/panelState.js";
   import { musicData, refreshVolume } from "#state/player.js";
+  import { hasPluginVolumeSubscribers, refreshPluginVolume } from "#state/pluginVolume.js";
   import { closeWizard, wizardRequest, wizOpen } from "#state/wizard.js";
 
   let { children } = $props();
@@ -219,6 +220,7 @@
     reloadOutdated();
     orb = readOrb();
     refreshVolume();
+    if (hasPluginVolumeSubscribers()) refreshPluginVolume();
     if (view === navigation) void pageRefresh?.();
     void musicData();
     clearTimeout(fastPoll);

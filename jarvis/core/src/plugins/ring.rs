@@ -51,6 +51,9 @@ impl Drop for Lifetime {
 }
 
 impl Session {
+    // Every Lua VM and RPC connection gets its own identity, even without LED access.
+    pub(super) fn runtime_id(&self) -> u64 { self.owner }
+
     pub fn close(&self) {
         if !self.permitted {
             return;
@@ -108,6 +111,108 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn home_rpc_errors_release_only_the_pinned_ring_session() {
+        use crate::plugins::{Host, Hooks, Manifest, Plugin, PluginState, Runtime, arch, process::Process};
+        use serde_json::Map;
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("home-ring-rpc-{}", crate::settings::rand_hex(8)));
+        fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("fixture");
+        fs::write(&exe, r#"#!/usr/bin/python3
+import json,pathlib,struct,sys
+mode=pathlib.Path('mode')
+card={'id':'lamp-1','name':'Synthetic light','kind':'light','capabilities':{'power':True,'brightness':False,'rgb':False,'temperature_mired':None,'effects':[]},'state':{'on':False,'brightness':None,'rgb':None,'temperature_mired':None},'status':'ready','effect':None}
+while True:
+ h=sys.stdin.buffer.read(4)
+ if len(h)!=4:break
+ r=json.loads(sys.stdin.buffer.read(struct.unpack('<I',h)[0]));m=r['method'];v=None;err=None
+ which=mode.read_text() if mode.exists() else 'good'
+ if m=='init':v={'api':2,'tools':[]}
+ elif m=='home.snapshot':
+  if which=='snapshot-error':err='synthetic snapshot RPC failure'
+  else:v={'locked':False,'devices':[card]}
+ elif m=='home.telemetry.capabilities':
+  if which=='telemetry-caps-error':err='synthetic capability RPC failure'
+  else:v={'devices':['lamp-1']}
+ elif m=='home.observations':
+  if which=='observations-error':err='synthetic observation RPC failure'
+  else:v={'devices':[{'id':'lamp-1','age_seconds':42}]}
+ elif m=='home.telemetry':
+  if which=='telemetry-error':err='synthetic telemetry RPC failure'
+  else:v={'id':'lamp-1','status':'ready','readings':[{'metric':'voltage','unit':'V','value':'230.125'}]}
+ elif m=='home.control':
+  with open('writes','a') as f:f.write('one\n')
+  if which=='control-error':err='synthetic control RPC failure'
+  else:card['state']['on']=True;v={'device':card,'confirmed':True}
+ b=json.dumps({'id':r['id'],'error':err} if err else {'id':r['id'],'result':v}).encode()
+ sys.stdout.buffer.write(struct.pack('<I',len(b))+b);sys.stdout.buffer.flush()
+ if m=='shutdown':break
+"#).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let host = Host::new(dir.clone(), Hooks::default());
+        let manifest = Manifest {
+            id: "home-ring-test".into(), name: "Synthetic ring fixture".into(), version: "0.1.0".into(),
+            kind: "rust".into(), api: 2, arch: arch().into(), main: "fixture".into(), category: "home".into(),
+            provides: vec!["home".into(),"home-telemetry".into(),"home-observations".into()], permissions: vec!["home".into(),"home-telemetry".into(),"home-observations".into(), PERMISSION.into()], ..Default::default()
+        };
+        let process = Process::start(&manifest, &dir, Arc::downgrade(&host), Value::Null, Map::new()).await.unwrap();
+        {
+            let mut g = host.inner.lock().unwrap();
+            g.state.insert(manifest.id.clone(), PluginState::default());
+            g.plugins.insert(manifest.id.clone(), Plugin { manifest, dir: dir.clone(), rt: Some(Runtime::Process(process.clone())), err: String::new() });
+        }
+        let (_, ring) = process.peer().unwrap();
+        let other = Lifetime::new(true);
+        assert!(ring.permitted);
+        // Seed the exact logical lease bit set by a successful hardware frame.
+        // No real LED/global hardware is needed; actual framed RPC errors must
+        // consume this bit, and must never consume a different runtime's bit.
+        let seed = |s: &Session| s.state.lock().unwrap().submitted = true;
+        let held = |s: &Session| s.state.lock().unwrap().submitted;
+        seed(&other.0);
+        let mode = dir.join("data/mode");
+        fs::write(&mode, "snapshot-error").unwrap();
+        seed(&ring);
+        let list = host.home_providers().await;
+        assert!(list["providers"][0]["devices"].as_array().unwrap().is_empty());
+        assert!(!held(&ring), "snapshot RPC error left its ring lease outstanding");
+        assert!(held(&other.0));
+        seed(&ring);
+        assert!(host.home_control("home-ring-test", "lamp-1", jarvis_plugin_sdk::home::Command::Power { on: true }).await.is_err());
+        assert!(!held(&ring), "preflight RPC error left its ring lease outstanding");
+        assert!(!dir.join("data/writes").exists());
+        fs::write(&mode, "control-error").unwrap();
+        seed(&ring);
+        assert!(host.home_control("home-ring-test", "lamp-1", jarvis_plugin_sdk::home::Command::Power { on: true }).await.is_err());
+        assert!(!held(&ring), "control RPC error left its ring lease outstanding");
+        assert_eq!(fs::read_to_string(dir.join("data/writes")).unwrap(), "one\n");
+        assert!(held(&other.0));
+        for mode_name in ["telemetry-caps-error","observations-error"] {
+            fs::write(&mode,mode_name).unwrap();seed(&ring);
+            let list=host.home_providers().await;
+            assert_eq!(list["providers"][0]["devices"][0]["id"],"lamp-1");
+            assert!(!held(&ring),"optional list RPC failure left pinned ring lease");assert!(held(&other.0));
+        }
+        for mode_name in ["telemetry-caps-error","telemetry-error"] {
+            fs::write(&mode,mode_name).unwrap();seed(&ring);
+            assert!(host.home_telemetry("home-ring-test","lamp-1").await.is_err());
+            assert!(!held(&ring),"optional measurement RPC error left pinned ring lease");assert!(held(&other.0));
+        }
+        fs::write(&mode, "good").unwrap();
+        seed(&ring);
+        assert_eq!(host.home_providers().await["providers"][0]["devices"][0]["id"], "lamp-1");
+        assert!(held(&ring), "successful snapshot must not release its ring lease");
+        assert!(host.home_telemetry("home-ring-test","lamp-1").await.is_ok());
+        assert!(held(&ring),"successful telemetry must not release ring lease");
+        assert!(host.home_control("home-ring-test", "lamp-1", jarvis_plugin_sdk::home::Command::Power { on: true }).await.unwrap().confirmed);
+        assert!(held(&ring), "successful control must not release its ring lease");
+        assert!(held(&other.0));
+        process.stop().await;
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn rejects_bad_frames_and_revokes_runtime_identity() {
         let life = Lifetime::new(true);

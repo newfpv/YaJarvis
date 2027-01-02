@@ -3,7 +3,9 @@
   import SettingSelect from "#components/SettingSelect.svelte";
   import RichHint from "#components/RichHint.svelte";
   import { icon, toast } from "#helpers/core.js";
+  import { atDefault, canReset, displayValue, hasReadonlyChild, resetValue } from "#helpers/pluginSettings.js";
   import { optionList } from "#helpers/pluginOptions.js";
+  import { tableRows, canCheckRows, checkedRows } from "#helpers/pluginRows.js";
   import PluginCollection from "./PluginCollection.svelte";
   import styles from "./PluginCollection.module.css";
 
@@ -28,10 +30,20 @@
   let subfields = $derived(Array.isArray(field?.fields) ? field.fields : []);
   let maxItems = $derived(Math.min(200, Math.max(1, Number(field?.max_items) || 200)));
   let canReorder = $derived(field?.reorder !== false && (Boolean(field?.reorder) || field?.type === "sequence" || field?.type === "repeater"));
+  let readonlyRows = $derived(hasReadonlyChild(field));
+  let checklist = $derived(canCheckRows(field, rows));
+  let titles = $derived(new Map(optionList(subfields.find((sub) => sub.key === "tool"))
+    .map(({ value, label }) => [value, label])));
+  let groupField = $derived(subfields.find((sub) => sub.key === field.group_by));
+  let groupKey = $derived(groupField?.type !== "password" ? groupField?.key : undefined);
+  let groupInput = $state("");
+  let rowToggle = $derived(field.type === "table" && field.row_toggle &&
+    subfields.some((sub) => sub.key === "enabled" && sub.type === "bool" && !sub.readonly));
+  let visibleFields = $derived(subfields.filter((sub) => !sub.hidden && !(rowToggle && sub.key === "enabled")));
   let columns = $derived(
     field?.columns?.length
-      ? field.columns
-      : subfields
+      ? field.columns.filter((col) => visibleFields.some((sub) => sub.key === col.key))
+      : visibleFields
           .filter((f) => !isCollection(f))
           .slice(0, 3)
           .map((f) => ({ key: f.key, label: f.label || f.key })),
@@ -43,7 +55,7 @@
 
   let sections = $derived.by(() => {
     const map = new Map();
-    for (const sub of subfields) {
+    for (const sub of visibleFields) {
       const name = (sub.section || "").trim() || "Основное";
       if (!map.has(name)) map.set(name, []);
       map.get(name).push(sub);
@@ -100,9 +112,10 @@
     return base;
   }
 
-  function addRow() {
+  function addRow(group) {
     if (rows.length >= maxItems) return;
     const nextRow = createEmptyRow();
+    if (groupKey && !groupField.readonly && group !== undefined) nextRow[groupKey] = group;
     const next = [...clone(rows), nextRow];
     onchange(next);
     if (field?.type === "table") {
@@ -127,11 +140,15 @@
     const target = index + delta;
     if (target < 0 || target >= rows.length) return;
     const next = clone(rows);
-    const [moved] = next.splice(index, 1);
-    next.splice(target, 0, moved);
+    [next[index], next[target]] = [next[target], next[index]];
     if (editingIndex === index) editingIndex = target;
     else if (editingIndex === target) editingIndex = index;
     onchange(next);
+  }
+
+  function openDialog(node) {
+    node.showModal();
+    return { destroy: () => node.close() };
   }
 
   function openEdit(index) {
@@ -157,6 +174,7 @@
   function updateItemField(index, key, val) {
     const next = clone(rows);
     const current = next[index] && typeof next[index] === "object" ? next[index] : {};
+    if (editingIndex === index && editingRow) editingRow[key] = val;
     current[key] = val;
     next[index] = current;
     onchange(next);
@@ -186,7 +204,7 @@
     const input = event.currentTarget;
     const file = input?.files?.[0];
     if (input) input.value = "";
-    if (!file) return;
+    if (!file || readonlyRows) return;
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
@@ -266,7 +284,18 @@
 </script>
 
 {#snippet controlFor(sub, val, id, onSet)}
-  {#if isCollection(sub) && depth < 3}
+  {@render editorControl(sub, val, id, onSet)}
+  {#if canReset(sub)}
+    <button type="button" class="btn sm ghost" data-reset={id} disabled={atDefault(sub, val)}
+      aria-label={"Сбросить поле «" + (sub.label || sub.key) + "» к значению по умолчанию"}
+      onclick={() => onSet(resetValue(sub))}>Сбросить</button>
+  {/if}
+{/snippet}
+
+{#snippet editorControl(sub, val, id, onSet)}
+  {#if sub.readonly}
+    <input {id} type="text" readonly value={displayValue(sub, val ?? sub.default)} data-readonly="true" />
+  {:else if isCollection(sub) && depth < 3}
     <PluginCollection
       field={sub}
       value={Array.isArray(val) ? val : []}
@@ -338,12 +367,34 @@
 {/snippet}
 
 <div id={idPrefix} class={styles.root} data-col-key={field.key} data-col-type={field.type}>
-  {#if field.type === "table"}
+  {#if checklist}
+    <div class={styles.foot}>
+      <button type="button" class="btn sm" onclick={() => onchange(checkedRows(rows, true))}>Выбрать все</button>
+      <button type="button" class="btn sm" onclick={() => onchange(checkedRows(rows, false))}>Убрать все</button>
+      <button type="button" class="btn sm ghost" onclick={() => onchange(checkedRows(rows, field.checklist))}>Сбросить выбор</button>
+    </div>
+    {#each rows as row, index (row.tool)}
+      {@const title = titles.get(row.tool) || row.tool}
+      <div class={styles.row}>
+        <span>{title}</span>
+        <SettingSelect label={title} value={row.enabled} onchange={(v) => updateItemField(index, "enabled", v)} />
+      </div>
+    {:else}
+      <p class={styles.empty}>Список пуст</p>
+    {/each}
+  {:else if field.type === "table"}
     {#if rows.length}
-      <div class={styles.list} role="list">
-        {#each rows as row, index (index)}
+      <div class={[styles.list, field.scroll && styles.scroll]} role="list">
+        {#each tableRows(rows, groupKey) as { row, index, group, heading, prev, next } (index)}
           {@const href = rowUrl(row)}
           {@const iconUrl = rowIcon(row)}
+          {#if heading}
+            <div class={styles.group} role="listitem">
+              <strong>{group === "" ? field.group_none_label || "Без группы" : formatCell(row, groupKey)}</strong>
+              <button type="button" class="btn sm ghost" disabled={groupField?.readonly || rows.length >= maxItems}
+                onclick={() => addRow(group)}>Добавить запись</button>
+            </div>
+          {/if}
           <div class={[styles.row, { [styles.editing]: editingIndex === index, [styles.hasThumb]: hasIcons }]} role="listitem" data-col-row={index}>
             {#if iconUrl}
               {#if !failedIcons[iconUrl]}
@@ -356,6 +407,10 @@
               <span class={styles.thumbEmpty} aria-hidden="true"></span>
             {/if}
             <div class={styles.cells}>
+              {#if rowToggle}
+                <SettingSelect label={"Запись " + (index + 1)} value={Boolean(row?.enabled)}
+                  onchange={(v) => updateItemField(index, "enabled", v)} />
+              {/if}
               {#each columns as col (col.key)}
                 <div class={styles.cell}>
                   <span class={styles.cellLabel}>{col.label || col.key}</span>
@@ -373,12 +428,12 @@
                 <span class={styles.linkEmpty} aria-hidden="true"></span>
               {/if}
               {#if canReorder}
-                <button type="button" class={styles.iconBtn} data-col-up={index} disabled={index === 0}
-                  aria-label="Переместить выше" title="Выше" onclick={() => moveRow(index, -1)}>
+                <button type="button" class={styles.iconBtn} data-col-up={index} disabled={prev === undefined}
+                  aria-label="Переместить выше" title="Выше" onclick={() => moveRow(index, prev - index)}>
                   {@html icon("up")}
                 </button>
-                <button type="button" class={styles.iconBtn} data-col-down={index} disabled={index === rows.length - 1}
-                  aria-label="Переместить ниже" title="Ниже" onclick={() => moveRow(index, 1)}>
+                <button type="button" class={styles.iconBtn} data-col-down={index} disabled={next === undefined}
+                  aria-label="Переместить ниже" title="Ниже" onclick={() => moveRow(index, next - index)}>
                   {@html icon("down")}
                 </button>
               {/if}
@@ -400,6 +455,7 @@
 
     {#if editingIndex !== null && editingRow}
       {@const currentSection = sections.find((s) => s.name === activeSection) || sections[0]}
+      {#snippet editor()}
       <div class={styles.editor} data-col-editor={editingIndex}>
         <div class={styles.editorHead}>
           <strong>{field.item_label || "Запись"} #{editingIndex + 1}</strong>
@@ -434,6 +490,22 @@
           <button type="button" class="btn sm ghost" data-col-cancel onclick={cancelEdit}>Отмена</button>
           <button type="button" class="btn sm primary" data-col-apply onclick={applyEdit}>Применить</button>
         </div>
+      </div>
+      {/snippet}
+      {#if field.inline_editor === false}
+        <dialog class={styles.dialog} aria-label={field.item_label || "Запись"}
+          use:openDialog oncancel={cancelEdit}>
+          {@render editor()}
+        </dialog>
+      {:else}
+        {@render editor()}
+      {/if}
+    {/if}
+    {#if groupKey && !groupField.readonly && ["text", "string", ""].includes(groupField.type || "")}
+      <div class={styles.group}>
+        <input aria-label="Название группы" placeholder="Название группы" bind:value={groupInput} />
+        <button type="button" class="btn sm" disabled={!groupInput.trim() || rows.length >= maxItems}
+          onclick={() => { addRow(groupInput.trim()); groupInput = ""; }}>{field.add_group_label || "Добавить группу"}</button>
       </div>
     {/if}
   {:else}
@@ -470,7 +542,7 @@
               </div>
             </div>
             <div class={styles.cardFields}>
-              {#each subfields as sub (sub.key)}
+              {#each visibleFields as sub (sub.key)}
                 {@const subId = `${idPrefix}-item${index}-${sub.key}`}
                 <div class={[styles.subField, { [styles.wideSub]: isCollection(sub) || sub.type === "textarea" }]}>
                   <label for={subId}>{sub.label || sub.key}</label>
@@ -487,13 +559,14 @@
     {/if}
   {/if}
 
+  {#if !checklist}
   <div class={styles.foot}>
     <button
       type="button"
       class="btn sm"
       data-col-add={field.key}
       disabled={rows.length >= maxItems}
-      onclick={addRow}
+      onclick={() => addRow()}
     >
       {@html icon("plus")}
       {field.add_label || (field.type === "sequence" ? "Добавить шаг" : "Добавить запись")}
@@ -512,6 +585,8 @@
         type="button"
         class="btn sm ghost"
         data-col-import={field.key}
+        disabled={readonlyRows}
+        title={readonlyRows ? "В списке есть поля только для чтения" : undefined}
         onclick={() => importInput?.click()}
       >
         Импорт JSON
@@ -525,4 +600,5 @@
       />
     {/if}
   </div>
+  {/if}
 </div>

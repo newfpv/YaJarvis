@@ -321,6 +321,21 @@ pub async fn dialog_tools_access(State(app): State<App>, Path(id): Path<String>,
     }
 }
 
+pub async fn dialog_capture_access(State(app): State<App>, Path(id): Path<String>,
+    Json(req): Json<crate::plugins::dialog_access::Request>) -> Response {
+    let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
+    match app.plugins.set_dialog_capture_allowed(&id, req.allowed) {
+        Ok(()) => {
+            if app.plugins.running_ids().iter().any(|running| running == &id) {
+                app.plugins.stop(&id).await;
+                app.plugins.start(&id).await;
+            }
+            ok()
+        }
+        Err(reason) => bad(reason),
+    }
+}
+
 pub async fn enable(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
     let Ok(_operation) = PACKAGE_CHANGE.try_lock() else { return package_busy(); };
     let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);

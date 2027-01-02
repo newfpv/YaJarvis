@@ -36,6 +36,8 @@ pub fn mode_clock(mode: Mode) -> Option<Arc<ClockAnim>> {
 pub enum Picture {
     Anim(Arc<ClockAnim>),
     Still(Frame),
+    /// Лицо Джарвиса: кадры рисует `led_face::Face`, ему нужно своё состояние (моргание, взгляд).
+    Face(crate::led_face::Expression),
     /// Короткий показ текста: до 4 знаков стоит, длиннее бежит строкой.
     Text(crate::led_midi::TrackTitle),
 }
@@ -60,6 +62,23 @@ impl Show {
     /// Событие с таким же именем, как у анимации Алисы.
     pub fn event(name: &'static str) -> Option<Self> {
         Self::new(clock(name), crate::led_scene::system_pattern(&format!("oknix/{name}.led")))
+    }
+
+    /// Глазки Джарвиса на часах: настроение или проверка из панели.
+    pub fn face(expression: crate::led_face::Expression, lasts: Duration) -> Self {
+        Self { clock: Some(Picture::Face(expression)), ring: None, over_alice: false, start: Instant::now(), lasts }
+    }
+
+    /// Лицо, если показ — глазки.
+    pub fn expression(&self) -> Option<crate::led_face::Expression> {
+        match self.clock {
+            Some(Picture::Face(expression)) => Some(expression),
+            _ => None,
+        }
+    }
+
+    pub fn started(&self) -> Instant {
+        self.start
     }
 
     /// Короткий показ текста на часах (плагин, погода). Строка бежит с начала показа.
@@ -88,6 +107,8 @@ impl Show {
             Picture::Anim(anim) => anim.frame_at(at.as_secs_f64()),
             Picture::Still(frame) => *frame,
             Picture::Text(text) => text.frame(self.start + at, 100),
+            // кадр лица рисует подсветка сама
+            Picture::Face(_) => return None,
         })
     }
 }

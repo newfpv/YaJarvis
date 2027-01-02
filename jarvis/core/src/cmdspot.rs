@@ -110,7 +110,7 @@ pub(crate) fn quasar_ld_library_path(existing: Option<&str>) -> String {
     }
 }
 
-fn runtime_ld_library_path(existing: Option<&str>) -> String {
+pub(crate) fn runtime_ld_library_path(existing: Option<&str>) -> String {
     let base = quasar_ld_library_path(existing);
     let mut parts: Vec<String> = base.split(':').map(str::to_string).collect();
     for dir in ["/system/vendor/quasar/lib", "/system/vendor/lib64", "/system/vendor/lib"] {

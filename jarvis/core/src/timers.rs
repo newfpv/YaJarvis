@@ -1712,7 +1712,7 @@ fn ru_num(w: &str) -> Option<i64> {
     }
 }
 
-fn consume_ru_num(words: &[&str]) -> Option<(i64, usize)> {
+pub(crate) fn consume_ru_num(words: &[&str]) -> Option<(i64, usize)> {
     let a = ru_num(words.first()?)?;
     if (20..=90).contains(&a) && a % 10 == 0
         && let Some(b) = words.get(1).and_then(|w| ru_num(w)).filter(|b| (1..=9).contains(b))

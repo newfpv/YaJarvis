@@ -67,6 +67,16 @@ fn fields(declared: &[Setting], raw: &Value) -> Map<String, Value> {
                 field.insert("value".into(), value);
             }
         }
+        // A checklist edits a native repeater of {tool, enabled} rows.
+        if s.kind == "repeater"
+            && s.fields.iter().any(|field| field.key == "tool" && field.kind == "select")
+            && s.fields.iter().any(|field| field.key == "enabled" && field.kind == "bool")
+            && let Some(selected) = given.get("checklist").and_then(Value::as_array)
+            && selected.len() <= s.max_items.unwrap_or(super::MAX_COLLECTION_ITEMS).min(super::MAX_COLLECTION_ITEMS)
+            && selected.iter().all(|id| id.as_str().is_some_and(|id| !id.is_empty() && id.len() <= 512))
+        {
+            field.insert("checklist".into(), Value::Array(selected.clone()));
+        }
         if !s.fields.is_empty() && let Some(inner) = given.get("fields") {
             field.insert("fields".into(), fields(&s.fields, inner).into());
         }
@@ -98,7 +108,7 @@ impl Host {
             (plugin.rt.clone().ok_or("Плагин не запущен")?, plugin.manifest.settings.clone())
         };
         let mut values = request.values;
-        values.retain(|key, _| declared.iter().any(|s| s.key == *key && s.kind != "password"));
+        values.retain(|key, _| declared.iter().any(|s| s.key == *key && s.kind != "password" && !s.readonly));
         let mut params = json!({"values": values});
         if !request.changed.is_empty() {
             params["changed"] = request.changed.into();
@@ -116,6 +126,23 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checklist_passes_only_for_a_matching_repeater_and_within_its_limit() {
+        let declared: Vec<Setting> = serde_json::from_value(json!([
+            {"key":"rows","type":"repeater","max_items":1,
+             "fields":[{"key":"tool","type":"select"},{"key":"enabled","type":"bool"}]},
+            {"key":"ordinary","type":"text"},
+        ])).unwrap();
+        let response = |selected| checked(&declared, json!({"fields":{
+            "rows":{"checklist":selected},
+            "ordinary":{"checklist":["one"]},
+        }})).unwrap();
+        assert_eq!(response(json!(["one"]))["fields"]["rows"]["checklist"], json!(["one"]));
+        assert!(response(json!(["one"]))["fields"]["ordinary"]["checklist"].is_null());
+        assert!(response(json!(["one","two"]))["fields"]["rows"]["checklist"].is_null());
+        assert!(response(json!([{"label":"one"}]))["fields"]["rows"]["checklist"].is_null());
+    }
 
     #[test]
     fn a_page_changes_only_declared_fields_and_never_secrets() {

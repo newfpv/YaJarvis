@@ -54,6 +54,7 @@ pub struct Ambient {
     k: Option<f64>,
     lux: Option<f64>,
     fade: Option<(Instant, f64, f64)>,
+    calibration: crate::settings::BrightnessCalibration,
 }
 
 impl Ambient {
@@ -80,13 +81,13 @@ impl Ambient {
                 let _ = std::fs::write(&en, "1");
             }
         }
-        Self { path, read_at: None, k: None, lux: None, fade: None }
+        Self { path, read_at: None, k: None, lux: None, fade: None, calibration: Default::default() }
     }
 
     /// Без датчика (колонки без него, тесты).
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn none() -> Self {
-        Self { path: None, read_at: None, k: None, lux: None, fade: None }
+        Self { path: None, read_at: None, k: None, lux: None, fade: None, calibration: Default::default() }
     }
 
     pub fn available(&self) -> bool {
@@ -99,6 +100,22 @@ impl Ambient {
 
     pub fn lux(&self) -> Option<f64> {
         self.lux
+    }
+
+    pub fn calibrated(&self) -> bool {
+        self.calibration.complete().is_some()
+    }
+
+    pub fn set_calibration(&mut self, calibration: crate::settings::BrightnessCalibration) {
+        let calibration = if calibration.valid() { calibration } else { Default::default() };
+        if self.calibration != calibration {
+            self.calibration = calibration;
+            // Пересчитать по свежему замеру, а не ждать, пока освещение само изменится.
+            self.read_at = None;
+            self.lux = None;
+            self.k = None;
+            self.fade = None;
+        }
     }
 
     // Опрос датчика и плавное изменение света работают с разной частотой.
@@ -118,7 +135,7 @@ impl Ambient {
         self.read_at = Some(now);
         // У Миди в темноте бывают одиночные отсчёты 1,45 лк между нулями.
         if lux > 0.0 && lux <= 2.0 && prev == Some(0.0) { return; }
-        let want = lux_factor(lux);
+        let want = calibrated_factor(lux, self.calibration);
         let from = *self.k.get_or_insert(want);
         let target = self.fade.map_or(from, |(_, _, to)| to);
         if (target * 255.0).round() != (want * 255.0).round() {
@@ -162,6 +179,18 @@ pub fn midi_dim(dim: f64, sampled: bool) -> f64 {
 pub fn lux_factor(lux: f64) -> f64 {
     let light = lux.clamp(0.0, 150.0).ln_1p() / 151.0_f64.ln();
     DARK_FACTOR + (1.0 - DARK_FACTOR) * light * light * (3.0 - 2.0 * light)
+}
+
+/// Калиброванная шкала: тёмная точка — ровно 1 %, светлая — 100 %, между ними
+/// та же логарифмическая кривая со сглаживанием, что и у стандартной шкалы.
+/// Сырые единицы не важны: одинаково работают люксы и intensity разных датчиков.
+/// Без полной валидной пары поведение в точности прежнее (0–150 лк).
+pub fn calibrated_factor(raw: f64, calibration: crate::settings::BrightnessCalibration) -> f64 {
+    let Some((dark, bright)) = calibration.complete() else {
+        return lux_factor(raw);
+    };
+    let light = ((raw.max(0.0).ln_1p() - dark.ln_1p()) / (bright.ln_1p() - dark.ln_1p())).clamp(0.0, 1.0);
+    0.01 + 0.99 * light * light * (3.0 - 2.0 * light)
 }
 
 // ---------------------------------------------------------------- ночник, лава-лампа, свеча
@@ -815,6 +844,45 @@ mod tests {
         assert_eq!(lux_factor(150.0), 1.0);
         assert!(lux_factor(300.0) > 0.99);
         assert!(lux_factor(5.0) < lux_factor(50.0));
+    }
+
+    #[test]
+    fn brightness_calibration_endpoints_midpoint_and_clamps() {
+        use crate::settings::BrightnessCalibration;
+        let cal = BrightnessCalibration { dark: Some(2.0), bright: Some(50.0) };
+        assert_eq!(calibrated_factor(0.0, cal), 0.01);
+        assert_eq!(calibrated_factor(2.0, cal), 0.01);
+        assert_eq!(calibrated_factor(50.0, cal), 1.0);
+        assert_eq!(calibrated_factor(500.0, cal), 1.0);
+        // Середина по логарифму между точками — середина шкалы.
+        let mid = ((3.0_f64.ln() + 51.0_f64.ln()) / 2.0).exp_m1();
+        assert!((calibrated_factor(mid, cal) - 0.505).abs() < 1e-9);
+        let mut prev = 0.0;
+        for raw in [2.0, 3.0, 5.0, 10.0, 20.0, 50.0] {
+            let value = calibrated_factor(raw, cal);
+            assert!(value > prev, "{raw}: {value} <= {prev}");
+            prev = value;
+        }
+        // Датчик, который в комнате с лампой видит меньше двух единиц, тоже калибруется.
+        let low = BrightnessCalibration { dark: Some(0.0), bright: Some(1.7) };
+        assert!(low.valid());
+        assert_eq!(calibrated_factor(1.7, low), 1.0);
+    }
+
+    #[test]
+    fn invalid_or_partial_calibration_falls_back_to_default_scale() {
+        use crate::settings::BrightnessCalibration;
+        for cal in [
+            BrightnessCalibration::default(),
+            BrightnessCalibration { dark: Some(1.0), bright: None },
+            BrightnessCalibration { dark: None, bright: Some(100.0) },
+            BrightnessCalibration { dark: Some(10.0), bright: Some(20.0) },
+            BrightnessCalibration { dark: Some(0.0), bright: Some(0.2) },
+            BrightnessCalibration { dark: Some(-1.0), bright: Some(100.0) },
+        ] {
+            assert_eq!(calibrated_factor(5.0, cal), lux_factor(5.0), "{cal:?}");
+        }
+        assert!(!BrightnessCalibration { dark: Some(10.0), bright: Some(20.0) }.valid());
     }
 
     #[test]

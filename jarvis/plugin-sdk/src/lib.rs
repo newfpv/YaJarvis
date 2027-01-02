@@ -3,6 +3,8 @@ pub use serde_json::{Map, Value, json};
 #[cfg(feature = "process")]
 pub mod process;
 #[cfg(feature = "process")]
+pub mod home;
+#[cfg(feature = "process")]
 pub mod streaming_stt;
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 

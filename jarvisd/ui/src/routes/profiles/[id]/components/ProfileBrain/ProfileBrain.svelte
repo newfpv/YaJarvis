@@ -1,4 +1,6 @@
 <script>
+  import VoiceFlow from "./VoiceFlow.svelte";
+  let flowOpen = $state(false);
   import SettingSelect from "#components/SettingSelect.svelte";
   import { untrack } from "svelte";
   import { api, tip } from "#helpers/core.js";
@@ -83,12 +85,15 @@
   let sttKind = $derived(modelKind(profile.stt_engine));
   let ttsKind = $derived(modelKind(profile.tts_engine));
   const afterReplyOptions = [["listen", "Слушать дальше"], ["asked", "Слушать, если спросил сам"], ["name", "Ждать имени"]];
+  let dotReady = $derived(dotEnabled && Boolean(profile.chatgpt_dot_id?.trim()));
   const afterReplyHints = {
+    continuous: "Звонок остаётся открытым до команды «стоп» или указанной ниже паузы. Команды выполняет только Dot. Локальное управление умным домом в этом режиме отключено.",
     listen: "Можно продолжать без имени, пока вы оба не замолчите.",
     asked: "Без имени можно ответить только на вопрос ассистента. Чтобы спросить ещё или перебить, позовите его снова.",
     name: "После ответа разговор закроется. Для следующего вопроса снова позовите ассистента.",
   };
-  let afterReply = $derived(!profile.single_reply ? "listen" : profile.listen_if_asked ? "asked" : "name");
+  let afterReply = $derived(profile.single_reply ? (profile.listen_if_asked ? "asked" : "name")
+    : dotReady && profile.dot_continuous_dialog ? "continuous" : "listen");
   let modelEfforts = $derived(S.model_efforts?.[draft.backend] || S.efforts || []);
   let efforts = $derived(subscription ? modelEfforts.filter(key => key !== "none") : modelEfforts);
   let effort = $derived(efforts.includes(requestedEffort) ? requestedEffort : efforts.includes("low") ? "low" : efforts[0] || "low");
@@ -261,7 +266,7 @@
           <input id="p-dot-id" autocomplete="off" spellcheck="false" maxlength="257" required
             value={profile.chatgpt_dot_id?.trim() || ""} placeholder="Идентификатор вашего Dot"
             oninput={event => onedit({ chatgpt_dot_id: event.currentTarget.value.trim() })} />
-          <small class="meta">Голос и инструкции звонка задаются в Dot. Если он недоступен, звонок завершится. Для местных команд и откликов используется голос из профиля.</small>
+          <small class="meta">Голос и инструкции звонка задаются в Dot. Если он недоступен, звонок завершится. Для откликов используется голос из профиля.</small>
         </div>
       {:else if delegates.length}
         <div class="f">
@@ -504,8 +509,10 @@
     {/if}
     <div class="f">
       <label for="p-single-reply">После ответа</label>
-      <SettingSelect label="После ответа" id="p-single-reply" value={afterReply} options={afterReplyOptions}
-        onchange={(next) => onedit({ single_reply: next !== "listen", listen_if_asked: next === "asked" })} />
+      <SettingSelect label="После ответа" id="p-single-reply" value={afterReply}
+        options={dotReady ? [...afterReplyOptions, ["continuous", "Непрерывный разговор с Dot"]] : afterReplyOptions}
+        onchange={(next) => onedit({ single_reply: next === "asked" || next === "name",
+          listen_if_asked: next === "asked", dot_continuous_dialog: next === "continuous" })} />
       <small>{afterReplyHints[afterReply]}</small>
     </div>
     {#if classic}
@@ -524,4 +531,13 @@
       </div>
     {/if}
   </div>
+  {#if profile.id}
+    <details bind:open={flowOpen}>
+      <summary>Как быстро отвечает ассистент</summary>
+      {#if flowOpen}
+        <p class="muted">Последние 12 сеансов на этой колонке. Для текущего профиля показано первое прохождение каждого этапа. Замеры хранятся до перезапуска, без текста и звука.</p>
+        {#key profile.id}<VoiceFlow {profile} />{/key}
+      {/if}
+    </details>
+  {/if}
 </section>

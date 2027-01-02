@@ -83,6 +83,7 @@ export function profilePayload(profile, models) {
   if (profile.engine !== "chatgpt") delete payload.chatgpt_dot_id;
   else if (!profile.chatgpt_dot) delete payload.chatgpt_dot_id;
   else payload.chatgpt_dot_id = (profile.chatgpt_dot_id || "").trim();
+  if (!payload.chatgpt_dot_id || profile.single_reply) delete payload.dot_continuous_dialog;
   delete payload.chatgpt_dot;
   const usesGemini = profile.engine === "gemini" || (profile.engine === "classic" && profile.llm_engine === "gemini");
   if (!usesGemini || !profile.gemini_agent) delete payload.gemini_agent_id;

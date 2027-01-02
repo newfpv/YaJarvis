@@ -11,8 +11,27 @@ use std::{
 
 mod vacuum;
 
+pub(crate) fn volume_tool(name: &str, args: &str) -> bool {
+    name == "set_speaker_volume" || (name == "music_control" && serde_json::from_str::<Value>(args).ok()
+        .and_then(|a| crate::speakervol::parse_volume_command(a["command"].as_str()?)).is_some())
+}
+
 pub(crate) fn ha_starts_cleaning(name: &str, args: &str) -> bool {
     name == "home_assistant" && serde_json::from_str(args).is_ok_and(|v| vacuum::starts_cleaning(&v))
+}
+
+/// Детский разговор: только эти инструменты. Остального, в том числе инструментов плагинов, у модели нет.
+const CHILD_TOOLS: &[&str] = &[
+    "set_speaker_volume", "get_speaker_volume", "get_battery_status", "music_control", "play_music", "schedule",
+    "set_lamp", "show_mood", "show_eyes", "end_conversation", "not_for_me", "get_context", "get_time",
+];
+const CHILD_DENIED: &str = "Это нельзя по детскому режиму. Ничего не выполняй, предложи позвать взрослого.";
+const CHILD_NOTE: &str = "\n\nС тобой говорит ребёнок. Говори простыми словами, без страшного и взрослых тем. Про покупки, адреса, пароли и деньги отвечай: «спроси у взрослых». Сказку рассказывай охотно.";
+const CHILD_NIGHT: &str = " Сейчас ночь: мягко предложи спать, музыку не включай.";
+
+/// Можно ли ребёнку этот инструмент. Ночью музыку не включаем.
+fn child_allows(name: &str, night: bool) -> bool {
+    CHILD_TOOLS.contains(&name) && !(night && name == "play_music")
 }
 
 static DEFS: LazyLock<Value> = LazyLock::new(|| serde_json::from_str(include_str!("tooldefs.json")).unwrap());
@@ -63,6 +82,7 @@ pub type StopIntentVerifier = Arc<dyn Fn(String) -> crate::plugins::BoxFut<Resul
 
 #[derive(Clone)]
 pub struct VoiceSessionContext {
+    pub wake_phrase: String,
     pub close_after_reply: Arc<dyn Fn() + Send + Sync>,
     pub stop_session: Arc<dyn Fn() + Send + Sync>,
     pub stop_requested: Arc<std::sync::atomic::AtomicBool>,
@@ -455,6 +475,15 @@ impl Tools {
 
     pub fn has_voice_session(&self) -> bool {
         self.session_ctx.lock().unwrap().is_some()
+    }
+
+    /// Предел громкости, если голосовой разговор начал уверенно узнанный ребёнок.
+    /// Просьбы из чата и Telegram (и любые вне голосового разговора) не ограничиваются.
+    pub(crate) fn child_limit(&self) -> Option<i64> {
+        if ASKED.try_with(|_| ()).is_ok() || !self.has_voice_session() {
+            return None;
+        }
+        self.store.dialog_speaker().and_then(|m| m.child_limit())
     }
 
     pub async fn wait_session_speaker(&self, timeout: Duration) -> Option<crate::bio::SpeakerMatch> {
@@ -946,9 +975,14 @@ impl Tools {
 
     /// Текст для инструкций бэкенда: время, устройства с возможностями, сценарии с фразами.
     pub async fn context(&self) -> String {
+        let child = match self.child_limit() {
+            Some(_) if self.store.is_night() => format!("{CHILD_NOTE}{CHILD_NIGHT}"),
+            Some(_) => CHILD_NOTE.to_string(),
+            None => String::new(),
+        };
         let ctx_cfg = self.store.with(|s| s.context.clone());
         if ctx_cfg.dynamic_via_tool {
-            return self.static_meta_context(true).await;
+            return self.static_meta_context(true).await + &child;
         }
         let mut b = String::new();
         if ctx_cfg.include_time {
@@ -959,7 +993,7 @@ impl Tools {
             b += &self.smart_home_context().await;
         }
         b += &self.static_meta_context(!ctx_cfg.include_smart_home).await;
-        b
+        b + &child
     }
 
     pub async fn definitions(&self) -> Vec<Value> {
@@ -1081,6 +1115,9 @@ impl Tools {
             let desc = if phone_controls {
                 format!("Управлять плеером телефона по Bluetooth: «пауза», «продолжи», «дальше» (следующий трек), «предыдущий». {desc}")
             } else { desc.to_owned() };
+            let desc = if has_music {
+                format!("{desc} Уровни музыки и голоса (10–100%): «музыку тише», «говори громче», «громкость музыки 25%», «громкость голоса 30%». Короткое «тише» или «громче» передавай дословно. Для самой колонки используй set_speaker_volume.")
+            } else { desc };
             defs.push(json!({"type": "function", "name": "music_control",
                 "description": desc,
                 "parameters": {"type": "object", "properties": {
@@ -1150,6 +1187,10 @@ impl Tools {
         if self.store.with(|s| s.led.enabled && s.led.moods) && crate::led::moods_available() {
             defs.push(def("show_mood"));
         }
+        // Мини 2: глазки на часах по прямой просьбе показываем и тогда, когда анимация во время разговора выключена.
+        if self.store.with(|s| s.led.enabled) && crate::led::eyes_on_request_available() {
+            defs.push(def("show_eyes"));
+        }
         defs.extend(lamp_def(crate::led::lamps()));
         if let Some(access) = self.prompt_access() {
             defs.extend(self.host.tools_excluding(skip_plugin, Some(access.plugin())));
@@ -1158,8 +1199,17 @@ impl Tools {
             defs.extend(self.host.tools_except(skip_plugin));
         }
         defs.extend(self.mcp.iter().flat_map(|mcp| mcp.definitions()));
+        if !defs.iter().any(|d| d["name"] == "get_skill")
+            && let Some(skill) = self.host.skill_definition(skip_plugin, self.prompt_access().map(|a| a.plugin()))
+        {
+            defs.push(skill);
+        }
         if self.has_token() && self.use_ch("yandex") && self.has_catalog().await {
             defs.push(def("smart_home"));
+        }
+        if self.child_limit().is_some() {
+            let night = self.store.is_night();
+            defs.retain(|d| d["name"].as_str().is_some_and(|n| child_allows(n, night)));
         }
         defs
     }
@@ -1167,9 +1217,14 @@ impl Tools {
     /// Realtime models can call a tool before the destination at the end of
     /// the transcript arrives. Only the local command loop owns these actions.
     pub(crate) fn speaker_handles(&self, text: &str) -> bool {
+        self.speaker_handles_transcript(text, text)
+    }
+
+    pub(crate) fn speaker_handles_transcript(&self, original: &str, text: &str) -> bool {
         // В режиме с инструкциями локально обрабатывается только остановка.
         if self.prompt_access.is_some() { return false; }
         crate::stopwatch::parse(text, self.timers.as_ref().map(|tm| &tm.stopwatch)).is_some()
+            || (!original.trim_end().ends_with('?') && crate::speakervol::parse_volume_command(text).is_some())
             || crate::multiroom::house::matches(text)
             || self.local_vacuum_room(text)
             || crate::led::lamp_wanted(text)
@@ -1179,10 +1234,11 @@ impl Tools {
                 (s.native_timers || s.standalone_no_alice) && tm.matches_voice(text, &s.now())))
     }
 
-    /// Модель и локальный разбор слышат одну фразу. Для таймеров и ночника решаем, кто её выполняет,
-    /// иначе таймер ставится дважды. Возвращает готовый ответ модели, если команда уже у колонки.
+    /// Модель и локальный разбор слышат одну фразу. Возвращает готовый ответ модели,
+    /// если команда уже у колонки.
     pub(crate) async fn taken_by_speaker(&self, name: &str, args: &str) -> Option<String> {
-        if !matches!(name, "schedule" | "delayed_action" | "set_lamp") {
+        let volume = volume_tool(name, args);
+        if !volume && !matches!(name, "schedule" | "delayed_action" | "set_lamp") {
             return None;
         }
         let ctx = self.session_ctx.lock().unwrap().clone()?;
@@ -1197,8 +1253,12 @@ impl Tools {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             turn = (ctx.user_turn)();
         }
+        if volume && turn.text.trim_end().ends_with('?') {
+            return Some("Это вопрос. Громкость не менялась. Ответь без изменения настроек.".into());
+        }
+        let command = volume.then(|| fastcmd::command_for_phrase(&turn.text, &ctx.wake_phrase));
         let taken = (first.turn_id != 0 && turn.turn_id != first.turn_id)
-            || self.speaker_handles(&turn.text)
+            || self.speaker_handles_transcript(&turn.text, command.as_deref().unwrap_or(&turn.text))
             || (matches!(name, "schedule" | "delayed_action") && {
                 let key = serde_json::from_str::<Value>(args).unwrap_or_default().to_string();
                 !(ctx.claim_schedule)(key)
@@ -1230,10 +1290,39 @@ impl Tools {
         if self.prompt_denied() || (self.prompt_access.is_some() && matches!(name, "recall_conversation" | "edit_memory")) {
             return "Инструмент недоступен в этом разговоре.".into();
         }
-        if self.prompt_access.is_none() && self.session_ctx.lock().unwrap().as_ref().is_some_and(|c| crate::multiroom::house::matches(&(c.user_turn)().text)){
-            // Не «для другой колонки»: местный разбор берёт и свои команды, например «включи музыку»,
-            // а модель по такому ответу переспрашивала, какую колонку включить (#464).
-            return "Команду обрабатывает колонка. Не повторяй действие, не переспрашивай и не озвучивай подтверждение.".into()
+        let a: Value = serde_json::from_str(args).unwrap_or(Value::Null);
+        let transcript = if self.prompt_access.is_none() {
+            self.session_ctx.lock().unwrap().as_ref().map(|ctx| (ctx.user_turn.clone(), ctx.wake_phrase.clone()))
+        } else {
+            None
+        };
+        if let Some((user_turn, wake_phrase)) = transcript {
+            let mut turn = user_turn();
+            let command = if waits_for_music_request(name, &a) {
+                // Вызов плеера может прийти ещё до первых слов расшифровки.
+                let mut first = turn.turn_id;
+                for _ in 0..32 {
+                    if !turn.text.is_empty() && (turn.user_finalized || turn.turn_complete
+                        || turn.since_last_user_chunk >= Duration::from_millis(750)) { break; }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    turn = user_turn();
+                    if first == 0 {
+                        first = turn.turn_id;
+                    } else if turn.turn_id != first {
+                        return "Реплика уже сменилась.".into();
+                    }
+                }
+                fastcmd::command_for_phrase(&turn.text, &wake_phrase)
+            } else {
+                turn.text
+            };
+            if crate::multiroom::house::matches(&command) {
+                return "Команду обрабатывает колонка. Не повторяй действие, не переспрашивай и не озвучивай подтверждение.".into();
+            }
+        }
+        let child = self.child_limit();
+        if child.is_some() && !child_allows(name, self.store.is_night()) {
+            return CHILD_DENIED.into();
         }
         if name.ends_with("telegram_send") && crate::multiroom::house::linked() {
             let ctx = self.session_ctx.lock().unwrap().clone();
@@ -1259,9 +1348,14 @@ impl Tools {
                 }
             }
         }
-        let a: Value = serde_json::from_str(args).unwrap_or(Value::Null);
         if let Some(mcp) = &self.mcp && let Some(reply) = mcp.call(name, &a).await {
             return reply;
+        }
+        if name == "get_skill" {
+            let initiator = self.prompt_access().map(|a| a.plugin());
+            if !self.host.tools_excluding(skip_plugin, initiator).iter().any(|d| d["name"] == name) {
+                return self.host.read_skill(skip_plugin, initiator, a["id"].as_str().unwrap_or(""));
+            }
         }
         if name == "get_battery_status" && crate::hardware::has_battery() {
             return tokio::task::spawn_blocking(crate::hardware::battery_status).await
@@ -1290,7 +1384,10 @@ impl Tools {
             let Some(level) = a["level"].as_i64().filter(|n| (0..=10).contains(n)) else {
                 return "Выберите целый уровень громкости от 0 до 10.".into();
             };
+            let capped = child.is_some_and(|max| level > max);
+            let level = child.map_or(level, |max| level.min(max));
             return match tokio::task::spawn_blocking(move || crate::speakervol::set_volume_verified(level)).await {
+                Ok(Ok(applied)) if capped => format!("Громкость колонки {applied} из 10, больше в детском режиме нельзя."),
                 Ok(Ok(applied)) => format!("Громкость колонки {applied} из 10."),
                 Ok(Err(err)) => format!("Не удалось изменить громкость: {err}"),
                 Err(_) => "Не удалось изменить громкость.".into(),
@@ -1353,6 +1450,17 @@ impl Tools {
                     None => "Выключено. Скажи коротко.".into(),
                 },
                 Err(why) => format!("Не получилось: {why}."),
+            };
+        }
+        if name == "show_eyes" {
+            let wanted = field("mood");
+            let Some(mood) = (if wanted.trim().is_empty() { Some(crate::led_face::Mood::Kind) } else { crate::led_face::Mood::parse(&wanted) }) else {
+                return "Неизвестное настроение. Доступны: angry, kind, meh, happy, sad, surprised, love, laugh, sleepy.".into();
+            };
+            let seconds = a.get("seconds").and_then(Value::as_f64).unwrap_or(6.0).clamp(2.0, 12.0);
+            return match crate::led::show_eyes(mood, Duration::from_secs_f64(seconds)) {
+                Ok(()) => "Глазки на часах показаны. Скажи об этом одной короткой фразой.".into(),
+                Err(why) => format!("Глазки не показаны: {why}. Скажи это коротко."),
             };
         }
         if name == "show_mood" {
@@ -1456,13 +1564,8 @@ impl Tools {
                 return control(text.clone()).await;
             }
             let normalized = normalize_play_music_query(&q, user_text.as_deref());
-            if self.prompt_access.is_none() && normalized != q
-                && let Some(u) = user_text.as_deref()
-            {
-                log::info!(
-                    "play_music: модель передала «{q}», но пользователь сказал «{}» — уточняю запрос («{normalized}»)",
-                    crate::plugins::clip(u, 80)
-                );
+            if normalized != q && user_text.is_some() {
+                log::info!("play_music: уточнён запрос");
             }
             let src = field("source");
             let mut source = (!src.is_empty()).then_some(src);
@@ -1479,7 +1582,7 @@ impl Tools {
                 && let Some(drop_source) = guessed_music(&self.host.music_providers(), &normalized, user)
             {
                 if self.prompt_access.is_none() {
-                    log::info!("play_music: попросили просто музыку, а модель передала «{normalized}» — включаю основной источник");
+                    log::info!("play_music: выбран основной источник");
                 }
                 normalized = if crate::music::split_shuffle_suffix(&normalized).1 {
                     "музыка вперемешку".into()
@@ -1524,6 +1627,13 @@ impl Tools {
             if c.is_empty() {
                 return "Не понял команду для музыки.".into();
             }
+            if let Some(control) = &self.music_fast
+                && matches!(crate::speakervol::parse_volume_command(&c),
+                    Some(crate::speakervol::VolumeAction::Channel(_) | crate::speakervol::VolumeAction::Step(_)))
+                && let Some(answer) = self.music_call(control(c.clone())).await
+            {
+                return answer;
+            }
             let mut user_text = ASKED.try_with(String::clone).ok();
             let requested_stop = crate::music::command(&c).is_some_and(|(op, _, _)| op == "stop");
             if user_text.is_none() {
@@ -1562,13 +1672,8 @@ impl Tools {
                 return "Уточни, как изменить порядок треков, оставив музыку играть.".into();
             }
             let normalized = normalize_music_control_command(&c, user_text.as_deref());
-            if self.prompt_access.is_none() && normalized != c
-                && let Some(u) = user_text.as_deref()
-            {
-                log::info!(
-                    "music_control: модель передала «{c}», но пользователь сказал «{}» без «назад» — перематываю вперёд («{normalized}»)",
-                    crate::plugins::clip(u, 80)
-                );
+            if normalized != c && user_text.is_some() {
+                log::info!("music_control: уточнено направление");
             }
             let reply = self.music_call(m(normalized)).await;
             // Короткая просьба «останови музыку» — это и конец разговора: возвращаться к прежней теме незачем.
@@ -1666,12 +1771,7 @@ impl Tools {
                 || snap.since_last_user_chunk > Duration::from_secs(15)
                 || fastcmd::has_stop_negation(&snap.text)
             {
-                if self.prompt_access.is_none() {
-                    log::info!(
-                        "end_conversation отклонён (turn={}, turns={}, complete={}, text=«{}»)",
-                        snap.turn_id, snap.user_turns, snap.turn_complete, crate::plugins::clip(&snap.text, 120)
-                    );
-                }
+                log::info!("end_conversation отклонён");
                 return DENIED.into();
             }
             let approved = if fastcmd::has_user_stop_intent(&snap.text) {
@@ -1702,17 +1802,12 @@ impl Tools {
             };
             if self.prompt_denied() { return "Разрешение на разговор отозвано.".into(); }
             if approved {
-                if self.prompt_access.is_none() {
-                    log::info!("end_conversation подтверждён по реплике пользователя: «{}»", crate::plugins::clip(&snap.text, 120));
-                }
+                log::info!("end_conversation подтверждён");
                 ctx.stop_requested.store(true, std::sync::atomic::Ordering::SeqCst);
                 (ctx.stop_session)();
                 return "Разговор остановлен по просьбе пользователя. Молчи.".into();
             }
-            if self.prompt_access.is_none() {
-                log::info!("end_conversation отклонён: реплика пользователя «{}» не содержит просьбы остановиться",
-                    crate::plugins::clip(&snap.text, 120));
-            }
+            log::info!("end_conversation отклонён, просьба остановиться не подтверждена");
             return DENIED.into();
         }
         if name == "review_current_wake" {
@@ -1827,11 +1922,8 @@ impl Tools {
                         sched_args["kind"]=json!("alarm");
                     }
                 }
-                if normalize_schedule_args(&mut sched_args, user_text.as_deref()) && self.prompt_access.is_none() {
-                    log::info!(
-                        "schedule: перенаправляю ошибочный set_timer → set_alarm (фраза: «{}»)",
-                        crate::plugins::clip(user_text.as_deref().unwrap_or(""), 80)
-                    );
+                if normalize_schedule_args(&mut sched_args, user_text.as_deref()) {
+                    log::info!("schedule: set_timer → set_alarm");
                 }
                 let (now, alarm_button_only) = self.store.with(|s| (s.now(), s.alarm_button_only));
                 let default_dismiss = if alarm_button_only {
@@ -1921,7 +2013,6 @@ impl Tools {
             return match tokio::task::spawn_blocking(move || crate::alice::text(&c2, !alice_responds)).await.unwrap_or_else(|e| Err(e.to_string())) {
                 Err(e) => format!("Алиса недоступна: {e}"),
                 Ok(()) => {
-                    if self.prompt_access.is_none() { log::info!("инструмент: «{cmd}» → Алисе"); }
                     if alice_responds {
                         "Команда передана. Алиса ответит своим голосом. Не утверждай, что команда выполнена.".into()
                     } else {
@@ -1949,9 +2040,6 @@ impl Tools {
                 self.host.call_tool_by(name, &args, speaker.as_ref(), turn.as_ref()).await
             };
             if let Some(res) = result {
-                if self.prompt_access.is_none() {
-                    log::info!("инструмент плагина {name} → {}", crate::plugins::clip(&res, 200));
-                }
                 if name == "get_weather" {
                     crate::led::show_weather_text(&res);
                 }
@@ -2119,6 +2207,12 @@ fn guessed_music(providers: &[crate::plugins::MusicProvider], query: &str, user:
         return Some(crate::music::match_source_hint(providers, user).is_none());
     }
     (wave && !user.trim().is_empty() && !fastcmd::norm_text(user).contains("волн")).then_some(false)
+}
+
+fn waits_for_music_request(name: &str, args: &Value) -> bool {
+    name == "play_music" || (name == "alice_command" && args["command"].as_str().is_some_and(|command| {
+        fastcmd::alice_music_request(&fastcmd::strip_lead(&fastcmd::norm_text(command)))
+    }))
 }
 
 /// Источник по умолчанию — Алиса: плагин нужен, только если его назвали, дали ссылку
@@ -2295,6 +2389,7 @@ mod tests {
         wake: Option<ActiveWake>,
     ) -> VoiceSessionContext {
         VoiceSessionContext {
+            wake_phrase: String::new(),
             close_after_reply,
             stop_session: Arc::new(|| {}),
             stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2362,6 +2457,77 @@ mod tests {
             assert_eq!(tools.call("music_control", r#"{"command":"выключи музыку"}"#).await, "выключи музыку");
             assert!(t0.elapsed() < Duration::from_millis(50), "text={text:?} unexpectedly waited {:?}", t0.elapsed());
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn plugin_skill_is_inline_scoped_and_revocable() {
+        let dir = std::env::temp_dir().join(format!("jarvis-skills-{}", crate::settings::rand_hex(6)));
+        let path = dir.join("plugins/demo");
+        let skill = path.join("skills/music");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(path.join("plugin.json"), json!({
+            "id":"demo","name":"Demo","kind":"lua","category":"fun","main":"main.lua","permissions":["tools","tools.skills"]
+        }).to_string()).unwrap();
+        std::fs::write(path.join("main.lua"), r#"return {tools={{name="mix_queue", description="shuffle",
+            parameters={type="object",properties={}},handler=function() return "ok" end}}}"#).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: music\ndescription: Управление музыкой и очередью\n---\nПеремешивание — mix_queue\n\n## Примеры\nDetailed example").unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        let tools = Tools::new(host.clone(), store);
+        let (_, defs) = tools.prepare().await;
+        let d = defs.iter().find(|d| d["name"] == "get_skill").unwrap();
+        assert!(d["description"].as_str().unwrap().contains("demo/music — Управление музыкой и очередью\nПеремешивание — mix_queue"));
+        assert!(!d.to_string().contains("Detailed example"));
+        let args = r#"{"id":"demo/music"}"#;
+        assert!(tools.call("get_skill", args).await.contains("Detailed example"));
+        assert!(!tools.call("get_skill", r#"{"id":"../demo/music"}"#).await.contains("Detailed example"));
+        assert!(host.skill_definition(None, Some("demo")).is_none());
+        assert!(!tools.prepare_except(Some("demo")).await.1.iter().any(|d| d["name"]=="get_skill"));
+        assert!(!tools.call_except("get_skill", args, Some("demo")).await.contains("Detailed example"));
+        host.stop("demo").await;
+        assert!(!tools.call("get_skill", args).await.contains("Detailed example"));
+        assert!(!tools.prepare().await.1.iter().any(|d| d["name"]=="get_skill"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn existing_skill_tool_keeps_its_name_and_calls_when_a_guide_appears_and_leaves() {
+        let dir = std::env::temp_dir().join(format!("jarvis-skills-existing-{}", crate::settings::rand_hex(6)));
+        for (id, name, permissions) in [
+            ("old", "get_skill", vec!["tools"]),
+            ("demo", "mix_queue", vec!["tools", "tools.skills"]),
+        ] {
+            let path = dir.join("plugins").join(id);
+            let folder = path.join("skills").join(id);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(path.join("plugin.json"), json!({
+                "id":id,"name":id,"kind":"lua","category":"fun","main":"main.lua","permissions":permissions
+            }).to_string()).unwrap();
+            let lua = r#"return {tools={{name="TOOL",description="existing",parameters={type="object",
+                properties={}},handler=function() return "original" end}}}"#;
+            std::fs::write(path.join("main.lua"), lua.replace("TOOL", name)).unwrap();
+            std::fs::write(folder.join("SKILL.md"),
+                format!("---\nname: {id}\ndescription: example\n---\nPrivate guide")).unwrap();
+        }
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        let tools = Tools::new(host.clone(), store);
+        assert!(host.inner.lock().unwrap().plugins["old"].manifest.skills.is_empty());
+        for _ in 0..2 {
+            let defs = tools.definitions().await;
+            let mut selected = defs.iter().filter(|d| d["name"] == "get_skill");
+            assert_eq!(selected.next().unwrap()["description"], "existing");
+            assert!(selected.next().is_none());
+            assert_eq!(tools.call("get_skill", "{}").await, "original");
+            host.stop("demo").await;
+        }
+        host.stop_all().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2511,6 +2677,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_volume_has_one_owner_even_if_the_model_picks_the_wrong_tool() {
+        let dir = std::env::temp_dir().join(format!("jarvis-live-volume-{}", crate::settings::rand_hex(6)));
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let tools = Tools::new(Host::new(dir.clone(), crate::plugins::Hooks::default()), store);
+        let dialog = Arc::new(crate::session::Dialog::new(Arc::new(crate::journal::Journal::default()), "ChatGPT", ""));
+        let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+        ctx.wake_phrase = "Робот".into();
+        ctx.user_turn = { let d = dialog.clone(); Arc::new(move || d.user_turn_snapshot()) };
+        let _guard = tools.enter_voice_session(ctx);
+        for text in ["Робот, сделай потише", "говори громче", "громкость музыки 25 процентов"] {
+            dialog.on_streamed_user_final(text);
+            assert!(tools.taken_by_speaker("set_speaker_volume", r#"{"level":3}"#).await.is_some());
+            assert!(tools.taken_by_speaker("music_control", r#"{"command":"тише"}"#).await.is_some());
+            dialog.finish_for_readback();
+        }
+        assert!(!tools.speaker_handles("какая громкость музыки?"));
+        let question = "Робот, громкость музыки 25 процентов?";
+        dialog.on_streamed_user_final(question);
+        assert!(!tools.speaker_handles_transcript(question, &fastcmd::command_for_phrase(question, "Робот")));
+        assert!(tools.taken_by_speaker("set_speaker_volume", r#"{"level":3}"#).await.unwrap().contains("вопрос"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn timer_is_set_once_when_the_speaker_or_the_model_already_took_it() {
         let dir = std::env::temp_dir().join(format!("jarvis-claim-{}", crate::settings::rand_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2550,8 +2740,73 @@ mod tests {
     }
 
     #[test]
+    fn only_music_start_waits_for_the_transcript() {
+        assert!(waits_for_music_request("play_music", &json!({})));
+        assert!(waits_for_music_request("alice_command", &json!({"command":"Включи мою музыку!"})));
+        for command in ["стоп", "поставь музыку на паузу", "включи свет", "поставь таймер на минуту"] {
+            assert!(!waits_for_music_request("alice_command", &json!({"command":command})), "{command}");
+        }
+        assert!(!waits_for_music_request("music_control", &json!({"command":"стоп"})));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_music_tool_does_not_follow_the_next_turn() {
+        let dir = std::env::temp_dir().join(format!("jarvis-music-turn-{}", crate::settings::rand_hex(6)));
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let tools = Tools::new(Host::new(dir.clone(), crate::plugins::Hooks::default()), store);
+        let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+        let empty = ctx.user_turn.clone();
+        let start = tokio::time::Instant::now();
+        ctx.user_turn = Arc::new(move || {
+            let mut turn = empty();
+            if start.elapsed() >= Duration::from_millis(100) {
+                turn.turn_id = 2;
+                turn.text = "стоп".into();
+                turn.user_finalized = true;
+            } else if start.elapsed() >= Duration::from_millis(50) {
+                turn.turn_id = 1;
+            }
+            turn
+        });
+        let _guard = tools.enter_voice_session(ctx);
+        assert_eq!(tools.call("play_music", "{}").await, "Реплика уже сменилась.");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_music_tool_leaves_personal_music_to_the_speaker() {
+        let dir = std::env::temp_dir().join(format!("jarvis-music-tool-{}", crate::settings::rand_hex(6)));
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let tools = Tools::new(host, store);
+        let dialog = Arc::new(crate::session::Dialog::new(
+            Arc::new(crate::journal::Journal::default()), "gemini", "",
+        ));
+        let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+        ctx.wake_phrase = "компьютер".into();
+        ctx.user_turn = { let dialog = dialog.clone(); Arc::new(move || dialog.user_turn_snapshot()) };
+        let _guard = tools.enter_voice_session(ctx);
+
+        dialog.on_user("Компьютер, включи мою");
+        let (reply, ()) = tokio::join!(
+            tools.call("play_music", r#"{"query":"музыка","source":"youtube"}"#),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                dialog.on_streamed_user_final("Компьютер, включи мою музыку");
+            },
+        );
+        assert!(reply.starts_with("Команду обрабатывает колонка."), "{reply}");
+
+        dialog.finish_for_readback();
+        dialog.on_streamed_user_final("включи мою музыку на ютубе");
+        let explicit = tools.call("play_music", r#"{"query":"мои лайки","source":"youtube"}"#).await;
+        assert!(!explicit.starts_with("Команду обрабатывает колонка."), "{explicit}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn defs_load() {
-        for n in ["get_battery_status", "home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "get_context", "get_time", "review_current_wake", "not_for_me", "end_conversation", "schedule", "bluetooth", "show_mood", "set_lamp", "delayed_action"] {
+        for n in ["get_battery_status", "home_assistant", "xiaomi_home", "smart_life", "alice_command", "smart_home", "recall_conversation", "edit_memory", "get_context", "get_time", "review_current_wake", "not_for_me", "end_conversation", "schedule", "bluetooth", "show_mood", "show_eyes", "set_lamp", "delayed_action"] {
             assert_eq!(super::def(n)["name"], n, "{n}");
         }
         // Вопрос о громкости не должен её менять (#417): у чтения нет параметров, у установки уровень обязателен.
@@ -2768,6 +3023,7 @@ mod tests {
         let verifier_result = Arc::new(Mutex::new(Ok(false)));
 
         let _guard = tools.enter_voice_session(VoiceSessionContext {
+            wake_phrase: String::new(),
             close_after_reply: Arc::new(|| {}),
             stop_session: {
                 let sf = stop_fired.clone();
@@ -3059,6 +3315,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn child_talk_offers_only_safe_tools() {
+        let dir = std::env::temp_dir().join(format!("jarvis-child-tools-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        // Без Алисы у модели есть Bluetooth: ребёнку его не дают.
+        store.update(|s| -> Result<(), std::io::Error> { s.standalone_no_alice = true; Ok(()) }).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let tools = Tools::new(host, store.clone());
+        let names = |defs: Vec<Value>| defs.iter().filter_map(|d| d["name"].as_str().map(str::to_owned)).collect::<Vec<_>>();
+        let kid = crate::bio::SpeakerMatch { id: "vp1".into(), name: "Маша".into(), score: 0.95, confident: true, child: 5, ..Default::default() };
+        // Вне голосового разговора ребёнок как все.
+        store.set_dialog_speaker(Some(kid.clone()));
+        assert!(names(tools.definitions().await).contains(&"bluetooth".to_string()));
+        assert!(!tools.context().await.contains("ребёнок"));
+
+        let _guard = tools.enter_voice_session(VoiceSessionContext {
+            wake_phrase: String::new(),
+            close_after_reply: Arc::new(|| {}),
+            stop_session: Arc::new(|| {}),
+            stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            user_turn: Arc::new(|| crate::session::UserTurnSnapshot {
+                recent: Vec::new(),
+                turn_id: 1,
+                text: "включи блютус".into(),
+                user_turns: 1,
+                turn_complete: false,
+                user_finalized: true,
+                since_last_user_chunk: Duration::ZERO,
+                has_recent_input: true,
+            }),
+            claim_schedule: Arc::new(|_| true),
+            verify_stop_intent: None,
+            not_called: None,
+            called: None,
+            wake: None,
+            speaker: None,
+        });
+        store.set_dialog_speaker(None);
+        let all = names(tools.definitions().await);
+        assert!(all.contains(&"bluetooth".to_string()), "{all:?}");
+        // Взрослый, гость и неуверенно узнанный ребёнок видят всё, как раньше.
+        for other in [None, Some(crate::bio::SpeakerMatch { child: 0, ..kid.clone() }), Some(crate::bio::SpeakerMatch { confident: false, ..kid.clone() })] {
+            store.set_dialog_speaker(other.clone());
+            assert_eq!(names(tools.definitions().await), all, "{other:?}");
+            assert!(!tools.context().await.contains("ребёнок"));
+        }
+        store.set_dialog_speaker(Some(kid.clone()));
+        let child = names(tools.definitions().await);
+        assert!(child.contains(&"set_speaker_volume".to_string()) && child.contains(&"end_conversation".to_string()), "{child:?}");
+        assert!(child.iter().all(|n| CHILD_TOOLS.contains(&n.as_str())), "{child:?}");
+        assert!(!child.contains(&"bluetooth".to_string()));
+        assert!(tools.context().await.contains("С тобой говорит ребёнок"));
+        // Инструмент из старой истории модель всё равно может позвать — отказ.
+        assert_eq!(tools.call("bluetooth", r#"{"enable":true}"#).await, CHILD_DENIED);
+        assert_eq!(tools.call("alice_command", r#"{"command":"купи слона"}"#).await, CHILD_DENIED);
+        assert_eq!(tools.call("telegram_send", r#"{"text":"привет"}"#).await, CHILD_DENIED);
+        // Просьба из чата или Telegram во время детского разговора не ограничена.
+        let chat = ASKED.scope(String::new(), async { names(tools.definitions().await) }).await;
+        assert_eq!(chat, all);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn child_tools_follow_the_night() {
+        assert!(child_allows("play_music", false) && !child_allows("play_music", true));
+        assert!(child_allows("music_control", true) && child_allows("set_speaker_volume", true));
+        for name in ["alice_command", "smart_home", "home_assistant", "xiaomi_home", "smart_life", "home_control",
+            "speaker_scenario", "bluetooth", "delayed_action", "edit_memory", "recall_conversation", "ask_gemini_agent", "review_current_wake"] {
+            assert!(!child_allows(name, false), "{name}");
+        }
+    }
+
+    #[tokio::test]
     async fn play_music_forwards_explicit_account_and_speaker_fallback() {
         let dir = std::env::temp_dir().join(format!("jarvis-ym-tool-{}", crate::settings::rand_hex(6)));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3086,8 +3415,10 @@ mod tests {
             memory: true,
             auto_assistant: false,
             character: String::new(),
+            child: 0,
         }));
         let _guard = tools.enter_voice_session(VoiceSessionContext {
+            wake_phrase: String::new(),
             close_after_reply: Arc::new(|| {}),
             stop_session: Arc::new(|| {}),
             stop_requested: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -3176,7 +3507,7 @@ mod tests {
         store.set_dialog_voice_active(true);
         let speaker = crate::bio::SpeakerMatch {
             id: "a".into(), name: "А".into(), profile_id: "main".into(), score: 0.95,
-            confident: true, memory: true, auto_assistant: false, character: String::new(),
+            confident: true, memory: true, auto_assistant: false, character: String::new(), child: 0,
         };
         for (who, expected) in [
             (None, None),

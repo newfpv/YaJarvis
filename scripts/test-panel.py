@@ -310,6 +310,563 @@ class Fixture:
         return route.fulfill(json=self.routes.get(path, {}))
 
 
+def check_wifi_manager(browser, width):
+    """Saved-network operations and reconnect are entirely synthetic here."""
+    fixture = Fixture()
+    mobile = width <= 860
+    page = browser.new_page(viewport=dict(width=width, height=840), has_touch=mobile,
+                            is_mobile=mobile, service_workers="block")
+    page.set_default_timeout(8000)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    wifi = dict(
+        status=dict(supported=True, connected=True, id=4, ssid="Дом", ip="192.0.2.10",
+                    bssid="02:00:00:00:00:04", state="COMPLETED"),
+        networks=[dict(id=4, ssid="Дом", current=True, disabled=False, bssid="02:00:00:00:00:04"),
+                  dict(id=5, ssid="Дом", current=False, disabled=True, bssid="02:00:00:00:00:05"),
+                  dict(id=6, ssid="Дом", current=False, disabled=False, bssid="02:00:00:00:00:06"),
+                  dict(id=7, ssid="Дом", current=False, disabled=False, bssid="02:00:00:00:00:07"),
+                  dict(id=9, ssid="Гости", current=False, disabled=False, bssid="any"),
+                  dict(id=11, ssid="", current=False, disabled=False, bssid="any"),
+                  dict(id=12, ssid="", current=False, disabled=True, bssid="02:00:00:00:00:AB")],
+        manager_supported=True, revision="r1", operation=None,
+    )
+    fixture.routes["/api/state"]["speaker"].update(local_domain="speaker.local", panel_port=8080)
+    mutations = []
+    offline = False
+    lose_select_reply = False
+    serial = 0
+
+    def intercept(route):
+        nonlocal offline, lose_select_reply, serial
+        req = route.request
+        url = urlparse(req.url)
+        path = url.path
+        if url.hostname != "panel.test" or not path.startswith("/api/wifi"):
+            return fixture.intercept(route)
+        assert req.headers["x-jarvis"] == "1"
+        if path == "/api/wifi" and req.method == "GET":
+            if offline:
+                return route.abort()
+            return route.fulfill(json=wifi)
+        body = req.post_data_json if req.post_data else None
+        mutations.append((req.method, path, body))
+        if path == "/api/wifi/select" and req.method == "POST":
+            assert body["revision"] == wifi["revision"]
+            target = next(n for n in wifi["networks"] if n["id"] == body["id"])
+            assert not target["current"]
+            serial += 1
+            wifi["operation"] = dict(id=serial, kind="select", target_id=target["id"],
+                                     target_ssid=target["ssid"], phase="connecting", ip="",
+                                     remaining_seconds=90, error="")
+            if lose_select_reply:
+                lose_select_reply = False
+                offline = True
+                return route.abort()
+            return route.fulfill(status=202, json=dict(ok=True, operation=wifi["operation"]))
+        if path == f"/api/wifi/operation/{serial}/confirm" and req.method == "POST":
+            assert body is None and wifi["operation"]["phase"] == "awaiting_confirmation"
+            assert wifi["status"]["id"] == wifi["operation"]["target_id"]
+            wifi["operation"].update(phase="confirmed", remaining_seconds=0)
+            return route.fulfill(json=dict(ok=True, operation=wifi["operation"]))
+        if path == f"/api/wifi/operation/{serial}/cancel" and req.method == "POST":
+            assert body is None
+            wifi["operation"].update(phase="rolling_back")
+            return route.fulfill(json=dict(ok=True, operation=wifi["operation"]))
+        if path == "/api/wifi/4" and req.method == "DELETE":
+            assert body == dict(revision=wifi["revision"], confirm=True)
+            assert wifi["status"]["id"] != 4
+            wifi["networks"] = [n for n in wifi["networks"] if n["id"] != 4]
+            return route.fulfill(json=dict(ok=True))
+        if path == "/api/wifi/setup/start" and req.method == "POST":
+            return route.fulfill(json=dict(ok=True, ssid="YaJarvis-Setup"))
+        raise AssertionError((req.method, path))
+
+    page.route("**/*", intercept)
+    page.goto(ORIGIN + "/speaker#bluetooth")
+    manager = page.locator(".wifi-manager")
+    expect(manager.locator("#wifi-current")).to_contain_text("IPv4: 192.0.2.10")
+    expect(manager.locator(".profile")).to_have_count(7)
+    group = manager.locator('[data-network-group="Дом"]')
+    expect(group.locator("summary")).to_contain_text("Профилей: 4")
+    expect(manager.locator('[data-network-id="9"]')).to_be_visible()  # singleton stays simple
+    hidden_group = manager.locator('[data-network-group=""]')
+    expect(hidden_group.locator("summary")).to_contain_text("Скрытая сеть")
+    expect(hidden_group.locator("summary")).to_contain_text("Профилей: 2")
+    hidden_group.locator("summary").click()
+    expect(hidden_group.locator('[data-network-id="11"]')).to_be_visible()
+    expect(hidden_group.locator('[data-network-id="12"]')).to_contain_text("02:00:00:00:00:AB")
+    hidden_group.locator("summary").click()
+    expect(group.locator("summary")).to_contain_text("Текущая")
+    expect(group).not_to_have_attribute("open", "")
+    expect(group.locator('[data-network-id="4"]')).not_to_be_visible()
+    group.locator("summary").click()
+    expect(group.locator('[data-network-id="4"]')).to_be_visible()
+    current = manager.locator('[data-network-id="4"]')
+    target = manager.locator('[data-network-id="5"]')
+    other = manager.locator('[data-network-id="9"]')
+    expect(current).to_contain_text("Текущая")
+    expect(target).to_contain_text("Отключена")
+    expect(current).to_contain_text("02:00:00:00:00:04")
+    expect(target).to_contain_text("02:00:00:00:00:05")
+    expect(current.get_by_role("button", name="Подключить сейчас", exact=False)).to_be_disabled()
+    expect(current.get_by_role("button", name="Забыть", exact=False)).to_be_disabled()
+    expect(manager.locator('input[type="password"]')).to_have_count(0)
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
+
+    # Malformed profile data fails closed instead of silently grouping non-string SSIDs/BSSIDs.
+    for key, invalid in (("ssid", 42), ("bssid", "not-a-bssid")):
+        previous = wifi["networks"][1][key]
+        wifi["networks"][1][key] = invalid
+        manager.locator("#wifi-refresh").click()
+        expect(manager.locator("#wifi-current")).to_contain_text("Не удалось проверить сохранённые профили")
+        expect(group.locator("summary")).to_contain_text("Была текущей")
+        expect(current).to_contain_text("Была текущей")
+        expect(target.get_by_role("button", name="Подключить сейчас", exact=False)).to_be_disabled()
+        expect(target.get_by_role("button", name="Забыть", exact=False)).to_be_disabled()
+        assert not mutations
+        wifi["networks"][1][key] = previous
+        manager.locator("#wifi-refresh").click()
+        expect(group.locator("summary")).to_contain_text("Текущая")
+
+    # Duplicate SSID uses stable profile ID and the explicitly disabled target
+    # requires a user acknowledgement before any mutation.
+    switch = target.get_by_role("button", name="Подключить сейчас", exact=False)
+    switch.click()
+    dialog = page.locator("dialog.ask[open]")
+    expect(dialog).to_contain_text("профиль 5")
+    expect(dialog).to_contain_text("временно включён")
+    expect(dialog).to_contain_text("IP колонки может измениться")
+    dialog.locator("[data-no]").click()
+    assert not mutations
+    switch.click()
+    dialog.locator("[data-yes]").click()
+    expect(manager.locator("#wifi-operation")).to_have_attribute("data-phase", "connecting")
+    assert mutations == [("POST", "/api/wifi/select", dict(id=5, revision="r1"))]
+    expect(manager.locator("#wifi-ap")).to_be_disabled()
+    expect(other.get_by_role("button", name="Подключить сейчас", exact=False)).to_be_disabled()
+
+    # Simulated loss and reconnect: do not resend select or show a success.
+    offline = True
+    manager.locator("#wifi-refresh").click()
+    expect(manager.locator("#wifi-current")).to_contain_text("Нет связи")
+    expect(manager.locator("#wifi-current")).to_contain_text("Повторно переключать не нужно")
+    assert len(mutations) == 1
+    offline = False
+    wifi["operation"].update(phase="awaiting_confirmation", ip="198.51.100.27", remaining_seconds=70)
+    # The returned operation is pending, but current profile is still old.
+    manager.locator("#wifi-refresh").click()
+    expect(manager.locator("#wifi-confirm")).to_be_disabled()
+    wifi["status"].update(id=5, ssid="Дом", ip="198.51.100.28", bssid="02:00:00:00:00:05")
+    for n in wifi["networks"]:
+        n["current"] = n["id"] == 5
+    wifi["revision"] = "r2"
+    # Reload as on a newly reached address (same mock origin, new document).
+    page.reload()
+    expect(manager.locator("#wifi-current")).to_contain_text("IPv4: 198.51.100.28")
+    expect(group.locator("summary")).to_contain_text("Текущая")
+    group.locator("summary").click()
+    expect(manager.locator("#wifi-operation")).to_contain_text("70 с")
+    expect(manager.locator("#wifi-operation")).to_contain_text("198.51.100.27")
+    # A retained operation is only last-known data when GET fails. Hide the
+    # old address and timer and disable all mutations until a fresh GET.
+    offline = True
+    manager.locator("#wifi-refresh").click()
+    expect(manager.locator("#wifi-operation")).to_contain_text("Последнее известное состояние")
+    expect(manager.locator("#wifi-operation")).not_to_contain_text("198.51.100.27")
+    expect(manager.locator("#wifi-operation")).not_to_contain_text("70 с")
+    expect(manager.locator("#wifi-current")).not_to_contain_text("198.51.100.28")
+    expect(manager.locator("#wifi-confirm")).to_be_disabled()
+    expect(manager.locator("#wifi-cancel")).to_be_disabled()
+    expect(manager.locator("#wifi-ap")).to_be_disabled()
+    expect(manager).to_contain_text("5 нажатий кнопки микрофона")
+    assert len(mutations) == 1
+    offline = False
+    manager.locator("#wifi-refresh").click()
+    expect(manager.locator("#wifi-operation")).not_to_contain_text("Последнее известное состояние")
+    expect(manager.locator("#wifi-operation")).to_contain_text("198.51.100.27")
+    manager.locator("#wifi-confirm").click()
+    expect(manager.locator("#wifi-operation")).to_have_attribute("data-phase", "confirmed")
+    assert mutations[-1] == ("POST", "/api/wifi/operation/1/confirm", None)
+
+    # POST acceptance can be unknown if the station disconnects before its
+    # response. Read server status after reconnect, never submit it again.
+    lose_select_reply = True
+    other.get_by_role("button", name="Подключить сейчас", exact=False).click()
+    dialog.locator("[data-yes]").click()
+    expect(manager.locator("#wifi-current")).to_contain_text("Повторно переключать не нужно")
+    assert sum(m[1] == "/api/wifi/select" for m in mutations) == 2
+    offline = False
+    manager.locator("#wifi-refresh").click()
+    expect(manager.locator("#wifi-operation")).to_have_attribute("data-phase", "connecting")
+    # Cancel/rollback result is shown only when the server reports it.
+    manager.locator("#wifi-cancel").click()
+    expect(manager.locator("#wifi-operation")).to_have_attribute("data-phase", "rolling_back")
+    wifi["operation"].update(phase="rolled_back", error="Подтверждение отменено.", remaining_seconds=0)
+    manager.locator("#wifi-refresh").click()
+    expect(manager.locator("#wifi-operation")).to_have_attribute("data-phase", "rolled_back")
+    expect(manager.locator("#wifi-operation")).to_contain_text("Подтверждение отменено")
+    assert mutations[-1] == ("POST", "/api/wifi/operation/2/cancel", None)
+
+    # Forget is scoped to the noncurrent profile and requires confirmation.
+    expect(target.get_by_role("button", name="Забыть", exact=False)).to_be_disabled()
+    current.get_by_role("button", name="Забыть", exact=False).click()
+    expect(dialog).to_contain_text("профиль 4")
+    dialog.locator("[data-no]").click()
+    assert not any(m[0] == "DELETE" for m in mutations)
+    current.get_by_role("button", name="Забыть", exact=False).click()
+    dialog.locator("[data-yes]").click()
+    expect(current).to_have_count(0)
+    expect(group.locator("summary")).to_contain_text("Профилей: 3")
+    expect(target).to_be_visible()
+    assert mutations[-1] == ("DELETE", "/api/wifi/4", dict(revision="r2", confirm=True))
+
+    # Failed operation is not success; unknown current / no IP must block both
+    # saved-profile mutations even if the manager is supported.
+    wifi["operation"].update(phase="failed", error="Не удалось восстановить прежнюю сеть.")
+    wifi["status"].update(id=None, connected=False, ip="", state="DISCONNECTED")
+    manager.locator("#wifi-refresh").click()
+    expect(manager.locator("#wifi-operation")).to_have_attribute("data-phase", "failed")
+    expect(manager.locator("#wifi-operation")).to_contain_text("Не удалось восстановить прежнюю сеть")
+    expect(manager.locator("#wifi-current")).to_contain_text("Не подключено")
+    expect(other.get_by_role("button", name="Подключить сейчас", exact=False)).to_be_disabled()
+    expect(other.get_by_role("button", name="Забыть", exact=False)).to_be_disabled()
+    # Old read-only snapshots can omit BSSID; the new manager must not.
+    wifi.update(manager_supported=False, operation=None,
+                networks=[dict(id=20, ssid="Старый профиль", current=False, disabled=False)])
+    manager.locator("#wifi-refresh").click()
+    expect(manager.locator('[data-network-id="20"]')).to_contain_text("Старый профиль")
+    expect(manager.get_by_role("button", name="Подключить сейчас", exact=False)).to_have_count(0)
+    # Legacy/unsupported manager and empty list do not offer unsafe mutations.
+    wifi["networks"] = []
+    manager.locator("#wifi-refresh").click()
+    expect(manager).to_contain_text("На этой версии доступен просмотр")
+    expect(manager).to_contain_text("Сохранённых сетей нет")
+    expect(manager.get_by_role("button", name="Подключить сейчас", exact=False)).to_have_count(0)
+    manager.locator("#wifi-ap").click()
+    expect(dialog).to_contain_text("YaJarvis-Setup")
+    dialog.locator("[data-yes]").click()
+    expect(manager.locator("#wifi-ap")).to_be_enabled()
+    assert mutations[-1] == ("POST", "/api/wifi/setup/start", None)
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
+    assert not errors, errors
+    page.close()
+
+
+def check_wifi_add(browser, width):
+    """Direct add uses synthetic credentials and never retries a lost reply."""
+    fixture = Fixture()
+    mobile = width <= 860
+    page = browser.new_page(viewport=dict(width=width, height=840), has_touch=mobile,
+                            is_mobile=mobile, service_workers="block")
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    wifi = dict(status=dict(supported=True, connected=True, id=4, ssid="Дом", ip="192.0.2.10",
+                            bssid="02:00:00:00:00:04", state="COMPLETED"),
+                networks=[dict(id=4, ssid="Дом", current=True, disabled=False, bssid="any")],
+                manager_supported=True, add_supported=True, add_https_required=False, revision="r1", operation=None)
+    calls = []
+    offline = False
+    lose_add_reply = False
+    serial = 0
+    inconsistent_http = False
+    scans = [dict(ssid="Дом", secured=True, signal=-40, freq=2412),
+             dict(ssid="Новая", secured=True, signal=-50, freq=2412),
+             dict(ssid="Открытая", secured=False, signal=-65, freq=2412)]
+    def intercept(route):
+        nonlocal offline, lose_add_reply, serial
+        req = route.request
+        url = urlparse(req.url)
+        path = url.path
+        if url.hostname != "panel.test" or not path.startswith("/api/wifi"):
+            return fixture.intercept(route)
+        assert req.headers["x-jarvis"] == "1"
+        assert not url.query
+        if path == "/api/wifi" and req.method == "GET":
+            if offline:
+                return route.abort()
+            if url.scheme == "http" and "add_supported" in wifi:
+                return route.fulfill(json=dict(wifi, add_supported=inconsistent_http, add_https_required=not inconsistent_http))
+            return route.fulfill(json=wifi)
+        body = req.post_data_json if req.post_data else None
+        if path == "/api/wifi/scan" and req.method == "POST":
+            assert body is None
+            calls.append((path, None))
+            return route.fulfill(json=dict(networks=scans))
+        if path == "/api/wifi/connect" and req.method == "POST":
+            # No direct provisioning request is permitted over HTTP, even for an open network.
+            assert url.scheme == "https"
+            # Never keep the synthetic secret in test transcripts; check only its exact value here.
+            assert body["revision"] == wifi["revision"]
+            assert body["security"] in ("open", "wpa-psk")
+            assert body["psk"] == ("synthetic-only-123" if body["security"] == "wpa-psk" else "")
+            assert body["hidden"] is (body["ssid"] == "Скрытая")
+            calls.append((path, body["ssid"]))
+            serial += 1
+            wifi["operation"] = dict(id=serial, kind="add", target_id=None, target_ssid=body["ssid"],
+                                     phase="connecting", ip="", remaining_seconds=0, error="")
+            if lose_add_reply:
+                lose_add_reply = False
+                offline = True
+                return route.abort()
+            return route.fulfill(status=202, json=dict(ok=True, operation=wifi["operation"]))
+        if path == f"/api/wifi/operation/{serial}/confirm" and req.method == "POST":
+            assert body is None and wifi["status"]["id"] == wifi["operation"]["target_id"]
+            calls.append((path, None))
+            wifi["operation"].update(phase="confirmed", remaining_seconds=0)
+            return route.fulfill(json=dict(ok=True, operation=wifi["operation"]))
+        if path == f"/api/wifi/operation/{serial}/cancel" and req.method == "POST":
+            assert body is None
+            calls.append((path, None))
+            wifi["operation"].update(phase="rolling_back")
+            return route.fulfill(json=dict(ok=True, operation=wifi["operation"]))
+        raise AssertionError((req.method, path))
+    page.route("**/*", intercept)
+    page.goto(ORIGIN + "/speaker#bluetooth")
+    manager = page.locator(".wifi-manager")
+    expect(manager.locator("#wifi-current")).to_contain_text("IPv4: 192.0.2.10")
+    add = manager.locator("#wifi-add-open")
+    expect(manager.locator("#wifi-https-required")).to_contain_text("только по HTTPS")
+    expect(manager.locator("#wifi-https-link")).to_have_attribute("href", "https://panel.test/speaker#bluetooth")
+    expect(add).to_have_count(0)
+    expect(manager.locator("#wifi-add-psk")).to_have_count(0)
+    expect(manager.locator("#wifi-add-submit")).to_have_count(0)
+    manager.locator("#wifi-scan").click()
+    expect(manager.locator(".scan-list")).to_contain_text("Открытая")
+    expect(manager.locator(".scan-list button")).to_have_count(0)
+    expect(manager.locator("#wifi-ap")).to_be_enabled()
+    assert calls == [("/api/wifi/scan", None)]
+    # A contradictory HTTP capability cannot bypass the actual document scheme.
+    inconsistent_http = True
+    manager.locator("#wifi-refresh").click()
+    expect(add).to_have_count(0)
+    expect(manager.locator("#wifi-add-submit")).to_have_count(0)
+    expect(manager.locator("#wifi-https-link")).to_have_count(0)
+    expect(manager.locator("#wifi-scan")).to_be_enabled()
+    expect(manager.locator("#wifi-ap")).to_be_enabled()
+    assert calls == [("/api/wifi/scan", None)]
+    calls.clear()
+    page.goto("https://panel.test/speaker#bluetooth")
+    assert page.evaluate("location.protocol") == "https:"
+    expect(add).to_be_enabled()
+    add.click()
+    form = manager.locator("#wifi-add-form")
+    form.locator("#wifi-scan").click()
+    expect(form).to_contain_text("Новая")
+    expect(form).to_contain_text("Открытая")
+    expect(form.get_by_role("button", name="Дом", exact=False)).to_be_disabled()
+    ssid = form.locator("#wifi-add-ssid")
+    password = form.locator("#wifi-add-psk")
+    security = form.locator("#wifi-add-security")
+    submit = form.locator("#wifi-add-submit")
+    form.get_by_role("button", name="Новая", exact=False).click()
+    expect(ssid).to_have_value("Новая")
+    expect(security).to_have_value("wpa-psk")
+    expect(password).to_have_attribute("type", "password")
+    expect(submit).to_be_disabled()
+    password.fill("short")
+    expect(submit).to_be_disabled()
+    password.fill("synthetic-only-123")
+    ssid.fill("Дом")
+    expect(submit).to_be_disabled()
+    ssid.fill("Скрытая")
+    form.get_by_role("checkbox", name="Скрытая сеть", exact=False).check()
+    expect(submit).to_be_enabled()
+    submit.click()
+    dialog = page.locator("dialog.ask[open]")
+    expect(dialog).to_contain_text("Скрытая")
+    expect(dialog).not_to_contain_text("synthetic-only-123")
+    dialog.locator("[data-no]").click()
+    expect(password).to_have_value("")
+    assert calls == [("/api/wifi/scan", None)]
+    password.fill("synthetic-only-123")
+    submit.click()
+    dialog.locator("[data-yes]").click()
+    expect(manager.locator("#wifi-operation")).to_have_attribute("data-phase", "connecting")
+    expect(manager.locator("#wifi-operation")).not_to_contain_text("подтверждено")
+    expect(manager.locator("#wifi-add-psk")).to_have_count(0)
+    expect(add).to_be_disabled()
+    expect(manager.locator("#wifi-ap")).to_be_disabled()
+    wifi["operation"].update(target_id=8, phase="awaiting_confirmation", ip="198.51.100.27", remaining_seconds=70)
+    manager.locator("#wifi-refresh").click()
+    expect(manager.locator("#wifi-confirm")).to_be_disabled()
+    wifi["status"].update(id=8, ssid="Скрытая", ip="198.51.100.28")
+    wifi["networks"][0]["current"] = False
+    wifi["networks"].append(dict(id=8, ssid="Скрытая", current=True, disabled=False, bssid="any"))
+    wifi["revision"] = "r2"
+    manager.locator("#wifi-refresh").click()
+    manager.locator("#wifi-confirm").click()
+    expect(manager.locator("#wifi-operation")).to_have_attribute("data-phase", "confirmed")
+    expect(manager.locator("#wifi-operation")).to_contain_text("Новая сеть сохранена")
+    assert calls[-1] == ("/api/wifi/operation/1/confirm", None)
+    add.click()
+    form.locator("#wifi-scan").click()
+    form.get_by_role("button", name="Открытая", exact=False).click()
+    expect(security).to_have_value("open")
+    expect(password).to_have_count(0)
+    lose_add_reply = True
+    submit.click()
+    dialog.locator("[data-yes]").click()
+    expect(manager.locator("#wifi-current")).to_contain_text("Повторно переключать не нужно")
+    assert sum(path == "/api/wifi/connect" for path, _ in calls) == 2
+    expect(add).to_be_disabled()
+    offline = False
+    manager.locator("#wifi-refresh").click()
+    expect(manager.locator("#wifi-operation")).to_have_attribute("data-phase", "connecting")
+    expect(manager.locator("#wifi-operation")).to_contain_text("Открытая")
+    manager.locator("#wifi-cancel").click()
+    expect(manager.locator("#wifi-operation")).to_have_attribute("data-phase", "rolling_back")
+    wifi["operation"].update(phase="rolled_back", remaining_seconds=0)
+    manager.locator("#wifi-refresh").click()
+    expect(manager.locator("#wifi-operation")).to_have_attribute("data-phase", "rolled_back")
+    assert sum(path == "/api/wifi/connect" for path, _ in calls) == 2
+    add.click()
+    ssid.fill("Отмена")
+    security.select_option("wpa-psk")
+    password.fill("synthetic-only-123")
+    form.locator("#wifi-add-cancel").click()
+    expect(password).to_have_count(0)
+    add.click()
+    expect(ssid).to_have_value("")
+    expect(password).to_have_value("")
+    form.locator("#wifi-add-cancel").click()
+    # Old saved-only manager must never offer direct provisioning.
+    wifi.pop("add_supported")
+    wifi.pop("add_https_required")
+    manager.locator("#wifi-refresh").click()
+    expect(add).to_have_count(0)
+    expect(manager.locator("#wifi-ap")).to_be_enabled()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
+    assert not errors, errors
+    page.close()
+
+
+def check_wifi_policy(browser, width):
+    """Synthetic policy changes, entirely mocked; run only in isolated browser OS."""
+    fixture = Fixture()
+    mobile = width <= 860
+    page = browser.new_page(viewport=dict(width=width, height=840), has_touch=mobile,
+                            is_mobile=mobile, service_workers="block")
+    page.set_default_timeout(8000)
+    errors = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    wifi = dict(status=dict(supported=True, connected=True, id=4, ssid="Основная", ip="192.0.2.10",
+                            bssid="02:00:00:00:00:04", state="COMPLETED"),
+                networks=[dict(id=4, ssid="Основная", current=True, disabled=False, bssid="any"),
+                          dict(id=9, ssid="Запасная", current=False, disabled=False, bssid="any")],
+                manager_supported=True, add_supported=False, add_https_required=False, revision="r1", operation=None,
+                policy=dict(state="runtime_flags_differ", revision="p1", can_restore_saved=True,
+                            can_current_only=True, current_only=False))
+    calls = []
+    offline = False
+    lose_reply = False
+    def intercept(route):
+        nonlocal offline, lose_reply
+        req = route.request
+        url = urlparse(req.url)
+        if url.hostname != "panel.test" or not url.path.startswith("/api/wifi"):
+            return fixture.intercept(route)
+        assert req.headers["x-jarvis"] == "1"
+        assert not url.query
+        if url.path == "/api/wifi" and req.method == "GET":
+            return route.abort() if offline else route.fulfill(json=wifi)
+        assert url.path == "/api/wifi/policy/reconcile" and req.method == "POST"
+        body = req.post_data_json
+        assert body == dict(revision=wifi["policy"]["revision"], policy=body["policy"], confirm=True)
+        assert body["policy"] in ("current_only", "restore_saved")
+        calls.append(body)
+        primary = body["policy"] == "current_only"
+        wifi["networks"][1]["disabled"] = primary
+        wifi["add_supported"] = True
+        wifi["policy"] = dict(state="matched", revision="p-new", can_restore_saved=False,
+                              can_current_only=not primary, current_only=primary)
+        if lose_reply:
+            lose_reply = False
+            offline = True
+            return route.abort()
+        return route.fulfill(json=dict(ok=True))
+    page.route("**/*", intercept)
+    page.goto("https://panel.test/speaker#bluetooth")
+    manager = page.locator(".wifi-manager")
+    policy = manager.locator("#wifi-policy")
+    primary = manager.locator("#wifi-policy-current-only")
+    restore = manager.locator("#wifi-policy-restore")
+    backup = manager.locator('[data-network-id="9"]')
+    add = manager.locator("#wifi-add-open")
+    expect(policy).to_contain_text("Текущие правила отличаются от сохранённых")
+    expect(policy).to_contain_text("добавление и удаление сетей временно недоступны")
+    expect(primary).to_be_enabled()
+    expect(restore).to_be_enabled()
+    expect(add).to_have_count(0)
+    expect(backup.get_by_role("button", name="Забыть", exact=False)).to_be_disabled()
+    expect(backup.get_by_role("button", name="Подключить сейчас", exact=False)).to_be_enabled()
+    primary.click()
+    dialog = page.locator("dialog.ask[open]")
+    expect(dialog).to_contain_text("Основная")
+    expect(dialog).to_contain_text("Остальные сети и пароли останутся сохранёнными")
+    dialog.locator("[data-no]").click()
+    assert not calls
+    primary.click()
+    dialog.locator("[data-yes]").click()
+    expect(policy).to_contain_text("Текущая сеть — основная, остальные вручную")
+    expect(backup).to_contain_text("Только вручную")
+    expect(primary).to_have_count(0)
+    expect(restore).to_have_count(0)
+    expect(add).to_be_enabled()
+    expect(backup.get_by_role("button", name="Забыть", exact=False)).to_be_enabled()
+    assert calls == [dict(revision="p1", policy="current_only", confirm=True)]
+    # Another external manual switch can recreate a mismatch; lost response must not be replayed.
+    wifi["policy"].update(state="runtime_flags_differ", revision="p2", current_only=False,
+                          can_restore_saved=True, can_current_only=True)
+    wifi["add_supported"] = False
+    manager.locator("#wifi-refresh").click()
+    expect(restore).to_be_enabled()
+    lose_reply = True
+    restore.click()
+    expect(dialog).to_contain_text("Восстановить сохранённые правила автоподключения")
+    expect(dialog).to_contain_text("а не предыдущая версия")
+    dialog.locator("[data-yes]").click()
+    expect(policy).to_contain_text("Последнее известное состояние")
+    expect(manager.locator("#wifi-current")).to_contain_text("Результат сохранения правил неизвестен")
+    expect(restore).to_be_disabled()
+    expect(primary).to_be_disabled()
+    assert len(calls) == 2
+    offline = False
+    manager.locator("#wifi-refresh").click()
+    expect(policy).to_contain_text("Используются сохранённые правила автоподключения")
+    expect(restore).to_have_count(0)
+    expect(primary).to_be_enabled()
+    expect(add).to_be_enabled()
+    assert calls[-1] == dict(revision="p2", policy="restore_saved", confirm=True)
+    assert len(calls) == 2
+    # Partial runtime removal: do not infer success or offer another mutation.
+    wifi["policy"].update(state="runtime_profiles_differ", revision=None, can_restore_saved=False,
+                          can_current_only=False, current_only=False)
+    wifi["add_supported"] = False
+    manager.locator("#wifi-refresh").click()
+    expect(policy).to_contain_text("Список сетей в памяти отличается")
+    expect(policy).to_contain_text("Не повторяйте удаление")
+    expect(primary).to_have_count(0)
+    expect(restore).to_have_count(0)
+    expect(add).to_have_count(0)
+    expect(backup.get_by_role("button", name="Забыть", exact=False)).to_be_disabled()
+    expect(backup.get_by_role("button", name="Подключить сейчас", exact=False)).to_be_disabled()
+    expect(manager.locator("#wifi-ap")).to_be_enabled()
+    wifi["policy"].update(state="unsupported", revision=None, can_restore_saved=False,
+                          can_current_only=False, current_only=False)
+    wifi["add_supported"] = False
+    manager.locator("#wifi-refresh").click()
+    expect(policy).to_contain_text("Не удалось безопасно проверить")
+    expect(primary).to_have_count(0)
+    expect(restore).to_have_count(0)
+    expect(add).to_have_count(0)
+    expect(manager.locator("#wifi-ap")).to_be_enabled()
+    expect(backup.get_by_role("button", name="Забыть", exact=False)).to_be_disabled()
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth"), width
+    assert not errors, errors
+    page.close()
+
+
 def check_system_sounds(browser, width):
     fixture = Fixture()
     mobile = width <= 860
@@ -386,6 +943,87 @@ def check_wake_training(browser, width):
     page.close()
 
 
+def check_calibration(browser):
+    fixture = Fixture()
+    fixture.settings["led"]["auto_brightness"] = False
+    page = browser.new_page(viewport=dict(width=320, height=840), service_workers="block")
+    page.route("**/*", fixture.intercept)
+    page.goto(ORIGIN + "/speaker#light")
+    dark = page.locator("#led-calibration-dark")
+    expect(dark).to_be_visible()
+    # Ten readings over 4.5s, with no background polling mixed into the sample.
+    page.evaluate("Object.defineProperty(document, 'hidden', { value: true, configurable: true })")
+    samples = [1, 3] * 5
+    def read_sensor(route):
+        route.fulfill(json=dict(light_sensor=True, ambient=dict(lux=samples.pop(), percent=None)))
+    page.route("**/api/leds/lamp", read_sensor)
+    def saves(req):
+        return req.url.endswith("/api/settings") and req.method == "PUT"
+    with page.expect_request(saves, timeout=10000) as captured:
+        dark.click()
+    assert not samples
+    assert captured.value.post_data_json == {"led": {"brightness_calibration": {"dark": 2}}}
+    expect(dark).to_be_enabled()
+    with page.expect_request(saves) as reset:
+        page.get_by_role("button", name="Сброс", exact=True).click()
+    assert reset.value.post_data_json == {"led": {"brightness_calibration": None}}
+    page.close()
+
+
+def check_lite2_display(browser, width):
+    fixture = Fixture()
+    state = fixture.routes["/api/state"]["speaker"]
+    state.update(model_id="lite2", display_animation=False, clock_display=True)
+    fixture.settings["led"].update(eyes=True, eye_style="small")
+    page = browser.new_page(viewport=dict(width=width, height=840), service_workers="block")
+    page.route("**/*", fixture.intercept)
+    page.goto(ORIGIN + "/speaker#light")
+    style = page.locator("#lite2-eye-style")
+    expect(style).to_be_visible()
+    with page.expect_request(lambda r: r.url.endswith("/api/settings") and r.method == "PUT") as change:
+        style.select_option("big")
+    assert change.value.post_data_json == {"led": {"eye_style": "big"}}
+    expect(style).to_have_value("big")
+    state.update(model_id="mini3")
+    page.reload()
+    expect(page.locator("#led-auto-brightness")).to_be_visible()
+    expect(style).to_have_count(0)
+    page.close()
+
+
+def check_review_layout(browser, width):
+    import io
+    import wave
+
+    fixture = Fixture()
+    fixture.settings["training_records"] = True
+    fixture.routes["/api/train/wake/profiles"]["training"] = True
+    data = io.BytesIO()
+    with wave.open(data, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(bytes(4 * 32000))
+    clip = dict(kind="near", name="test_t3000.wav", trigger_ms=3000, time="2026-01-01T12:00:00Z", size=len(data.getvalue()))
+    fixture.routes["/api/train/records"] = dict(clips=[clip], counts={"near": 1}, mode=False,
+        voice_review=False, limit_mb=5, max_limit_mb=100, used_kb=125)
+    page = browser.new_page(viewport=dict(width=width, height=840), service_workers="block")
+    page.route("**/*", fixture.intercept)
+    page.route("**/api/train/records/clip?*", lambda r: r.fulfill(body=data.getvalue(), content_type="audio/wav"))
+    page.goto(ORIGIN + "/plugins/training")
+    for item in (page.get_by_role("button", name=re.compile("^Награды ")), page.get_by_text("Старт с 1.5 с", exact=False)):
+        expect(item).to_be_visible()
+        assert item.evaluate("""el => {
+            const b = el.getBoundingClientRect();
+            if (b.left < 0 || b.right > innerWidth || el.scrollWidth > el.clientWidth + 1) return false;
+            for (let p = el.parentElement; p; p = p.parentElement) {
+                if (getComputedStyle(p).overflowX === 'visible') continue;
+                const r = p.getBoundingClientRect();
+                if (b.left < r.left - 1 || b.right > r.right + 1) return false;
+            }
+            return true;
+        }"""), (width, item.inner_text())
+    page.close()
+
+
 def check_vpn(browser, width):
     fixture = Fixture()
     fixture.routes["/api/plugins"]["installed"].append(dict(id="vpn", name="VPN", kind="rust", version="0.4.0",
@@ -403,7 +1041,7 @@ def check_vpn(browser, width):
         route.fulfill(json={"ok": True})
     page.route("**/api/vless", save)
     page.goto(ORIGIN + "/plugins/vpn")
-    page.locator(".vpn-choices").get_by_text("WireGuard", exact=True).click()
+    page.locator(".vpn-choices").get_by_text("WireGuard / AmneziaWG", exact=True).click()
     field = page.locator("#wg-file")
     def select(raw):
         field.set_input_files(dict(name="local.conf", mimeType="text/plain", buffer=raw))
@@ -420,6 +1058,17 @@ def check_vpn(browser, width):
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
     page.locator(".vpn-choices").get_by_text("Подписки", exact=True).click()
     expect(page.locator("main")).to_contain_text("Серверы VPN")
+    label = page.locator(".vpn-subs").get_by_text("Добавить", exact=True)
+    for name in ("Ссылки VLESS", "Подписка"):
+        page.get_by_role("tab", name=name, exact=True).click()
+        expect(label).to_be_visible()
+        assert label.evaluate("""el => {
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            const rects = range.getClientRects();
+            return rects.length === 1 && rects[0].left >= 0 && rects[0].right <= innerWidth
+                && document.documentElement.scrollWidth <= innerWidth;
+        }"""), (width, name)
     page.locator(".vpn-choices").get_by_text("Ссылка", exact=True).click()
     expect(page.locator("#vless")).to_have_value("")
     assert not errors, errors
@@ -590,7 +1239,8 @@ def check_reports_0118(browser, width):
         page.locator(".profile-tabs").get_by_text("Модель", exact=True).click()
         select = page.locator("#p-gemini-text")
         expect(select.locator("option")).to_have_text(
-            ["Автоматически", "Gemini 3.8 Flash", "Gemini 3.5 Flash-Lite", "Gemini 3.1 Flash-Lite", "Gemini 2.5 Flash"])
+            ["Автоматически", "Gemini 3.8 Flash", "Gemini 3.6 Flash", "Gemini 3.5 Flash",
+             "Gemini 3.5 Flash-Lite", "Gemini 3.1 Flash-Lite", "Gemini 2.5 Flash"])
         expect(select).to_have_value("")
         select.select_option("gemini-3.5-flash-lite")
         with page.expect_request("**/api/profile") as save:
@@ -818,7 +1468,14 @@ def check(browser, width):
     check_reports_0118(browser, width)
     check_profile_voices(browser, width)
     check_system_sounds(browser, width)
+    check_wifi_manager(browser, width)
+    check_wifi_add(browser, width)
+    check_wifi_policy(browser, width)
     check_wake_training(browser, width)
+    check_review_layout(browser, width)
+    check_lite2_display(browser, width)
+    if width == 320:
+        check_calibration(browser)
     check_vpn(browser, width)
     fixture = Fixture()
     errors = []
@@ -860,10 +1517,15 @@ def check(browser, width):
     visit("/")
     page.locator("#home-chat").wait_for()
     expect(page.locator("#home-sub")).to_have_text("Паша · Яндекс Станция Миди · в работе 20 ч 3 мин")
+    expect(page).to_have_title(overview["name"] + " · Джарвис")
+    overview["name"] = "Колонка"
+    expect(page).to_have_title("Джарвис")
     overview["name"] = "Миди"
+    expect(page).to_have_title("Миди · Джарвис")
     del fixture.routes["/api/state"]["sys"]["uptime_s"]
     check_volume()
-    expect(page.locator("#np-vol .meter > span")).to_have_text("0%")
+    expect(page.get_by_role("slider", name="Громкость колонки")).to_have_attribute("aria-valuenow", "55")
+    expect(page.locator("#np-vol #vol-big")).to_have_text("55%")
     expect(page.locator("#kpis .kpi")).to_have_count(5)
     expect(page.locator("#kpis svg.spark:visible")).to_have_count(5)
     assert page.locator("#kpis svg.spark").evaluate_all("""charts => charts.every(chart => {
@@ -900,7 +1562,7 @@ def check(browser, width):
     if os.environ.get("PANEL_SHOTS"):
         page.locator(".agenda").screenshot(path=os.path.join(os.environ["PANEL_SHOTS"], f"agenda-empty-{width}.png"))
     if mobile:
-        slider = page.locator("#vol")
+        slider = page.get_by_role("slider", name="Громкость колонки")
         slider.scroll_into_view_if_needed()
         box = slider.bounding_box()
         for level, dy in [(20, 4), (85, 40)]:
@@ -912,7 +1574,7 @@ def check(browser, width):
             page.set_viewport_size(dict(width=w, height=h))
             layout()
             assert page.evaluate("document.documentElement.scrollHeight <= innerHeight"), (w, h)
-            for sel in ("#vol", "#np-toggle", ".add-timer", "#hlogs", "#k-wifi", ".agenda"):
+            for sel in ("#np-vol .jelly", "#np-toggle", ".add-timer", "#hlogs", "#k-wifi", ".agenda"):
                 assert page.locator(sel).evaluate("el => el.getBoundingClientRect().bottom <= innerHeight"), sel
     def open_editor(selector):
         click(selector)
@@ -1204,6 +1866,20 @@ def check(browser, width):
             with page.expect_request(lambda r: r.url.endswith("/api/leds/preview") and r.method == "POST") as preview:
                 page.get_by_role("button", name="Показать на колонке", exact=True).first.click()
             assert preview.value.post_data_json == {"mode":"eyes"}
+            editor = page.locator("section").filter(has=page.get_by_role("heading", name="Редактор анимаций", exact=True))
+            editor.get_by_role("button", name="Изменить", exact=True).click()
+            expect(page.locator("[data-midi-segment]")).to_have_count(45)
+            degree = page.locator('[data-midi-segment="44"]')
+            expect(degree).to_have_accessible_name("Знак градуса")
+            degree.click()
+            expect(degree).to_have_attribute("aria-pressed", "true")
+            assert degree.evaluate("""e => {
+                const s = getComputedStyle(e);
+                return s.backgroundColor === s.color && s.borderTopWidth === "0px";
+            }"""), "Миди показывает сплошную точку"
+            degree.click()
+            expect(degree).to_have_attribute("aria-pressed", "false")
+            editor.get_by_role("button", name="Свернуть", exact=True).click()
             # Voice or the other client changes the lamp while the lighting page is open.
             fixture.routes["/api/leds/lamp"].update(lamp="night", ambient=dict(lux=151, percent=100))
             page.locator('[data-section=light] select option:checked:text-is("Ночник")').wait_for(state="attached")
@@ -1222,7 +1898,7 @@ def check(browser, width):
                 click('#house-check-audio')
             assert check_request.value.post_data_json["op"] == "check_audio"
             action = page.get_by_label("Действие",exact=True)
-            assert action.locator("option").all_text_contents() == ["Сообщение", "Таймер", "Напоминание"]
+            assert action.locator("option").all_text_contents() == ["Сообщение", "Сообщение всем", "Таймер", "Напоминание"]
             assert action.evaluate("e => e.offsetWidth <= e.parentElement.clientWidth + 1")
             action.select_option("timer")
             action.select_option("note")

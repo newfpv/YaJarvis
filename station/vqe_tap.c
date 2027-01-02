@@ -194,7 +194,8 @@ static int is_voice_process(void) {
     size_t i = strlen(buf) + 1;
     size_t len = (size_t)n;
     while (i < len) {
-        if (strcmp(buf + i, "--platformd") == 0 || strcmp(buf + i, "--cucumber") == 0) return 1;
+        if (strcmp(buf + i, "--platformd") == 0 || strcmp(buf + i, "--cucumber") == 0
+            || strcmp(buf + i, "--yandexmicro") == 0) return 1;
         i += strlen(buf + i) + 1;
     }
     return 0;

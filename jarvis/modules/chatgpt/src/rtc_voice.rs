@@ -85,7 +85,7 @@ impl StandbyPeer{
         let (stop,stop_rx)=tokio::sync::watch::channel(false);
         let (conn_tx,conn_rx)=tokio::sync::watch::channel(0u8);
         let gathered=Arc::new(tokio::sync::Notify::new());
-        let handler=Arc::new(Handler{gathered:gathered.clone(),services:services.clone(),id:Mutex::new(None),meter:Mutex::new(None),stop:stop_rx.clone(),conn_tx,track:AtomicBool::new(false),broken:AtomicBool::new(false)});
+        let handler=Arc::new(Handler{gathered:gathered.clone(),services:services.clone(),id:Mutex::new(None),meter:Mutex::new(None),stop:stop_rx.clone(),conn_tx,track:AtomicBool::new(false),broken:AtomicBool::new(false),order:Arc::new(AudioOrder::new())});
         // The proxied TCP stream's local endpoint is loopback. Advertise the same
         // IP for ICE active candidates; NoAccept still prevents incoming direct traffic.
         let pc:Arc<dyn PeerConnection>=Arc::new(PeerConnectionBuilder::new().with_configuration(RTCConfigurationBuilder::new().build()).with_setting_engine(setting).with_media_engine(media).with_interceptor_registry(registry).with_runtime(runtime.clone()).with_handler(handler.clone()).with_udp_addrs(if tcp_only{vec![]}else{vec!["0.0.0.0:0".to_string()]}).with_tcp_addrs(if udp_only { vec![] } else { vec![if runtime.proxied() { "127.0.0.1:0".to_string() } else { "0.0.0.0:0".to_string() }] }).build().await.map_err(|e|e.to_string())?);
@@ -329,14 +329,47 @@ fn audio_bitrate(sdp: &str) -> i32 {
     bitrate
 }
 
+// Serialize PCM delivery with the interruption event: an already running IPC
+// completes before the core clears playback; queued PCM belongs to an epoch.
+struct AudioOrder {
+    epoch: tokio::sync::watch::Sender<u64>,
+    delivery: tokio::sync::Mutex<()>,
+}
+impl AudioOrder {
+    fn new() -> Self {
+        Self { epoch: tokio::sync::watch::channel(0).0, delivery: tokio::sync::Mutex::new(()) }
+    }
+    async fn interrupt(&self, services: &Callback, id: &str) {
+        let _delivery = self.delivery.lock().await;
+        self.epoch.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        emit(services, id, "speech_started", Value::Null).await;
+    }
+}
+
+// Include buffered packets beyond a gap, also across the 16-bit rollover.
+// Re-anchor on the first new packet without synthesizing the interrupted gap.
+fn after_interrupt(expected: Option<u16>, packets: &BTreeMap<u16, Vec<u8>>) -> Option<u16> {
+    let next = expected?;
+    Some(packets.keys().map(|seq| seq.wrapping_sub(next))
+        .filter(|&distance| distance < 32768).max()
+        .map_or(next, |distance| next.wrapping_add(distance).wrapping_add(1)))
+}
+
 async fn forward_audio(
     services: Callback,
     id: String,
     mut stop: tokio::sync::watch::Receiver<bool>,
-    mut audio: tokio::sync::mpsc::Receiver<Vec<i16>>,
+    order: Arc<AudioOrder>,
+    mut audio: tokio::sync::mpsc::Receiver<(u64, Vec<i16>)>,
 ) {
     let mut last_heard = None::<Instant>;
-    while let Some(pcm) = audio.recv().await {
+    while let Some((epoch, pcm)) = audio.recv().await {
+        let delivery = tokio::select! {
+            biased;
+            _ = stop.changed() => break,
+            delivery = order.delivery.lock() => delivery,
+        };
+        if epoch != *order.epoch.borrow() { continue; }
         // Avoid spending another IPC roundtrip on queued digital silence
         // after a scheduler stall. Keep a little headroom and all speech.
         if audio.len() >= 4 && pcm.iter().all(|v| v.unsigned_abs() < 96) {
@@ -359,9 +392,10 @@ async fn forward_audio(
             _ = stop.changed() => break,
             _ = send => {}
         }
+        drop(delivery);
     }
 }
-struct Handler {gathered:Arc<tokio::sync::Notify>,services:Callback,id:Mutex<Option<String>>,meter:Mutex<Option<Arc<Meter>>>,stop:tokio::sync::watch::Receiver<bool>,conn_tx:tokio::sync::watch::Sender<u8>,track:AtomicBool,broken:AtomicBool}
+struct Handler {gathered:Arc<tokio::sync::Notify>,services:Callback,id:Mutex<Option<String>>,meter:Mutex<Option<Arc<Meter>>>,stop:tokio::sync::watch::Receiver<bool>,conn_tx:tokio::sync::watch::Sender<u8>,track:AtomicBool,broken:AtomicBool,order:Arc<AudioOrder>}
 impl Handler {
     fn claim(&self, id: String) { *self.id.lock().unwrap() = Some(id); }
     fn current_id(&self) -> Option<String> { self.id.lock().unwrap().clone() }
@@ -392,10 +426,13 @@ impl PeerConnectionEventHandler for Handler {
         let Some(id)=self.current_id() else {return;};
         let services=self.services.clone();let mut stop=self.stop.clone();let meter=self.meter.lock().unwrap().clone();
         let (audio, receiver) = tokio::sync::mpsc::channel(16);
-        tokio::spawn(forward_audio(services.clone(), id.clone(), stop.clone(), receiver));
+        let mut interruption = self.order.epoch.subscribe();
+        tokio::spawn(forward_audio(services.clone(), id.clone(), stop.clone(), self.order.clone(), receiver));
         tokio::spawn(async move {
             let mut decoder=match opus::Decoder::new(){Ok(d)=>d,Err(e)=>{emit(&services,&id,"error",e.into()).await;return;}};
             let mut packets=BTreeMap::<u16,Vec<u8>>::new();let mut expected=None;let mut due=None;let mut last=Instant::now();let mut frame=960;
+            let mut epoch = *interruption.borrow_and_update();
+            let mut restart_at = None;
             let mut playout = Playout::learned();
             let mut rebuffering = true;
             let mut concealed = 0u32;
@@ -406,15 +443,36 @@ impl PeerConnectionEventHandler for Handler {
             loop {tokio::select!{
                 biased;
                 _=stop.changed()=>break,
+                changed=interruption.changed()=>{
+                    if changed.is_err() { break; }
+                    epoch = *interruption.borrow_and_update();
+                    restart_at = after_interrupt(expected, &packets).or(restart_at);
+                    packets.clear();
+                    expected = None;
+                    due = None;
+                    frame = 960;
+                    rebuffering = true;
+                    playout.reset();
+                    decoder = match opus::Decoder::new() {
+                        Ok(decoder) => decoder,
+                        Err(e) => { emit(&services, &id, "error", e.into()).await; break; }
+                    };
+                },
                 event=track.poll()=>match event{
                     Some(TrackRemoteEvent::OnRtpPacket(packet))=>{
                         let sequence=packet.header.sequence_number;
                         if packet.payload.len()>65535{break;}
                         let now=Instant::now();
                         if due.is_none() && now.duration_since(last) > STREAM_RESET_GAP {
+                            restart_at = None;
                             expected = None;
                             playout.reset();
                         }
+                        if restart_at.is_some_and(|seq| sequence.wrapping_sub(seq) >= 32768) {
+                            late += 1;
+                            continue;
+                        }
+                        restart_at = None;
                         let next=*expected.get_or_insert(sequence);
                         if sequence.wrapping_sub(next)>=32768{late+=1;continue;}
                         if due.is_some() && now.duration_since(last)<STREAM_RESET_GAP {
@@ -499,7 +557,7 @@ impl PeerConnectionEventHandler for Handler {
                         due = Some(now);
                         continue;
                     }
-                    if audio.try_send(pcm).is_err() {
+                    if audio.try_send((epoch, pcm)).is_err() {
                         if audio.is_closed() { break; }
                         dropped += 1;
                     }
@@ -537,6 +595,7 @@ async fn log_receive_stats(pc: &dyn PeerConnection) {
 }
 
 struct ConnectedRtc {
+    order: Arc<AudioOrder>,
     dot: Option<dot::Call>,
     requested_model: &'static str,
     pc: Arc<dyn PeerConnection>,
@@ -830,6 +889,7 @@ async fn connect_rtc_call(
         t_dtls.as_millis()
     );
     Ok(ConnectedRtc {
+        order: handler.order.clone(),
         dot,
         requested_model,
         pc,
@@ -1197,6 +1257,7 @@ impl RtcVoice {
         });
         let mut events_stop=receiver.clone();let channel=dc.clone();let services=provider.services.clone();let event_id=id.clone();let event_auth=auth.clone();
         let event_meter=meter.clone();
+        let order=conn.order.clone();
         let reader=tokio::spawn(async move{
             let mut work=tokio::task::JoinSet::new();let mut seen=std::collections::HashSet::new();
             let mut dc_opened=is_dot;
@@ -1240,8 +1301,13 @@ impl RtcVoice {
                                     emit(&services,&event_id,"model",model.into()).await;
                                 }
                             },
-                            "input_audio_buffer.speech_started"|"session.input_audio.speech_started"=>emit(&services,&event_id,"speech_started",Value::Null).await,
+                            "input_audio_buffer.speech_started"|"session.input_audio.speech_started"=>order.interrupt(&services,&event_id).await,
                             "session.output_transcript.delta"|"output_transcript.delta"|"output_transcript.added"|"session.output_transcript.added"=>emit(&services,&event_id,"bot",text.into()).await,
+                            "response.created" | "response.done" if is_dot => {
+                                if let Some(id) = event["response"]["id"].as_str().filter(|id| (1..=256).contains(&id.len())) {
+                                    emit(&services, &event_id, kind, id.into()).await;
+                                }
+                            }
                             "delegation.created"|"session.delegation.created"=>{
                                 if is_dot { continue; }
                                 let Some((delegation, task)) = take_delegation(&event, &mut seen) else { continue; };

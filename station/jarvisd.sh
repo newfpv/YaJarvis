@@ -356,7 +356,7 @@ mic_state() {
         [ -r "$p/cmdline" ] || continue
         if tr '\0' '\n' <"$p/cmdline" 2>/dev/null | awk -F/ '
             NR == 1 { maind = ($NF == "maind"); next }
-            maind && /^--(platformd|cucumber)$/ { found = 1 }
+            maind && /^--(platformd|cucumber|yandexmicro)$/ { found = 1 }
             END { exit !found }
         '; then
             if grep -q 'vqe_tap\.so (deleted)' "$p/maps" 2>/dev/null; then

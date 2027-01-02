@@ -1,0 +1,15 @@
+{
+  "nodes": [
+    {
+      "name": "main",
+      "root": ".",
+      "tasks": [
+        {"name": "updatesd", "path": "/system/vendor/quasar/maind", "arg": ["--updatesd"]},
+        {"name": "wifid", "path": "/system/vendor/quasar/maind", "arg": ["--wifid"]},
+        {"name": "mediad", "path": "/system/vendor/quasar/maind", "arg": ["--mediad"]},
+        {"name": "maind", "path": "/system/vendor/quasar/maind", "arg": ["--yandexmicro"]},
+        {"name": "glagold", "path": "/system/vendor/quasar/maind", "arg": ["--glagold"]}
+      ]
+    }
+  ]
+}

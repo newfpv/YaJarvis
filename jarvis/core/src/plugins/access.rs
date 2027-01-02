@@ -161,7 +161,15 @@ pub fn declared(m: &Manifest) -> Vec<Item> {
     for right in &m.permissions {
         match describe(right, rust) {
             Some((id, level, title, detail)) => {
-                let hosts = if !rust && matches!(id, "network" | "udp") { m.network_allow.clone() } else { vec![] };
+                let mut hosts = if !rust && matches!(id, "network" | "udp") { m.network_allow.clone() } else { vec![] };
+                if !rust && matches!(id, "network" | "udp") {
+                    for key in &m.network_allow_from_settings {
+                        let entry = format!("настройка:{key}");
+                        if !hosts.contains(&entry) {
+                            hosts.push(entry);
+                        }
+                    }
+                }
                 list.add(id, level, title, detail, hosts);
             }
             None => list.add(right, Warn, "Неизвестное разрешение", "Колонка его не знает и ничего по нему не даст", vec![right.clone()]),
@@ -654,6 +662,25 @@ mod tests {
         let old = scan(&manifest("rust", &["dialog.rephrase"]), &[]);
         let new = scan(&manifest("rust", &["dialog.rephrase", "dialog.persona"]), &[]);
         assert_eq!(ids(&wider(&old, &new).access), ["dialog.persona"]);
+    }
+
+    #[test]
+    fn network_allow_from_settings_is_declared_and_triggers_wider_on_update() {
+        let mut old = manifest("lua", &["network"]);
+        old.network_allow = vec!["api.example.com".into()];
+        let before = scan(&old, &[]);
+
+        let mut new = old.clone();
+        new.network_allow_from_settings = vec!["server_url".into()];
+        let list = declared(&new);
+        assert_eq!(
+            list.iter().find(|i| i.id == "network").unwrap().values,
+            vec!["api.example.com", "настройка:server_url"]
+        );
+
+        let extra = wider(&before, &scan(&new, &[]));
+        assert_eq!(ids(&extra.access), ["network"]);
+        assert_eq!(extra.access[0].values, ["настройка:server_url"]);
     }
 
     #[test]

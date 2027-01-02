@@ -591,6 +591,11 @@ pub struct Manifest {
     pub permissions: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub network_allow: Vec<String>,
+    /// Ключи текстовых настроек плагина без непустого default, значения которых содержат URL серверов.
+    /// Для полных URL (`http`/`https`/`ws`/`wss`) добавляется только origin, для голого домена — только точный хост.
+    /// Wildcard, CIDR и userinfo из настроек не принимаются.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub network_allow_from_settings: Vec<String>,
     /// Дополнительные корневые сертификаты для jarvis.fetch этого плагина. Пока только
     /// "russian_trusted" — корень Минцифры (GigaChat, Сбер, Госуслуги). Остальным плагинам и
     /// самому ядру он не доверяется.
@@ -766,6 +771,70 @@ pub(crate) fn permitted_host(host: &str, origin: &str, allowed: &[String]) -> bo
     })
 }
 
+/// Хосты/origin'ы, полученные из настроек плагина из `network_allow_from_settings`.
+/// Для URL с `://` разрешены только `http`/`https`/`ws`/`wss` без userinfo, и добавляется
+/// строго origin (без расширения на голый домен и другие порты). Для записи без схемы
+/// принимается только `NetworkRule::Host` (без wildcard и CIDR).
+pub(crate) fn hosts_from_settings(
+    settings: &serde_json::Map<String, serde_json::Value>,
+    keys: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for key in keys {
+        let Some(value) = settings.get(key).and_then(|v| v.as_str()) else { continue };
+        for part in value.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+            let part = part.trim();
+            if part.is_empty() || part.contains('*') {
+                continue;
+            }
+            let entry = if part.contains("://") {
+                let Ok(mut url) = reqwest::Url::parse(part) else { continue };
+                if !url.username().is_empty() || url.password().is_some() || url.host_str().is_none() {
+                    continue;
+                }
+                match url.scheme() {
+                    "http" | "https" => {}
+                    "ws" => {
+                        if url.set_scheme("http").is_err() { continue; }
+                    }
+                    "wss" => {
+                        if url.set_scheme("https").is_err() { continue; }
+                    }
+                    _ => continue,
+                }
+                let origin = url.origin().ascii_serialization();
+                if origin == "null" || network_rule(&origin).is_none() {
+                    continue;
+                }
+                origin
+            } else {
+                match network_rule(part) {
+                    Some(NetworkRule::Host(h)) => h,
+                    _ => continue,
+                }
+            };
+            if !out.iter().any(|r: &String| r.eq_ignore_ascii_case(&entry)) {
+                out.push(entry);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn effective_network_allow(
+    static_rules: &[String],
+    from_settings: &[String],
+    settings: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<String> {
+    let mut out = static_rules.to_vec();
+    for host in hosts_from_settings(settings, from_settings) {
+        if !out.iter().any(|r| r.eq_ignore_ascii_case(&host)) {
+            out.push(host);
+        }
+    }
+    out
+}
+
 impl Manifest {
     fn supports_streaming_stt(&self) -> bool {
         self.kind == "rust" && self.api == 2 && self.provides("stt")
@@ -874,6 +943,17 @@ impl Manifest {
         }
         if let Some(rule) = self.network_allow.iter().find(|r| network_rule(r.as_str()).is_none()) {
             return Err(format!("network_allow: некорректное правило «{rule}» — нужен хост, origin, *.домен или CIDR"));
+        }
+        for key in &self.network_allow_from_settings {
+            let Some(setting) = self.settings.iter().find(|s| s.key == *key) else {
+                return Err(format!("network_allow_from_settings: нет настройки «{key}»"));
+            };
+            if setting.kind != "text" {
+                return Err(format!("network_allow_from_settings: настройка «{key}» должна иметь тип text"));
+            }
+            if setting.default.as_ref().and_then(Value::as_str).is_some_and(|d| !d.trim().is_empty()) {
+                return Err(format!("network_allow_from_settings: у настройки «{key}» не должно быть default — фиксированный адрес укажите в network_allow"));
+            }
         }
         if self.api > PLUGIN_API {
             return Err(format!("плагин написан под API {}, а этот Джарвис знает {PLUGIN_API} — обновите Джарвиса", self.api));
@@ -2330,7 +2410,7 @@ impl Host {
     /// который вернул TTS-плагин. Строго проверяет права `network`, `network_allow`, редиректы и маршрут VPN.
     pub async fn open_plugin_tts_stream(&self, id: &str, spec: &Value) -> Result<PluginTtsStream, PluginTtsOpenError> {
         let (allowed, tls_roots) = {
-            let installed = self.inner.lock().unwrap();
+            let mut installed = self.inner.lock().unwrap();
             let plugin = installed
                 .plugins
                 .get(id)
@@ -2338,7 +2418,11 @@ impl Host {
             if !plugin.manifest.permissions.iter().any(|p| p == "network") {
                 return Err(PluginTtsOpenError::Other("У плагина нет права network для потокового TTS".into()));
             }
-            (plugin.manifest.network_allow.clone(), plugin.manifest.tls_roots.clone())
+            let static_rules = plugin.manifest.network_allow.clone();
+            let from_settings = plugin.manifest.network_allow_from_settings.clone();
+            let tls_roots = plugin.manifest.tls_roots.clone();
+            let allowed = effective_network_allow(&static_rules, &from_settings, &installed.settings_of(id));
+            (allowed, tls_roots)
         };
         let url_str = spec["url"]
             .as_str()
@@ -3318,6 +3402,51 @@ mod tests {
         assert_eq!(manifest(Vec::new()).validate(), Ok(()));
         let parsed: Manifest = serde_json::from_value(json!({"id":"x1","network_allow":["192.168.0.0/16"]})).unwrap();
         assert_eq!(parsed.network_allow, ["192.168.0.0/16"]);
+    }
+
+    #[test]
+    fn network_allow_from_settings_validates_manifest_and_keeps_origins_strict() {
+        let base_manifest = |settings: Vec<Setting>, keys: Vec<&str>| Manifest {
+            id: "demo".into(),
+            name: "Demo".into(),
+            kind: "lua".into(),
+            main: "main.lua".into(),
+            category: "media".into(),
+            settings,
+            network_allow_from_settings: keys.into_iter().map(Into::into).collect(),
+            ..Default::default()
+        };
+        let text_setting = |key: &str, default: Option<&str>| Setting {
+            key: key.into(),
+            kind: "text".into(),
+            default: default.map(|d| json!(d)),
+            ..Default::default()
+        };
+        assert_eq!(base_manifest(vec![text_setting("server_url", None)], vec!["server_url"]).validate(), Ok(()));
+        assert_eq!(base_manifest(vec![text_setting("server_url", Some("  "))], vec!["server_url"]).validate(), Ok(()));
+        assert!(base_manifest(vec![], vec!["missing"]).validate().unwrap_err().contains("нет настройки"));
+        let non_text = Setting { key: "flag".into(), kind: "bool".into(), ..Default::default() };
+        assert!(base_manifest(vec![non_text], vec!["flag"]).validate().unwrap_err().contains("text"));
+        assert!(base_manifest(vec![text_setting("server_url", Some("https://fixed.example"))], vec!["server_url"])
+            .validate().unwrap_err().contains("default"));
+
+        let mut cfg = serde_json::Map::new();
+        cfg.insert("server_url".into(), json!(
+            "https://music.example:8443/subsonic, wss://ws.example:9443/hub; ws://lan.example:8080/live, \
+             plain.example *.wild.example 10.0.0.0/8 file:///etc/passwd https://user:pass@secret.example ftp://ftp.example"
+        ));
+        let eff = effective_network_allow(&["static.example".into()], &["server_url".into()], &cfg);
+        assert!(permitted_host("static.example", "https://static.example", &eff));
+        assert!(permitted_host("music.example", "https://music.example:8443", &eff));
+        assert!(!permitted_host("music.example", "https://music.example:443", &eff));
+        assert!(!permitted_host("music.example", "http://music.example:8443", &eff));
+        assert!(permitted_host("ws.example", "https://ws.example:9443", &eff));
+        assert!(permitted_host("lan.example", "http://lan.example:8080", &eff));
+        assert!(permitted_host("plain.example", "https://plain.example:9999", &eff));
+        assert!(!permitted_host("sub.wild.example", "https://sub.wild.example", &eff));
+        assert!(!permitted_host("10.1.2.3", "http://10.1.2.3", &eff));
+        assert!(!permitted_host("secret.example", "https://secret.example", &eff));
+        assert!(!permitted_host("ftp.example", "ftp://ftp.example", &eff));
     }
 
     #[test]

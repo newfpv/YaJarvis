@@ -709,7 +709,9 @@ struct StreamState {
 pub struct Mp3StreamPlayer {
     plugin_id: String,
     data_dir: PathBuf,
-    allowed_hosts: Vec<String>,
+    host: std::sync::Weak<crate::plugins::Host>,
+    allowed_static: Vec<String>,
+    allowed_from_settings: Vec<String>,
     gain: Arc<AtomicU32>,
     state: Arc<Mutex<StreamState>>,
     task: Mutex<Option<Running>>,
@@ -727,11 +729,19 @@ impl Drop for Mp3StreamPlayer {
 }
 
 impl Mp3StreamPlayer {
-    pub fn new(plugin_id: String, data_dir: PathBuf, allowed_hosts: Vec<String>) -> Self {
+    pub fn new(
+        plugin_id: String,
+        data_dir: PathBuf,
+        allowed_static: Vec<String>,
+        allowed_from_settings: Vec<String>,
+        host: std::sync::Weak<crate::plugins::Host>,
+    ) -> Self {
         Self {
             plugin_id,
             data_dir,
-            allowed_hosts,
+            host,
+            allowed_static,
+            allowed_from_settings,
             gain: Arc::new(AtomicU32::new(0.475f32.to_bits())),
             state: Arc::new(Mutex::default()),
             task: Mutex::default(),
@@ -781,7 +791,9 @@ impl Mp3StreamPlayer {
         known_dur: f64,
         route: Value,
     ) -> Result<u64, String> {
-        let url = permitted_url(raw_url, &self.allowed_hosts)?;
+        let settings = self.host.upgrade().map(|h| h.settings(&self.plugin_id)).unwrap_or_default();
+        let allowed = crate::plugins::effective_network_allow(&self.allowed_static, &self.allowed_from_settings, &settings);
+        let url = permitted_url(raw_url, &allowed)?;
         let client = build_stream_client(&route)?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let was_playing = self.state.lock().unwrap().playing;
@@ -820,7 +832,6 @@ impl Mp3StreamPlayer {
             };
         }
 
-        let allowed = self.allowed_hosts.clone();
         let data_dir = self.data_dir.clone();
         let gain = self.gain.clone();
         let state = self.state.clone();

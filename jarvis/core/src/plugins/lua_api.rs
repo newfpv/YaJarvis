@@ -244,7 +244,8 @@ fn wait_for(callbacks: &Callbacks, callback: Function) -> mlua::Result<u64> {
 struct Fetcher {
     host: Weak<Host>,
     runtime: tokio::runtime::Handle,
-    allowed: Vec<String>,
+    allowed_static: Vec<String>,
+    allowed_from_settings: Vec<String>,
     stop: Arc<AtomicBool>,
     plugin_id: String,
     is_service: bool,
@@ -255,6 +256,7 @@ struct Fetcher {
 struct FetchRequest {
     client: reqwest::Client,
     url: reqwest::Url,
+    allowed: Vec<String>,
     method: reqwest::Method,
     timeout: Option<Duration>,
     headers: BTreeMap<String, String>,
@@ -283,7 +285,9 @@ impl Fetcher {
     /// Проверить запрос и собрать его. Работает в потоке Lua: ошибки видны плагину сразу.
     fn prepare(&self, lua: &Lua, url: &str, options: Option<Table>) -> mlua::Result<FetchRequest> {
         let url = reqwest::Url::parse(url).map_err(|_| fail("неверный URL"))?;
-        if !permitted(&url, &self.allowed) {
+        let settings = self.host.upgrade().map(|h| h.settings(&self.plugin_id)).unwrap_or_default();
+        let allowed = crate::plugins::effective_network_allow(&self.allowed_static, &self.allowed_from_settings, &settings);
+        if !permitted(&url, &allowed) {
             return Err(fail("домен не разрешён в network_allow"));
         }
         let options = options.map(|t| lua.from_value::<Value>(mlua::Value::Table(t))).transpose()?.unwrap_or(json!({}));
@@ -328,7 +332,7 @@ impl Fetcher {
             content_type = None;
         }
         let client = resolve_http_client(&self.host, &self.runtime, &self.plugin_id, self.is_service, &self.tls_roots, &self.client, false)?;
-        Ok(FetchRequest { client, url, method, timeout, headers, content_type, body, base64 })
+        Ok(FetchRequest { client, url, allowed, method, timeout, headers, content_type, body, base64 })
     }
 
     async fn send(&self, request: FetchRequest, until: Instant) -> Result<Value, String> {
@@ -356,7 +360,7 @@ impl Fetcher {
         let network = |e: reqwest::Error| (crate::net::short(&e), true);
         let refuse = |text: &str| (text.to_string(), false);
         for redirect in 0..=5 {
-            if !permitted(&url, &self.allowed) {
+            if !permitted(&url, &r.allowed) {
                 return Err(refuse("переход на запрещённый домен"));
             }
             let mut request = r.client.request(r.method.clone(), url.clone()).body(r.body.clone());
@@ -561,7 +565,8 @@ pub fn install(
     }
     if m.permissions.iter().any(|p| p == "network") {
         api.set("online", lua.create_function(|_, ()| Ok(crate::net::ready()))?)?;
-        let allowed = m.network_allow.clone();
+        let allowed_static = m.network_allow.clone();
+        let allowed_from_settings = m.network_allow_from_settings.clone();
         let stop = stopped.clone();
         let plugin_id = m.id.clone();
         let tls_roots = m.tls_roots.clone();
@@ -585,7 +590,8 @@ pub fn install(
         let fetcher = Arc::new(Fetcher {
             host: host.clone(),
             runtime: runtime.clone(),
-            allowed,
+            allowed_static,
+            allowed_from_settings,
             stop,
             plugin_id,
             is_service,
@@ -969,15 +975,21 @@ pub fn install(
     }
     if m.permissions.iter().any(|p| p == "udp") {
         let udp = Arc::new(Mutex::new(Udp::default()));
-        let (allowed, stop) = (m.network_allow.clone(), stopped.clone());
+        let allowed_static = m.network_allow.clone();
+        let allowed_from_settings = m.network_allow_from_settings.clone();
+        let stop = stopped.clone();
+        let plugin_id = m.id.clone();
+        let host_for_udp = host.clone();
         let table = lua.create_table()?;
         table.set(
             "send",
-            lua.create_function(move |_, (host, port, data): (String, u16, mlua::String)| {
+            lua.create_function(move |_, (host_name, port, data): (String, u16, mlua::String)| {
                 if stop.load(Ordering::Relaxed) {
                     return Err(fail("плагин остановлен"));
                 }
-                udp.lock().unwrap().send(&host, port, &data.as_bytes(), &allowed).map_err(fail)
+                let settings = host_for_udp.upgrade().map(|h| h.settings(&plugin_id)).unwrap_or_default();
+                let allowed = crate::plugins::effective_network_allow(&allowed_static, &allowed_from_settings, &settings);
+                udp.lock().unwrap().send(&host_name, port, &data.as_bytes(), &allowed).map_err(fail)
             })?,
         )?;
         api.set("udp", table)?;
@@ -1022,6 +1034,8 @@ pub fn install(
             m.id.clone(),
             host_arc.data_dir.clone(),
             m.network_allow.clone(),
+            m.network_allow_from_settings.clone(),
+            host.clone(),
         ));
         let table = lua.create_table()?;
         let p_play = player.clone();

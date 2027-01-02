@@ -185,7 +185,9 @@ pub(super) fn install(
                         "WebSocket: плагин остановлен или достигнут лимит соединений",
                     ));
                 }
-                let url = target(&raw, &f.allowed)?;
+                let settings = f.host.upgrade().map(|h| h.settings(&f.plugin_id)).unwrap_or_default();
+                let allowed = crate::plugins::effective_network_allow(&f.allowed_static, &f.allowed_from_settings, &settings);
+                let url = target(&raw, &allowed)?;
                 let h = headers(opts)?;
                 let client = resolve_http_client(
                     &f.host,

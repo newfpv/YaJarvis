@@ -44,6 +44,8 @@ class Fixture:
         self.settings = dict(onboarded=True, wake_enabled=True, led={"enabled": True},
                              modes={"clock": True, "brightness": 50}, city="Минск",
                              timezone="Europe/Minsk", native_timers=True, wake_training=True, night={})
+        self.settings.update(sound=dict(bands=[0]*9, presets=[], voice=[0]*3, bluetooth=True),
+                             eq_presets=[["Ровно", [0]*9], ["Рок", [4, 3, 1, -1, -1, 1, 2, 3, 3]]])
         state = dict(
             version="demo", profiles=[profile, dict(profile,id="second",name="Атлас")], active="demo", settings=self.settings,
             speaker=dict(model="Яндекс Станция Миди", volume=5, volume_pct=55, mic=True,
@@ -275,7 +277,10 @@ class Fixture:
                 elif req.method == "PUT":
                     next(i for i in items if i["kind"] == "alarm").update(body)
         if req.method == "PUT" and path == "/api/settings":
-            self.settings.update(req.post_data_json)
+            patch = req.post_data_json
+            if "sound" in patch:
+                patch["sound"] = {**self.settings["sound"], **patch["sound"]}
+            self.settings.update(patch)
         if req.method == "POST":
             self.posts.append(path)
             if path.startswith("/api/plugins/") and path.endswith("/settings"):
@@ -1151,6 +1156,27 @@ def check_profile_voices(browser, width):
     page.close()
 
 
+def check_equalizer(page):
+    bands = page.locator('[role="slider"][aria-orientation="vertical"]')
+    expect(bands).to_have_count(9)
+    first = bands.first
+    preset = page.locator("#music-tone")
+    preset.select_option(label="Рок")
+    expect(first).to_have_attribute("aria-valuenow", "4")
+    with page.expect_request(lambda r: r.url.endswith("/api/settings") and r.method == "PUT") as change:
+        first.press("ArrowUp")
+    assert change.value.post_data_json == dict(sound=dict(bands=[5, 3, 1, -1, -1, 1, 2, 3, 3]))
+    title = page.locator("#preset-name")
+    title.fill("Вечер")
+    page.locator("form").filter(has=title).get_by_role("button", name="Сохранить", exact=True).click()
+    delete = page.get_by_role("button", name="Удалить пресет — Вечер")
+    expect(delete).to_be_visible()
+    delete.click()
+    expect(delete).to_have_count(0)
+    preset.select_option(label="Ровно")
+    expect(first).to_have_attribute("aria-valuenow", "0")
+
+
 def check_wake_keyboard(page, fixture):
     previous = page.locator("#speaker-wake_reply_enabled")
     reply = page.locator("#wake-reply-sound")
@@ -1851,7 +1877,7 @@ def check(browser, width):
             assert page.locator("#bt-title").bounding_box()["height"] < 100
             page.locator("#bt-name").wait_for()
         if section == "audio":
-            assert page.locator("[id^=eq-]").count() == 3
+            check_equalizer(page)
         assert page.locator(panel).evaluate("""e => [e,...e.querySelectorAll('.sec,.card,.fold')].every(node=>{
             const s=getComputedStyle(node);
             return !node.getClientRects().length || (parseFloat(s.borderRadius)===0 && s.boxShadow==='none'

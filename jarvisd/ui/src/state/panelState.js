@@ -78,6 +78,11 @@ export async function readJournal(signal) {
     speaker.set({ ...S });
   }
   S.sys = data.sys || {};
+  // Пресет эквалайзера переключили голосом.
+  if (S.settings?.sound && data.eq_bands && String(data.eq_bands) !== String(S.settings.sound.bands)) {
+    S.settings = { ...S.settings, sound: { ...S.settings.sound, bands: data.eq_bands } };
+    speaker.set({ ...S });
+  }
   // Тему сменили голосом или в другой вкладке: показываем её сразу.
   if (S.panel?.theme && data.theme_revision >= 0 && data.theme_revision !== S.panel.theme.revision) void reload().catch(() => {});
   if (data.active && S.active !== data.active) {

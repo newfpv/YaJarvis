@@ -86,12 +86,13 @@
   import Rooms from "./Rooms.svelte";
   import MicTest from "./MicTest.svelte";
   import SystemSounds from "./SystemSounds.svelte";
+  import SoundTuning from "./SoundTuning.svelte";
   import HearingWizard from "./HearingWizard.svelte";
   import BluetoothCard from "./BluetoothCard/BluetoothCard.svelte";
   import WifiManager from "./WifiManager.svelte";
   import { untilText } from "#helpers/clock.js";
   import { api, toast } from "#helpers/core.js";
-  import { S, reload } from "#state/panelState.js";
+  import { S, reload, speaker } from "#state/panelState.js";
   import { musicData } from "#state/player.js";
   import Lighting from "./Lighting/Lighting.svelte";
   import NightMode from "./NightMode/NightMode.svelte";
@@ -182,6 +183,11 @@
   });
 
   onMount(() => () => controller.abort());
+  // Открытая страница сразу показывает пресет, который включили голосом.
+  onMount(() => speaker.subscribe((next) => {
+    const sound = next?.settings?.sound;
+    if (sound && !pending.size && String(sound.bands) !== String(settings.sound?.bands)) state = { ...state, settings: { ...settings, sound } };
+  }));
 
   async function refresh() {
     await reload();
@@ -205,22 +211,13 @@
       const changes = getChanges();
       await api("PUT", "/api/settings", changes);
       const next = { ...settings, ...changes };
-      for (const part of ["home_use", "modes", "night"]) {
+      for (const part of ["home_use", "modes", "night", "sound"]) {
         if (changes[part]) next[part] = { ...settings[part], ...changes[part] };
       }
       state = { ...state, settings: next };
       await refresh();
       if (!signal.aborted) toast(typeof message === "function" ? message(changes) : message);
     });
-  }
-
-  const presets = [["Ровно",[0,0,0]],["Бас",[4,0,-1]],["Вокал",[-2,3,1]],["Рок",[3,-1,3]],["Подкаст",[-4,3,0]]];
-  let eqIndex = $derived(presets.findIndex(([,bands])=>bands.every((n,i)=>settings.music_eq?.[i]===n)));
-
-  async function saveEq(index, value) {
-    const next = index < 0 ? [0, 0, 0] : [...(settings.music_eq || [0, 0, 0])];
-    if (index >= 0) next[index] = value;
-    await save("music_eq", () => ({ music_eq: next }), index < 0 ? "Эквалайзер сброшен" : "Эквалайзер сохранён");
   }
 
   function saveToggle(key, value, onMessage, offMessage) {
@@ -753,25 +750,6 @@
   {/if}
 {/snippet}
 
-{#snippet equalizerFields()}
-  <div class="f">
-    <label for="music-tone">Пресет</label>
-    <select id="music-tone" value={eqIndex} disabled={pending.has("music_eq")}
-      onchange={e=>{const [title,bands]=presets[e.currentTarget.value];void save("music_eq",()=>({music_eq:bands}),title)}}>
-      {#each presets as [title],i}<option value={i}>{title}</option>{/each}
-      {#if eqIndex===-1}<option value={-1} disabled>Свой</option>{/if}
-    </select>
-  </div>
-  {#each [["Бас", 0], ["Середина", 1], ["Верха", 2]] as [label, i] (i)}
-    <div class="f">
-      <label for={"eq-" + i}>{label}</label>
-      <SettingRange id={"eq-" + i} {label} min={-12} max={12} step={1} value={(settings.music_eq || [0, 0, 0])[i] ?? 0}
-        format={(value) => (value > 0 ? "+" : "") + value + " дБ"} disabled={pending.has("music_eq")}
-        onchange={(value) => saveEq(i, value)} />
-    </div>
-  {/each}
-{/snippet}
-
 {#snippet modeSwitch(key,title,help)}
   {@render toggle(title,"modes."+key,!!modes[key],v=>patchMode(key,v),help)}
 {/snippet}
@@ -826,7 +804,7 @@
 {@render settingSection("Воспроизведение",
   "",
   hearingFields)}
-  {@render settingSection("Эквалайзер", "", equalizerFields)}
+  <SoundTuning {settings} {pending} {save} />
   <Rooms {settings} {pending} {save}/>
 
 {:else if section==="sounds"}

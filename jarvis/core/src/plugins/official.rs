@@ -118,7 +118,7 @@ impl Official {
                     }
                     if (manifest.id == "youtube" || manifest.provides("music")) && method == "music.pcm" {
                         let mut stream = output_stream.lock().await;
-                        return crate::multiroom::PluginOutput::route(&mut stream, params).await;
+                        return crate::multiroom::PluginOutput::route_for(&manifest.id, &mut stream, params).await;
                     }
                     if (manifest.id == "chatgpt" && method == "voice.event")
                         || ((manifest.provides("youtube") || manifest.provides("music"))

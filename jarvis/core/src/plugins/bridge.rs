@@ -347,7 +347,7 @@ impl Host {
             "music.pcm" if m.provides("music") && has("music.pcm") => {
                 let slot = output_stream.ok_or("Канал music.pcm не инициализирован")?;
                 let mut stream = slot.lock().await;
-                crate::multiroom::PluginOutput::route(&mut stream, params).await
+                crate::multiroom::PluginOutput::route_for(&m.id, &mut stream, params).await
             }
             "music.state" | "music.play" | "music.related_end"
                 if m.provides("music") && has("music.pcm") =>

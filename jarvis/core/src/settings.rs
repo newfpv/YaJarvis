@@ -423,6 +423,69 @@ impl NightSettings {
     }
 }
 
+/// Тонкая настройка звука (0.11.10+), см. `tone.rs`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundSettings {
+    /// Девять полос эквалайзера, дБ. Пусто — ещё не меняли: звучат прежние три ползунка (`music_eq`).
+    pub bands: Option<[i64; 9]>,
+    /// Свои пресеты эквалайзера.
+    pub presets: Vec<SoundPreset>,
+    /// Тембр голоса ассистента: низ, середина, верх, дБ.
+    pub voice: [i64; 3],
+    /// Ровная громкость: пусто, `tracks` или `close`.
+    pub level: String,
+    /// Добавлять бас на тихой громкости.
+    pub quiet_bass: bool,
+    /// Насколько убирать бас в ночном режиме, дБ.
+    pub night_bass: i64,
+    /// Обрабатывать и звук для Bluetooth-колонки.
+    pub bluetooth: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundPreset {
+    pub name: String,
+    pub bands: [i64; 9],
+}
+
+impl Default for SoundSettings {
+    fn default() -> Self {
+        Self { bands: None, presets: vec![], voice: [0; 3], level: String::new(), quiet_bass: false, night_bass: 0, bluetooth: true }
+    }
+}
+
+impl SoundSettings {
+    pub const MAX_PRESETS: usize = 12;
+
+    pub fn check(&mut self) -> Result<(), &'static str> {
+        if crate::tone::Level::parse(&self.level).is_none() {
+            return Err("Неизвестный вид ровной громкости");
+        }
+        if self.presets.len() > Self::MAX_PRESETS {
+            return Err("Своих пресетов может быть не больше 12");
+        }
+        let fit = |bands: [i64; 9]| bands.map(|db| db.clamp(-12, 12));
+        self.bands = self.bands.map(fit);
+        self.voice = self.voice.map(|db| db.clamp(-8, 8));
+        self.night_bass = self.night_bass.clamp(0, 12);
+        for i in 0..self.presets.len() {
+            let name: String = self.presets[i].name.trim().chars().filter(|c| !c.is_control()).take(24).collect();
+            if name.trim().is_empty() {
+                return Err("У пресета нет названия");
+            }
+            if crate::tone::READY.iter().any(|(title, _, _)| title.to_lowercase() == name.to_lowercase())
+                || self.presets[..i].iter().any(|p| p.name.to_lowercase() == name.to_lowercase())
+            {
+                return Err("Пресет с таким названием уже есть");
+            }
+            self.presets[i] = SoundPreset { name, bands: fit(self.presets[i].bands) };
+        }
+        Ok(())
+    }
+}
+
 /// Ночник по расписанию (0.11.10+): загорается в `from`, гаснет в `to`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1181,11 +1244,13 @@ pub struct Settings {
     /// Умная громкость колонки как у Алисы: при активации подстроить громкость под шум в комнате.
     #[serde(default)]
     pub smart_speaker_volume: bool,
-    /// Эквалайзер музыки: бас, середина, верха, дБ −12..12.
+    /// Прежний эквалайзер музыки: бас, середина, верха, дБ −12..12. Теперь полос девять, см. `eq_bands`.
     #[serde(default)]
     pub music_eq: [i64; 3],
     #[serde(default)]
     pub room_eq: [i64; 5],
+    #[serde(default)]
+    pub sound: SoundSettings,
     pub follow_up_s: f64,
     /// Режим общения: сколько минут тишины его заканчивают, 1–30.
     pub chat_quiet_min: i64,
@@ -1433,6 +1498,7 @@ impl Default for Settings {
             smart_volume: true,
             smart_speaker_volume: false,
             music_eq: [0; 3],
+            sound: SoundSettings::default(),
             room_eq: [0; 5],
             follow_up_s: 6.0,
             chat_quiet_min: 5,
@@ -1610,6 +1676,11 @@ impl Settings {
 
     /// Режим общения: тишина до конца разговора, секунды.
     pub fn chat_quiet_s(&self) -> f64 { self.chat_quiet_min.clamp(1, 30) as f64 * 60.0 }
+
+    /// Полосы эквалайзера музыки, как они звучат сейчас.
+    pub fn eq_bands(&self) -> [i64; 9] {
+        self.sound.bands.unwrap_or_else(|| crate::tone::from_three(self.music_eq))
+    }
 
     pub fn dnd(&self) -> bool {
         let tz = jiff::tz::TimeZone::get(&self.timezone).unwrap_or(jiff::tz::TimeZone::UTC);
@@ -2221,6 +2292,13 @@ pub const MIC_GAIN_DB: (i64, i64) = (0, 42);
 
 fn migrate(s: &mut Settings) -> bool {
     let mut dirty = crate::chatgpt_accounts::ensure(s);
+    // Восстановление из архива и ручная правка файла не проходят через API панели.
+    let saved_sound = s.sound.clone();
+    if let Err(why) = s.sound.check() {
+        log::warn!("неверные настройки звука при загрузке: {why}");
+        s.sound = SoundSettings::default();
+    }
+    dirty |= s.sound != saved_sound;
     dirty |= s.normalize_music_display(crate::hardware::station_model().id);
     let boost = s.mic_boost_db.clamp(MIC_BOOST_DB.0, MIC_BOOST_DB.1);
     if boost != s.mic_boost_db {
@@ -2499,6 +2577,21 @@ mod tests {
         assert!(migrate(&mut s));
         assert_eq!(s.mic_boost_db, 5);
         assert_eq!(Settings::default().mic_boost_db, 5);
+    }
+
+    #[test]
+    fn sound_limits_apply_when_loading_saved_settings() {
+        let mut s = Settings::default();
+        s.sound.bands = Some([500; 9]);
+        s.sound.night_bass = -300;
+        s.sound.voice = [-90, 90, 1];
+        migrate(&mut s);
+        assert_eq!(s.eq_bands(), [12; 9]);
+        assert_eq!(s.sound.night_bass, 0);
+        assert_eq!(s.sound.voice, [-8, 8, 1]);
+        s.sound.level = "unknown".into();
+        migrate(&mut s);
+        assert_eq!(s.sound, SoundSettings::default());
     }
 
     #[test]

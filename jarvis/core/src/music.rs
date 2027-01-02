@@ -3482,7 +3482,7 @@ pub fn volume_loop(
         let mut last_state_poll = Instant::now() - Duration::from_secs(10);
         loop {
             while !*playing_rx.borrow_and_update() && !*active_rx.borrow_and_update() {
-                last_vol = None;
+                if last_vol.take().is_some() { crate::tone::set_plugin_gain(None); }
                 tokio::select! {
                     r = playing_rx.changed() => if r.is_err() { return; },
                     r = active_rx.changed() => if r.is_err() { return; },
@@ -3493,6 +3493,10 @@ pub fn volume_loop(
                 .as_deref()
                 .and_then(|id| host.music_provider(id))
                 .or_else(|| host.music_providers().into_iter().next());
+            if last_vol.as_ref().is_some_and(|(id, _)| provider.as_ref().is_none_or(|p| p.id != *id)) {
+                last_vol = None;
+                crate::tone::set_plugin_gain(None);
+            }
             if *playing_rx.borrow() {
                 if let Some(ref p) = provider
                     && active_id.is_some()
@@ -3514,15 +3518,18 @@ pub fn volume_loop(
                         .is_none_or(|(id, prev)| id != &p.id || (*prev - v).abs() > 1e-4)
                 {
                     match p.runtime.notify("volume", json!({"v": v})).await {
-                        Ok(()) => last_vol = Some((p.id.clone(), v)),
+                        Ok(()) => {
+                            crate::tone::set_plugin_gain(Some((&p.id, v)));
+                            last_vol = Some((p.id.clone(), v));
+                        }
                         Err(err) if is_unsupported_op(&err) => {
                             duck_unsupported.insert(p.id.clone());
                         }
                         Err(_) => {}
                     }
                 }
-            } else {
-                last_vol = None;
+            } else if last_vol.take().is_some() {
+                crate::tone::set_plugin_gain(None);
             }
             if let Some(ref p) = provider
                 && !p.pushes_state

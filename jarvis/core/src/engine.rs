@@ -1066,6 +1066,8 @@ pub struct Engine {
     scripted: Mutex<Option<Box<dyn Fn() -> Arc<dyn Session> + Send + Sync>>>,
     /// Кто начал разговор: в продолжении режима общения имени нет, а личная память должна остаться его.
     talk_speaker: Mutex<Option<(crate::bio::SpeakerSlot, Option<crate::bio::SpeakerMatch>)>>,
+    /// Верим ли имени шёпотом: после разговоров без единого ответа на время перестаём.
+    whisper_trust: Mutex<crate::whisper::Trust>,
     human_until: Mutex<Option<Instant>>,
     /// Когда Джарвис последний раз отвечал голосом в разговоре.
     answered_at: Mutex<Option<Instant>>,
@@ -1495,11 +1497,13 @@ struct DialogEvents<'a> {
     chat: Option<&'a crate::chat_mode::ChatMode>,
     /// Продолжение режима общения: в сводке это тот же разговор.
     continued: bool,
+    /// Разговор начало имя шёпотом: по его итогу решаем, слушать ли такое имя дальше.
+    whisper: Option<&'a Mutex<crate::whisper::Trust>>,
 }
 
 impl<'a> DialogEvents<'a> {
     fn new(host: &'a Host, profile: &'a Profile) -> Self {
-        Self { host, profile, started: false, speaking: false, ended: false, guard: None, spoke: false, not_for_me: false, chat: None, continued: false }
+        Self { host, profile, started: false, speaking: false, ended: false, guard: None, spoke: false, not_for_me: false, chat: None, continued: false, whisper: None }
     }
 
     fn guarded(mut self, guard: &'a crate::own_voice::Guard) -> Self {
@@ -1583,6 +1587,12 @@ impl<'a> DialogEvents<'a> {
         }
         if let Some(chat) = self.chat {
             chat.ended(reason);
+        }
+        if let Some(trust) = self.whisper
+            && let Some(answered) = crate::whisper::Trust::outcome(reason, self.spoke)
+            && let Some(pause) = trust.lock().unwrap().ended(Instant::now(), answered)
+        {
+            log::info!("слово активации: имя шёпотом сработало впустую несколько раз подряд — {} мин его не слушаю, обычным голосом зовите как всегда", pause.as_secs() / 60);
         }
         if self.speaking {
             self.speaking_end(reason != "idle" && reason != "command");
@@ -2034,7 +2044,7 @@ impl Engine {
             alice_interaction: Default::default(),
             speech_epoch: AtomicU64::new(0), speech_notify: tokio::sync::Notify::new(), saying: AtomicBool::new(false), previews: Default::default(),
             plugin_speech: Mutex::new(None),
-            wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(), chat: Default::default(), aside_memory: Default::default(), #[cfg(test)] scripted: Default::default(), talk_speaker: Default::default(), human_vad: Default::default(), intonation: Default::default(), ear: Default::default(), human_until: Mutex::new(None), answered_at: Mutex::new(None), last_profile: Mutex::new(None), pauses: Default::default(),
+            wake_replies: Default::default(), wake_reply_sequence: AtomicU64::new(0), cmds: Default::default(), alice_wake: Default::default(), yandex_wake: Default::default(), chat: Default::default(), aside_memory: Default::default(), #[cfg(test)] scripted: Default::default(), talk_speaker: Default::default(), human_vad: Default::default(), intonation: Default::default(), ear: Default::default(), whisper_trust: Default::default(), human_until: Mutex::new(None), answered_at: Mutex::new(None), last_profile: Mutex::new(None), pauses: Default::default(),
             phrases: Default::default(),
             last_error_notice: Mutex::default(), last_music_cmd: Mutex::default(), error_speaking: AtomicBool::new(false),
             alarm_preview: AtomicBool::new(false),
@@ -2813,12 +2823,13 @@ impl Engine {
                     if !whispers {
                         far = None;
                     }
-                    if whispers && ready && enabled && !mic_muted && !busy && live.is_none() && !e.music_playing() {
+                    if whispers && !det.own_model() && ready && enabled && !mic_muted && !busy && live.is_none() && !e.music_playing() {
                         let now = Instant::now();
                         let second = bnr.and_then(|_| det_bnr.as_ref()).map_or(0.0, |d| d.default_prob());
                         // На Станции 2 и в резервном режиме второй канал — уже усиленный микрофон, третий не нужен.
                         let raw_alsa = raw_alsa.unwrap_or(false);
-                        let prob = if raw_alsa { crate::whisper::Name::sure(det.default_prob(), second) } else { det.default_prob().max(second) };
+                        let sensitivity = e.store.wake_sensitivity();
+                        let prob = if raw_alsa { crate::whisper::Name::sure(det.default_prob(), second, sensitivity) } else { det.default_prob().max(second) };
                         let quiet = !raw_alsa && e.ear.lock().unwrap().quiet_room();
                         let prob = match multi.as_deref().filter(|_| quiet) {
                             Some(m) => {
@@ -2827,7 +2838,7 @@ impl Engine {
                                     det.reset();
                                 }
                                 det.feed_secondary(&lift.feed(m.iter().map(|f| f[2])), None, true);
-                                crate::whisper::Name::sure(prob, det.default_prob())
+                                crate::whisper::Name::sure(prob, det.default_prob(), sensitivity)
                             }
                             None => {
                                 far_paused = true;
@@ -2835,8 +2846,13 @@ impl Engine {
                             }
                         };
                         let whispered = || e.ear.lock().unwrap().whispered();
-                        if hit.is_none() && whispered_name.heard(now, prob) && whispered() {
-                            hit = det.default_hit(prob);
+                        if hit.is_none() && whispered_name.heard(now, prob, crate::whisper::Name::enough(sensitivity)) && whispered() {
+                            let mut trust = e.whisper_trust.lock().unwrap();
+                            if trust.listens(now) {
+                                hit = det.default_hit(prob);
+                            } else if trust.skipped(now) {
+                                log::info!("слово активации: имя шёпотом (уверенность {prob:.2}) пропущено: недавно оно срабатывало впустую");
+                            }
                         }
                         if let Some(best) = whispered_name.missed(now, prob, hit.is_some()) && whispered() {
                             crate::health::near_miss();
@@ -6057,6 +6073,7 @@ impl Engine {
             let st = self.st.lock().unwrap();
             (st.in_phrase.is_some(), st.whispered, st.misheard)
         };
+        if misheard { events.whisper = Some(&self.whisper_trust); }
         let mut hushed = whispered; // последнюю реплику сказали шёпотом
         let mut question_voice = crate::faint::Question::default();
         let mut asked = usize::MAX; // после скольких реплик человека решали, шептать ли

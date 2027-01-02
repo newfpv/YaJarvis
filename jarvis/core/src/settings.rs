@@ -567,6 +567,9 @@ pub struct Profile {
     pub listen_if_asked: bool,
     #[serde(default)]
     pub stt_silence_s: f64,
+    /// Сообщения обеих сторон в открытом диалоге Classic. 0 сохраняет прежний лимит.
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub classic_history_messages: u8,
     pub prompt: String,
     pub llm_model: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -650,6 +653,13 @@ impl Profile {
     pub fn is_classic(&self) -> bool {
         self.engine != "eleven_realtime"
             && (self.mode == "classic" || self.engine == "elevenlabs" || self.engine == "classic")
+    }
+
+    pub fn effective_classic_history_messages(&self) -> usize {
+        match self.classic_history_messages {
+            6 | 12 | 24 | 48 => self.classic_history_messages as usize,
+            _ => 12,
+        }
     }
 
     /// Пауза тишины после фразы в классическом режиме (с) перед отправкой в STT.

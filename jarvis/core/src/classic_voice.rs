@@ -32,6 +32,34 @@ pub struct Classic {
     last_failure:Mutex<Option<crate::voice_error::VoiceFailure>>,
     prompt_access:Option<crate::plugins::dialog_access::PromptAccess>,
 }
+// Only the active Classic conversation. The memory summary has a separate budget.
+fn trim_classic_history(history: &mut Vec<crate::llm::Turn>, profile: &Profile) {
+    let excess = history.len().saturating_sub(profile.effective_classic_history_messages());
+    if excess != 0 {
+        history.drain(..excess);
+    }
+}
+
+#[test]
+fn classic_history_keeps_the_latest_messages_per_profile() {
+    let legacy: Profile = serde_json::from_str("{}").unwrap();
+    assert_eq!(legacy.effective_classic_history_messages(), 12);
+    for limit in [6, 12, 24, 48, 0, 255] {
+        let mut p = legacy.clone();
+        p.classic_history_messages = limit;
+        let p: Profile = serde_json::from_value(serde_json::to_value(p).unwrap()).unwrap();
+        let expected = match limit { 0 | 255 => 12, n => n as usize };
+        let mut h = Vec::new();
+        for i in 0..101usize {
+            h.push(crate::llm::Turn { role: if i % 2 == 0 { "user" } else { "assistant" }, content: i.to_string() });
+            trim_classic_history(&mut h, &p);
+            assert_eq!(h.len(), expected.min(i + 1));
+            assert_eq!(h[0].content, (i + 1 - h.len()).to_string());
+            assert_eq!(h.last().unwrap().content, i.to_string());
+        }
+    }
+}
+
 enum Speech { Say(String), Result(crate::deferred::Delivery) }
 pub(super) struct Context {
     host:Arc<Host>,tools:Arc<Tools>,settings:Settings,profile:Profile,instructions:String,phrase:String,
@@ -370,7 +398,7 @@ impl Classic {
                                 let mut h=context.history.lock().unwrap();
                                 h.push(crate::llm::Turn{role:"assistant",content:reply.context()});
                                 log::info!("deferred: seq={seq} stage=tts_finished");
-                                if h.len()>12 { h.remove(0); }
+                                trim_classic_history(&mut h, &context.profile);
                             }
                             Ok(())
                         });
@@ -892,7 +920,7 @@ impl Classic {
                         let mut h=context.history.lock().unwrap();
                         h.push(crate::llm::Turn{role:"user",content:text.to_owned()});
                         h.push(crate::llm::Turn{role:"assistant",content:reply.text.clone()});
-                        if h.len()>12{let drop_n=h.len()-12;h.drain(..drop_n);}
+                        trim_classic_history(&mut h, &context.profile);
                     }
                     reply.text
                 }
@@ -1085,10 +1113,7 @@ impl Classic {
                                 let mut h = context.history.lock().unwrap();
                                 h.push(crate::llm::Turn { role: "user", content: text.to_owned() });
                                 h.push(crate::llm::Turn { role: "assistant", content: partial });
-                                if h.len() > 12 {
-                                    let drop_n = h.len() - 12;
-                                    h.drain(..drop_n);
-                                }
+                                trim_classic_history(&mut h, &context.profile);
                             }
                             self.dialog.finish_turn("");
                             return Ok(());
@@ -1108,7 +1133,7 @@ impl Classic {
                         let mut h=context.history.lock().unwrap();
                         h.push(crate::llm::Turn{role:"user",content:text.to_owned()});
                         h.push(crate::llm::Turn{role:"assistant",content:reply.text.clone()});
-                        if h.len()>12{let drop_n=h.len()-12;h.drain(..drop_n);}
+                        trim_classic_history(&mut h, &context.profile);
                     }
                     if self.generation.load(Ordering::SeqCst)!=generation{return Ok(());}
                     if !announced.load(Ordering::SeqCst) {
@@ -1169,7 +1194,7 @@ impl Classic {
             let mut h=context.history.lock().unwrap();
             h.push(crate::llm::Turn{role:"user",content:text.to_owned()});
             h.push(crate::llm::Turn{role:"assistant",content:reply.text.clone()});
-            if h.len()>12 { let n=h.len()-12; h.drain(..n); }
+            trim_classic_history(&mut h, &context.profile);
         }
         self.dialog.on_bot(&reply.text);
         self.speak(context,&reply.text,generation).await?;

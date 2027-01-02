@@ -517,6 +517,13 @@
     </div>
     {#if classic}
       <div class="f">
+        <label for="p-history">История диалога {@html tip("Учитываются и ваши фразы, и ответы в одном открытом разговоре. 12 реплик — примерно 6 вопросов с ответами. Длинная история увеличивает расход токенов. Память между разговорами настраивается отдельно.")}</label>
+        <SettingSelect id="p-history" label="История диалога"
+          value={String(profile.classic_history_messages || 12)}
+          options={[["6", "6 реплик"], ["12", "12 реплик"], ["24", "24 реплики"], ["48", "48 реплик"]]}
+          onchange={(next) => onedit({ classic_history_messages: Number(next) })} />
+      </div>
+      <div class="f">
         <label for="p-stt-silence">Пауза конца вопроса (STT), с {@html tip("Сколько тишины ждать после вашей фразы перед распознаванием. Больше — можно делать паузы, меньше — быстрее отвечает.")}</label>
         <input type="number" id="p-stt-silence" min="0.4" max="5" step="0.1" bind:value={sttSilence} oninput={onchange}>
       </div>

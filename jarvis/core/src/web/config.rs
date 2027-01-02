@@ -584,6 +584,9 @@ pub async fn profile(State(app): State<App>, Json(mut p): Json<Profile>) -> Resp
     } else {
         p.idle_s.clamp(2.0, 60.0)
     };
+    if !matches!(p.classic_history_messages, 0 | 6 | 12 | 24 | 48) {
+        return bad("История диалога — 6, 12, 24 или 48 реплик");
+    }
     p.stt_silence_s = if p.stt_silence_s <= 0.0 {
         0.7
     } else {

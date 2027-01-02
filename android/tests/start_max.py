@@ -28,7 +28,7 @@ class ManualStart(unittest.TestCase):
                 echo "http(s)://<ip колонки>:$PORT"
                 exec sleep 4
             """,
-            "max-mic.sh": "exit 1",
+            "max-mic.sh": 'echo "$@" > mic-args; echo "незнакомая прошивка" >&2; exit 1',
             "dns-stub": "exit 1",
             "aaudio-sink": "exit 1",
             "mini1-pcm": "exit 1",
@@ -38,16 +38,17 @@ class ManualStart(unittest.TestCase):
             path.write_text("#!/bin/sh\n" + body + "\n")
             path.chmod(0o700)
 
-    def launch(self, port, listen="", expected_host="192.0.2.3"):
+    def launch(self, port, listen="", expected_host="192.0.2.3", args=("--no-mic",)):
         env = dict(PATH=f"{self.root}:/usr/bin:/bin", JARVIS_LISTEN=listen, PORT=str(port))
         proc = subprocess.Popen(
-            ["sh", "start.sh", "--no-mic"], cwd=self.root, env=env, text=True,
+            ["sh", "start.sh", *args], cwd=self.root, env=env, text=True,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
         )
         try:
             out, err = proc.communicate(timeout=8)
             self.assertEqual(proc.returncode, 0, err)
             self.assertIn(f"http://{expected_host}:{port}/healthz", out)
+            self.out, self.err = out, err
             return (self.root / "args").read_text().split()
         finally:
             try:
@@ -70,6 +71,18 @@ class ManualStart(unittest.TestCase):
         (self.root / "data").mkdir()
         (self.root / "data/listen").write_text(" 127.0.0.1:18183\n")
         self.assertNotIn("-listen", self.launch(18183, expected_host="127.0.0.1"))
+
+    def test_starts_without_microphone_when_it_cannot_be_connected(self):
+        self.launch(8080, args=())
+        self.assertEqual((self.root / "mic-args").read_text(), "on\n")
+        self.assertIn("незнакомая прошивка", self.err)
+        self.assertIn("микрофон не подключён", self.err)
+
+    def test_does_not_complain_about_a_connected_microphone(self):
+        (self.root / "max-mic.sh").write_text("#!/bin/sh\necho включена\n")
+        self.launch(8080, args=())
+        self.assertIn("включена", self.out)
+        self.assertNotIn("микрофон не подключён", self.out + self.err)
 
     def test_restart_refuses_another_installation_before_making_changes(self):
         (self.root / "pidof").write_text("#!/bin/sh\necho 99999999\n")

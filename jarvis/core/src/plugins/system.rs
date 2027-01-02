@@ -133,9 +133,13 @@ impl Host {
             g.plugins
                 .iter()
                 .filter_map(|(id, p)| {
-                    let Runtime::Process(process) = p.rt.as_ref()? else {
-                        return None;
-                    };
+                    let process = p.rt.as_ref()?;
+                    match process {
+                        Runtime::Process(_) => {}
+                        Runtime::Official(rt) if rt.is_api2()
+                            && g.state.get(id).is_some_and(|s| s.official) => {}
+                        _ => return None,
+                    }
                     if !subscribed(&p.manifest, target, permissions)
                         || !process.running()
                         || g.state.get(id).is_some_and(|s| !s.enabled || s.removed)

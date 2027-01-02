@@ -810,9 +810,14 @@ impl Music {
         // Independent processes may hold the PCM device. In-process streams use
         // the normal mixer and ducking, so never pause them for a conversation.
         // On Bluetooth the mixer is ours (bluetooth::mix).
-        if provider_id == "youtube" || !matches!(&target.runtime, crate::plugins::Runtime::Process(_))
-            || self.state.lock().unwrap().mixed
-        {
+        // Официальный youtube api:2 — такой же RPC-провайдер, как Process api:2;
+        // старый api:1 и встроенные/Lua остаются исключением.
+        let pausable = match &target.runtime {
+            crate::plugins::Runtime::Process(_) => true,
+            crate::plugins::Runtime::Official(official) => official.is_api2(),
+            _ => false,
+        };
+        if !pausable || self.state.lock().unwrap().mixed {
             return None;
         }
         if !host.source_allows_pause(&provider_id) { return None; }

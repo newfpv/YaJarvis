@@ -692,4 +692,14 @@ mod tests {
         let undeclared = scan(&old, &[("main.lua", b"local p = jarvis.profiles.list()")]);
         assert_eq!(ids(&undeclared.found), ["undeclared.profiles.read"]);
     }
+
+    #[test]
+    fn system_api_permissions_have_descriptions() {
+        for right in ["system.volume", "system.source", "system.mdns", "network", "music.pcm"] {
+            let list = declared(&manifest("rust", &[right]));
+            let item = list.iter().find(|i| i.id == right).unwrap_or_else(|| panic!("нет описания для {right}"));
+            assert_ne!(item.title, "Неизвестное разрешение", "{right}");
+            assert!(!item.detail.is_empty(), "{right}");
+        }
+    }
 }

@@ -1866,6 +1866,20 @@ def check(browser, width):
             with page.expect_request(lambda r: r.url.endswith("/api/leds/preview") and r.method == "POST") as preview:
                 page.get_by_role("button", name="Показать на колонке", exact=True).first.click()
             assert preview.value.post_data_json == {"mode":"eyes"}
+            editor = page.locator("section").filter(has=page.get_by_role("heading", name="Редактор анимаций", exact=True))
+            editor.get_by_role("button", name="Изменить", exact=True).click()
+            expect(page.locator("[data-midi-segment]")).to_have_count(45)
+            degree = page.locator('[data-midi-segment="44"]')
+            expect(degree).to_have_accessible_name("Знак градуса")
+            degree.click()
+            expect(degree).to_have_attribute("aria-pressed", "true")
+            assert degree.evaluate("""e => {
+                const s = getComputedStyle(e);
+                return s.backgroundColor === s.color && s.borderTopWidth === "0px";
+            }"""), "Миди показывает сплошную точку"
+            degree.click()
+            expect(degree).to_have_attribute("aria-pressed", "false")
+            editor.get_by_role("button", name="Свернуть", exact=True).click()
             # Voice or the other client changes the lamp while the lighting page is open.
             fixture.routes["/api/leds/lamp"].update(lamp="night", ambient=dict(lux=151, percent=100))
             page.locator('[data-section=light] select option:checked:text-is("Ночник")').wait_for(state="attached")

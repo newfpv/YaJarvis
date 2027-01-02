@@ -1007,6 +1007,7 @@ impl Chan {
 /// а на Мини 2 синий индикатор на /sys/class/leds/* может оставаться включённым и попасть в st.saved.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub fn clear_boot_ring() {
+    if cfg!(test) { return; }
     STANDALONE_RING.store(true, std::sync::atomic::Ordering::Release);
     let inner = GLOBAL.get().and_then(std::sync::Weak::upgrade);
     let mut guard = inner.as_ref().map(|inner| inner.st.lock().unwrap());
@@ -3210,6 +3211,11 @@ impl Leds {
     }
 
     pub(crate) fn new_at(source: Box<dyn Fn() -> LedSettings + Send + Sync>, sys: &Path) -> Arc<Leds> {
+        // На колонке тестовый Engine не должен конкурировать с рабочим jarvisd.
+        // Явно переданные каталоги с тестовыми светодиодами оставляем доступными.
+        let physical = sys == Path::new("/sys/class/leds");
+        let hardware = physical && !cfg!(test);
+        let sys = if physical && cfg!(test) { Path::new("/dev/null") } else { sys };
         let mut chans = vec![];
         let mut clock = vec![];
         let mut groups: BTreeMap<String, usize> = BTreeMap::new();
@@ -3254,9 +3260,10 @@ impl Leds {
             });
         }
         let clock_one_based = !clock.iter().any(|c| c.color == "g0") && clock.iter().any(|c| c.color == "g4");
-        let mut ring = crate::led_midi::Strip::discover("fb0", "ring");
-        let mut logo = crate::led_midi::Strip::discover("fb1", "logo");
-        if ring.is_none() && logo.is_none() && crate::hardware::station_model().id == "mini3pro" {
+        // Подставной sysfs не изолирует /dev/fb*: discover открывает их, а clear гасит кольцо.
+        let mut ring = if hardware { crate::led_midi::Strip::discover("fb0", "ring") } else { None };
+        let mut logo = if hardware { crate::led_midi::Strip::discover("fb1", "logo") } else { None };
+        if hardware && ring.is_none() && logo.is_none() && crate::hardware::station_model().id == "mini3pro" {
             if let (Some(r), Some(l)) = (crate::led_midi::Strip::discover("fb1", "ring"), crate::led_midi::Strip::discover("fb0", "logo")) {
                 ring = Some(r);
                 logo = Some(l);
@@ -3274,7 +3281,7 @@ impl Leds {
                 !name.contains(":ring") && !name.contains(":logo")
             });
         } else {
-            let restored = ensure_mini3_triggers(Path::new("/sys/class/leds"));
+            let restored = ensure_mini3_triggers(sys);
             if restored > 0 {
                 log::info!("подсветка: вернул кольцо под управление ядра ({restored})");
             }
@@ -3282,11 +3289,15 @@ impl Leds {
         // Кольцо могло остаться гореть от прошлого запуска (перезапуск посреди музыки) — гасим.
         if let Some(strip) = &mut ring { strip.clear(); }
         if let Some(strip) = &mut logo { strip.clear(); }
-        let mini1 = crate::mini1::Ring::discover();
-        let matrix = load_color_matrix();
+        let mini1 = if hardware { crate::mini1::Ring::discover() } else { None };
+        let matrix = if hardware { load_color_matrix() } else { ColorMatrix::default() };
         let initial = source();
         let catalog = crate::led_pattern::LedCatalog::discover_default();
-        let mut ambient = crate::led_scene::Ambient::discover();
+        let mut ambient = if hardware {
+            crate::led_scene::Ambient::discover()
+        } else {
+            crate::led_scene::Ambient::discover_in(&sys.join("iio"))
+        };
         ambient.set_calibration(initial.brightness_calibration);
         let now = Instant::now();
         let inner = Arc::new(Inner {
@@ -3301,15 +3312,15 @@ impl Leds {
                 stopped: false,
                 chans,
                 mini1,
-                station2: station2::Panel::discover(),
-                station3: station3::Screen::discover(),
+                station2: if hardware { station2::Panel::discover() } else { None },
+                station3: if hardware { station3::Screen::discover() } else { None },
                 clock,
                 clock_one_based,
                 saved: HashMap::new(),
                 idle_overlay: None,
                 mode: Mode::Off,
                 until: None,
-                groups: if crate::mini1::supported() { crate::mini1::PIXELS } else { groups.len() },
+                groups: if hardware && crate::mini1::supported() { crate::mini1::PIXELS } else { groups.len() },
                 since: now,
                 level: 0.0,
                 target: 0.0,
@@ -3333,7 +3344,7 @@ impl Leds {
                 auto_dim: initial.auto_brightness,
                 lamp: None,
                 backlight: false,
-                rear: rear::Output::discover(sys),
+                rear: if hardware { rear::Output::discover(sys) } else { Default::default() },
                 ring_clip: None,
                 weather: None,
                 stopwatch: None,
@@ -4712,6 +4723,14 @@ impl Inner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_engine_never_claims_the_physical_display_or_lights() {
+        let leds = Leds::new(Box::new(crate::settings::default_led));
+        assert!(!leds.available());
+        let st = leds.inner.st.lock().unwrap();
+        assert!(st.midi.logo.is_none() && !st.ambient.available());
+    }
 
     #[test]
     fn midi_stopwatch_blinks_and_laps_once_per_second() {

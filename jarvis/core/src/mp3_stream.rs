@@ -39,8 +39,6 @@ const FADE_IN_MS: u32 = 400;
 const SEEK_FADE_MS: u32 = 30;
 
 
-/// Эквалайзер музыки (бас, середина, верха в дБ, −12..12), как пользовательский эквалайзер Алисы.
-static EQ_DB: std::sync::Mutex<[f32; 3]> = std::sync::Mutex::new([0.0; 3]);
 static ROOM_DB: Mutex<[i64;5]> = Mutex::new([0;5]);
 pub fn set_room(db:[i64;5]) {
     let mut room=ROOM_DB.lock().unwrap();
@@ -49,32 +47,25 @@ pub fn set_room(db:[i64;5]) {
 }
 static EQ_GEN: AtomicU64 = AtomicU64::new(1);
 
-pub(crate) fn eq_active() -> bool {
-    EQ_DB.lock().unwrap().iter().any(|&g| g.abs() >= 0.5)
-        || ROOM_DB.lock().unwrap().iter().any(|&g| g < 0)
-}
+pub(crate) fn eq_changed() { EQ_GEN.fetch_add(1, Ordering::SeqCst); }
 
-pub fn set_eq(db: [i64; 3]) {
-    let db = db.map(|d| d.clamp(-12, 12) as f32);
-    let mut cur = EQ_DB.lock().unwrap();
-    if *cur != db {
-        *cur = db;
-        EQ_GEN.fetch_add(1, Ordering::SeqCst);
-        log::info!("эквалайзер музыки: бас {} дБ, середина {} дБ, верха {} дБ", db[0], db[1], db[2]);
-    }
+pub(crate) fn eq_active() -> bool {
+    crate::tone::active()
+        || ROOM_DB.lock().unwrap().iter().any(|&g| g < 0)
 }
 
 /// Биквад-фильтр (формулы RBJ Audio EQ Cookbook), состояние на два канала.
 #[derive(Clone, Copy)]
-struct Biquad {
+pub(crate) struct Biquad {
+    /// Вид и частота: по ним узнаём тот же фильтр, когда настройки поменяли на ходу.
+    id: (u8, f32),
     b: [f32; 3],
     a: [f32; 2],
     z: [[f32; 2]; 2],
 }
 
 impl Biquad {
-    fn new(kind: u8, f0: f32, gain_db: f32) -> Self {
-        let fs = TARGET_RATE as f32;
+    pub(crate) fn with(kind: u8, f0: f32, gain_db: f32, q: f32, fs: f32) -> Self {
         let a = 10f32.powf(gain_db / 40.0);
         let w = 2.0 * std::f32::consts::PI * f0 / fs;
         let (sin, cos) = w.sin_cos();
@@ -92,9 +83,9 @@ impl Biquad {
                     (a + 1.0) + (a - 1.0) * cos - s,
                 )
             }
-            // колокол посередине, Q = 0.8
+            // колокол посередине
             1 => {
-                let alpha = sin / (2.0 * 0.8);
+                let alpha = sin / (2.0 * q);
                 (1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a, 1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a)
             }
             // полка сверху, S = 1
@@ -111,10 +102,22 @@ impl Biquad {
                 )
             }
         };
-        Self { b: [b0 / a0, b1 / a0, b2 / a0], a: [a1 / a0, a2 / a0], z: [[0.0; 2]; 2] }
+        Self { id: (kind, f0), b: [b0 / a0, b1 / a0, b2 / a0], a: [a1 / a0, a2 / a0], z: [[0.0; 2]; 2] }
     }
 
-    fn run(&mut self, ch: usize, x: f32) -> f32 {
+    /// Насколько фильтр поднимает частоту `f`, дБ.
+    pub(crate) fn gain_db(&self, f: f32, fs: f32) -> f32 {
+        let w = f64::from(f / fs) * std::f64::consts::TAU;
+        let power = |c: [f32; 3]| {
+            let c = c.map(f64::from);
+            let re = c[0] + c[1] * w.cos() + c[2] * (2.0 * w).cos();
+            let im = c[1] * w.sin() + c[2] * (2.0 * w).sin();
+            re * re + im * im
+        };
+        (10.0 * (power(self.b) / power([1.0, self.a[0], self.a[1]])).log10()) as f32
+    }
+
+    pub(crate) fn run(&mut self, ch: usize, x: f32) -> f32 {
         let z = &mut self.z[ch];
         let y = self.b[0] * x + z[0];
         z[0] = self.b[1] * x - self.a[0] * y + z[1];
@@ -126,57 +129,114 @@ impl Biquad {
 /// Эквалайзер одного потока: пересобирается, когда в панели двигают ползунки.
 pub(crate) struct Eq {
     generation: u64,
+    chain: Chain,
+    /// Прежние фильтры: 20 мс переходим с них на новые, иначе каждый сдвиг ползунка щёлкает.
+    old: Option<(Chain, u32)>,
+    level: crate::tone::Level,
+    leveler: crate::tone::Leveler,
+    ceiling: crate::tone::Ceiling,
+    /// Звук идёт на Bluetooth-колонку.
+    pub(crate) bluetooth: bool,
+    planned_bluetooth: bool,
+    /// Во сколько раз звук убавлен до нас. `None` — громкость не ровняем: колонки в группе звучали бы по-разному.
+    pub(crate) before: Option<f32>,
+}
+
+#[derive(Clone)]
+struct Chain {
     bands: Vec<Biquad>,
     pre: f32,
 }
 
+impl Chain {
+    fn run(&mut self, l: f32, r: f32) -> (f32, f32) {
+        self.bands.iter_mut().fold((l * self.pre, r * self.pre), |(l, r), b| (b.run(0, l), b.run(1, r)))
+    }
+}
+
+const EQ_SWITCH: u32 = TARGET_RATE / 50;
+
 impl Eq {
     pub(crate) fn new() -> Self {
-        Self { generation: 0, bands: vec![], pre: 1.0 }
+        Self {
+            generation: 0,
+            chain: Chain { bands: vec![], pre: 1.0 },
+            old: None,
+            level: Default::default(),
+            leveler: crate::tone::Leveler::new(),
+            ceiling: crate::tone::Ceiling::new(),
+            bluetooth: false,
+            planned_bluetooth: false,
+            before: Some(1.0),
+        }
     }
 
     pub(crate) fn refresh(&mut self) {
+        crate::tone::played();
+        if let Some(before) = self.before { self.leveler.expect(before); }
         let generation = EQ_GEN.load(Ordering::Relaxed);
-        if generation == self.generation {
+        if generation == self.generation && self.bluetooth == self.planned_bluetooth {
             return;
         }
+        let first = self.generation == 0;
         self.generation = generation;
-        let db = *EQ_DB.lock().unwrap();
-        self.bands = [(0u8, 120.0f32), (1, 1000.0), (2, 7000.0)]
-            .iter()
-            .zip(db)
-            .filter(|(_, g)| g.abs() >= 0.5)
-            .map(|(&(kind, f), g)| Biquad::new(kind, f, g))
-            .collect();
-        for (freq,cut) in crate::acoustics::BANDS.into_iter().zip(*ROOM_DB.lock().unwrap()) {
-            if cut<0 { self.bands.push(Biquad::new(1,freq,cut as f32)); }
+        self.planned_bluetooth = self.bluetooth;
+        let plan = crate::tone::plan(*ROOM_DB.lock().unwrap(), self.bluetooth);
+        let bands = plan.bands.iter().map(|&(kind, f, db, q)| {
+            let mut band = Biquad::with(kind, f, db, q, TARGET_RATE as f32);
+            if let Some(same) = self.chain.bands.iter().find(|b| b.id == band.id) { band.z = same.z; }
+            band
+        }).collect();
+        let old = std::mem::replace(&mut self.chain, Chain { bands, pre: plan.pre });
+        if !first { self.old = Some((old, 0)); }
+        if plan.level != self.level {
+            self.level = plan.level;
+            self.leveler = crate::tone::Leveler::new();
         }
-        // подъём не должен перегружать: заранее убавляем на самый большой подъём
-        let boost = db.iter().copied().fold(0.0f32, f32::max);
-        self.pre = 10f32.powf(-boost / 20.0);
+    }
+
+    fn idle(&self) -> bool {
+        self.chain.bands.is_empty() && self.old.is_none() && !self.levels()
+    }
+
+    fn levels(&self) -> bool {
+        self.level != crate::tone::Level::Off && self.before.is_some()
     }
 
     pub(crate) fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
-        if self.bands.is_empty() {
+        if self.idle() {
             return (l, r);
         }
-        let (mut l, mut r) = (l * self.pre, r * self.pre);
-        for b in &mut self.bands {
-            l = b.run(0, l);
-            r = b.run(1, r);
+        let (l, r) = if self.levels() { self.leveler.process(l, r, self.level) } else { (l, r) };
+        let (mut a, mut b) = self.chain.run(l, r);
+        if let Some((old, at)) = &mut self.old {
+            let (x, y) = old.run(l, r);
+            let k = *at as f32 / EQ_SWITCH as f32;
+            (a, b) = (x + (a - x) * k, y + (b - y) * k);
+            *at += 1;
+            if *at >= EQ_SWITCH { self.old = None; }
         }
-        (l, r)
+        self.ceiling.process(a, b)
+    }
+
+    /// То же для отсчётов в шкале s16.
+    pub(crate) fn process_pcm(&mut self, l: f32, r: f32) -> (f32, f32) {
+        if self.idle() {
+            return (l, r);
+        }
+        let (l, r) = self.process(l / 32768.0, r / 32768.0);
+        (l * 32768.0, r * 32768.0)
     }
 
     pub(crate) fn process_s16le(&mut self, bytes: &mut [u8]) {
         self.refresh();
-        if self.bands.is_empty() {
+        if self.idle() {
             return;
         }
         for x in bytes.chunks_exact_mut(4) {
             let l = i16::from_le_bytes([x[0], x[1]]) as f32;
             let r = i16::from_le_bytes([x[2], x[3]]) as f32;
-            let (l, r) = self.process(l, r);
+            let (l, r) = self.process_pcm(l, r);
             x[0..2].copy_from_slice(&(l.round().clamp(-32767.0, 32767.0) as i16).to_le_bytes());
             x[2..4].copy_from_slice(&(r.round().clamp(-32767.0, 32767.0) as i16).to_le_bytes());
         }
@@ -1027,6 +1087,8 @@ async fn stream_mp3(
         }
         if group.is_none(){group=crate::multiroom::Lead::connected();}
         out_bytes.clear();
+        eq.bluetooth = device.is_some();
+        eq.before = group.is_none().then_some(1.0);
         eq.refresh();
         for &(l, r) in &resampled {
             let (l, r) = if group.is_some() { (l,r) } else { eq.process(l, r) };
@@ -1304,12 +1366,13 @@ rmdir busy
 
     #[test]
     fn eq_is_transparent_when_flat_and_boosts_bass() {
+        let _one = crate::tone::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
         let mut eq = Eq::new();
-        set_eq([0, 0, 0]);
+        crate::tone::set(&Default::default(), [0; 9], false);
         eq.refresh();
         assert_eq!(eq.process(0.3, -0.2), (0.3, -0.2));
         // +6 дБ баса: синус 60 Гц выходит громче, чем 5 кГц
-        let mut bass = Biquad::new(0, 120.0, 6.0);
+        let mut bass = Biquad::with(0, 120.0, 6.0, 0.8, TARGET_RATE as f32);
         let amp = |bq: &mut Biquad, f: f32| {
             let mut peak = 0f32;
             for i in 0..48_000 {
@@ -1322,7 +1385,7 @@ rmdir busy
             peak
         };
         let low = amp(&mut bass, 60.0);
-        let mut bass2 = Biquad::new(0, 120.0, 6.0);
+        let mut bass2 = Biquad::with(0, 120.0, 6.0, 0.8, TARGET_RATE as f32);
         let high = amp(&mut bass2, 5000.0);
         assert!(low > 1.7 && (high - 1.0).abs() < 0.05, "low {low} high {high}");
     }

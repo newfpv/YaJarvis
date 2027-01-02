@@ -3512,7 +3512,10 @@ pub fn volume_loop(
                         .is_none_or(|(id, prev)| id != &p.id || (*prev - v).abs() > 1e-4)
                 {
                     match p.runtime.notify("volume", json!({"v": v})).await {
-                        Ok(()) => last_vol = Some((p.id.clone(), v)),
+                        Ok(()) => {
+                            crate::tone::set_plugin_gain(v);
+                            last_vol = Some((p.id.clone(), v));
+                        }
                         Err(err) if is_unsupported_op(&err) => {
                             duck_unsupported.insert(p.id.clone());
                         }

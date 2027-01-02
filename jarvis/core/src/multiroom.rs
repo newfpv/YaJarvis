@@ -520,6 +520,7 @@ async fn serve(g: &Arc<Group>) -> io::Result<()> {
 }
 
 fn convert(raw: &[u8], side: Side, eq: &mut MusicEq, mono: bool) -> Vec<u8> {
+    eq.before = None;
     eq.refresh();
     let mut out = Vec::with_capacity(raw.len());
     for x in raw.chunks_exact(4) {
@@ -527,7 +528,7 @@ fn convert(raw: &[u8], side: Side, eq: &mut MusicEq, mono: bool) -> Vec<u8> {
             i16::from_le_bytes([x[0], x[1]]) as f32,
             i16::from_le_bytes([x[2], x[3]]) as f32,
         );
-        let (l, r) = eq.process(l, r);
+        let (l, r) = eq.process_pcm(l, r);
         if mono {
             out.extend_from_slice(&(((l + r) * 0.5) as i16).to_le_bytes());
         } else {
@@ -638,6 +639,7 @@ async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
         }
         last_at = at;
         let mono = helper.is_some() && last_bt_pcm.is_none();
+        eq.bluetooth = last_bt_pcm.is_some();
         let pcm = convert(&pkt[9..], side, &mut eq, mono);
         wait_until(at).await;
         if !mono && last_bt_pcm.is_none() {
@@ -953,6 +955,7 @@ impl PluginOutput {
         let Some(output) = slot else {
             return Ok(bt_device.map_or(Value::Null, |dev| json!({"active": false, "device": dev})));
         };
+        output.eq.bluetooth = bt_device.is_some();
         let mut bytes = B64.decode(raw).map_err(|_| "PCM")?;
         if bytes.len() < 4 || bytes.len() % 4 != 0 {
             return Err("PCM".into());
@@ -965,6 +968,7 @@ impl PluginOutput {
             if tap_music.tap {
                 output.tap.send(&bytes, 0);
             }
+            output.eq.before = Some(crate::tone::plugin_gain());
             output.eq.process_s16le(&mut bytes);
             local = bytes;
             false
@@ -1101,6 +1105,7 @@ mod tests {
 
     #[test]
     fn stereo_roles_and_mono_output() {
+        let _one = crate::tone::tests::ONE.lock().unwrap_or_else(|e| e.into_inner());
         let mut eq = MusicEq::new();
         let input = [12, 0, 20, 0];
         assert_eq!(Side::Left.other().split(12., 20.), (20., 20.));

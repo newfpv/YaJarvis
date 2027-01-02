@@ -493,6 +493,8 @@ struct Playing {
     /// Голос идёт мимо Master (музыка Алисы приглушена): сами умножаем на прежний уровень Master.
     bypass_gain: Option<f32>,
     shaped: Vec<i16>,
+    /// Тембр голоса; системным сигналам не нужен.
+    tone: Option<crate::tone::Voice>,
     up_buf: Vec<i16>,
     /// Байт в очереди к aplay (ещё не отданы в его pipe): по ним видно, насколько голос отстаёт.
     queued: Arc<AtomicUsize>,
@@ -680,6 +682,8 @@ impl Player {
                 direct: false,
                 bypass_gain: None,
                 shaped: Vec::new(),
+                // Звук уходит на чужую колонку: тембр настраивали под свою.
+                tone: None,
                 up_buf: Vec::new(),
                 queued,
                 out_bps: out.max(1) * 2,
@@ -788,6 +792,7 @@ impl Player {
             direct: false,
             bypass_gain: bypass.map(|(g, _)| g as f32),
             shaped: Vec::new(),
+            tone: (role == crate::bluetooth::AudioRole::Voice).then(Default::default),
             up_buf: Vec::new(),
             queued,
             out_bps: out.max(1) * 2,
@@ -832,8 +837,10 @@ impl Player {
                 g *= p.boost.min(1.25);
             }
             let g = g as f32;
+            if let Some(tone) = &mut p.tone { tone.refresh(p.in_rate); }
             for &s in pcm {
-                p.shaped.push(p.lim.next_f32(s as f32 * g));
+                let s = p.tone.as_mut().map_or(s as f32, |t| t.run(s as f32));
+                p.shaped.push(p.lim.next_f32(s * g));
             }
         }
         if let Some(bg) = p.bypass_gain {

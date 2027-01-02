@@ -289,10 +289,14 @@ pub(super) enum Local {
     Toggle(&'static str, bool),
     Brightness(u8),
     Status,
+    Equalizer(crate::tone::Ask),
 }
 
 pub(super) fn local(cmd: &str) -> Option<Local> {
     use Local::*;
+    if let Some(ask) = crate::tone::asked(cmd) {
+        return Some(Equalizer(ask));
+    }
     for lead in [
         "назови эту колонку ",
         "назови колонку ",
@@ -394,6 +398,7 @@ pub(super) async fn apply(app: &App, cmd: Local) -> ResultMsg<String> {
     use Local::*;
     match cmd {
         Unpair => disconnect(app).await,
+        Equalizer(ask) => crate::tone::answer(&app.store, &ask),
         Rename(name) => {
             let _guard = EDIT.lock().await;
             let mut net = NET.lock().unwrap();

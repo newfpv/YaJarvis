@@ -423,6 +423,67 @@ impl NightSettings {
     }
 }
 
+/// Тонкая настройка звука (0.12.0+), см. `tone.rs`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundSettings {
+    /// Девять полос эквалайзера, дБ. Пусто — ещё не меняли: звучат прежние три ползунка (`music_eq`).
+    pub bands: Option<[i64; 9]>,
+    /// Свои пресеты эквалайзера.
+    pub presets: Vec<SoundPreset>,
+    /// Тембр голоса ассистента: низ, середина, верх, дБ.
+    pub voice: [i64; 3],
+    /// Ровная громкость: пусто, `tracks` или `close`.
+    pub level: String,
+    /// Добавлять бас на тихой громкости.
+    pub quiet_bass: bool,
+    /// Насколько убирать бас в ночном режиме, дБ.
+    pub night_bass: i64,
+    /// Обрабатывать и звук для Bluetooth-колонки.
+    pub bluetooth: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundPreset {
+    pub name: String,
+    pub bands: [i64; 9],
+}
+
+impl Default for SoundSettings {
+    fn default() -> Self {
+        Self { bands: None, presets: vec![], voice: [0; 3], level: String::new(), quiet_bass: false, night_bass: 0, bluetooth: true }
+    }
+}
+
+impl SoundSettings {
+    pub const MAX_PRESETS: usize = 12;
+
+    pub fn check(&mut self) -> Result<(), &'static str> {
+        if crate::tone::Level::parse(&self.level).is_none() {
+            return Err("Неизвестный вид ровной громкости");
+        }
+        if self.presets.len() > Self::MAX_PRESETS {
+            return Err("Своих пресетов может быть не больше 12");
+        }
+        let fit = |bands: [i64; 9]| bands.map(|db| db.clamp(-12, 12));
+        self.bands = self.bands.map(fit);
+        self.voice = self.voice.map(|db| db.clamp(-8, 8));
+        self.night_bass = self.night_bass.clamp(0, 12);
+        for i in 0..self.presets.len() {
+            let name: String = self.presets[i].name.trim().chars().filter(|c| !c.is_control()).take(24).collect();
+            if name.is_empty() {
+                return Err("У пресета нет названия");
+            }
+            if self.presets[..i].iter().any(|p| p.name.to_lowercase() == name.to_lowercase()) {
+                return Err("Пресет с таким названием уже есть");
+            }
+            self.presets[i] = SoundPreset { name, bands: fit(self.presets[i].bands) };
+        }
+        Ok(())
+    }
+}
+
 /// Ночник по расписанию (0.11.10+): загорается в `from`, гаснет в `to`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -1177,11 +1238,13 @@ pub struct Settings {
     /// Умная громкость колонки как у Алисы: при активации подстроить громкость под шум в комнате.
     #[serde(default)]
     pub smart_speaker_volume: bool,
-    /// Эквалайзер музыки: бас, середина, верха, дБ −12..12.
+    /// Прежний эквалайзер музыки: бас, середина, верха, дБ −12..12. Теперь полос девять, см. `eq_bands`.
     #[serde(default)]
     pub music_eq: [i64; 3],
     #[serde(default)]
     pub room_eq: [i64; 5],
+    #[serde(default)]
+    pub sound: SoundSettings,
     pub follow_up_s: f64,
     /// Режим общения: сколько минут тишины его заканчивают, 1–30.
     pub chat_quiet_min: i64,
@@ -1428,6 +1491,7 @@ impl Default for Settings {
             smart_volume: true,
             smart_speaker_volume: false,
             music_eq: [0; 3],
+            sound: SoundSettings::default(),
             room_eq: [0; 5],
             follow_up_s: 6.0,
             chat_quiet_min: 5,
@@ -1605,6 +1669,11 @@ impl Settings {
 
     /// Режим общения: тишина до конца разговора, секунды.
     pub fn chat_quiet_s(&self) -> f64 { self.chat_quiet_min.clamp(1, 30) as f64 * 60.0 }
+
+    /// Полосы эквалайзера музыки, как они звучат сейчас.
+    pub fn eq_bands(&self) -> [i64; 9] {
+        self.sound.bands.unwrap_or_else(|| crate::tone::from_three(self.music_eq))
+    }
 
     pub fn dnd(&self) -> bool {
         let tz = jiff::tz::TimeZone::get(&self.timezone).unwrap_or(jiff::tz::TimeZone::UTC);

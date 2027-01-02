@@ -90,6 +90,7 @@ mod session;
 mod settings;
 mod stopwatch;
 mod timers;
+mod tone;
 mod tools;
 mod updates;
 mod telemetry;
@@ -1406,8 +1407,9 @@ async fn run(f: Flags, store: settings::Store) {
     engine.run(det);
     mic_stats::spawn_watch(store.clone());
     dns::init(store.clone(), f.data.clone());
-    mp3_stream::set_eq(store.with(|s| s.music_eq));
     mp3_stream::set_room(store.with(|s|s.room_eq));
+    tone::apply(&store);
+    tone::watch(store.clone());
     log::info!("запуск: готовлю веб-панель");
     wake_prep::start(timers.clone(), store.clone(), host.clone(), engine.clone());
     let app = web::Web::new(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio);

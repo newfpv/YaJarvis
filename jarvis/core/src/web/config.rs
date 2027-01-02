@@ -75,6 +75,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "smart_speaker_volume",
         "music_eq",
         "room_eq",
+        "sound",
         "memory",
         "context",
         "follow_up_s",
@@ -203,7 +204,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
                 }
                 out[k][name] = on.clone();
             }
-        } else if ["modes", "night", "memory", "alarm_prep"].contains(&k.as_str()) && v.is_object() && out[k].is_object() {
+        } else if ["modes", "night", "memory", "alarm_prep", "sound"].contains(&k.as_str()) && v.is_object() && out[k].is_object() {
             // Меняем только присланное. Вкладка, открытая с утра, иначе вернула бы всё, что с тех пор
             // поменяли голосом: «не беспокоить», ночной режим, яркость часов.
             for (name, value) in v.as_object().into_iter().flatten() {
@@ -355,6 +356,11 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
     next.alice_duck_db = next.alice_duck_db.clamp(ALICE_DUCK_DB.0, ALICE_DUCK_DB.1);
     next.room_eq = next.room_eq.map(|v|v.clamp(-6,0));
     next.music_eq = next.music_eq.map(|d| d.clamp(-12, 12));
+    // Три ползунка присылает вкладка, открытая ещё до обновления: последнее слово за ней.
+    if input.contains_key("music_eq") && input.get("sound").is_none() {
+        next.sound.bands = None;
+    }
+    next.sound.check().map_err(invalid)?;
     next.train_limit_mb = next.train_limit_mb.clamp(1, MAX_TRAIN_LIMIT_MB);
     if next.memory.provider.starts_with("plugin:") &&
         (crate::llm::memory_plugin(&next.memory.provider).is_none()
@@ -481,8 +487,8 @@ pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response 
     let s = app.store.get();
     crate::jlog::set_timezone(&s.timezone);
     app.engine.leds.configure(&s.led_for());
-    crate::mp3_stream::set_eq(s.music_eq);
     crate::mp3_stream::set_room(s.room_eq);
+    crate::tone::set(&s.sound, s.eq_bands(), s.is_night());
     crate::bluetooth::sync_settings(&s);
     if v.get("standalone_no_alice").is_some() {
         app.engine.listener.request_reload();
@@ -945,6 +951,32 @@ mod tests {
         patch_settings(&mut s, &json!({"zigbee_enabled": true, "volume": 55})).unwrap();
         assert!(s.zigbee_enabled);
         assert_eq!(s.volume, 55);
+    }
+
+    #[test]
+    fn sound_settings_keep_what_was_not_sent() {
+        let mut s = Settings::default();
+        assert!(s.sound.bluetooth && s.eq_bands() == [0; 9]);
+        patch_settings(&mut s, &json!({"sound": {"bands": [40, 0, 0, 0, 0, 0, 0, 0, -40]}})).unwrap();
+        patch_settings(&mut s, &json!({"sound": {"level": "tracks", "presets": [{"name": " Кухня ", "bands": [1, 2, 3, 0, 0, 0, 0, 0, 0]}]}})).unwrap();
+        assert_eq!((s.eq_bands()[0], s.eq_bands()[8]), (12, -12));
+        assert_eq!((s.sound.level.as_str(), s.sound.presets[0].name.as_str()), ("tracks", "Кухня"));
+        for bad in [
+            json!({"level": "loud"}),
+            json!({"bands": [1, 2]}),
+            json!({"presets": [{"name": " "}]}),
+            json!({"presets": [{"name": "Дом"}, {"name": "дом"}]}),
+        ] {
+            assert!(patch_settings(&mut s, &json!({"sound": bad.clone()})).is_err(), "{bad}");
+        }
+        assert_eq!(s.sound.presets.len(), 1);
+        // Старые настройки читаются, обработка для Bluetooth остаётся включённой.
+        let old: Settings = serde_json::from_value(json!({"music_eq": [3, 0, 0]})).unwrap();
+        assert!(old.sound == Default::default() && old.sound.bluetooth);
+        // Три прежних ползунка продолжают звучать, пока не тронули полосы, и старая вкладка их ещё меняет.
+        assert_eq!(old.eq_bands(), [3, 1, 0, 0, 0, 0, 0, 0, 0]);
+        patch_settings(&mut s, &json!({"music_eq": [0, 2, 0]})).unwrap();
+        assert_eq!(s.eq_bands(), [0, 0, 0, 1, 2, 1, 0, 0, 0]);
     }
 
     #[test]

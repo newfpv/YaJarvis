@@ -736,6 +736,7 @@ fn service_volume_changed(pct: i64) {
 /// Громкость поменял человек: синхронизация дома и событие плагинам. Приглушение под разговор
 /// сюда не приходит, а подъём будильника пропускаем.
 fn volume_changed(pct: i64) {
+    crate::tone::volume(pct);
     plugin::notify(pct);
     share_volume(pct);
 }

@@ -1192,6 +1192,9 @@ impl Tools {
             defs.push(def("show_eyes"));
         }
         defs.extend(lamp_def(crate::led::lamps()));
+        if has_music {
+            defs.push(def("equalizer"));
+        }
         if let Some(access) = self.prompt_access() {
             defs.extend(self.host.tools_excluding(skip_plugin, Some(access.plugin())));
             defs.retain(|d| !matches!(d["name"].as_str(), Some("recall_conversation" | "edit_memory")));
@@ -1238,7 +1241,7 @@ impl Tools {
     /// если команда уже у колонки.
     pub(crate) async fn taken_by_speaker(&self, name: &str, args: &str) -> Option<String> {
         let volume = volume_tool(name, args);
-        if !volume && !matches!(name, "schedule" | "delayed_action" | "set_lamp") {
+        if !volume && !matches!(name, "schedule" | "delayed_action" | "set_lamp" | "equalizer") {
             return None;
         }
         let ctx = self.session_ctx.lock().unwrap().clone()?;
@@ -1435,6 +1438,16 @@ impl Tools {
                 .filter(|s| !s.trim().is_empty())
                 .collect::<Vec<_>>()
                 .join("\n\n");
+        }
+        if name == "equalizer" {
+            let ask = match field("preset").trim() {
+                "" => crate::tone::Ask::Which,
+                preset => crate::tone::Ask::Set(preset.into()),
+            };
+            return match crate::tone::answer(&self.store, &ask) {
+                Ok(done) => format!("{done} Скажи коротко."),
+                Err(why) => why,
+            };
         }
         if name == "set_lamp" {
             let wanted = match field("lamp").as_str() {

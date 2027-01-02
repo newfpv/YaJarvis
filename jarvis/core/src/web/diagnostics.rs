@@ -763,7 +763,7 @@ fn runtime_section(app: &App, s: &crate::settings::Settings) -> String {
     let _ = writeln!(out, "разговор_идёт: {}", app.engine.talking());
     let _ = writeln!(out, "музыка_играет: {}", app.engine.music_playing());
     let _ = writeln!(out, "перебивание_голосом: {}", s.voice_barge_in);
-    let _ = writeln!(out, "эхо_по_сырому_микрофону: {}, три_канала_рядом_с_алисой: {}", s.echo_raw_mic, s.alice_wake_channels);
+    let _ = writeln!(out, "эхо_по_сырому_микрофону: {}, три_канала_рядом_с_алисой: {}, алиса_не_слышит: {}", s.echo_raw_mic, s.alice_wake_channels, s.alice_deaf);
     let _ = writeln!(out, "молчать_когда_говорят_о_нём: {}, не_отвлекаться_на_чужие_имена: {}, шёпот_на_шёпот: {}", s.ignore_mentions, s.keep_assistant, s.whisper_reply);
     let _ = writeln!(out, "быстрый_отклик: {}", serde_json::to_string(&app.engine.wake_reply_status()).unwrap_or_default());
     let _ = writeln!(out, "таймеров: {}", app.timers.list().len());
@@ -774,9 +774,10 @@ fn runtime_section(app: &App, s: &crate::settings::Settings) -> String {
     }
     let _ = writeln!(
         out,
-        "штатные_слова_работают: алиса={} яндекс={}",
+        "штатные_слова_работают: алиса={} яндекс={}, «Алиса» отдана Джарвису: {}",
         app.engine.alice_wake_available(),
-        app.engine.yandex_wake_available()
+        app.engine.yandex_wake_available(),
+        crate::engine::Engine::alice_word_free()
     );
     out
 }

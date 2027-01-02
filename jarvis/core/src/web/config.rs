@@ -72,6 +72,8 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "mic_gain_db",
         "echo_raw_mic",
         "alice_wake_channels",
+        "alice_deaf",
+        "names",
         "smart_volume",
         "smart_speaker_volume",
         "music_eq",
@@ -134,6 +136,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "bt_route_sounds",
     ];
     let mut out = serde_json::to_value(&*s)?;
+    let mut names = None;
     for (k, v) in input {
         if !ALLOWED.contains(&k.as_str()) {
             return Err(invalid(format!("Неизвестная общая настройка: {k}")));
@@ -141,7 +144,9 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         if v.is_null() {
             return Err(invalid(format!("Пустое значение: {k}")));
         }
-        if k == "dns_servers" {
+        if k == "names" {
+            names = Some(v.as_str().ok_or_else(|| invalid("Выберите, кто на что отзывается"))?);
+        } else if k == "dns_servers" {
             let text = v
                 .as_str()
                 .ok_or_else(|| invalid("DNS-серверы должны быть строкой"))?;
@@ -327,6 +332,11 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         return Err(invalid("Укажите хотя бы один DNS-сервер"));
     }
     let mut next: Settings = serde_json::from_value(out)?;
+    if let Some(mode) = names
+        && !next.set_names_mode(mode)
+    {
+        return Err(invalid("Неизвестный выбор имён"));
+    }
     timezone(&next.timezone)?;
     if !["", "ru", "en", "uk", "kk"].contains(&next.language.as_str()) {
         return Err(invalid("Неизвестный язык"));
@@ -494,7 +504,7 @@ pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response 
     crate::mp3_stream::set_room(s.room_eq);
     crate::tone::set(&s.sound, s.eq_bands(), s.is_night());
     crate::bluetooth::sync_settings(&s);
-    if v.get("standalone_no_alice").is_some() {
+    if v.get("standalone_no_alice").is_some() || v.get("names").is_some() {
         app.engine.listener.request_reload();
     }
     if v.get("local_domain").is_some() {
@@ -1072,13 +1082,13 @@ mod tests {
 
     #[test]
     fn microphone_experiments_are_off_until_switched_on() {
-        let on = |s: &Settings| [s.echo_raw_mic, s.alice_wake_channels];
+        let on = |s: &Settings| [s.echo_raw_mic, s.alice_wake_channels, s.alice_deaf];
         let mut s: Settings = serde_json::from_str("{}").unwrap();
-        assert_eq!(on(&s), [false; 2]);
-        assert_eq!(on(&Settings::default()), [false; 2]);
-        patch_settings(&mut s, &json!({"echo_raw_mic": true, "alice_wake_channels": true})).unwrap();
+        assert_eq!(on(&s), [false; 3]);
+        assert_eq!(on(&Settings::default()), [false; 3]);
+        patch_settings(&mut s, &json!({"echo_raw_mic": true, "alice_wake_channels": true, "alice_deaf": true})).unwrap();
         let s: Settings = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
-        assert_eq!(on(&s), [true; 2]);
+        assert_eq!(on(&s), [true; 3]);
     }
 
     #[test]
@@ -1179,6 +1189,41 @@ mod tests {
         assert_eq!(s.led.style, "system");
         assert!(patch_settings(&mut s, &json!({"led":{"style":"unknown"}})).is_err());
         assert_eq!(s.led.style, "system");
+    }
+
+    #[test]
+    fn names_choice_sets_words_and_alice_hearing_together() {
+        let words = |s: &Settings| s.profiles.iter().map(|p| p.wake_words.join(" ")).collect::<Vec<_>>();
+        let set = |s: &mut Settings, mode: &str| patch_settings(s, &json!({"names": mode}));
+        let mut s = Settings::default();
+        assert_eq!(s.names_mode(), "separate");
+        set(&mut s, "together").unwrap();
+        assert_eq!((s.names_mode(), s.alice_deaf, words(&s)), ("together", false, vec!["jarvis yandex".into()]));
+        set(&mut s, "jarvis").unwrap();
+        assert_eq!((s.names_mode(), s.alice_deaf, words(&s)), ("jarvis", true, vec!["jarvis".into()]));
+        // «Яндекс» у другого ассистента остаётся у него, а «Алиса» всегда возвращается Алисе.
+        s.profiles.push(Profile { id: "p2".into(), name: "Второй".into(), ..Default::default() });
+        s.profiles[0].wake_words = vec!["jarvis".into()];
+        s.profiles[1].wake_words = vec!["alice".into(), "yandex".into()];
+        set(&mut s, "together").unwrap();
+        assert_eq!((s.names_mode(), words(&s)), ("together", vec!["jarvis".to_string(), "yandex".into()]));
+        set(&mut s, "separate").unwrap();
+        assert_eq!((s.names_mode(), s.alice_deaf, words(&s)), ("separate", false, vec!["jarvis".into(), String::new()]));
+        // Алиса не слышит, а её имя вручную отдали ассистенту: это уже своя настройка.
+        s.profiles[1].wake_words = vec!["alice".into()];
+        s.alice_deaf = true;
+        assert_eq!(s.names_mode(), "custom");
+        // Без единого имени Джарвиса было бы не позвать, а своё обученное слово «Джарвиса» не требует.
+        s.profiles[0].wake_words.clear();
+        assert_eq!(s.names_mode(), "custom");
+        set(&mut s, "separate").unwrap();
+        assert!(s.has_profile_wake("jarvis"));
+        s.profiles[0].wake_words = vec!["profile:abc".into()];
+        set(&mut s, "together").unwrap();
+        assert!(!s.has_profile_wake("jarvis") && s.has_profile_wake("yandex"));
+        let before = words(&s);
+        assert!(set(&mut s, "x").is_err() && patch_settings(&mut s, &json!({"names": 1})).is_err());
+        assert_eq!(words(&s), before);
     }
 
     #[test]

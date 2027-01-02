@@ -75,6 +75,7 @@
 <script>
   import SettingSelect from "#components/SettingSelect.svelte";
   import SettingRange from "#components/SettingRange.svelte";
+  import NamesMode from "./NamesMode/NamesMode.svelte";
   import { onMount } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import { page } from "$app/state";
@@ -259,6 +260,16 @@
       }
     });
   }
+  async function saveNames(mode) {
+    if (mode === "jarvis" && !settings.wake_enabled && !await ask("«Джарвис» сейчас не откликается на имя. Если отключить слух и Алисе, голосом колонку будет не позвать. Продолжить?")) {
+      return;
+    }
+    void enqueue("names", async () => {
+      await api("PUT", "/api/settings", { names: mode });
+      await refresh();
+      if (!signal.aborted) toast("Готово, имена переключены");
+    });
+  }
   async function rebootSpeaker() {
     if (rebooting || !await ask("Перезагрузить колонку сейчас?")) return;
     rebooting = true;
@@ -441,6 +452,18 @@
     <p class="muted">Алиса выключена. Микрофон пока не передаёт звук. Джарвис пробует восстановить захват. Подробности в разделе «Логи».</p>
   {:else if state.standalone?.vqe_fallback_raw}
     <p class="muted">Микрофон работает в резервном режиме без штатного VQE/шумоподавления — на громкой музыке распознавание может ухудшаться.</p>
+  {/if}
+
+  {#if !settings.standalone_no_alice && state.standalone?.names}
+  {#if settings.alice_deaf && state.standalone.alice_deaf === "restart"}
+    <div class="f">
+      <label for="speaker-deaf-reboot">Алиса пока слышит</label>
+      <button id="speaker-deaf-reboot" type="button" class="btn" disabled={rebooting} onclick={rebootSpeaker}>
+        {rebooting ? "Перезагружаю…" : "Перезагрузить"}
+      </button>
+      <small>После обновления Джарвиса один раз перезагрузите колонку.</small>
+    </div>
+  {/if}
   {/if}
 
   {#if !settings.standalone_no_alice}
@@ -834,6 +857,9 @@
 <NightMode {night} now={settings.night_now} leds={state.speaker.leds} {pending} save={saveNight} />
 
 {:else if section==="alice"}
+  {#if !settings.standalone_no_alice && state.standalone?.names}
+    <NamesMode {state} busy={pending.has("names")} choose={saveNames} />
+  {/if}
   {@render settingSection("Кто выполняет команды","Выберите, какие задачи Джарвис выполняет на колонке.",standaloneFields)}
 {:else if section==="system"}
   {#if supportsBattery && battery?.present}

@@ -145,7 +145,7 @@ export function speakerState() {
         }
         continue;
       }
-      if ((ww === "alice" || ww === "yandex") && !S.standalone?.vqe_socket) continue;
+      if (ww === "alice" && !S.standalone?.alice_word_free) continue;
       if (ww === "alice" && !S.standalone?.alice_wake_available) continue;
       if (ww === "yandex" && !S.standalone?.yandex_wake_available) continue;
       if (ww.startsWith("profile:") && (!sp.wake_model || !S.settings.wake_training)) continue;

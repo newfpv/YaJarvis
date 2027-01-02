@@ -868,7 +868,10 @@ async fn run(f: Flags, store: settings::Store) {
         let st = store.clone();
         // Без Алисы три канала нужны всегда, рядом с ней — по желанию: это лишняя работа процессору.
         audio::MultiMic::run(f.mic.with_file_name("multi.sock"),
-            move || vqe_ctl::is_standalone_vqe() || st.alice_wake_channels());
+            move || vqe_ctl::is_standalone_vqe() || st.alice_wake_channels()
+                || st.with(|s| s.has_profile_wake("yandex") || (alice::is_deaf() && s.has_profile_wake("alice"))));
+        let st = store.clone();
+        alice::watch_deaf(f.mic.clone(), move || st.alice_deaf());
     }
     #[cfg(unix)]
     alice::watch_mic(mic.clone());

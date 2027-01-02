@@ -2333,6 +2333,19 @@ impl Engine {
             || self.answered_at.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
     }
 
+    /// Слово «Алиса» досталось Джарвису: самой Алисы нет или она получает тишину.
+    pub fn alice_word_free() -> bool {
+        crate::vqe_ctl::is_standalone_vqe() || crate::alice::is_deaf()
+    }
+
+    /// Можно ли звать Джарвиса штатным словом. «Яндекс» свободен и рядом со слышащей Алисой:
+    /// она откликается только на одно имя, выбранное в приложении. Но в просьбе к ней самой
+    /// («Алиса, включи Яндекс Музыку») это слово не нам.
+    fn named_word_free(&self, wake_key: &str, now: Instant) -> bool {
+        Self::alice_word_free()
+            || (wake_key == "yandex" && !self.alice_interaction.lock().unwrap().active(now))
+    }
+
     pub fn yandex_wake_available(&self) -> bool {
         self.yandex_wake.get().is_some_and(|y| y.usable())
     }
@@ -2524,10 +2537,14 @@ impl Engine {
                 }
                 // Проверка сокета на диске: раз в секунду, а не на каждый кадр.
                 let (mut standalone, mut standalone_at) = (crate::vqe_ctl::is_standalone_vqe(), Instant::now());
+                let mut alice_word = Self::alice_word_free();
                 for raw in rx {
                     if standalone_at.elapsed() >= Duration::from_secs(1) {
                         (standalone, standalone_at) = (crate::vqe_ctl::is_standalone_vqe(), Instant::now());
+                        alice_word = Self::alice_word_free();
                     }
+                    // Три канала могли понадобиться только модели Яндекса: лишние копии своей не запускаем.
+                    let own_multi = standalone || e.store.alice_wake_channels();
                     let training_enabled = e.host.wake_training();
                     if let Some(replacement) = e.listener.take_reload(&e.data, &e.store, training_enabled) {
                         batch.reset();
@@ -2767,16 +2784,15 @@ impl Engine {
                         s.has_profile_wake("yandex"), s.wake_cloud_check,
                     ));
                     let enabled = e.store.wake_enabled() && !e.recording_word.load(Ordering::Acquire);
-                    let want_local = enabled && standalone;
                     if let Some(a) = e.alice_wake.get() {
-                        if want_local && want_alice_spotter {
+                        if enabled && alice_word && want_alice_spotter {
                             a.feed_multi(&raw, multi.as_deref());
                         } else {
                             a.stop_now();
                         }
                     }
                     if let Some(y) = e.yandex_wake.get() {
-                        if want_local && want_yandex_spotter {
+                        if enabled && want_yandex_spotter {
                             y.feed_multi(&raw, multi.as_deref());
                         } else {
                             y.stop_now();
@@ -2810,7 +2826,7 @@ impl Engine {
                         log::info!("слово активации: распознаватель получает сигнал микрофона");
                     }
                     // Второй канал VQE или усиленный резервный ALSA — только пока ждём слово.
-                    let bnr = multi.as_deref().filter(|_| bnr_wake && ready && enabled && live.is_none() && !busy);
+                    let bnr = multi.as_deref().filter(|_| own_multi && bnr_wake && ready && enabled && live.is_none() && !busy);
                     let hit_bnr = bnr.and_then(|m| {
                         let det_bnr = det_bnr.get_or_insert_with(|| crate::wake::load_detector(&e.data, &e.store, training_enabled));
                         let mut pcm: Vec<i16> = m.iter().map(|f| f[1]).collect();
@@ -2849,7 +2865,7 @@ impl Engine {
                         let sensitivity = e.store.wake_sensitivity();
                         let prob = if raw_alsa { crate::whisper::Name::sure(det.default_prob(), second, sensitivity) } else { det.default_prob().max(second) };
                         let quiet = !raw_alsa && e.ear.lock().unwrap().quiet_room();
-                        let prob = match multi.as_deref().filter(|_| quiet) {
+                        let prob = match multi.as_deref().filter(|_| own_multi && quiet) {
                             Some(m) => {
                                 let (det, lift) = far.get_or_insert_with(|| (crate::wake::load_detector(&e.data, &e.store, training_enabled), Default::default()));
                                 if std::mem::take(&mut far_paused) {
@@ -3294,7 +3310,8 @@ impl Engine {
         if self.alarm_blocks_voice() || !self.store.wake_enabled() || self.recording_word.load(Ordering::Acquire) {
             return;
         }
-        if !crate::vqe_ctl::is_standalone_vqe() {
+        if !self.named_word_free(wake_key, Instant::now()) {
+            if wake_key == "yandex" { log::info!("Джарвис: «{phrase}» сказали Алисе, пропускаю"); }
             return;
         }
         let (allowed, target_profile_id, active_id) = self.store.with(|s| {
@@ -4451,7 +4468,7 @@ impl Engine {
             st.misheard = !doubtful && whispered && source == "слово" && prob < crate::whisper::Name::SURE;
         }
         // хвост перед срабатыванием: фразу часто начинают говорить сразу за «Джарвис»
-        if by_word && source == "слово" && !doubtful && !self.store.with(|s| s.standalone_no_alice) {
+        if by_word && !doubtful && !self.store.with(|s| s.standalone_no_alice) {
             // Alice may still be listening for a follow-up after answering.
             // End only her dialog, never send a general stop to the music player.
             // The old "cancel and clear queue" request paused her music on every wake.
@@ -12979,6 +12996,12 @@ return {
         assert!(!engine.alice_interaction.lock().unwrap().active(now + std::time::Duration::from_secs(3)));
         engine.observe_alice_interaction("[alice_capability] onVoiceInteractionFinished", now);
         assert!(!engine.duck_plugin_music());
+        // «Яндекс» рядом с Алисой зовёт Джарвиса, но не посреди просьбы к ней; «Алиса» остаётся ей.
+        assert!(engine.named_word_free("yandex", now) && !engine.named_word_free("alice", now));
+        engine.observe_alice_interaction("[alice_capability] onPhraseSpotted: алиса {}", now);
+        assert!(!engine.named_word_free("yandex", now + std::time::Duration::from_secs(1)));
+        engine.observe_alice_interaction("[alice_capability] onVoiceInteractionFinished", now);
+        assert!(engine.named_word_free("yandex", now + std::time::Duration::from_secs(1)));
         let _ = std::fs::remove_dir_all(dir);
     }
 

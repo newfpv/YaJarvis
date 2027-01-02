@@ -15,9 +15,12 @@
  *    (kind=8) и сырой главный микрофон (kind=2). Кадры те же, что у jarvis_vqe, сокет — multi.sock
  *    в той же папке.
  *
+ *    По просьбе человека Алиса вместо звука получает тишину (файл alice-deaf рядом с сокетом), а её службы,
+ *    в том числе хаб умного дома, работают дальше. Джарвис остановился — Алиса снова слышит.
+ *
  * 3) На прошивках без FLAC не даёт настройкам с сервера уронить Алису (см. flac_fix.h).
  *
- * Правила: оригинальный результат, буфер и errno не меняются; отправка неблокирующая —
+ * Правила: оригинальный результат, буфер и errno не меняются (кроме просьбы из п. 2); отправка неблокирующая —
  * если jarvisd не запущен или не успевает, штатная Алиса этого не замечает.
  *
  * Сборка:
@@ -36,7 +39,9 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "flac_fix.h"
@@ -85,6 +90,7 @@ static float gain = 1.0f;
 static unsigned int want_kind = 6, want_index = 0; /* JARVIS_MIC_CHANNEL="6:0" — другой канал на другой прошивке */
 static char seen_path[sizeof(((struct sockaddr_un *)0)->sun_path) + 8];
 static char diag_path[sizeof(((struct sockaddr_un *)0)->sun_path) + 8];
+static char deaf_path[sizeof(((struct sockaddr_un *)0)->sun_path)];
 static unsigned int dgram_notes;
 static unsigned int dgram_last;
 static unsigned int dgram_lines;
@@ -253,6 +259,7 @@ static void setup(void) {
     if (!raw_path || !*raw_path) raw_path = beside(path, "raw_mic.sock", buf, sizeof buf);
     raw_sock = open_dgram(raw_path, &raw_dest, &raw_dest_len);
     multi_sock = open_dgram(beside(path, "multi.sock", buf, sizeof buf), &multi_dest, &multi_dest_len);
+    if (!beside(path, "alice-deaf", deaf_path, sizeof deaf_path)) deaf_path[0] = 0;
 }
 
 static void ensure_setup(void) {
@@ -343,6 +350,8 @@ __attribute__((constructor)) static void vqe_tap_ctor(void) {
                      has_vqe_symbol, force_alsa,
                      real_pcm_open != NULL, real_hw_params != NULL, real_get_channels != NULL);
     if (n > 0) append_diag_line(line, (size_t)n < sizeof line ? (size_t)n : sizeof line - 1);
+    /* По этой строке панель узнаёт, что загружена библиотека с выключателем слуха Алисы. */
+    append_diag_line("alice_deaf ready\n", 17);
     if (path && *path && sock < 0) {
         static const char message[] = "socket create_failed\n";
         append_diag_line(message, sizeof message - 1);
@@ -388,6 +397,9 @@ static void note_dgram(ssize_t written) {
     if (n > 0) append_diag_line(line, (size_t)n);
 }
 
+/* 1 — звук никто не забирает: Джарвис не запущен. */
+static int jarvis_gone = 1;
+
 static void send_pcm_dgram(int fd, const struct sockaddr_un *dst, socklen_t dlen,
                            const float *samples, size_t n, float scale) {
     if (fd < 0) return;
@@ -397,7 +409,10 @@ static void send_pcm_dgram(int fd, const struct sockaddr_un *dst, socklen_t dlen
         for (size_t i = 0; i < c; i++) pkt[i] = to_s16(samples[off + i], scale);
         ssize_t written = sendto(fd, pkt, c * sizeof(short), MSG_DONTWAIT | MSG_NOSIGNAL,
                      (const struct sockaddr *)dst, dlen);
-        if (fd == sock) note_dgram(written);
+        if (fd == sock) {
+            __atomic_store_n(&jarvis_gone, written < 0 && errno != EAGAIN && errno != ENOBUFS, __ATOMIC_RELAXED);
+            note_dgram(written);
+        }
         off += c;
     }
 }
@@ -654,6 +669,32 @@ static void capture_alsa(void *pcm, const void *interleaved, const void **nonint
     }
 }
 
+static int alice_deaf;
+
+/* Джарвис обновляет файл дважды в секунду. Старый файл остался от другой сборки: Алиса слышит. */
+static int deaf_wanted(void) {
+    enum { FRESH_S = 5 };
+    struct stat st;
+    if (!deaf_path[0] || stat(deaf_path, &st) != 0) return 0;
+    long age = (long)(time(NULL) - st.st_mtime);
+    return age <= FRESH_S && age >= -FRESH_S;
+}
+
+/* Раз в четверть секунды основного канала: просили ли не давать звук Алисе. */
+static void check_alice_deaf(size_t frames) {
+    enum { EVERY = 4000 };
+    static size_t passed = EVERY;
+    static unsigned int notes;
+    passed += frames;
+    if (passed < EVERY && !__atomic_load_n(&jarvis_gone, __ATOMIC_RELAXED)) return;
+    passed = 0;
+    int deaf = !__atomic_load_n(&jarvis_gone, __ATOMIC_RELAXED) && deaf_wanted();
+    if (__atomic_exchange_n(&alice_deaf, deaf, __ATOMIC_RELAXED) == deaf || notes >= 64) return;
+    notes++;
+    const char *line = deaf ? "alice_deaf on\n" : "alice_deaf off\n";
+    append_diag_line(line, strlen(line));
+}
+
 void *YandexVqeC_GetOutputChannelData(void *engine, unsigned int kind, unsigned int index,
                                       const float **data, size_t *frames) {
     int saved = errno;
@@ -674,10 +715,13 @@ void *YandexVqeC_GetOutputChannelData(void *engine, unsigned int kind, unsigned 
                 /* Основной пакет будит того, кто читает обе очереди, поэтому он идёт вторым. */
                 send_multi(engine, *data, *frames);
                 send_pcm_dgram(sock, &dest, dest_len, *data, *frames, gain);
+                check_alice_deaf(*frames);
             }
             if (raw_sock >= 0 && kind == 1 && index == 0) {
                 send_pcm_dgram(raw_sock, &raw_dest, raw_dest_len, *data, *frames, 1.0f);
             }
+            static const float silence[4096];
+            if (__atomic_load_n(&alice_deaf, __ATOMIC_RELAXED)) *data = silence;
         }
     }
     errno = saved;

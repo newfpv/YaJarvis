@@ -234,6 +234,75 @@ pub fn cancel_vocalize() {
     send_frame(&cancel_frame());
 }
 
+/// Пока рядом с mic.sock лежит этот файл, vqe_tap.so отдаёт Алисе тишину.
+pub const DEAF: &str = "alice-deaf";
+
+static DEAF_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Алиса получает тишину прямо сейчас: на её слова может откликаться Джарвис, и двойного ответа не будет.
+pub fn is_deaf() -> bool {
+    DEAF_NOW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Держать файл в согласии с настройкой, откуда бы она ни поменялась: из панели или из копии.
+pub fn watch_deaf(mic: std::path::PathBuf, wanted: impl Fn() -> bool + Send + 'static) {
+    let flag = mic.with_file_name(DEAF);
+    let _ = std::thread::Builder::new().name("alice-deaf".into()).stack_size(128 * 1024).spawn(move || {
+        let mut failed = false;
+        loop {
+            let wanted = wanted();
+            if !wanted {
+                DEAF_NOW.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+            let synced = sync_deaf(&flag, wanted);
+            // Библиотека смотрит на файл четыре раза в секунду: верим ей со второго прохода.
+            DEAF_NOW.store(wanted && matches!(synced, Ok(None)) && deaf_support(&mic) == "ready", std::sync::atomic::Ordering::Relaxed);
+            match synced {
+                Ok(Some(deaf)) => log::info!("Алиса: {}", if deaf { "звук микрофонов не отдаю" } else { "снова слышит" }),
+                Ok(None) => failed = false,
+                Err(e) if !failed => {
+                    failed = true;
+                    log::warn!("Алиса: не удалось переключить микрофоны: {e}");
+                }
+                Err(_) => {}
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+}
+
+/// `Some` — файл появился или исчез. Пока он нужен, обновляем его каждый раз: vqe_tap.so верит только
+/// свежему, поэтому после возврата прежней сборки или сбоя Алиса сама начнёт слышать.
+fn sync_deaf(flag: &std::path::Path, wanted: bool) -> std::io::Result<Option<bool>> {
+    let was = flag.exists();
+    if wanted {
+        std::fs::write(flag, b"1")?;
+    } else if was {
+        std::fs::remove_file(flag)?;
+    }
+    Ok((was != wanted).then_some(wanted))
+}
+
+/// Умеет ли загруженная в Алису библиотека отдавать ей тишину: "ready", "restart" (ещё работает прежняя)
+/// или "no" (звук идёт мимо VQE). Пусто — библиотеки в Алисе нет.
+pub fn deaf_support(mic: &std::path::Path) -> &'static str {
+    let note = |ext: &str| {
+        let mut name = mic.as_os_str().to_owned();
+        name.push(ext);
+        std::fs::read_to_string(name).unwrap_or_default()
+    };
+    let diag = note(".diag");
+    if diag.is_empty() {
+        ""
+    } else if note(".seen").contains("alsa promoted") {
+        "no"
+    } else if diag.lines().any(|line| line == "alice_deaf ready") {
+        "ready"
+    } else {
+        "restart"
+    }
+}
+
 /// Закрыть разговор Алисы, когда позвали Джарвиса. Её музыку не трогает.
 pub fn stop_conversation() {
     send_frame(&stop_conversation_frame());
@@ -861,6 +930,29 @@ mod tests {
         Arc,
         atomic::{AtomicBool, Ordering},
     };
+
+    #[test]
+    fn deaf_flag_follows_the_setting_and_reports_the_loaded_library() {
+        let dir = std::env::temp_dir().join(format!("jarvis-deaf-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (flag, mic) = (dir.join(super::DEAF), dir.join("mic.sock"));
+        assert_eq!(super::sync_deaf(&flag, false).unwrap(), None);
+        assert_eq!(super::sync_deaf(&flag, true).unwrap(), Some(true));
+        assert!(flag.exists());
+        assert_eq!(super::sync_deaf(&flag, true).unwrap(), None);
+        assert_eq!(super::sync_deaf(&flag, false).unwrap(), Some(false));
+        assert!(!flag.exists());
+
+        assert_eq!(super::deaf_support(&mic), "");
+        let diag = dir.join("mic.sock.diag");
+        std::fs::write(&diag, "init vqe_sym=1 force_alsa=0 alsa=111\n").unwrap();
+        assert_eq!(super::deaf_support(&mic), "restart");
+        std::fs::write(&diag, "init vqe_sym=1 force_alsa=0 alsa=111\nalice_deaf ready\n").unwrap();
+        assert_eq!(super::deaf_support(&mic), "ready");
+        std::fs::write(dir.join("mic.sock.seen"), "alsa promoted ch=8 fmt=2 rate=16000 pick=6\n").unwrap();
+        assert_eq!(super::deaf_support(&mic), "no");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn alices_own_timer_on_the_display_is_seen_in_her_log() {

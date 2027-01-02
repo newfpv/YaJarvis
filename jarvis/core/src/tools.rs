@@ -1199,6 +1199,11 @@ impl Tools {
             defs.extend(self.host.tools_except(skip_plugin));
         }
         defs.extend(self.mcp.iter().flat_map(|mcp| mcp.definitions()));
+        if !defs.iter().any(|d| d["name"] == "get_skill")
+            && let Some(skill) = self.host.skill_definition(skip_plugin, self.prompt_access().map(|a| a.plugin()))
+        {
+            defs.push(skill);
+        }
         if self.has_token() && self.use_ch("yandex") && self.has_catalog().await {
             defs.push(def("smart_home"));
         }
@@ -1345,6 +1350,12 @@ impl Tools {
         }
         if let Some(mcp) = &self.mcp && let Some(reply) = mcp.call(name, &a).await {
             return reply;
+        }
+        if name == "get_skill" {
+            let initiator = self.prompt_access().map(|a| a.plugin());
+            if !self.host.tools_excluding(skip_plugin, initiator).iter().any(|d| d["name"] == name) {
+                return self.host.read_skill(skip_plugin, initiator, a["id"].as_str().unwrap_or(""));
+            }
         }
         if name == "get_battery_status" && crate::hardware::has_battery() {
             return tokio::task::spawn_blocking(crate::hardware::battery_status).await
@@ -2446,6 +2457,77 @@ mod tests {
             assert_eq!(tools.call("music_control", r#"{"command":"выключи музыку"}"#).await, "выключи музыку");
             assert!(t0.elapsed() < Duration::from_millis(50), "text={text:?} unexpectedly waited {:?}", t0.elapsed());
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn plugin_skill_is_inline_scoped_and_revocable() {
+        let dir = std::env::temp_dir().join(format!("jarvis-skills-{}", crate::settings::rand_hex(6)));
+        let path = dir.join("plugins/demo");
+        let skill = path.join("skills/music");
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(path.join("plugin.json"), json!({
+            "id":"demo","name":"Demo","kind":"lua","category":"fun","main":"main.lua","permissions":["tools","tools.skills"]
+        }).to_string()).unwrap();
+        std::fs::write(path.join("main.lua"), r#"return {tools={{name="mix_queue", description="shuffle",
+            parameters={type="object",properties={}},handler=function() return "ok" end}}}"#).unwrap();
+        std::fs::write(skill.join("SKILL.md"), "---\nname: music\ndescription: Управление музыкой и очередью\n---\nПеремешивание — mix_queue\n\n## Примеры\nDetailed example").unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        let tools = Tools::new(host.clone(), store);
+        let (_, defs) = tools.prepare().await;
+        let d = defs.iter().find(|d| d["name"] == "get_skill").unwrap();
+        assert!(d["description"].as_str().unwrap().contains("demo/music — Управление музыкой и очередью\nПеремешивание — mix_queue"));
+        assert!(!d.to_string().contains("Detailed example"));
+        let args = r#"{"id":"demo/music"}"#;
+        assert!(tools.call("get_skill", args).await.contains("Detailed example"));
+        assert!(!tools.call("get_skill", r#"{"id":"../demo/music"}"#).await.contains("Detailed example"));
+        assert!(host.skill_definition(None, Some("demo")).is_none());
+        assert!(!tools.prepare_except(Some("demo")).await.1.iter().any(|d| d["name"]=="get_skill"));
+        assert!(!tools.call_except("get_skill", args, Some("demo")).await.contains("Detailed example"));
+        host.stop("demo").await;
+        assert!(!tools.call("get_skill", args).await.contains("Detailed example"));
+        assert!(!tools.prepare().await.1.iter().any(|d| d["name"]=="get_skill"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+
+    #[cfg(feature = "lua")]
+    #[tokio::test]
+    async fn existing_skill_tool_keeps_its_name_and_calls_when_a_guide_appears_and_leaves() {
+        let dir = std::env::temp_dir().join(format!("jarvis-skills-existing-{}", crate::settings::rand_hex(6)));
+        for (id, name, permissions) in [
+            ("old", "get_skill", vec!["tools"]),
+            ("demo", "mix_queue", vec!["tools", "tools.skills"]),
+        ] {
+            let path = dir.join("plugins").join(id);
+            let folder = path.join("skills").join(id);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(path.join("plugin.json"), json!({
+                "id":id,"name":id,"kind":"lua","category":"fun","main":"main.lua","permissions":permissions
+            }).to_string()).unwrap();
+            let lua = r#"return {tools={{name="TOOL",description="existing",parameters={type="object",
+                properties={}},handler=function() return "original" end}}}"#;
+            std::fs::write(path.join("main.lua"), lua.replace("TOOL", name)).unwrap();
+            std::fs::write(folder.join("SKILL.md"),
+                format!("---\nname: {id}\ndescription: example\n---\nPrivate guide")).unwrap();
+        }
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        let tools = Tools::new(host.clone(), store);
+        assert!(host.inner.lock().unwrap().plugins["old"].manifest.skills.is_empty());
+        for _ in 0..2 {
+            let defs = tools.definitions().await;
+            let mut selected = defs.iter().filter(|d| d["name"] == "get_skill");
+            assert_eq!(selected.next().unwrap()["description"], "existing");
+            assert!(selected.next().is_none());
+            assert_eq!(tools.call("get_skill", "{}").await, "original");
+            host.stop("demo").await;
+        }
+        host.stop_all().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
 

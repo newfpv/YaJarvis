@@ -62,6 +62,8 @@ fn describe(right: &str, rust: bool) -> Option<(&'static str, Level, &'static st
         "home" if rust => ("home", Warn, "Устройства плагина", "Показывает свои устройства в умном доме и принимает команды из панели"),
         "home-telemetry" if rust => ("home-telemetry", Info, "Измерения устройств", "Показывает объявленные измерения по запросу из панели, без команд управления"),
         "home-observations" if rust => ("home-observations", Info, "Время наблюдения", "Показывает время последнего подтверждённого состояния своих устройств"),
+        "tools.skills" => ("tools.skills", Warn, "Справка для модели",
+            "Описание и краткие инструкции плагина могут отправляться внешней модели с первого хода. По запросу модель получит полный текст справки"),
         "tools" => ("tools", Info, "Новые умения ассистента", "Ассистент сможет вызывать функции плагина"),
         "commands" => ("commands", Warn, "Ваши команды", "Видит текст каждой фразы, сказанной Джарвису, и может выполнить её сам"),
         "events" => ("events", Warn, "Ход разговора", "Узнаёт, когда вы говорите с ассистентом, и может получить текст ваших фраз"),
@@ -694,6 +696,15 @@ mod tests {
         assert_eq!(extra.access[0].level, Warn);
         let undeclared = scan(&old, &[("main.lua", b"local p = jarvis.profiles.list()")]);
         assert_eq!(ids(&undeclared.found), ["undeclared.profiles.read"]);
+    }
+
+    #[test]
+    fn adding_skill_guides_requires_new_consent() {
+        let old = scan(&manifest("lua", &["tools"]), &[]);
+        let new = scan(&manifest("lua", &["tools", "tools.skills"]), &[]);
+        let extra = wider(&old, &new);
+        assert_eq!(ids(&extra.access), ["tools.skills"]);
+        assert_eq!(extra.access[0].level, Warn);
     }
 
     #[test]

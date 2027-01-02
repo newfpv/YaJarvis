@@ -7373,7 +7373,9 @@ impl Engine {
             note("стоп", "");
             return HandleResult::Done;
         }
-        if let Some((id, answer)) = self.rt.block_on(self.host.voice_captured_command(&cmd, &profile.id)) {
+        if self.child_volume().is_none()
+            && let Some((id, answer)) = self.rt.block_on(self.host.voice_captured_command(&cmd, &profile.id))
+        {
             quiet();
             note(&id, &answer);
             return HandleResult::DoneSay(answer);

@@ -754,7 +754,9 @@ impl Classic {
             return Ok(());
         }
         crate::engine::emit_dialog_event_for(&context.host, "dialog.thinking", &context.profile, json!({"text": text}));
-        if let Some((owner, answer)) = context.host.voice_captured_command(command, &context.profile.id).await {
+        if context.tools.child_limit().is_none()
+            && let Some((owner, answer)) = context.host.voice_captured_command(command, &context.profile.id).await
+        {
             self.dialog.annotate(&owner, &answer);
             self.speak(context, &answer, generation).await?;
             self.dialog.finish_turn("");

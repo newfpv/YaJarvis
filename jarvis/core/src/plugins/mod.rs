@@ -2,6 +2,7 @@
 //! Модули Rust включаются при сборке, Lua исполняется в песочнице внутри ядра.
 
 pub mod access;
+pub(crate) mod skills;
 pub mod catalog;
 mod notes;
 pub mod card;
@@ -533,6 +534,8 @@ pub struct Page {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Manifest {
+    #[serde(skip)]
+    pub(crate) skills: Vec<std::sync::Arc<skills::Skill>>,
     /// A word already recognized by the station command spotter.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub wake_phrase: String,
@@ -1849,6 +1852,10 @@ impl Host {
             (m, dir, settings)
         };
         let mut initial = None;
+        let mut m = m;
+        m.skills = if ["tools", "tools.skills"].iter().all(|right| m.permissions.iter().any(|p| p == right)) {
+            skills::load(&dir, id)
+        } else { Vec::new() };
         let res: Result<Runtime, String> = match m.kind.as_str() {
             "rust" if modules::built_in(&m.id) => {
                 if self.official(id) {

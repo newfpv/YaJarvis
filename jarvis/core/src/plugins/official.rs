@@ -41,7 +41,10 @@ impl Official {
             .data_dir
             .canonicalize()
             .map_err(|error| error.to_string())?;
-        let info = (core.hooks.info)();
+        let mut info = (core.hooks.info)();
+        if manifest.api == 2 && let Some(fields) = info.as_object_mut() {
+            fields.insert("dialog_capture_allowed".into(), json!(core.dialog_capture_allowed(&manifest.id)));
+        }
         drop(core);
         tokio::fs::create_dir_all(&data)
             .await

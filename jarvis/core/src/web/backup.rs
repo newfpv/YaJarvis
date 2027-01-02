@@ -241,6 +241,10 @@ fn prepare_restore_file(
     }
     if rel == "settings.json" {
         crate::secrets::keep_local_backup_setting(&local, &mut incoming);
+        // Архив не даёт разрешения отправлять звук комнаты в облако.
+        if let Some(settings) = incoming.as_object_mut() {
+            settings.remove("wake_cloud_check");
+        }
     }
     if is_core_secret_file(rel) {
         let secrets = crate::secrets::SecretBox::open(data_dir).map_err(|e| e.to_string())?;
@@ -576,6 +580,19 @@ mod tests {
     use super::*;
     use crate::settings::rand_hex;
     use jarvis_station::backup::BackupPlugin;
+
+    #[test]
+    fn backup_cannot_grant_cloud_name_consent() {
+        let root = std::env::temp_dir().join(format!("jarvis-bk-name-{}", rand_hex(6)));
+        fs::create_dir_all(&root).unwrap();
+        let data = br#"{"wake_cloud_check":true,"wake_check":true}"#;
+        for import in [false, true] {
+            let bytes = prepare_restore_file(&root, "settings.json", data, import).unwrap().unwrap();
+            let s: crate::settings::Settings = serde_json::from_slice(&bytes).unwrap();
+            assert!(s.wake_check && !s.wake_cloud_check);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn backup_without_secrets_omits_private_tree_and_preserves_local_files_from_old_archives() {

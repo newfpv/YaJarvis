@@ -1191,6 +1191,23 @@ def check_wake_keyboard(page, fixture):
     expect(reply).to_be_enabled()
     expect(reply).to_have_value("voice")
     assert changes == [{"wake_reply_sound": "voice"}]
+    changes.clear()
+    check = page.locator("#speaker-wake_cloud_check")
+    expect(check).not_to_be_checked()
+    check.locator("..").click()
+    consent = page.locator("dialog.ask[open]")
+    expect(consent).to_contain_text("звук из комнаты")
+    expect(consent).to_contain_text("квоту")
+    consent.locator("[data-no]").click()
+    expect(check).not_to_be_checked()
+    assert changes == []
+    check.locator("..").click()
+    consent.locator("[data-yes]").click()
+    expect(check).to_be_checked()
+    expect(check).to_be_enabled()
+    check.locator("..").click()
+    expect(check).not_to_be_checked()
+    assert changes == [{"wake_cloud_check": True}, {"wake_cloud_check": False}]
     page.remove_listener("request", record)
 
 

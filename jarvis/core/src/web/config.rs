@@ -63,6 +63,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
         "wake_reply_sound",
         "voice_error_alice",
         "wake_check",
+        "wake_cloud_check",
         "vpn",
         "vpn_auto_switch",
         "chatgpt_voice_transport",
@@ -474,6 +475,9 @@ pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response 
     }
     if let Err(e) = app.store.update(|s| patch_settings(s, &v)) {
         return bad(e.to_string());
+    }
+    if v.get("wake_cloud_check") == Some(&Value::Bool(false)) || v.get("wake_enabled") == Some(&Value::Bool(false)) {
+        app.engine.cancel_cloud_name_check();
     }
     if v.get("voice_barge_in").is_some() {
         app.engine.own_voice.reset();
@@ -927,6 +931,21 @@ mod tests {
             assert!(patch_settings(&mut s, &json!({"alarm_prep": {"devices": [bad]}})).is_err(), "{bad}");
         }
         assert_eq!(s.alarm_prep.devices, ["light.bed", "cover.blind"]);
+    }
+
+    #[test]
+    fn cloud_name_consent_is_separate_and_strictly_boolean() {
+        let mut s: Settings = serde_json::from_str("{}").unwrap();
+        patch_settings(&mut s, &json!({"wake_check":true,"whisper_reply":true})).unwrap();
+        assert!(!s.wake_cloud_check);
+        for bad in [json!("on"), json!(1), json!(null)] {
+            assert!(patch_settings(&mut s, &json!({"wake_cloud_check":bad})).is_err());
+            assert!(!s.wake_cloud_check);
+        }
+        patch_settings(&mut s, &json!({"wake_cloud_check":true})).unwrap();
+        assert!(s.wake_cloud_check);
+        patch_settings(&mut s, &json!({"wake_cloud_check":false})).unwrap();
+        assert!(!s.wake_cloud_check && s.whisper_reply && s.wake_check);
     }
 
     #[test]

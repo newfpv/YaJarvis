@@ -243,6 +243,10 @@
   }
 
   let rebooting = $state(false);
+  async function saveCloudCheck(value) {
+    if (value && !await ask("Проверять неясное имя у Gemini? Когда колонке послышится имя, звук из комнаты уйдёт в Gemini, даже если её не звали. Каждая проверка расходует квоту.")) return;
+    saveToggle("wake_cloud_check", value, "Неясное имя проверит Gemini", "Неясное имя больше не отправляется в Gemini");
+  }
   async function saveNoAlice(value) {
     if (value && !await ask("Выключить Алису? Таймеры и громкость перейдут к Джарвису. Вместе с Алисой на колонке остановится хаб умного дома Яндекса: устройства Zigbee и Matter, подключённые через эту колонку, будут не в сети, пока режим включён. Джарвис перезапустится, это займёт около 20 секунд.")) {
       return;
@@ -616,6 +620,8 @@
   {@render toggle("Проверять имя перед ответом", "wake_check", !!settings.wake_check,
     (value) => saveToggle("wake_check", value, "Сначала проверяю имя, потом отвечаю", "Отклик сразу, как у Алисы"),
     "Меньше ложных срабатываний: если имя расслышано неуверенно, колонка молчит, пока не найдёт его в расшифровке. Для Gemini, OpenAI, Grok и ElevenLabs.")}
+  {@render toggle("Проверять неясное имя у Gemini", "wake_cloud_check", !!settings.wake_cloud_check, saveCloudCheck,
+    "Помогает дозваться издалека. Если имя слышно неуверенно, колонка отправляет в Gemini последние 3 секунды звука и то, что сказано следом. Так туда может попасть и чужой разговор в комнате, а каждая проверка расходует квоту. Если имени в расшифровке нет, колонка молчит. Только для слова «Джарвис» и ассистента на Gemini Live.")}
   {#each ranges as range (range.key)}
     <div class="f">
       <label for={"speaker-" + range.key}>{range.label}</label>

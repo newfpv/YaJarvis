@@ -11862,9 +11862,18 @@ end}"#).unwrap();
         let spy = SpySession::new(std::time::Instant::now());
         engine.st.lock().unwrap().live = Some(spy.clone());
         engine.player.start(24_000).unwrap();
+        // Поток движка подписывается на микрофон асинхронно.
+        let started = std::time::Instant::now();
+        while spy.fed.lock().unwrap().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5), "движок не получил звук");
+            engine.mic.publish(vec![0; 320]);
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let mut seed = 5u32;
         let mut say = |voice: bool| {
-            for n in 0..150usize {
+            const FRAMES: usize = 150;
+            let expected = spy.fed.lock().unwrap().len() + FRAMES;
+            for n in 0..FRAMES {
                 let on = n % 15 < 10 && n > 25;
                 engine.mic.publish((0..320usize).map(|i| {
                     seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
@@ -11875,7 +11884,13 @@ end}"#).unwrap();
                 }).collect());
                 std::thread::sleep(Duration::from_millis(2));
             }
-            std::thread::sleep(Duration::from_millis(300));
+            // На ARM отладочная сборка может ещё обрабатывать предыдущую реплику.
+            // Проверяем результат только после передачи кадров тестовой сессии.
+            let sent = std::time::Instant::now();
+            while spy.fed.lock().unwrap().len() < expected {
+                assert!(sent.elapsed() < Duration::from_secs(15), "движок не обработал реплику");
+                std::thread::sleep(Duration::from_millis(10));
+            }
             engine.ear.lock().unwrap().level()
         };
         assert!(say(false).is_some(), "вопрос шёпотом");

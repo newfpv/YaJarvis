@@ -243,6 +243,14 @@ impl Focus {
                 .is_some_and(|at| now.duration_since(at) < Duration::from_secs(2))
     }
 
+    fn stereo_address(&self, now: Instant) -> Option<&str> {
+        let remote = self.current(now)?;
+        if !remote.stream || !self.playing(now) {
+            return None;
+        }
+        Some(remote.device.rsplit_once("/dev_")?.1)
+    }
+
     fn recent(&self, now: Instant) -> bool {
         self.current(now).is_some()
             && self
@@ -271,6 +279,18 @@ impl Focus {
 }
 
 impl Phone {
+    pub(crate) fn same_stereo_input(&self, address: &str) -> bool {
+        let focus = self.0.lock().unwrap();
+        focus.stereo_address(Instant::now())
+            .is_some_and(|id| id.eq_ignore_ascii_case(address))
+    }
+
+    pub(crate) fn stereo_input(&self) -> Option<String> {
+        if super::is_source_mode() { return None; }
+        let focus = self.0.lock().unwrap();
+        super::normalize_mac(focus.stereo_address(Instant::now())?)
+    }
+
     pub(crate) fn playing(&self) -> bool {
         self.0.lock().unwrap().playing(Instant::now()) && !super::is_source_mode()
     }

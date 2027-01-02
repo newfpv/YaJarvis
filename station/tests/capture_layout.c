@@ -35,12 +35,10 @@ static void eq(const char *what, unsigned int got, unsigned int want) {
     if (got != want) { printf("capture_layout: %s: %u вместо %u\n", what, got, want); bad = 1; }
 }
 
-static void config(const char *extra) {
+static void load_profile(const char *text) {
     char path[] = "/tmp/quasar-XXXXXX";
     int fd = mkstemp(path);
-    char text[512];
-    int n = snprintf(text, sizeof(text), "{\"audiod\":{\"audioDevice\":{\"deviceName\":\"dmicarray\",\"inRate\":48000,"
-                     "\"micChannels\":4,%s\"spkChannels\":2,\"sampleSize\":2,\"periodSize\":512}}}", extra);
+    ssize_t n = (ssize_t)strlen(text);
     if (fd < 0 || write(fd, text, (size_t)n) != n) exit(2);
     close(fd);
     setenv("JARVIS_QUASAR_CFG", path, 1);
@@ -49,13 +47,21 @@ static void config(const char *extra) {
     unlink(path);
 }
 
+static void config(const char *extra) {
+    char text[512];
+    snprintf(text, sizeof(text), "{\"audiod\":{\"audioDevice\":{\"deviceName\":\"dmicarray\",\"inRate\":48000,"
+             "\"micChannels\":4,%s\"spkChannels\":2,\"sampleSize\":2,\"periodSize\":512}}}", extra);
+    load_profile(text);
+}
+
 static unsigned int layout(unsigned int card_channels) {
     const char *used = NULL;
     unsigned int channels = 0;
     int format = 0;
     accepts = card_channels;
     asked_n = 0;
-    if (!open_native_capture("dmicarray", 48000, 4, 2, 512, 0, &used, &channels, &format)) return 0;
+    if (!open_native_capture(profile.device, profile.rate, profile.mics, profile.speakers,
+                             profile.period, 0, &used, &channels, &format)) return 0;
     return channels;
 }
 
@@ -80,6 +86,20 @@ int main(void) {
     eq("Лайт, динамик начинается с канала", speaker_offset(6, 4, 2), 4);
     eq("Лайт, каналов динамика", speaker_count(6, 4, 2), 2);
     eq("только микрофоны", speaker_count(4, 4, 2), 0);
+
+    /* Orion PVT 3322101745: ALSA mroute собирает 13 логических каналов из 14+2. */
+    load_profile("{\"audiod\":{\"audioDevice\":{\"deviceName\":\"default\",\"inRate\":96000,\"outRate\":16000,"
+                 "\"micChannels\":6,\"spkChannels\":7,\"sampleSize\":2,\"periodSize\":512,"
+                 "\"vqe\":{\"preset\":\"orion\",\"type\":\"yandex\"}}}}");
+    eq("Orion, устройство", strcmp(profile.device, "default") == 0, 1);
+    eq("Orion, профиль", strcmp(profile.preset, "orion") == 0, 1);
+    eq("Orion, частота", profile.rate, 96000);
+    eq("Orion, период", profile.period, 512);
+    eq("Orion, байт на отсчёт", profile.bytes, 2);
+    eq("Orion, каналов", layout(13), 13);
+    eq("Orion, первая попытка", asked_n, 1);
+    eq("Orion, начало опорных каналов", speaker_offset(13, profile.mics, profile.speakers), 6);
+    eq("Orion, опорных каналов", speaker_count(13, profile.mics, profile.speakers), 7);
     if (!bad) puts("capture_layout: ok");
     return bad;
 }

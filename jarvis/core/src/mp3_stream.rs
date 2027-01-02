@@ -41,10 +41,11 @@ const SEEK_FADE_MS: u32 = 30;
 
 /// Эквалайзер музыки (бас, середина, верха в дБ, −12..12), как пользовательский эквалайзер Алисы.
 static EQ_DB: std::sync::Mutex<[f32; 3]> = std::sync::Mutex::new([0.0; 3]);
-static ROOM_DB: Mutex<[i64;5]> = Mutex::new([0;5]);
-pub fn set_room(db:[i64;5]) {
+static ROOM_DB: Mutex<crate::acoustics::RoomEq> = Mutex::new([0; crate::acoustics::BANDS.len()]);
+pub fn set_room(db: crate::acoustics::RoomEq) {
     let mut room=ROOM_DB.lock().unwrap();
-    let db=db.map(|v|v.clamp(-6,0));
+    let mut db=db.map(|v|v.clamp(-6,0));
+    db[crate::acoustics::band_count(crate::hardware::station_model().id)..].fill(0);
     if *room!=db { *room=db; EQ_GEN.fetch_add(1,Ordering::SeqCst); }
 }
 static EQ_GEN: AtomicU64 = AtomicU64::new(1);
@@ -73,6 +74,16 @@ struct Biquad {
 }
 
 impl Biquad {
+    // |H(exp(iw))|² после умножения числителя и знаменателя на exp(iw).
+    fn power(&self, sin: f64, cos: f64) -> f64 {
+        let norm = |a: f64, b: f64, c: f64| {
+            ((a + c) * cos + b).powi(2) + ((a - c) * sin).powi(2)
+        };
+        let [b0,b1,b2] = self.b.map(f64::from);
+        let [a1,a2] = self.a.map(f64::from);
+        norm(b0,b1,b2) / norm(1.,a1,a2)
+    }
+
     fn new(kind: u8, f0: f32, gain_db: f32) -> Self {
         let fs = TARGET_RATE as f32;
         let a = 10f32.powf(gain_db / 40.0);
@@ -142,18 +153,32 @@ impl Eq {
         }
         self.generation = generation;
         let db = *EQ_DB.lock().unwrap();
+        let room = *ROOM_DB.lock().unwrap();
+        self.configure(db, room, crate::hardware::station_model().id == "station3");
+    }
+
+    fn configure(&mut self, db: [f32; 3], room: crate::acoustics::RoomEq, orion: bool) {
         self.bands = [(0u8, 120.0f32), (1, 1000.0), (2, 7000.0)]
             .iter()
             .zip(db)
             .filter(|(_, g)| g.abs() >= 0.5)
             .map(|(&(kind, f), g)| Biquad::new(kind, f, g))
             .collect();
-        for (freq,cut) in crate::acoustics::BANDS.into_iter().zip(*ROOM_DB.lock().unwrap()) {
+        for (freq,cut) in crate::acoustics::BANDS.into_iter().zip(room) {
             if cut<0 { self.bands.push(Biquad::new(1,freq,cut as f32)); }
         }
-        // подъём не должен перегружать: заранее убавляем на самый большой подъём
+        // preventClipping: соседние полосы перекрываются. Проверяем весь каскад
+        // только при изменении настроек, с более плотной сеткой на низких частотах.
         let boost = db.iter().copied().fold(0.0f32, f32::max);
         self.pre = 10f32.powf(-boost / 20.0);
+        if orion && db.iter().filter(|&&g| g > 0.).count() > 1 {
+            let peak = (0..=512).map(|i| {
+                let w = std::f64::consts::PI * (i as f64 / 512.).powi(2);
+                let (s,c) = w.sin_cos();
+                self.bands.iter().map(|b| b.power(s,c)).product::<f64>()
+            }).fold(1., f64::max);
+            self.pre = self.pre.min((0.99 / peak.sqrt()) as f32);
+        }
     }
 
     pub(crate) fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
@@ -355,7 +380,7 @@ impl Output {
     }
 
     /// Дать доиграть. Канал к этому моменту уже закрыт.
-    async fn finish(self) {
+    pub(crate) async fn finish(self) {
         match self {
             Self::Process(mut child) => child.finish().await,
             Self::Mixer(input) => input.finish(Duration::from_secs(2)).await,
@@ -1299,6 +1324,25 @@ rmdir busy
         for (i, peak) in peaks.iter().enumerate() {
             assert!((0.08..0.13).contains(&peak[i]), "{peaks:?}");
             assert!(peak[1-i] < 0.006, "{peaks:?}");
+        }
+    }
+
+    #[test]
+    fn orion_playback_profile_and_combined_eq() {
+        let cmd = output_for_device(None, None);
+        assert_eq!(cmd.as_std().get_args().collect::<Vec<_>>(),
+            ["-q","-D","default","-t","raw","-f","S16_LE","-r","48000","-c","2"]);
+        let mut eq = Eq::new();
+        eq.configure([12.; 3], Default::default(), true);
+        for hz in [60., 120., 500., 1000., 7000., 14000.] {
+            let mut peak = 0f32;
+            for i in 0..9600 {
+                let x = (std::f32::consts::TAU * hz * i as f32 / 48000.).sin();
+                let (l,r) = eq.process(x, 0.);
+                assert_eq!(r, 0.);
+                if i > 4800 { peak = peak.max(l.abs()); }
+            }
+            assert!(peak <= 1.0001, "{hz} Hz peak {peak}");
         }
     }
 

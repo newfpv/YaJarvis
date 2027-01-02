@@ -1406,7 +1406,7 @@ async fn run(f: Flags, store: settings::Store) {
     mic_stats::spawn_watch(store.clone());
     dns::init(store.clone(), f.data.clone());
     mp3_stream::set_eq(store.with(|s| s.music_eq));
-    mp3_stream::set_room(store.with(|s|s.room_eq));
+    mp3_stream::set_room(store.with(|s|s.room_bands()));
     log::info!("запуск: готовлю веб-панель");
     wake_prep::start(timers.clone(), store.clone(), host.clone(), engine.clone());
     let app = web::Web::new(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio);
@@ -1607,6 +1607,7 @@ async fn run(f: Flags, store: settings::Store) {
             }
             buttons::ButtonAction::Backlight => {
                 let on = app.engine.leds.toggle_backlight();
+                multiroom::house::backlight_changed();
                 log::info!("кнопка: задняя подсветка {}", if on { "включена" } else { "выключена" });
             }
             buttons::ButtonAction::BluetoothPair => {

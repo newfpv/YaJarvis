@@ -1,4 +1,5 @@
 <script>
+  import { S } from "#state/panelState.js";
   import SettingRange from "#components/SettingRange.svelte";
   import SettingSelect from "#components/SettingSelect.svelte";
   import {onMount} from "svelte";
@@ -24,7 +25,10 @@
     try{
       if(mode==="measure"){
         manual=false;
-        proposal=(await api("POST","/api/speaker/room",{},{signal})).eq;
+        const result=await api("POST","/api/speaker/room",{},{signal});
+        if(result.eq?.length !== bands.length) throw new Error("Проверьте модель колонки и обновите панель");
+        measured=result;
+        proposal=[...result.eq];
       }else if(mode==="sync_volume"){
         const data=await api("POST",url,{mode:"sync_volume",sync_volume:Boolean(delayArg)},{signal});
         group=data;
@@ -36,7 +40,9 @@
     finally{busy=""}
   }
   function apply(eq){void save("room_eq",()=>({room_eq:eq}),"Акустика обновлена");proposal=null}
-  let cuts=$derived(settings.room_eq||[0,0,0,0,0]);
+  let bands=$derived(S.speaker.model_id === "station3" ? [100,200,400,800,1600,3200,6400] : [100,200,400,800,1600]);
+  let measured=$state(null);
+  let cuts=$derived(bands.map((_,i)=>settings.room_eq?.[i]??0));
   let changed=$derived(!!proposal && proposal.some((value,i)=>value!==cuts[i]));
 </script>
 
@@ -46,7 +52,7 @@
     <div class="f">
       <label for="room-measure">Коррекция</label>
       <span class="ctl">
-        {#if cuts.some(Boolean)}<button class="btn ghost" disabled={pending.has("room_eq")} onclick={()=>apply([0,0,0,0,0])}>Отключить</button>{/if}
+        {#if cuts.some(Boolean)}<button class="btn ghost" disabled={!!busy || pending.has("room_eq")} onclick={()=>apply(bands.map(()=>0))}>Отключить</button>{/if}
         <button id="room-measure" class="btn primary" disabled={!!busy} onclick={()=>action("measure")}>{busy==="measure"?"Измеряю…":"Измерить"}</button>
       </span>
       <small>
@@ -61,8 +67,11 @@
   <div class="sec-b">
     {#each (proposal || cuts) as n,i}
       <div class="f">
-        <label for={"room-band-"+i}>{[100,200,400,800,1600][i]} Гц</label>
-        <SettingRange id={"room-band-"+i} label={[100,200,400,800,1600][i]+" Гц"} min={-6} max={0} step={1} value={n}
+        <label for={"room-band-"+i}>{bands[i]} Гц</label>
+        {#if proposal && bands.length === 7 && Number.isFinite(measured?.levels_db?.[i])}
+          <small>Замер {measured.levels_db[i]} дБ · шум {measured.noise_db[i]} дБ · рекомендация {measured.eq[i]} дБ</small>
+        {/if}
+        <SettingRange id={"room-band-"+i} label={bands[i]+" Гц"} min={-6} max={0} step={1} value={n}
           format={(value) => value + " дБ"} disabled={!!busy || pending.has("room_eq")}
           onchange={(value)=>{
             manual=true;

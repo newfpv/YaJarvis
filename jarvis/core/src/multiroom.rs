@@ -27,6 +27,7 @@ use tokio::{
 };
 
 pub mod house;
+mod orion;
 const PORT: u16 = 42780;
 const FILE: &str = "speaker-group.json";
 const BUFFER: i64 = 260_000;
@@ -130,6 +131,13 @@ impl Output {
         }
     }
 }
+fn stereo_partner(follower: bool, output: Output, ids: &[String]) -> Option<&str> {
+    match (follower, output, ids) {
+        (false, Output::Shared(Side::Left | Side::Right), [id]) => Some(id),
+        _ => None,
+    }
+}
+
 struct Group {
     cfg: Config,
     // Preserve the authenticated stream while switching stereo sides.
@@ -149,6 +157,33 @@ struct Frame {
     side: Side,
     at: i64,
     bytes: Arc<[u8]>,
+}
+impl Frame {
+    fn packet(&self) -> Vec<u8> {
+        // Timestamp, side, PCM, and the tag appended by Cipher::send.
+        let mut data = Vec::with_capacity(9 + self.bytes.len() + 16);
+        data.extend_from_slice(&self.at.to_be_bytes());
+        data.push(match self.side {
+            Side::Left => 1,
+            Side::Right => 2,
+            Side::Both => 0,
+        });
+        data.extend_from_slice(&self.bytes);
+        data
+    }
+
+    fn decode(pkt: &[u8]) -> io::Result<(i64, Side, &[u8])> {
+        if pkt.len() <= 9 || (pkt.len() - 9) % 4 != 0 {
+            return Err(invalid());
+        }
+        let side = match pkt[8] {
+            0 => Side::Both,
+            1 => Side::Left,
+            2 => Side::Right,
+            _ => return Err(invalid()),
+        };
+        Ok((i64::from_be_bytes(pkt[..8].try_into().unwrap()), side, &pkt[9..]))
+    }
 }
 static ACTIVE: Mutex<Option<(Arc<Group>, JoinHandle<()>)>> = Mutex::new(None);
 static EDIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -467,6 +502,18 @@ async fn hello(s: &mut TcpStream, key: &[u8; 16], lead: bool) -> io::Result<(Cip
 
 async fn serve(g: &Arc<Group>) -> io::Result<()> {
     let socket = TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT)).await?;
+    if crate::hardware::station_model().id == "station3"
+        && std::env::var("ORION_BT_STEREO").as_deref() == Ok("1")
+    {
+        tokio::select! {
+            result = serve_clients(g, socket) => return result,
+            _ = orion::run(g) => return Err(invalid()),
+        }
+    }
+    serve_clients(g, socket).await
+}
+
+async fn serve_clients(g: &Arc<Group>, socket: TcpListener) -> io::Result<()> {
     g.listener_failed.store(false, Release);
     let mut clients = JoinSet::new();
     loop {
@@ -487,26 +534,18 @@ async fn serve(g: &Arc<Group>) -> io::Result<()> {
             };
             let mut rx = group.tx.subscribe();
             group.peers.fetch_add(1, AcqRel);
+            house::backlight_changed();
             loop {
-                let mut data = Vec::new();
-                match timeout(Duration::from_secs(1), rx.recv()).await {
-                    Ok(Ok(f)) => {
-                        data.extend_from_slice(&f.at.to_be_bytes());
-                        data.push(match f.side {
-                            Side::Left => 1,
-                            Side::Right => 2,
-                            Side::Both => 0,
-                        });
-                        data.extend_from_slice(&f.bytes);
-                    }
+                let data = match timeout(Duration::from_secs(1), rx.recv()).await {
+                    Ok(Ok(f)) => f.packet(),
                     Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
                         // The remaining packets may already be past their playout time.
                         rx = group.tx.subscribe();
                         continue;
                     }
                     Ok(Err(broadcast::error::RecvError::Closed)) => break,
-                    Err(_) => {}
-                }
+                    Err(_) => Vec::new(),
+                };
                 if !matches!(
                     timeout(Duration::from_secs(2), cipher.send(&mut stream, data)).await,
                     Ok(Ok(()))
@@ -578,18 +617,10 @@ async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
             g.last.store(0, Release);
             continue;
         }
-        if pkt.len() <= 9 || (pkt.len() - 9) % 4 != 0 {
-            return Err(invalid());
-        }
-        let at = i64::from_be_bytes(pkt[..8].try_into().unwrap())
+        let (at, side, raw) = Frame::decode(&pkt)?;
+        let at = at
             .saturating_add(offset)
             .saturating_add(g.cfg.delay * 1000);
-        let side = match pkt[8] {
-            0 => Side::Both,
-            1 => Side::Left,
-            2 => Side::Right,
-            _ => return Err(invalid()),
-        };
         if at < us() - 80_000 {
             // Isolated late frames are harmless. A whole run of them means
             // we should renegotiate the clock instead of staying silent.
@@ -638,7 +669,7 @@ async fn receive(g: &Group, host: Ipv4Addr) -> io::Result<()> {
         }
         last_at = at;
         let mono = helper.is_some() && last_bt_pcm.is_none();
-        let pcm = convert(&pkt[9..], side, &mut eq, mono);
+        let pcm = convert(raw, side, &mut eq, mono);
         wait_until(at).await;
         if !mono && last_bt_pcm.is_none() {
             crate::audio::send_vqe_ref_stereo_48k(&pcm);
@@ -711,6 +742,7 @@ impl Group {
         let cfg = output.apply(&self.config());
         crate::settings::write_atomic(&app.data_dir.join(FILE), &serde_json::to_vec(&cfg)?, 0o600)?;
         *self.output.lock().unwrap() = output;
+        house::backlight_changed();
         Ok(())
     }
 
@@ -1064,8 +1096,7 @@ mod tests {
         assert!(multi.sticky);
     }
 
-    #[tokio::test]
-    async fn moving_music_silences_pcm_already_queued_on_the_leader() {
+    fn test_lead() -> Lead {
         let group = Arc::new(Group {
             cfg: Config {
                 host: None, key: [3; 16], side: Side::Both, delay: 0,
@@ -1083,7 +1114,27 @@ mod tests {
             peers: AtomicUsize::new(1),
             last: AtomicU64::new(0),
         });
-        let mut lead = Lead { group, next: 0, queue: Default::default() };
+        Lead { group, next: 0, queue: Default::default() }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changing_stereo_partner_cancels_pending_local_playout() {
+        let mut lead = test_lead();
+        lead.queue.push_back((us() + BUFFER, vec![1, 2, 3, 4], false));
+        let group = lead.group.clone();
+        let mut speaker = Vec::new();
+        let (drained, _) = tokio::join!(
+            biased;
+            orion::drain(&mut lead, &mut speaker, |l| orion::same_partner(l, "listener")),
+            async { *group.partners.lock().unwrap() = vec!["other".into()]; }
+        );
+        assert!(!drained.unwrap());
+        assert!(speaker.is_empty());
+    }
+
+    #[tokio::test]
+    async fn moving_music_silences_pcm_already_queued_on_the_leader() {
+        let mut lead = test_lead();
         let mut speaker = Vec::new();
         // Both blocks were decoded before the destination changed.
         lead.queue.push_back((0, vec![1, 2, 3, 4], false));
@@ -1187,5 +1238,24 @@ mod plugin_gain_tests {
             let response = PluginOutput::route(&mut slot, request).await.unwrap();
             assert_eq!(response["pcm"], expected);
         }
+    }
+}
+
+#[cfg(test)]
+mod orion_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_single_stereo_follower_receives_the_orion_source() {
+        let ids = vec!["right".to_owned()];
+        for side in [Side::Left, Side::Right] {
+            assert_eq!(stereo_partner(false, Output::Shared(side), &ids), Some("right"));
+            assert_eq!(stereo_partner(true, Output::Shared(side), &ids), None);
+        }
+        for output in [Output::Local, Output::Remote, Output::Shared(Side::Both)] {
+            assert_eq!(stereo_partner(false, output, &ids), None);
+        }
+        assert_eq!(stereo_partner(false, Output::Shared(Side::Left), &[]), None);
+        assert_eq!(stereo_partner(false, Output::Shared(Side::Left), &["a".into(), "b".into()]), None);
     }
 }

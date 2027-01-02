@@ -17,12 +17,16 @@ before(async () => {
     load(id) { if (id === '\0orion-static-api') return `
       export const S = { speaker: { model_id: window.model, clock_display: true }, settings: {} };
       export const speaker = { subscribe(fn) { fn(null); return () => {}; } };
-      export function jelly() {}
+      export function jelly() { return { set() {}, destroy() {} }; }
       export function ask() {}
       export function toast() {}
       export function reload() {}
       export async function api(method, url, body) {
         window.requests.push({ method, url, body });
+        if (url === '/api/speaker/group') return {mode:'off'};
+        if (method === 'POST' && url === '/api/speaker/room') {
+          return {eq:[0,0,0,0,0,0,-3], levels_db:[1,1,1,1,1,1,8], noise_db:Array(7).fill(-40)};
+        }
         if (method === 'GET' && url === '/api/ambilight') {
           if (window.failRead) { window.failRead = false; throw Error('offline'); }
           return { values: { ...window.values } };
@@ -44,7 +48,7 @@ before(async () => {
 after(async () => { await browser?.close(); await server?.close(); });
 
 const initialZones = Array.from({ length: 12 }, (_, i) => '#' + String(i).padStart(6, '0'));
-async function open(t, { model = 'station3', failRead = false, values = {} } = {}) {
+async function open(t, { model = 'station3', failRead = false, rooms = false, values = {} } = {}) {
   const p = await browser.newPage({ viewport: { width: 360, height: 800 } });
   t.after(() => p.close());
   p.setDefaultTimeout(5000);
@@ -56,12 +60,20 @@ async function open(t, { model = 'station3', failRead = false, values = {} } = {
         window.model = ${JSON.stringify(model)};
         window.failRead = ${failRead};
         window.values = ${JSON.stringify({ enabled: false, scene: 'off', zones: JSON.stringify(initialZones), brightness: .25, ...values })};
-        const { default: Lighting } = await import('/jarvisd/ui/src/routes/speaker/components/Lighting/Lighting.svelte');
-        mount(Lighting, { target: document.querySelector('main'), props: { clockFields: () => {} } });
+        if (${rooms}) {
+          const { default: Rooms } = await import('/jarvisd/ui/src/routes/speaker/components/Rooms.svelte');
+          mount(Rooms, { target: document.body, props: {
+            settings: { room_eq: [0,0,0,0,0] }, pending: new Set(),
+            save: (_, patch) => { window.saved = patch(); },
+          } });
+        } else {
+          const { default: Lighting } = await import('/jarvisd/ui/src/routes/speaker/components/Lighting/Lighting.svelte');
+          mount(Lighting, { target: document.querySelector('main'), props: { clockFields: () => {} } });
+        }
       </script>`)
   }));
   await p.goto(server.resolvedUrls.local[0] + 'fixture.html');
-  await p.locator('#led-clock-music-display').waitFor({ timeout: 60000 });
+  await p.locator(rooms ? '#room-measure' : '#led-clock-music-display').waitFor({ timeout: 60000 });
   return p;
 }
 
@@ -114,4 +126,30 @@ test('rear-light load and save failures can be retried; other models never reque
   const other = await open(t, { model: 'mini3pro' });
   assert.equal(await power(other).count(), 0);
   assert.deepEqual(await other.evaluate(() => requests), []);
+});
+
+test('Station 3 switches directly from music to spectrum and keeps the speed', async t => {
+  const p = await open(t, { values: { enabled: true, scene: 'static' } });
+  const scene = p.locator('.amb select');
+  await scene.selectOption('music');
+  await p.waitForFunction(() => values.scene === 'music');
+  await p.getByRole('slider', { name: /Скорость/ }).press('ArrowRight');
+  await p.waitForFunction(() => values.speed === 1.05);
+  await scene.selectOption('spectrum');
+  await p.waitForFunction(() => values.scene === 'spectrum');
+  assert.equal(await scene.inputValue(), 'spectrum');
+  assert.equal(await p.evaluate(() => values.speed), 1.05);
+});
+
+test('room correction shows seven bands only on Station 3 and waits for confirmation', async t => {
+  for (const model of ['station3', 'station2', 'midi']) {
+    const p = await open(t, { model, rooms: true });
+    assert.equal(await p.locator('label[for^="room-band-"]').count(), model === 'station3' ? 7 : 5);
+    if (model !== 'station3') continue;
+    await p.locator('#room-measure').click();
+    await p.getByText('Замер 8 дБ · шум -40 дБ · рекомендация -3 дБ').waitFor();
+    assert.equal(await p.evaluate(() => window.saved), undefined);
+    await p.locator('#room-apply').click();
+    assert.deepEqual(await p.evaluate(() => window.saved.room_eq), [0,0,0,0,0,0,-3]);
+  }
 });

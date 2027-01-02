@@ -84,7 +84,7 @@ pub async fn follow(music: Arc<Music>, store: Store, host: Arc<Host>, proxy: Arc
         if orion {
             let eq = playing_now && settings.music_display.orion_eq() && !custom_text
                 && plugin_display.as_ref().and_then(|d| d.mode).is_none();
-            leds.set_orion_playing(eq.then_some(settings.music_display));
+            leds.set_orion_playing(playing_now, eq.then_some(settings.music_display));
         }
         let effective_display = plugin_display
             .as_ref()

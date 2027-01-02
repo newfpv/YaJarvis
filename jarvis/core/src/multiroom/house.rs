@@ -371,6 +371,32 @@ fn set_wake_arb(app: &App, enabled: bool) -> ResultMsg<()> {
     Ok(())
 }
 
+
+// Coalesce rapid presses. The sender always reads the latest state, never replays toggles.
+static BACKLIGHT: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(crate) fn backlight_changed() {
+    BACKLIGHT.notify_one();
+}
+
+async fn sync_backlight() {
+    loop {
+        BACKLIGHT.notified().await;
+        let Some(g) = current() else { continue };
+        let ids = g.active_partners();
+        let Some(id) = stereo_partner(g.cfg.host.is_some(), *g.output.lock().unwrap(), &ids) else { continue };
+        let Some(peer) = peers().into_iter().find(|p| {
+            p.who.id == id && p.who.model.as_deref() == Some("station3")
+                && p.seen.elapsed() < Duration::from_secs(20)
+        }) else { continue };
+        let Some(app) = g.app.upgrade() else { return };
+        let msg = Request::SetBacklight { key: g.cfg.key, enabled: app.engine.leds.backlight() };
+        if !matches!(timeout(Duration::from_secs(3), request(&peer, msg, &[])).await, Ok(Ok(_))) {
+            log::debug!("Orion: ведомая колонка не подтвердила подсветку");
+        }
+    }
+
+}
 pub fn start(app: &App) {
     let path = app.data_dir.join(HOME_FILE);
     let h = match std::fs::read(path) {
@@ -410,6 +436,9 @@ pub fn start(app: &App) {
         peers: Default::default(),
         last_sync: None,
     });
+    if crate::hardware::station_model().id == "station3" {
+        tokio::spawn(sync_backlight());
+    }
     tokio::spawn(library::run());
     tokio::spawn(async {
         loop {
@@ -583,6 +612,9 @@ async fn discover() -> io::Result<()> {
                                 p.wake_arb = matches!(request(&p,Request::Caps,&[]).await,Ok(c) if c==WAKE_ARB_CAPABILITY);
                                 if let Some(n)=NET.lock().unwrap().as_mut() && n.home.key==expected{
                                     let before=n.peers.insert(p.who.id.clone(),p);
+                                    if before.as_ref().is_none_or(|old| old.seen.elapsed() >= Duration::from_secs(20)) {
+                                        backlight_changed();
+                                    }
                                     // Маяки по Wi-Fi теряются, и соседа проверяем заново почти каждую минуту: в журнал
                                     // только новый или пропадавший, иначе строка занимает его половину.
                                     if before.is_none_or(|old|old.seen.elapsed()>Duration::from_secs(600)){
@@ -692,6 +724,7 @@ enum Request {
     Call,
     Listen([u8; 16]),
     Leave([u8; 16]),
+    SetBacklight { key: [u8; 16], enabled: bool },
     SetVolume { key: [u8; 16], percent: i64 },
     SetSyncVolume { key: [u8; 16], enabled: bool },
     Media { key: [u8; 16], op: String },
@@ -922,6 +955,20 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
             if let Some(h) = updated {
                 let _ = save(&app, &h);
             }
+            Ok("Готово".into())
+        }
+        Request::SetBacklight { key, enabled } => {
+            let _guard = EDIT.lock().await;
+            if crate::hardware::station_model().id != "station3"
+                || link.peer.model.as_deref() != Some("station3")
+                || !current().is_some_and(|g| {
+                    g.cfg.host.is_some() && g.cfg.key == key && !g.is_detached()
+                        && g.cfg.partner.as_ref() == Some(&link.peer.id)
+                })
+            {
+                return link.answer(Err(LOST.into())).await;
+            }
+            app.engine.leds.update_backlight(Some(enabled));
             Ok("Готово".into())
         }
         Request::SetVolume { key, percent } => {
@@ -4407,4 +4454,19 @@ mod tests {
         let res = tokio::time::timeout(Duration::from_secs(3), task).await;
         assert!(matches!(res.unwrap(), Ok(Err(_))));
     }
+}
+
+#[test]
+fn backlight_is_an_absolute_state_with_pair_identity() {
+    for enabled in [true, false] {
+        let msg = Request::SetBacklight { key: [7; 16], enabled };
+        let raw = serde_json::to_vec(&msg).unwrap();
+        let Request::SetBacklight { key, enabled: value } = serde_json::from_slice(&raw).unwrap() else { panic!() };
+        assert_eq!((key, value), ([7; 16], enabled));
+    }
+}
+
+pub(super) fn is_station3(id: &str) -> bool {
+    NET.lock().unwrap().as_ref().and_then(|n| n.peers.get(id))
+        .is_some_and(|p| p.who.model.as_deref() == Some("station3"))
 }

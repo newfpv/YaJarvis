@@ -234,3 +234,31 @@ fn absolute_volume_is_bound_to_the_playing_sink() {
     assert!(read_remote(&data.replace("uint16 64","uint16 200"), None).unwrap().transport_volume.is_none());
     assert!(read_remote(&data.replace("110b", "110a"), None).is_none());
 }
+
+#[test]
+fn stereo_capture_only_uses_an_active_bluealsa_device() {
+    let phone = Phone::default();
+    let now = Instant::now();
+    assert!(phone.stereo_input().is_none());
+    let remote = Remote {
+        device: "/org/bluez/hci0/dev_12_34_56_78_9A_BC".into(),
+        stream: true,
+        ..Default::default()
+    };
+    phone.0.lock().unwrap().update(Some(remote.clone()), now);
+    assert_eq!(phone.stereo_input().as_deref(), Some("12:34:56:78:9A:BC"));
+    assert!(phone.same_stereo_input("12_34_56_78_9A_BC"));
+    assert!(!phone.same_stereo_input("12_34_56_78_9A_BD"));
+    // AVRCP can still report "playing" after the audio transport disappears.
+    phone.0.lock().unwrap().update(Some(Remote {
+        playing: true, stream: false, ..remote.clone()
+    }), now);
+    assert!(phone.stereo_input().is_none());
+    assert!(!phone.same_stereo_input("12_34_56_78_9A_BC"));
+    phone.0.lock().unwrap().update(Some(remote.clone()), now);
+    assert!(phone.same_stereo_input("12_34_56_78_9A_BC"));
+    phone.0.lock().unwrap().update(Some(Remote { paused: true, ..remote.clone() }), now);
+    assert!(!phone.same_stereo_input("12_34_56_78_9A_BC"));
+    phone.0.lock().unwrap().update(Some(Remote { device: "invalid".into(), ..remote }), now);
+    assert!(phone.stereo_input().is_none());
+}

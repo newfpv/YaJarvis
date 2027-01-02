@@ -1,7 +1,34 @@
 /* Микрофон выключен кнопкой: обработка не должна слышать динамик без эха. */
+#define STAT_PATH "test-mics.txt"
 #define main jarvis_vqe_main
 #include "../jarvis_vqe.c"
 #undef main
+#include <assert.h>
+
+static void mute_discards_history(void) {
+    int fd[2];
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, fd) == 0);
+    vqe_state_t state = {.orion = 1};
+    float samples[] = {0.25f, -0.25f};
+    mic_stat_feed(state.muted, samples, 1, NULL, 0, 2, 4);
+    mic_stat_feed(state.muted, samples, 1, NULL, 0, 1, 4);
+    assert(g_mic_stat.len == 1 && g_mic_stat.n == 1);
+    assert(access(STAT_PATH, F_OK) == 0);
+    assert(send(fd[0], "MUTE 1", 6, 0) == 6);
+    poll_ctl(fd[1], &state);
+    assert(state.muted && !g_mic_stat.len && !g_mic_stat.n);
+    mic_stat_feed(state.muted, samples, 1, NULL, 0, 2, 4);
+    assert(!g_mic_stat.len && !g_mic_stat.n);
+    assert(access(STAT_PATH, F_OK) != 0);
+    assert(send(fd[0], "MUTE 0", 6, 0) == 6);
+    poll_ctl(fd[1], &state);
+    assert(!state.muted);
+    mic_stat_feed(state.muted, samples, 1, NULL, 0, 1, 4);
+    assert(!g_mic_stat.len && g_mic_stat.n == 1);
+    reset_mic_stats();
+    close(fd[0]);
+    close(fd[1]);
+}
 
 #define FRAMES 64
 #define MICS 4
@@ -32,6 +59,7 @@ static void eq(const char *what, float got, float want) {
 }
 
 int main(void) {
+    mute_discards_history();
     const int fmts[2] = {ALSA_FORMAT_S16_LE, ALSA_FORMAT_S32_LE};
     for (int f = 0; f < 2; f++) {
         eq("выключены", heard(fmts[f], 0, FRAMES), 0);

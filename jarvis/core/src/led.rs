@@ -273,6 +273,7 @@ struct Midi {
     /// Мини 2: в разговоре и для настроений на часах глазки Джарвиса вместо анимаций прошивки.
     mini2_eyes: bool,
     music: Option<crate::led_midi::MusicLook>,
+    orion_playing: bool,
     meter: crate::music_meter::Meter,
     lights: crate::led_midi::Lights,
     rhythm: crate::led_midi::Rhythm,
@@ -1043,7 +1044,8 @@ fn clear_sysfs_boot_leds(sys: &Path, fenced: bool) -> usize {
         let trig_path = base.join("trigger");
         if let Ok(raw) = std::fs::read_to_string(&trig_path) {
             let cur = current_trigger(&raw);
-            if cur.starts_with("ledfb")
+            let orion_ring = name.starts_with("orion:") && name.contains(":ring") && cur == "ledfb-ring";
+            if (!orion_ring && cur.starts_with("ledfb"))
                 || cur == "led_ring_fb"
                 || (name.starts_with("cucumber:") && raw.contains("ledfb"))
             {
@@ -2417,7 +2419,8 @@ impl St {
 
     fn orion_music(&self) -> bool {
         !self.muted
-            && self.station3.as_ref().is_some_and(|s| s.playing())
+            && (self.station3.as_ref().is_some_and(|s| s.playing())
+                || (self.midi.orion_playing && self.rear.reactive()))
     }
 
     fn draw_station3_clock(&mut self, sound: Option<&crate::music_meter::Sound>) {
@@ -2904,7 +2907,9 @@ impl St {
             // Алису выключили посреди отсчёта: её таймера на дисплее больше нет.
             self.midi.alice_timer &= alice;
         }
-        self.rear.tick(now);
+        let orion_sound = (self.orion_music() && self.mode == Mode::Off)
+            .then(|| self.midi.meter.orion_frame(now));
+        self.rear.tick(now, orion_sound.as_ref());
         if self.rear.fenced() && std::mem::take(&mut self.backlight) {
             // Native output now owns the rear channels. Retire only the legacy
             // button state and its snapshots; the physical gate lives in rear.
@@ -2916,8 +2921,6 @@ impl St {
             }
         }
         // Один снимок спектра на кадр для штатного эквалайзера.
-        let orion_sound = (self.orion_music() && self.mode == Mode::Off)
-            .then(|| self.midi.meter.orion_frame(Instant::now()));
         self.draw_station3_clock(orion_sound.as_ref());
         if self.midi.ring.is_some() {
             self.midi_frame();
@@ -3667,9 +3670,11 @@ impl Leds {
         }
     }
 
-    pub fn set_orion_playing(&self, playing: Option<crate::settings::MusicDisplayStyle>) {
+    pub fn set_orion_playing(&self, active: bool, playing: Option<crate::settings::MusicDisplayStyle>) {
         let mut st = self.inner.st.lock().unwrap();
-        if st.station3.as_mut().is_some_and(|screen| screen.set_playing(playing)) {
+        let changed = st.midi.orion_playing != active;
+        st.midi.orion_playing = active;
+        if st.station3.as_mut().is_some_and(|screen| screen.set_playing(playing)) || changed {
             st.midi.meter.clear_orion_delay();
             self.inner.wake.notify_one();
         }
@@ -3918,6 +3923,15 @@ impl Leds {
 
     /// Кнопка подсветки Orion: включить/выключить тёплое свечение задних зон. Возвращает новое состояние.
     pub fn toggle_backlight(&self) -> bool {
+        self.update_backlight(None)
+    }
+
+    pub fn backlight(&self) -> bool {
+        let st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
+        if st.rear.active() || st.rear.fenced() { st.rear.enabled() } else { st.backlight }
+    }
+
+    pub fn update_backlight(&self, desired: Option<bool>) -> bool {
         let inner = match self.inner.st.lock() {
             Ok(st) => st,
             Err(p) => p.into_inner(),
@@ -3926,10 +3940,12 @@ impl Leds {
         // снятием триггеров и записью яркости.
         let mut st = inner;
         if st.rear.active() || st.rear.fenced() {
+            if desired == Some(st.rear.enabled()) { return st.rear.enabled(); }
             let enabled = st.rear.toggle();
             self.inner.wake.notify_one();
             return enabled;
         }
+        if desired == Some(st.backlight) { return st.backlight; }
         st.backlight = !st.backlight;
         if st.backlight {
             st.take_triggers();
@@ -5581,6 +5597,24 @@ mod tests {
         let status = leds.hardware_status();
         assert_eq!(status["mini1_ring"], false);
         assert_eq!(status["mode"], "");
+    }
+
+    #[test]
+    fn orion_idle_clears_only_the_ring() {
+        let dir = std::env::temp_dir().join(format!("led-{}", crate::settings::rand_hex(6)));
+        for (name, trigger, expected) in [
+            ("orion:blue:ring0","ledfb-ring","0"),
+            ("orion:red:ambilight0a","ledfb-ambilight","55"),
+            ("cucumber:green:ring0","ledfb-ring","55"),
+        ] {
+            let folder = dir.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join("trigger"), format!("[{trigger}]")).unwrap();
+            std::fs::write(folder.join("brightness"), "55").unwrap();
+            clear_sysfs_boot_leds(&dir, false);
+            assert_eq!(std::fs::read_to_string(folder.join("brightness")).unwrap(), expected);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

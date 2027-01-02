@@ -36,7 +36,7 @@ jobs:
           rustup target add "${{ matrix.target }}"
           export SDKROOT="$(xcrun --show-sdk-path)"
           export MACOSX_DEPLOYMENT_TARGET="11.0"
-          export JARVIS_VERSION="0.11.9-max.34" JARVIS_REPO="$GITHUB_REPOSITORY"
+          export JARVIS_VERSION="0.11.9-max.35" JARVIS_REPO="$GITHUB_REPOSITORY"
           cd jarvis
           cargo build --locked --release --target "${{ matrix.target }}" -p jarvis-setup
           mkdir -p ../build/setup

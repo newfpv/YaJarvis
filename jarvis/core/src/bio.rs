@@ -62,7 +62,7 @@ pub async fn speaker_note(speaker: Option<Speaker>, first_turn: bool) -> String 
 }
 
 /// Имя попадает в инструкции модели, поэтому только буквы, пробел, дефис и апостроф.
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     name.chars().count() <= 40
         && name.chars().any(char::is_alphabetic)
         && name.chars().all(|c| c.is_alphabetic() || matches!(c, ' ' | '-' | '\'' | '’'))
@@ -94,6 +94,15 @@ fn default_true() -> bool {
     true
 }
 
+/// Слепок для другой модели распознавания. В сравнении участвует только активный набор.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchivedSample {
+    pub id: String,
+    pub model: String,
+    pub emb: Vec<f32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Voiceprint {
     pub id: String,
@@ -106,6 +115,12 @@ pub struct Voiceprint {
     /// Какой моделью записаны образцы. Пусто — до того, как ядро стало это запоминать.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
+    /// Some после обмена голосами. При записи другой моделью сохраняем старый набор для соседей.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) archive: Option<Vec<ArchivedSample>>,
+    /// Удалённый соседом профиль с данными, на обмен которыми не давали разрешения.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) local_only: bool,
     /// Не узнавать этого человека по голосу (его голосовые образцы игнорируются при совпадении).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
@@ -145,6 +160,8 @@ impl Default for Voiceprint {
             embeddings: Vec::new(),
             sample_ids: Vec::new(),
             model: String::new(),
+            archive: None,
+            local_only: false,
             disabled: false,
             memory: true,
             auto_assistant: false,
@@ -160,6 +177,43 @@ impl Voiceprint {
     /// Выбранный предел громкости ребёнка, 1..10.
     fn child_volume(&self) -> u8 {
         if self.child_volume == 0 { CHILD_VOLUME } else { self.child_volume.min(10) }
+    }
+
+    pub(crate) fn has_samples(&self) -> bool {
+        !self.embeddings.is_empty()
+            || self
+                .archive
+                .as_ref()
+                .is_some_and(|samples| !samples.is_empty())
+    }
+
+    /// Переключаем набор целиком, не смешивая слепки разных распознавателей.
+    fn select_model(&mut self, model: &str) {
+        let Some(archive) = &mut self.archive else {
+            return;
+        };
+        if self.model == model {
+            return;
+        }
+        let old_model = std::mem::replace(&mut self.model, model.to_owned());
+        archive.extend(
+            self.sample_ids
+                .drain(..)
+                .zip(self.embeddings.drain(..))
+                .map(|(id, emb)| ArchivedSample {
+                    id,
+                    model: old_model.clone(),
+                    emb,
+                }),
+        );
+        archive.retain_mut(|sample| {
+            if sample.model != model {
+                return true;
+            }
+            self.sample_ids.push(std::mem::take(&mut sample.id));
+            self.embeddings.push(std::mem::take(&mut sample.emb));
+            false
+        });
     }
 
     /// Слепки разных моделей сравнивать нельзя: числа значат разное.
@@ -373,6 +427,27 @@ impl BioStore {
         cfg!(unix) && self.bin.exists()
     }
 
+    pub(crate) fn snapshot(&self) -> Vec<Voiceprint> {
+        self.prints.lock().unwrap().clone()
+    }
+
+    /// За время сетевого обмена в панели могли записать новый образец.
+    pub(crate) fn replace_if_current(
+        &self,
+        before: &[Voiceprint],
+        next: Vec<Voiceprint>,
+    ) -> std::io::Result<()> {
+        let mut current = self.prints.lock().unwrap();
+        if *current != before {
+            return Err(std::io::ErrorKind::WouldBlock.into());
+        }
+        if *current != next {
+            self.commit(&mut current, next)
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }
+
     /// Сначала диск, потом память: при ошибке записи панель не покажет несохранённое.
     fn commit(&self, current: &mut Vec<Voiceprint>, next: Vec<Voiceprint>) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(&next).map_err(|e| e.to_string())?;
@@ -385,12 +460,16 @@ impl BioStore {
     }
 
     pub fn has_prints(&self) -> bool {
-        self.prints.lock().unwrap().iter().any(|p| !p.embeddings.is_empty())
+        self.prints
+            .lock()
+            .unwrap()
+            .iter()
+            .any(Voiceprint::has_samples)
     }
 
     /// Может ли голос выбрать указанный профиль (None — любой).
     pub fn picks_assistant(&self, profile: Option<&str>) -> bool {
-        self.prints.lock().unwrap().iter().any(|p| p.auto_assistant && !p.disabled && !p.embeddings.is_empty()
+        self.prints.lock().unwrap().iter().any(|p| p.auto_assistant && !p.disabled && p.has_samples()
             && !p.profile_id.is_empty() && profile.is_none_or(|id| id == p.profile_id))
     }
 
@@ -429,7 +508,11 @@ impl BioStore {
 
     /// Есть ли хоть один человек, которого сейчас реально узнаём по голосу.
     pub fn has_recognizable(&self) -> bool {
-        self.prints.lock().unwrap().iter().any(|p| !p.disabled && !p.embeddings.is_empty())
+        self.prints
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| !p.disabled && p.has_samples())
     }
 
     pub fn list_view(&self) -> Value {
@@ -442,6 +525,7 @@ impl BioStore {
                 "profile_id": p.profile_id,
                 "samples": p.embeddings.len(),
                 "sample_ids": p.sample_ids,
+                "keep_without_samples": p.archive.is_some(),
                 "recognize": !p.disabled,
                 "memory": p.memory,
                 "auto_assistant": p.auto_assistant,
@@ -495,6 +579,9 @@ impl BioStore {
         };
         let person = &mut next[i];
         if !person.fits(&voice) {
+            person.select_model(&voice.model);
+        }
+        if !person.fits(&voice) {
             // Прежние образцы с этой моделью ни на что не годны.
             person.embeddings.clear();
             person.sample_ids.clear();
@@ -511,6 +598,11 @@ impl BioStore {
                 person.sample_ids[at] = sample;
             }
             None => {
+                if person.embeddings.len() >= MAX_SAMPLES {
+                    return Err(format!(
+                        "Уже {MAX_SAMPLES} образцов. Перезапишите или удалите один из них"
+                    ));
+                }
                 person.embeddings.push(emb);
                 person.sample_ids.push(sample);
             }
@@ -638,7 +730,7 @@ impl BioStore {
         self.commit(&mut current, next)
     }
 
-    /// Удалить один образец. Человек без образцов удаляется целиком.
+    /// Общая карточка остаётся после удаления последнего слепка этой модели.
     pub fn remove_sample(&self, id: &str, sample: &str) -> Result<(), String> {
         let mut current = self.prints.lock().unwrap();
         let mut next = current.clone();
@@ -646,7 +738,8 @@ impl BioStore {
         let at = person.sample_ids.iter().position(|s| s == sample).ok_or("Образец не найден")?;
         person.embeddings.remove(at);
         person.sample_ids.remove(at);
-        next.retain(|p| !p.embeddings.is_empty());
+        // Сосед мог прислать профиль без образцов или с образцами другой модели.
+        next.retain(|p| p.id != id || !p.embeddings.is_empty() || p.archive.is_some());
         self.commit(&mut current, next)
     }
 
@@ -713,14 +806,31 @@ impl BioStore {
 
     /// Прежние образцы записаны моделью прошивки, другой программа тогда не знала. Запоминаем это, пока она та же.
     fn adopt(&self, voice: &BioAnalysis) {
-        if !voice.stock || voice.model.is_empty() {
+        if voice.model.is_empty() {
             return;
         }
         let mut current = self.prints.lock().unwrap();
-        if !current.iter().any(|p| p.model.is_empty() && p.fits(voice)) { return; }
+        let archived = |p: &Voiceprint| {
+            p.model != voice.model
+                && p.archive.as_ref().is_some_and(|samples| {
+                    samples
+                        .iter()
+                        .any(|s| s.model == voice.model && s.emb.len() == voice.emb.len())
+                })
+        };
+        if !current
+            .iter()
+            .any(|p| archived(p) || (voice.stock && p.model.is_empty() && p.fits(voice)))
+        {
+            return;
+        }
         let mut next = current.clone();
-        for p in next.iter_mut().filter(|p| p.model.is_empty() && p.fits(voice)) {
-            p.model.clone_from(&voice.model);
+        for p in &mut next {
+            if archived(p) {
+                p.select_model(&voice.model);
+            } else if voice.stock && p.model.is_empty() && p.fits(voice) {
+                p.model.clone_from(&voice.model);
+            }
         }
         if let Err(e) = self.commit(&mut current, next) {
             log::warn!("биометрия: {e}");
@@ -884,7 +994,42 @@ mod tests {
         BioAnalysis { emb: emb.to_vec(), ..Default::default() }
     }
     fn heard_by(model: &str, stock: bool, emb: &[f32]) -> BioAnalysis {
-        BioAnalysis { model: model.into(), stock, ..voice(emb) }
+        BioAnalysis {
+            model: model.into(),
+            stock,
+            ..voice(emb)
+        }
+    }
+
+    #[test]
+    fn shared_samples_switch_only_to_the_matching_model_after_restart() {
+        let (dir, st) = store();
+        let a = heard_by("a", false, &[1.0, 0.0]);
+        let b = heard_by("b", false, &[0.0, 1.0]);
+        st.enroll("Анна", "", a.clone(), None).unwrap();
+        let before = st.snapshot();
+        let mut shared = before.clone();
+        shared[0].archive = Some(Vec::new());
+        st.replace_if_current(&before, shared).unwrap();
+        st.enroll("Анна", "", b.clone(), None).unwrap();
+        assert!(st.hear(&a, 0.8).0.is_none());
+        assert!(st.hear(&b, 0.8).0.unwrap().confident);
+        let reopened = BioStore::open(&dir);
+        let current = reopened.snapshot();
+        assert_eq!(
+            reopened.list_view()["voiceprints"][0]["keep_without_samples"],
+            true
+        );
+        reopened
+            .remove_sample(&current[0].id, &current[0].sample_ids[0])
+            .unwrap();
+        assert!(reopened.has_recognizable());
+        assert_eq!(reopened.snapshot().len(), 1);
+        reopened.adopt(&a);
+        assert!(reopened.hear(&a, 0.8).0.unwrap().confident);
+        assert!(reopened.hear(&b, 0.8).0.is_none());
+        assert_eq!(reopened.snapshot()[0].sample_ids, before[0].sample_ids);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Ответы программы с Мини 1 (отчёт от 28.12): раньше причина терялась.

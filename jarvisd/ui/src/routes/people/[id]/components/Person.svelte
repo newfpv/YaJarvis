@@ -194,7 +194,7 @@
 
   async function removeSample(sampleId) {
     if (!person) return;
-    const last = person.samples <= 1;
+    const last = person.samples <= 1 && !person.keep_without_samples;
     if (!await ask(last ? `Удалить человека «${person.name}»?` : "Удалить этот образец?")) return;
     return run("sample", async () => {
       await api("DELETE", `/api/bio/${encodeURIComponent(person.id)}/samples/${encodeURIComponent(sampleId)}`);

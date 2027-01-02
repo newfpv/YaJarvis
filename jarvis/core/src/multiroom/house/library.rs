@@ -1,11 +1,16 @@
-//! Optional, pair-specific exchange over the existing authenticated house link.
+//! Обмен между выбранными колонками одного дома. Старым ядрам доступен только SyncV1.
 //! Consent is independent for each direction/category and is reset on rekey.
 use super::*;
 use crate::settings::{Settings, Store};
 use replica::{Data, MAX_BYTES, Replica};
 use sha2::{Digest, Sha256};
 
+mod people;
+mod protocol;
 mod replica;
+mod versions;
+pub(super) use protocol::receive_v2;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,11 +39,61 @@ pub(super) struct Share {
     // assistant stays pinned even if someone else activates another assistant.
     scope: Option<String>,
     characters: bool,
+    #[serde(default)]
+    people: bool,
+    #[serde(default, rename = "share_voiceprints")]
+    voices: bool,
+    #[serde(default, rename = "share_personal_facts")]
+    personal: bool,
+    #[serde(default)]
+    plugins: bool,
+    #[serde(default)]
+    selected: BTreeSet<String>,
 }
 
+impl Share {
+    fn set_people(&mut self, enable: bool, v: &Value) -> Result<(), &'static str> {
+        // Отсутствие выбора при любом повторном включении означает отказ.
+        let opt_in = |key: &str| match v.get(key) {
+            None => Ok(false),
+            Some(flag) => flag.as_bool().ok_or("Некорректное разрешение"),
+        };
+        let voices = enable && opt_in("voices")?;
+        let personal = enable && opt_in("personal")?;
+        self.people = enable;
+        self.voices = voices;
+        self.personal = personal;
+        Ok(())
+    }
+}
+
+/// Старый speaker-home.json содержал одну пару в поле share.
+pub(super) fn read_links<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Share>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Links {
+        List(Vec<Share>),
+        Legacy(Option<Share>),
+    }
+    Ok(match Links::deserialize(d)? {
+        Links::List(list) => list,
+        Links::Legacy(old) => old.into_iter().collect(),
+    })
+}
+
+impl Home {
+    fn link(&self, id: &str) -> Option<&Share> {
+        self.links.iter().find(|s| s.peer.id == id)
+    }
+}
+
+#[derive(Clone, Default)]
 pub(super) struct Status {
-    at: Instant,
+    at: Option<Instant>,
     flags: Flags,
+    people: String,
+    plugins: BTreeMap<String, String>,
+    conflicts: Vec<versions::Conflict>,
 }
 
 fn current_scope(s: &Settings) -> Option<String> {
@@ -72,9 +127,14 @@ impl Share {
 }
 
 pub(super) fn configure(
-    store: &Store, n: &Network, v: &Value, op: &str, text: &str,
-) -> Result<Option<Share>, &'static str> {
-    if n.home.key.is_none() {
+    app: &App,
+    n: &Network,
+    h: &mut Home,
+    v: &Value,
+    op: &str,
+    text: &str,
+) -> Result<(), &'static str> {
+    if h.key.is_none() {
         return Err("Сначала объедините колонки");
     }
     let id = v["id"].as_str().ok_or("Выберите колонку")?;
@@ -83,58 +143,154 @@ pub(super) fn configure(
         "off" => false,
         _ => return Err("Укажите, включить или выключить синхронизацию"),
     };
-    let mut share = match n.home.share.clone() {
-        Some(share) if share.peer.id == id => share,
-        Some(_) => return Err("Сначала отключите обмен с другой колонкой"),
-        None if !enable => return Ok(None),
-        None => {
-            let p = n.peers.get(id).filter(|p| p.seen.elapsed() < Duration::from_secs(20))
-                .ok_or("Для первой настройки дождитесь второй колонки в сети")?;
-            Share { peer: p.who.clone(), scope: None, characters: false }
+    if h.link(id).is_none() {
+        if !enable {
+            return Ok(());
         }
-    };
-    if op == "sync_facts" {
-        share.scope = if enable {
-            let scope = store.with(current_scope).ok_or("Сначала включите память")?;
+        if h.links.len() >= 32 {
+            return Err("Достигнут лимит колонок");
+        }
+        let p = n
+            .peers
+            .get(id)
+            .filter(|p| p.seen.elapsed() < Duration::from_secs(20))
+            .ok_or("Для первой настройки дождитесь второй колонки в сети")?;
+        h.links.push(Share {
+            peer: p.who.clone(),
+            scope: None,
+            characters: false,
+            people: false,
+            voices: false,
+            personal: false,
+            plugins: false,
+            selected: BTreeSet::new(),
+        });
+    }
+    let share = h
+        .links
+        .iter_mut()
+        .find(|s| s.peer.id == id)
+        .ok_or("Выберите колонку")?;
+    match op {
+        "sync_facts" if enable => {
+            let scope = app
+                .store
+                .with(current_scope)
+                .ok_or("Сначала включите память")?;
             if v["scope"].as_str() != Some(&scope) {
                 return Err("Активное досье изменилось. Проверьте выбор.");
             }
-            Some(scope)
-        } else {
-            None
-        };
-    } else {
-        share.characters = enable;
+            share.scope = Some(scope);
+        }
+        "sync_facts" => share.scope = None,
+        "sync_characters" => share.characters = enable,
+        "sync_people" => share.set_people(enable, v)?,
+        "sync_voices" if share.people => share.voices = enable,
+        "sync_personal" if share.people => share.personal = enable,
+        "sync_plugins" => share.plugins = enable,
+        "sync_plugin" if share.plugins => {
+            let key = v["plugin"].as_str().ok_or("Выберите плагин")?;
+            if enable {
+                if !app.plugins.sync_catalog().contains_key(key) {
+                    return Err("Плагин не установлен");
+                }
+                if share.selected.len() >= 64 {
+                    return Err("Можно выбрать до 64 плагинов");
+                }
+                share.selected.insert(key.into());
+            } else {
+                share.selected.remove(key);
+            }
+        }
+        _ => return Err("Сначала включите раздел синхронизации"),
     }
-    Ok((share.scope.is_some() || share.characters).then_some(share))
+    h.links.retain(|s| {
+        s.scope.is_some() || s.characters || s.people || s.plugins || !s.selected.is_empty()
+    });
+    Ok(())
+}
+
+pub(super) fn resolve(v: &Value, text: &str) -> Result<(), &'static str> {
+    let remote = match text {
+        "local" => false,
+        "remote" => true,
+        _ => return Err("Выберите версию"),
+    };
+    let mut net = NET.lock().unwrap();
+    let conflict = net
+        .as_mut()
+        .and_then(|n| n.last_sync.get_mut(v["id"].as_str()?))
+        .and_then(|s| s.conflicts.iter_mut().find(|c| v["token"] == c.token))
+        .ok_or("Данные изменились. Обновите страницу.")?;
+    conflict.remote = Some(remote);
+    Ok(())
 }
 
 pub(super) fn status(app: &App, h: &Home) -> Value {
-    let share = h.share.as_ref();
-    let scope = share.and_then(|s| s.scope.clone()).or_else(|| app.store.with(current_scope));
-    let name = scope.as_ref().and_then(|id| app.store.with(|s| label(s, id)));
-    let last = NET.lock().unwrap().as_ref().and_then(|n| {
-        let recent = n.last_sync.as_ref()?;
-        (recent.at.elapsed() < Duration::from_secs(24) && n.home.share == h.share)
-            .then_some(recent.flags)
-    });
-    json!({
-        "peer":share.map(|s| &s.peer),
-        "facts":share.is_some_and(|s| s.scope.is_some()),
-        "characters":share.is_some_and(|s| s.characters),
-        "scope":scope, "name":name,
-        "synced":last.unwrap_or_default()
-    })
+    let current = app.store.with(current_scope);
+    let name = current
+        .as_ref()
+        .and_then(|id| app.store.with(|s| label(s, id)));
+    let recent = NET
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|n| n.home.links == h.links)
+        .map(|n| n.last_sync.clone())
+        .unwrap_or_default();
+    let links: Vec<_> = h
+        .links
+        .iter()
+        .map(|s| {
+            let scope = s.scope.as_ref().or(current.as_ref());
+            let title = scope.and_then(|id| app.store.with(|st| label(st, id)));
+            let last = recent
+                .get(&s.peer.id)
+                .filter(|r| r.at.is_some_and(|t| t.elapsed() < Duration::from_secs(45)))
+                .cloned()
+                .unwrap_or_default();
+            let conflicts: Vec<_> = last
+                .conflicts
+                .iter()
+                .filter(|c| c.remote.is_none())
+                .collect();
+            json!({
+                "peer":s.peer,"facts":s.scope.is_some(),"scope":scope,"name":title,
+                "characters":s.characters,"synced":last.flags,
+                "people":s.people,"voices":s.voices,"personal":s.personal,
+                "plugins":s.plugins,"selected":s.selected,
+                "status":{"people":last.people,"plugins":last.plugins},"conflicts":conflicts
+            })
+        })
+        .collect();
+    let available: Vec<_> = app
+        .plugins
+        .sync_catalog()
+        .into_iter()
+        .map(|(id, (name, version))| json!({"id":id,"name":name,"version":version}))
+        .collect();
+    let mut view = links.first().cloned().unwrap_or_else(|| json!({
+        "peer":null,"facts":false,"characters":false,"scope":current,"name":name,"synced":Flags::default()
+    }));
+    view["links"] = Value::Array(links);
+    view["available"] = Value::Array(available);
+    view["current"] = json!({"scope":current,"name":name});
+    view["version"] = json!(crate::version());
+    view
 }
 
 fn approved(n: &Network, h: &Home, id: &str, ip: Ipv4Addr) -> bool {
-    n.home.key.is_some() && n.home.key == h.key && n.home.share == h.share
-        && h.share.as_ref().is_some_and(|share| share.peer.id == id)
-        && n.peers.get(id).is_some_and(|p| p.ip == ip && p.seen.elapsed() < Duration::from_secs(20))
+    n.home.key.is_some()
+        && n.home.key == h.key
+        && n.home.link(id) == h.link(id)
+        && h.link(id).is_some()
+        && n.peers
+            .get(id)
+            .is_some_and(|p| p.ip == ip && p.seen.elapsed() < Duration::from_secs(20))
 }
 
 fn replica(app: &App, h: &Home, id: &str) -> io::Result<Replica> {
-    let share = h.share.clone().filter(|s| s.peer.id == id).ok_or_else(invalid)?;
+    let share = h.link(id).cloned().ok_or_else(invalid)?;
     Ok(Replica {
         store: app.store.clone(),
         people: app.bio.clone(),
@@ -149,22 +305,36 @@ fn check(h: &Home, id: &str, ip: Ipv4Addr, done: Option<Flags>) -> io::Result<()
     let mut net = NET.lock().unwrap();
     let n = net.as_mut().filter(|n| approved(n, h, id, ip)).ok_or_else(invalid)?;
     if let Some(flags) = done {
-        n.last_sync = Some(Status { at: Instant::now(), flags });
+        n.last_sync.insert(
+            id.to_owned(),
+            Status {
+                at: Some(Instant::now()),
+                flags,
+                ..Status::default()
+            },
+        );
     }
     Ok(())
 }
 
-async fn send_data(link: &mut Link, bytes: &[u8]) -> io::Result<()> {
+async fn send_data(link: &mut Link, bytes: &[u8], check: &impl Fn() -> io::Result<()>) -> io::Result<()> {
+    check()?;
     link.send((bytes.len() as u32).to_be_bytes().to_vec()).await?;
     for chunk in bytes.chunks(24000) {
+        // Между отправками пользователь может отключить обмен или сменить ключ дома.
+        check()?;
         link.send(chunk.to_vec()).await?;
     }
     Ok(())
 }
 
 async fn read_data(link: &mut Link) -> io::Result<Data> {
+    Ok(serde_json::from_slice(&read_bytes(link, MAX_BYTES).await?)?)
+}
+
+async fn read_bytes(link: &mut Link, limit: usize) -> io::Result<Vec<u8>> {
     let len = u32::from_be_bytes(link.read().await?.try_into().map_err(|_| invalid())?) as usize;
-    if !(1..=MAX_BYTES).contains(&len) {
+    if !(1..=limit).contains(&len) {
         return Err(invalid());
     }
     let mut bytes = Vec::with_capacity(len);
@@ -175,7 +345,7 @@ async fn read_data(link: &mut Link) -> io::Result<Data> {
         }
         bytes.extend(part);
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    Ok(bytes)
 }
 
 // Digest and payload use the same snapshot. No personal content is sent before
@@ -212,13 +382,11 @@ async fn exchange(
         return Ok(());
     }
     let there = if local.side == 0 {
-        validate()?;
-        send_data(link, &bytes).await?;
+        send_data(link, &bytes, &validate).await?;
         read_data(link).await?
     } else {
         let there = read_data(link).await?;
-        validate()?;
-        send_data(link, &bytes).await?;
+        send_data(link, &bytes, &validate).await?;
         there
     };
     {
@@ -275,12 +443,80 @@ pub(super) async fn run() {
         sleep(Duration::from_secs(6)).await;
         let Some(app) = app() else { return };
         let Some(h) = home() else { return };
-        let Some(share) = &h.share else { continue };
-        // One initiator per pair. Its session exchanges changes both ways.
-        if h.me.id < share.peer.id
-            && let Some(p) = peers().into_iter().find(|p| p.who.id == share.peer.id)
+        for peer in peers()
+            .into_iter()
+            .filter(|p| p.seen.elapsed() < Duration::from_secs(20))
         {
-            let _ = timeout(Duration::from_secs(10), push(&app, &h, &p)).await;
+            let Some(s) = h.link(&peer.who.id) else {
+                continue;
+            };
+            if h.me.id >= peer.who.id {
+                continue;
+            }
+            if peer.who.sync_v2 {
+                let _ = protocol::push_v2(&app, &h, &peer).await;
+            } else if s.allowed(&app.store).any() {
+                let _ = timeout(Duration::from_secs(10), push(&app, &h, &peer)).await;
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod consent_tests {
+    use super::*;
+    #[tokio::test]
+    async fn revoked_link_does_not_send_the_next_chunk() {
+        let home = |id: u8| -> Home {
+            serde_json::from_value(json!({"name":"Стенд", "id":hex::encode([id;16]), "key":vec![7u8;16]})).unwrap()
+        };
+        let sock = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let receiver = async {
+            let stream = sock.accept().await.unwrap().0;
+            let mut link = Link::connect(stream, &home(1), true).await.unwrap();
+            assert_eq!(link.read().await.unwrap(), 48000u32.to_be_bytes());
+            assert_eq!(link.read().await.unwrap(), vec![1;24000]);
+            assert!(link.read().await.is_err(), "после отзыва пришла вторая часть");
+        };
+        let sender = async {
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let mut link = Link::connect(stream, &home(2), false).await.unwrap();
+            let calls = std::cell::Cell::new(0);
+            let result = send_data(&mut link, &vec![1;48000], &|| {
+                calls.set(calls.get() + 1);
+                if calls.get() > 2 { Err(invalid()) } else { Ok(()) }
+            }).await;
+            assert!(result.is_err());
+            assert_eq!(calls.get(), 3);
+        };
+        timeout(Duration::from_secs(5), async { tokio::join!(sender, receiver); }).await.unwrap();
+    }
+
+    #[test]
+    fn legacy_links_and_reenabling_people_do_not_grant_private_categories() {
+        let mut link: Share = serde_json::from_value(json!({
+            "peer":{"id":"a".repeat(32),"name":"Стенд"}, "scope":null, "characters":true, "voices":true,"personal":true
+        }))
+        .unwrap();
+        assert!(!link.voices && !link.personal && !link.people);
+        link.set_people(true, &json!({"voices":true,"personal":true}))
+            .unwrap();
+        assert!(link.people && link.voices && link.personal);
+        let saved: Share = serde_json::from_value(serde_json::to_value(&link).unwrap()).unwrap();
+        assert!(saved.people && saved.voices && saved.personal);
+        link.set_people(false, &Value::Null).unwrap();
+        assert!(!link.people && !link.voices && !link.personal);
+        link.set_people(true, &json!({})).unwrap();
+        assert!(link.people && !link.voices && !link.personal);
+        link.set_people(true, &json!({"personal":true})).unwrap();
+        assert!(!link.voices && link.personal);
+        assert!(
+            link.set_people(true, &json!({"voices":true,"personal":1}))
+                .is_err()
+        );
+        assert!(!link.voices && link.personal);
+        link.set_people(true, &json!({"voices":true})).unwrap();
+        assert!(link.voices && !link.personal);
     }
 }

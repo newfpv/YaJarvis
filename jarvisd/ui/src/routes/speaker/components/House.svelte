@@ -3,40 +3,34 @@
   import { ask } from "#helpers/ask.js";
   import { api, toast } from "#helpers/core.js";
   import { household } from "#state/house.js";
+  import HouseSync from "./HouseSync.svelte";
   let name=$state(null), password=$state(""), target=$state(""), busy=$state(""), text=$state(""), mode=$state("message"), minutes=$state(5);
   let speakers=$derived($household?.peers||[]);
   let peer=$derived(speakers.find(p=>p.id===target)||speakers[0]);
-  let share=$derived($household?.share);
-  let partner=$derived(share?.peer?(speakers.find(p=>p.id===share.peer.id)||share.peer):peer);
   let note=$derived(mode==="message"||mode==="message_all");
   let ready=$derived(mode==="message_all"?speakers.some(p=>p.online):!!peer?.online);
   let audio=$derived($household?.audio);
   let audioMode=$derived(!audio||audio.mode==="off"?"":$household.moved?"move":audio.side||"both");
   let audioStatus=$derived(!audio||audio.mode==="off"?"":!audio.peers?"Ожидание связи":audio.local_only?"Играет только здесь. Выберите «Вместе» или канал стереопары, чтобы снова слушать на двух колонках.":audio.streaming?(audio.mode==="follow"?"Получаю звук.":"Передаю звук."):"Соединение установлено, жду музыку из плеера.");
-  async function run(op,body="",recipient=peer){
-    if(busy)return;
+  async function run(op,body="",recipient=peer,extra={}){
+    if(busy)return false;
     busy=op;
     try{
-      const data=await api("POST","/api/speaker/house",{op,text:body,id:recipient?.id,
-        scope:op==="sync_facts"?share.scope:undefined});
+      const data=await api("POST","/api/speaker/house",{op,text:body,id:recipient?.id,...extra});
       household.set(data);
       password="";
       if(op==="password")toast("Колонки с этим паролем объединятся сами");
       if(op==="name")name=null;
       if(op==="note_voice")toast("Озвучка сообщений сохранена");
       if(op==="sync_volume")toast(body==="on"?"Синхронизация громкости включена":"Синхронизация громкости выключена");
+      else if(op==="sync_resolve")toast("Выбор сохранён для следующего обмена");
+      else if(op.startsWith("sync_"))toast(body==="on"?"Обмен разрешён на этой колонке":"Обмен отключён. Полученные записи сохранены");
       if(op==="wake_arb")toast(body==="on"?"На слово активации будет отвечать одна колонка":"Отвечать одной колонкой выключено");
-      if(op==="sync_facts"||op==="sync_characters")toast(body==="on"?"Обмен разрешён на этой колонке":"Обмен отключён. Полученные записи сохранены");
       if(op==="message"||op==="message_all"||op==="schedule")text="";
       if(data.answer||op==="name")toast(data.answer||"Имя сохранено");
-    }catch(e){toast(e.message,true)}
+      return true;
+    }catch(e){toast(e.message,true);return false}
     finally{busy=""}
-  }
-  function syncStatus(kind) {
-    if(!share[kind])return "";
-    if(kind==="facts"&&!share.name)return "Обмен приостановлен. Проверьте режим памяти и профиль.";
-    if(!partner?.online)return "Колонка не в сети. Обмен продолжится после подключения.";
-    return share.synced?.[kind]?"Синхронизировано":"Ожидание. Проверьте версию и разрешение на второй колонке.";
   }
   function submit(e){
     e.preventDefault();
@@ -108,32 +102,8 @@
         {:else}<p class="muted">Ищу колонки… На второй колонке должен быть тот же пароль панели.</p>{/if}
       </div>
     </section>
-    {#if share && partner}
-      <section class="sec">
-        <div class="sec-h">
-          <h2>Синхронизация</h2>
-          <p>Пара с колонкой «{partner.name}». Включите нужные пункты на обеих колонках. Записи объединятся, правки и удаления передаются в обе стороны.</p>
-        </div>
-        <div class="sec-b">
-          <div class="f">
-            <label for="house-facts">Факты о пользователе</label>
-            <SettingSelect id="house-facts" label="Факты о пользователе" value={share.facts}
-              disabled={!!busy||(!share.facts&&(!partner.online||!share.name))}
-              onchange={on=>run("sync_facts",on?"on":"off",partner)} />
-            <small>{share.name?share.name+". ":share.facts?"":"Сначала включите память. "}Конспекты, летопись и архив остаются здесь. {syncStatus("facts")}</small>
-          </div>
-          <div class="f">
-            <label for="house-characters">Свои характеры</label>
-            <SettingSelect id="house-characters" label="Свои характеры" value={share.characters}
-              disabled={!!busy||(!share.characters&&!partner.online)}
-              onchange={on=>run("sync_characters",on?"on":"off",partner)} />
-            <small>Передаются названия и тексты. Каждый ассистент сохраняет свой выбор. {syncStatus("characters")}</small>
-          </div>
-          {#if share.peer && speakers.length>1}
-            <p class="muted">Чтобы выбрать другую пару, отключите оба пункта.</p>
-          {/if}
-        </div>
-      </section>
+    {#if $household.share}
+      <HouseSync share={$household.share} {speakers} {busy} {run} />
     {/if}
     {#if peer || audio?.mode!=="off"}
       <section class="sec">

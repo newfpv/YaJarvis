@@ -22,6 +22,7 @@ mod process;
 mod llm_stream;
 mod ring;
 mod volume;
+pub(crate) mod sync;
 mod official;
 pub(crate) mod modules;
 #[cfg(feature = "native-plugins")]

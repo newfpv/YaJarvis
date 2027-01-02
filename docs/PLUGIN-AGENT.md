@@ -99,6 +99,7 @@
 - `min_core`: укажи `"0.10.35"` для `jarvis.audio.*` / `jarvis.md5()`, `"0.11.0"` для коллекций настроек `table`/`repeater`/`sequence`, CIDR в `network_allow`, `queue_move`/`library`/`repeat.mode` и `"0.11.2"` для `jarvis.plugins`, `jarvis.music.spectrum`, `jarvis.udp`, своей SVG-иконки, Rust `api: 2` и `provides: ["realtime"]`, `"0.11.3"` для поля настроек `range` и права `music.pcm`, `"0.11.5"` для `jarvis.online()`, `"0.11.6"` для `jarvis.dialog`, `"0.11.8"` для `jarvis.station_diagnostics`, поля `display` в `music.state` и права `network` у Rust `api: 2`.
 - Диалоги плагинов (`dialog.listen`, `dialog_answer`, `dialog.rephrase`, `dialog.context`) не входят в официальный `0.11.8`. До релиза нужна сборка с соответствующими изменениями. После релиза укажите в `min_core` первую версию с нужными возможностями. Суффиксы локальных сборок при сравнении версий не учитываются.
 - `kind`: `"lua"` или `"rust"`.
+- Синхронизация между колонками доступна для отдельных настроек официальных плагинов. Список разрешённых полей задаёт ядро в `jarvis/core/src/plugins/sync.rs`. Манифест не может разрешить передачу файлов, хранилища Lua, данных авторизации или прав.
 - `main`:
   - для Lua: `"main.lua"` (или имя файла без `..`, `/`, `\`);
   - для Rust: строго имя бинарника в корне ZIP (`[a-zA-Z0-9._-]`, без `/`, не `data`, `data.json`, `plugin.json`, `.`). Ядро само выставит права `0700` на `main`, а на остальные файлы из ZIP поставит `0644`.

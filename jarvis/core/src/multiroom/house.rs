@@ -22,6 +22,8 @@ struct Identity {
     /// в speaker-home.json не пишется; старые колонки его не присылают.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     panel_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    sync_v2: bool,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,8 +34,13 @@ enum NoteVoice {
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Home {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    share: Option<library::Share>,
+    #[serde(
+        default,
+        alias = "share",
+        deserialize_with = "library::read_links",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    links: Vec<library::Share>,
     #[serde(default)]
     note_voice: NoteVoice,
     #[serde(flatten)]
@@ -69,7 +76,7 @@ struct Network {
     home: Home,
     app: Weak<crate::web::Web>,
     peers: BTreeMap<String, Peer>,
-    last_sync: Option<library::Status>,
+    last_sync: BTreeMap<String, library::Status>,
 }
 static NET: Mutex<Option<Network>> = Mutex::new(None);
 fn home() -> Option<Home> {
@@ -381,12 +388,13 @@ pub fn start(app: &App) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let Ok(id) = random() else { return };
             let h = Home {
-                share: None,
+                links: Vec::new(),
                 me: Identity {
                     id: hex::encode(id),
                     name: "Колонка".into(),
                     model: None,
                     panel_port: None,
+                    sync_v2: false,
                 },
                 key: None,
                 hints: vec![],
@@ -408,7 +416,7 @@ pub fn start(app: &App) {
         home: h,
         app: Arc::downgrade(app),
         peers: Default::default(),
-        last_sync: None,
+        last_sync: BTreeMap::new(),
     });
     tokio::spawn(library::run());
     tokio::spawn(async {
@@ -437,8 +445,8 @@ fn password_key(password: &str) -> [u8; 16] {
 
 /// Сменить ключ дома: старые связи, звонок и общая музыка больше не действуют.
 fn rekey(app: &App, n: &mut Network, h: Home) {
-    if n.home.key != h.key || n.home.share != h.share {
-        n.last_sync = None;
+    if n.home.key != h.key || n.home.links != h.links {
+        n.last_sync.clear();
     }
     if n.home.key != h.key {
         n.peers.clear();
@@ -465,7 +473,7 @@ pub async fn adopt_password(app: &App, password: String, force: bool) -> bool {
     }
     let mut h = n.home.clone();
     if h.key != Some(key) {
-        h.share = None;
+        h.links.clear();
     }
     h.key = Some(key);
     h.auto = true;
@@ -487,6 +495,7 @@ fn beacon_key(key: &[u8; 16]) -> aead::LessSafeKey {
 }
 fn local_identity_with_model(me: &Identity) -> Identity {
     let mut id = me.clone();
+    id.sync_v2 = true;
     id.model = Some(crate::hardware::station_model().id.to_string());
     id.panel_port = app().map(|app| app.mdns.panel_port());
     id
@@ -681,6 +690,7 @@ impl Destination {
 enum Request {
     Ping,
     SyncV1(library::Flags),
+    SyncV2,
     AudioStatus,
     Schedule(String),
     MoveOutput { to_listener: bool },
@@ -735,6 +745,9 @@ async fn incoming(s: TcpStream, h: Home) -> io::Result<()> {
                 app.engine.surrender_wake_arb(epoch);
             }
             Ok(reply)
+        }
+        Request::SyncV2 => {
+            return library::receive_v2(&app, h, ip, link).await;
         }
         Request::SyncV1(offer) => {
             return timeout(Duration::from_secs(10), library::receive(&app, h, ip, link, offer)).await?;
@@ -2498,7 +2511,7 @@ fn snapshot() -> Value {
     let share = app().map(|app| library::status(&app, &h));
     let list = peers()
         .into_iter()
-        .map(|p| json!({"id":p.who.id,"name":p.who.name,"online":p.seen.elapsed().as_secs()<20,"panel":panel_url(p.ip,p.who.panel_port)}))
+        .map(|p| json!({"id":p.who.id,"name":p.who.name,"sync_v2":p.who.sync_v2,"online":p.seen.elapsed().as_secs()<20,"panel":panel_url(p.ip,p.who.panel_port)}))
         .collect::<Vec<_>>();
     let call=call().map(|c|json!({"name":c.name,"phase":match c.phase.load(Acquire){RING=>"incoming",LIVE=>"live",END=>"ending",_=>"waiting"}}));
     json!({"name":h.me.name,"note_voice":h.note_voice,"sync_volume":h.sync_volume,"wake_arb":h.wake_arb,"wake":app().as_ref().map(call_wake),"linked":h.key.is_some(),"auto":h.auto,"peers":list,"call":call,"audio":state(),"share":share,
@@ -2521,17 +2534,23 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
                 return bad("Не удалось объединить колонки");
             }
         }
-        "sync_facts" | "sync_characters" | "note_voice" | "name" | "create" | "join" | "unlink" => {
+        "sync_resolve" => {
+            if let Err(error) = library::resolve(&v, text) {
+                return bad(error);
+            }
+        }
+        "sync_people" | "sync_voices" | "sync_personal" | "sync_plugin" | "sync_plugins"
+        | "sync_facts" | "sync_characters" | "note_voice" | "name" | "create" | "join"
+        | "unlink" => {
             let _guard = EDIT.lock().await;
             let mut net = NET.lock().unwrap();
             let Some(n) = net.as_mut() else {
                 return bad("Сеть недоступна");
             };
             let mut h = n.home.clone();
-            if matches!(op, "sync_facts" | "sync_characters") {
-                match library::configure(&app.store, n, &v, op, text) {
-                    Ok(share) => h.share = share,
-                    Err(error) => return bad(error),
+            if op.starts_with("sync_") {
+                if let Err(error) = library::configure(&app, n, &mut h, &v, op, text) {
+                    return bad(error);
                 }
             } else if op == "note_voice" {
                 h.note_voice = match text {
@@ -2563,7 +2582,7 @@ pub async fn action(State(app): State<App>, Json(v): Json<Value>) -> Response {
                 }
                 h.auto = false;
                 h.left = op == "unlink";
-                h.share = None;
+                h.links.clear();
             }
             if save(&app, &h).is_err() {
                 return bad("Ошибка записи");
@@ -3557,12 +3576,13 @@ mod tests {
 
     fn test_home(name: &str, key: u8, id: u8) -> Home {
         Home {
-            share: None,
+            links: Vec::new(),
             me: Identity {
                 name: name.into(),
                 id: hex::encode([id; 16]),
                 model: None,
                 panel_port: None,
+                sync_v2: false,
             },
             key: Some([key; 16]),
             hints: vec![],
@@ -3621,6 +3641,7 @@ mod tests {
             name: "Зал".into(),
             model: Some("mini3pro".into()),
             panel_port: Some(8080),
+            sync_v2: true,
         };
         let encoded = serde_json::to_vec(&id_with_model).unwrap();
         let decoded: Identity = serde_json::from_slice(&encoded).unwrap();
@@ -3831,7 +3852,7 @@ mod tests {
             home: test_home("Миди", 1, 1),
             app: Weak::new(),
             peers: BTreeMap::new(),
-            last_sync: None,
+            last_sync: BTreeMap::new(),
         };
         network.peers.insert(lite.who.id.clone(), lite.clone());
         assert!(NET.lock().unwrap().replace(network).is_none());
@@ -4116,7 +4137,7 @@ mod tests {
             home: test_home("Миди", 1, 1),
             app: Weak::new(),
             peers: BTreeMap::new(),
-            last_sync: None,
+            last_sync: BTreeMap::new(),
         };
         assert!(NET.lock().unwrap().replace(network).is_none());
         let _reset = Reset;
@@ -4162,7 +4183,7 @@ mod tests {
                 home: test_home(me, 1, 1),
                 app: Weak::new(),
                 peers: BTreeMap::from([(peer.who.id.clone(), peer)]),
-                last_sync: None,
+                last_sync: BTreeMap::new(),
             });
             test();
         };

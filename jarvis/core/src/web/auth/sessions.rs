@@ -24,6 +24,7 @@ pub(crate) struct Sessions {
     path: PathBuf,
     records: RwLock<Records>,
     writer: Mutex<()>,
+    changed: tokio::sync::watch::Sender<()>,
 }
 
 fn digest(value: &str) -> String {
@@ -77,13 +78,18 @@ impl Sessions {
                 Records::default()
             }
         };
-        Self { path, records: RwLock::new(records), writer: Mutex::new(()) }
+        Self { path, records: RwLock::new(records), writer: Mutex::new(()), changed: tokio::sync::watch::channel(()).0 }
+    }
+
+    pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changed.subscribe()
     }
 
     // Держим блокировку writer, но оставляем чтение действующих входов доступным во время записи.
     fn save(&self, records: Records) -> io::Result<()> {
         jarvis_station::atomic(&self.path, &serde_json::to_vec(&records)?)?;
         *self.records.write().unwrap() = records;
+        self.changed.send_replace(());
         Ok(())
     }
 

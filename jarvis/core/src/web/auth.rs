@@ -109,6 +109,24 @@ fn active_cookie<'a>(app: &App, headers: &'a HeaderMap, https: bool) -> Option<(
         .max_by_key(|(cookie, expiry)| (cookie.secure, *expiry))
 }
 
+// Долгий запрос остаётся привязан к тому же входу, даже если в браузере
+// одновременно были HTTP- и HTTPS-cookie. Проверка не продлевает сессию.
+pub(super) fn stream_session(app: &App, req: &Request) -> Option<impl Fn(&App) -> bool + use<>> {
+    let (cookie, _) = active_cookie(app, req.headers(), super::tls::is_https(req))?;
+    let token = cookie.token.to_owned();
+    let secure = cookie.secure;
+    Some(move |app: &App| authorize(app, PanelCookie { token: &token, secure }).is_some())
+}
+
+#[cfg(test)]
+pub(super) fn test_cookie(app: &App, age: i64, secure: bool) -> String {
+    let token = app.sessions.issue(now_unix() - age, &[], secure, || {
+        Some(app.store.with(|s| s.session_key.clone()))
+    }).unwrap().unwrap();
+    let name = if secure { COOKIE_TLS } else { COOKIE };
+    format!("{name}={token}")
+}
+
 pub fn logged_in(app: &App, headers: &HeaderMap, https: bool) -> bool {
     active_cookie(app, headers, https).is_some()
 }

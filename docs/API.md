@@ -146,10 +146,32 @@ curl -b jarvis.cookie -X PUT -H 'X-Jarvis: 1' -H 'Content-Type: application/json
 | `POST /api/talk`, `POST /api/stop` | Без тела |
 | `POST /api/talk?mode=chat` | `0.11.10+`: режим общения — начать долгий разговор или включить его в идущем |
 | `GET`, `POST /api/mcp`, `PUT`, `DELETE /api/mcp/{id}` | `0.11.10+`: серверы MCP, подробнее в [MCP.md](MCP.md) |
+| `GET /api/events` | Поток состояния плеера и общей громкости (SSE) |
 | `GET /api/music` | Что играет, очередь, источники и исключения из рекомендаций в `blocked.artists` и `blocked.tracks` |
 | `POST /api/music` | `action`: `play` и `queue` с `query`, `pause`, `resume`, `next`, `prev`, `stop`, `seek` с `sec`, `repeat` с `mode`. Необязательное `source` выбирает сервис |
 | `POST /api/music` | `action` равен `dont_recommend` или `allow_recommend`, `kind` равен `track` или `artist`. Без имени команда относится к текущему треку. При исключении из плеера передавайте `id` текущего трека, `source` и `account` из снимка, чтобы обнаружить смену трека или аккаунта. Для возврата передайте `id` и `name` самого исключения. В ответе обновлённый снимок и `message` |
 | `GET /api/music/search?q=` | Поиск |
+
+#### События плеера
+
+Откройте `GET /api/events` с действующей сессией панели. Поток `text/event-stream`
+начинается с `snapshot` при каждом подключении. Затем приходят `track_changed`,
+`source_changed`, `playback_changed`, `position_changed`, `queue_changed` и `volume_changed`.
+Пример первого сообщения
+
+```text
+event: snapshot
+data: {"v":1,"rev":1,"volume_pct":45,"music":{"source":"demo","source_name":"Музыка","track":{"ID":"123","Title":"Название","Author":"Исполнитель"},"playing":true,"paused":false,"loading":false,"pos":0,"dur":180,"queue_rev":0}}
+
+```
+
+Применяйте весь снимок. Сервер может объединять изменения для медленного клиента.
+`rev` возрастает в пределах одного подключения. `volume_pct` — общая громкость от 0 до 100
+или `null`, если она неизвестна. Без активного источника `music` равен `null`, без трека
+`track` равен `null`. Время `pos` и `dur` указано в секундах. Между событиями плеер
+ведёт часы локально. При изменении `queue_rev`, в том числе при перестановке, запрашивайте
+очередь через `GET /api/music`. Там же доступны обложки, история и признаки прямого эфира.
+Комментарии `: ping` поддерживают соединение. После разрыва панель временно переходит на HTTP.
 
 ### Таймеры и будильники
 

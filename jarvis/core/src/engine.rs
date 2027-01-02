@@ -9140,7 +9140,9 @@ impl Engine {
         let last_volume = std::sync::Mutex::new(None::<i64>);
         self.leds.set_alice_timer(alice::last_display_timer());
         alice::follow_logs(vec![
+            ("/data/quasar/daemons_logs/glagold.log", Box::new(crate::speakervol::observe_panel_volume)),
             (alice::MAIND_LOG, Box::new(move |line| {
+                crate::speakervol::observe_panel_volume(line);
                 let Some(e) = w1.upgrade() else { return };
                 if let Some(shown) = alice::display_timer(line) {
                     e.leds.set_alice_timer(shown);
@@ -9152,6 +9154,7 @@ impl Engine {
                 e.observe_alice_interaction(line, Instant::now());
                 e.alice_heard_stop(line);
                 if let Some((volume, button)) = parse_alice_volume(line) {
+                    crate::speakervol::request_panel_volume();
                     e.leds.lend_lamp(Some(ALICE_RING_VOLUME));
                     let before = last_volume.lock().unwrap().replace(volume);
                     let dir = if before.is_some_and(|old| volume < old) { -1 } else { 1 };
@@ -9196,6 +9199,7 @@ impl Engine {
                     }
                 }
                 let (started, id) = e.music.alice.lock().unwrap().main_log(line);
+                if started || line.contains("event=track_finished") { e.music.panel_changed(); }
                 if started || id.is_some() {
                     e.rt.clone().spawn(async move {
                         if started { e.music.alice_started(&e.host).await; }
@@ -9204,6 +9208,7 @@ impl Engine {
                             && let Some(track) = crate::alice_music::lookup(&id).await
                         {
                             e.music.alice.lock().unwrap().set_track(&id, track);
+                            e.music.panel_changed();
                         }
                     });
                 }
@@ -9211,6 +9216,9 @@ impl Engine {
             ("/data/quasar/daemons_logs/mediad.log", Box::new(move |line| {
                 let Some(e) = w2.upgrade() else { return };
                 let started = e.music.alice.lock().unwrap().media_log(line);
+                if started || line.contains("] pause (position ") || line.contains("Notification: Paused") {
+                    e.music.panel_changed();
+                }
                 if started { e.rt.block_on(e.music.alice_started(&e.host)); }
             })),
         ]);

@@ -4,7 +4,7 @@
   import { speaker } from "#state/panelState.js";
   import {
     music,
-    musicData,
+    pollMusic,
     musicLibrary,
     isStation,
     subscribeMusic,
@@ -81,7 +81,7 @@
     try {
       picked = localStorage.getItem(storageKey) || "";
     } catch {}
-    void musicData();
+    pollMusic();
     return subscribeMusic((snapshot) => {
       musicState = snapshot;
       if (!snapshot) return;

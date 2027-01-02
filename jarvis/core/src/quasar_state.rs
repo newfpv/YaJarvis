@@ -242,6 +242,7 @@ pub fn spawn(music: Arc<Music>) {
         watch_port("quasar-iohub", iohub_port, move |frame| {
             if let Some((id, track)) = parse_iohub_frame(frame) {
                 music.alice.lock().unwrap().apply_iohub_meta(&id, track);
+                music.panel_changed();
             }
         });
         watch_port("quasar-vol", stereo_port, |frame| {

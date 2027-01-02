@@ -535,7 +535,7 @@ async fn run(f: Flags, store: settings::Store) {
     {
         let (music, st) = (music.clone(), store.clone());
         speakervol::set_duck_wanted(move || {
-            st.with(|s| s.alice_duck) && music.alice.lock().unwrap().playing() && !music.state().playing
+            st.with(|s| s.alice_duck) && music.alice_playing() && !music.plugin_playing()
         });
         let st = store.clone();
         speakervol::set_duck_depth(move || st.with(|s| s.alice_duck_db) as f64);
@@ -769,7 +769,8 @@ async fn run(f: Flags, store: settings::Store) {
                 Box::new(move |manifest, name, data| {
                     if manifest.id=="chatgpt" && name=="voice.event"{chatgpt::module_voice_event(data.clone());}
                     if manifest.provides("youtube") || manifest.provides("music") {
-                        let was_playing = music.state().playing;
+                        music.remember_provider(&manifest.id, &manifest.name);
+                        let was_playing = music.plugin_playing();
                         let next = (name == "music.related_end").then(|| data.as_str().map(str::to_owned)).flatten();
                         let displaced = music.event_from(&manifest.id, name, data);
                         if let Some(e) = engine.get().and_then(std::sync::Weak::upgrade) {
@@ -784,7 +785,7 @@ async fn run(f: Flags, store: settings::Store) {
                             }
                             if let Some(id) = next {
                                 tokio::spawn(e.offer_next(id));
-                            } else if !was_playing && music.state().playing && music.alice.lock().unwrap().playing() {
+                            } else if !was_playing && music.plugin_playing() && music.alice_playing() {
                                 let music = music.clone();
                                 tokio::spawn(async move { let _ = music.alice_control("pause", &Value::Null).await; });
                             }
@@ -1172,6 +1173,7 @@ async fn run(f: Flags, store: settings::Store) {
     );
     #[cfg(unix)]
     speakervol::restore_saved_volume(&f.data, !store.with(|s| s.standalone_no_alice));
+    tokio::spawn(speakervol::watch_panel_volume());
     #[cfg(unix)]
     if store.with(|s| s.standalone_no_alice) {
         led::clear_boot_ring();
@@ -1522,6 +1524,8 @@ async fn run(f: Flags, store: settings::Store) {
                     }
                     let next = speakervol::step_volume_fine(delta);
                     app.engine.volume_step_feedback(next, delta);
+                } else {
+                    speakervol::request_panel_volume();
                 }
             }
             buttons::ButtonAction::RingScrub { offset, fresh, apply } => {

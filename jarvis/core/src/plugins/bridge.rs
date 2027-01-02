@@ -293,6 +293,17 @@ impl Host {
         self.plugin_rpc_with_pcm(m, None, method, params).await
     }
 
+    pub(super) async fn route_music_pcm(
+        &self, manifest: &Manifest, stream: &mut Option<crate::multiroom::PluginOutput>, params: Value,
+    ) -> Result<Value, String> {
+        let first = params["first"] == true && params["pcm"].as_str().is_some_and(|s| !s.is_empty());
+        let result = crate::multiroom::PluginOutput::route_for(&manifest.id, stream, params).await?;
+        if first {
+            (self.hooks.event)(manifest, "music.stream_changed", Value::Null);
+        }
+        Ok(result)
+    }
+
     /// То же, что `plugin_rpc`, но с выделенным слотом `PluginOutput` для права `music.pcm`.
     /// Позволяет сторонним Rust-плагинам (`api: 2`, `provides: ["music"]`, `permissions: ["music.pcm"]`)
     /// выводить 48 кГц стерео PCM через мультирум, стереопару, Room EQ и Bluetooth A2DP.
@@ -347,7 +358,7 @@ impl Host {
             "music.pcm" if m.provides("music") && has("music.pcm") => {
                 let slot = output_stream.ok_or("Канал music.pcm не инициализирован")?;
                 let mut stream = slot.lock().await;
-                crate::multiroom::PluginOutput::route_for(&m.id, &mut stream, params).await
+                self.route_music_pcm(m, &mut stream, params).await
             }
             "music.state" | "music.play" | "music.related_end"
                 if m.provides("music") && has("music.pcm") =>

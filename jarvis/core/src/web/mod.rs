@@ -15,6 +15,7 @@ pub(crate) mod sale_prep;
 mod chatgpt;
 mod config;
 mod console;
+mod events;
 pub(crate) mod diagnostics;
 pub(crate) mod firmware_info;
 mod device;
@@ -157,7 +158,7 @@ pub fn vol() -> i64 {
 
 /// Громкость колонки для панели: уровень 0..10 и проценты 0..100 (-1 — неизвестна).
 pub fn vol_pair() -> (i64, i64) {
-    match crate::speakervol::speaker_percent() {
+    match crate::speakervol::panel_percent() {
         Some(pct) => ((pct + 5) / 10, pct),
         None => (-1, -1),
     }
@@ -344,6 +345,7 @@ pub fn router(app: App) -> Router {
         .route("/api/speaker/room", post(crate::acoustics::measure))
         .route("/api/speaker/house",get(crate::multiroom::house::status).post(crate::multiroom::house::action))
         .route("/api/speaker/group", get(crate::multiroom::status).post(crate::multiroom::configure))
+        .route("/api/events", get(events::stream))
         .route("/api/music", get(music::get).post(music::post))
         .route("/api/audio-bridge/outputs", get(audio_bridge_outputs))
         .route("/api/audio-bridge/output", post(audio_bridge_set_output))

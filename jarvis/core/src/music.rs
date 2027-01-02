@@ -17,6 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) mod panel;
 mod recommendations;
 use recommendations::{Exclusions, parse_dont_recommend_command};
 
@@ -102,6 +103,8 @@ pub struct Remote {
     pub playing: bool,
     pub active: bool,
     pub paused: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub loading: bool,
     pub proposal: bool,
     /// Плагин отдаёт звук ядру (`music.pcm`) и приглушается по `volume`: пауза под голос не нужна.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -125,6 +128,31 @@ pub struct Remote {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display: Option<RemoteDisplay>,
     pub status: String,
+}
+
+impl Remote {
+    fn duration(&self) -> f64 {
+        let cur_dur = self
+            .cur
+            .as_object()
+            .and_then(|o| {
+                o.get("Duration")
+                    .or_else(|| o.get("duration"))
+                    .and_then(Value::as_f64)
+                    .or_else(|| {
+                        o.get("durationMs")
+                            .or_else(|| o.get("duration_ms"))
+                            .and_then(Value::as_f64)
+                            .map(|ms| ms / 1000.0)
+                    })
+            })
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(0.0);
+        self
+            .dur
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(cur_dur)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -197,6 +225,9 @@ struct RecentLedger {
 
 pub struct Music {
     state: Mutex<Remote>,
+    updates: Mutex<panel::Updates>,
+    panel_tx: tokio::sync::watch::Sender<()>,
+    refresh_tx: tokio::sync::watch::Sender<String>,
     remote_at: Mutex<Option<Instant>>,
     pub(crate) phone: crate::bluetooth::media::Phone,
     start_lock: tokio::sync::Mutex<()>,
@@ -227,6 +258,9 @@ impl Default for Music {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
+            updates: Mutex::default(),
+            panel_tx: tokio::sync::watch::channel(()).0,
+            refresh_tx: tokio::sync::watch::channel(String::new()).0,
             remote_at: Mutex::default(),
             phone: Default::default(),
             start_lock: tokio::sync::Mutex::new(()),
@@ -586,7 +620,7 @@ pub(crate) fn call_timeout_secs(op: &str) -> (u64, bool) {
 impl Music {
     fn set_remote(&self, next: Remote) {
         let playing = next.playing;
-        let active = next.active;
+        let active = next.active || next.loading;
         if !active && !playing { self.exclusions.lock().unwrap().stopped(); }
         let paused = next.paused && !next.playing;
         {
@@ -603,6 +637,7 @@ impl Music {
                 *at = None;
             }
         }
+        self.panel_changed();
         let _ = self.playing_tx.send_if_modified(|cur| {
             if *cur == playing {
                 false
@@ -714,26 +749,7 @@ impl Music {
                 return None;
             }
             let dt = age.min(5.0);
-            let cur_dur = state
-                .cur
-                .as_object()
-                .and_then(|o| {
-                    o.get("Duration")
-                        .or_else(|| o.get("duration"))
-                        .and_then(Value::as_f64)
-                        .or_else(|| {
-                            o.get("durationMs")
-                                .or_else(|| o.get("duration_ms"))
-                                .and_then(Value::as_f64)
-                                .map(|ms| ms / 1000.0)
-                        })
-                })
-                .filter(|d| d.is_finite() && *d > 0.0)
-                .unwrap_or(0.0);
-            let dur = state
-                .dur
-                .filter(|d| d.is_finite() && *d > 0.0)
-                .unwrap_or(cur_dur);
+            let dur = state.duration();
             let pos = {
                 let raw = state.pos.max(0.0) + dt;
                 if dur > 0.0 { raw.min(dur) } else { raw }
@@ -849,7 +865,11 @@ impl Music {
             log::debug!("музыка: плагин не подтвердил паузу для ответа");
             return None;
         };
-        if self.transport_seq.load(Ordering::Acquire) != seq { return None; }
+        let mut updates = self.updates.lock().unwrap();
+        if self.transport_seq.load(Ordering::Acquire) != seq || self.active_provider_id().as_ref() != Some(&provider_id) {
+            return None;
+        }
+        updates.begin_command();
         self.set_remote(st);
         let mut pause = self.voice_pause.lock().unwrap();
         if self.transport_seq.load(Ordering::Acquire) != seq {
@@ -999,7 +1019,7 @@ impl Music {
             ));
         }
         let active_id = self.active_provider_id();
-        let is_active = self.state.lock().unwrap().active;
+        let is_active = { let st = self.state.lock().unwrap(); st.active || st.playing || st.loading };
         if let Some(id) = active_id
             && is_active
             && let Some(active) = host.music_provider(&id)
@@ -1218,8 +1238,12 @@ impl Music {
         let stop_alice = self.alice.lock().unwrap().active();
         let providers = host.all_music_providers();
         self.cancel.send_modify(|n| *n = n.wrapping_add(1));
-        *self.active_provider.lock().unwrap() = None;
-        self.set_remote(Remote::default());
+        {
+            let mut updates = self.updates.lock().unwrap();
+            updates.begin_command();
+            *self.active_provider.lock().unwrap() = None;
+            self.set_remote(Remote::default());
+        }
         let stop_plugins = futures_util::future::join_all(providers.into_iter().map(|p| async move {
             let _ = p.runtime
                 .request("music", json!({"op": "stop", "args": Value::Null}), Duration::from_secs(3))
@@ -1436,9 +1460,23 @@ impl Music {
 
     /// Возвращает источник, который играл, пока `provider_id` не заиграл сам: его надо остановить.
     pub fn event_from(&self, provider_id: &str, name: &str, data: Value) -> Option<String> {
+        self.apply_event(provider_id, name, data, None)
+    }
+
+    fn apply_event(&self, provider_id: &str, name: &str, data: Value, poll: Option<u64>) -> Option<String> {
         match name {
+            "music.play" | "music.stream_changed" => {
+                let mut updates = self.updates.lock().unwrap();
+                if self.active_provider_id().as_deref().is_none_or(|id| id == provider_id) {
+                    updates.revision += 1;
+                    self.refresh_tx.send_replace(provider_id.to_owned());
+                }
+            }
             "music.state" => {
+                let queue = panel::Queue::read(&data);
                 if let Ok(st) = serde_json::from_value::<Remote>(data) {
+                    let mut updates = self.updates.lock().unwrap();
+                    if poll.is_some_and(|revision| updates.revision != revision) { return None; }
                     let may_displace = self.may_displace(provider_id, st.playing)?;
                     let mut active = self.active_provider.lock().unwrap();
                     if self.idle_report(active.as_deref(), provider_id, &st) {
@@ -1449,7 +1487,7 @@ impl Music {
                     if let Some(id) = &displaced {
                         self.leave(id);
                     }
-                    if st.active || st.playing {
+                    if st.active || st.playing || st.loading {
                         *active = Some(provider_id.to_owned());
                     } else if active.as_deref() == Some(provider_id) {
                         *active = None;
@@ -1467,18 +1505,28 @@ impl Music {
                             self.transport_seq.fetch_add(1, Ordering::AcqRel);
                         }
                     }
-                    if st.playing {
-                        self.record_recent(provider_id, None, &st.cur);
+                    if poll.is_none() {
+                        updates.begin_command();
+                    } else {
+                        updates.revision += 1;
                     }
+                    updates.queue(provider_id, queue, false);
+                    let recent = st.playing.then(|| st.cur.clone());
                     self.set_remote(st);
+                    drop(updates);
+                    if let Some(track) = recent {
+                        self.record_recent(provider_id, None, &track);
+                    }
                     return displaced;
                 }
             }
             "exit" => {
+                let mut updates = self.updates.lock().unwrap();
                 let mut active = self.active_provider.lock().unwrap();
                 if active.as_deref().is_none_or(|id| id == provider_id) {
                     *active = None;
                     drop(active);
+                    updates.begin_command();
                     self.bump_transport_seq();
                     self.cancel.send_modify(|n| *n = n.wrapping_add(1));
                     self.set_remote(Remote::default());
@@ -1598,6 +1646,8 @@ impl Music {
                     )
                     .await;
                 }
+                let mut updates = self.updates.lock().unwrap();
+                updates.begin_command();
                 *self.active_provider.lock().unwrap() = Some(target.id.clone());
                 self.set_remote(Remote::default());
             }
@@ -1608,6 +1658,12 @@ impl Music {
         let mut cancel = self.cancel.subscribe();
         let (timeout, cancellable) = call_timeout_secs(op);
         check_prompt_access(Some(&target.id))?;
+        let queue_edit = enqueue || matches!(op, "queue_play" | "queue_move" | "unqueue" | "shuffle");
+        let writing = bump_seq || switch_active || queue_edit || matches!(op, "seek" | "resume" | "repeat" | "respond" | "dislike");
+        let ticket = {
+            let mut updates = self.updates.lock().unwrap();
+            if writing { updates.begin_command() } else { updates.revision }
+        };
         let request = target.runtime.request(
             "music",
             json!({"op": op, "args": args}),
@@ -1631,67 +1687,26 @@ impl Music {
                 "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "account_wave" | "queue_play"
             );
         let confirmed = confirms_playback(&out, state.as_ref());
-        if let Some(st) = state {
-            let mut active = self.active_provider.lock().unwrap();
-            // Ответ неактивного источника на library/search: его покой не затирает играющий плагин (#65).
-            if !self.idle_report(active.as_deref(), &target.id, &st) {
-                if st.active || st.playing {
-                    *active = Some(target.id.clone());
-                } else if active.as_deref() == Some(target.id.as_str()) {
-                    *active = None;
-                }
-                drop(active);
-                self.set_remote(st);
+        let mut queue = panel::Queue::read(&out["state"]);
+        if op == "snapshot" { queue.merge(panel::Queue::read(&out["value"])); }
+        {
+            let mut updates = self.updates.lock().unwrap();
+            // Медленный snapshot/state не должен отменять команду, push или смену потока.
+            let fresh = if writing { updates.command == ticket } else { updates.revision == ticket };
+            if fresh {
+                updates.revision += 1;
+                self.apply_reply(&target.id, op, switch_active, state, &out, !require_start_ack || confirmed);
             }
-        } else if err.is_none() {
-            if op == "stop" {
-                let mut active = self.active_provider.lock().unwrap();
-                if active.as_deref().is_none_or(|id| id == target.id) {
-                    *active = None;
-                    drop(active);
-                    self.set_remote(Remote::default());
+            if self.active_provider_id().as_ref() == Some(&target.id) && err.is_none() {
+                if updates.queue(&target.id, if fresh { queue } else { panel::Queue::default() }, queue_edit) {
+                    self.panel_changed();
                 }
-            } else if matches!(op, "pause" | "resume")
-                && self.active_provider_id().as_deref() == Some(target.id.as_str())
-            {
-                // Плагин без состояния в ответе: иначе ядро считает, что музыка ещё играет,
-                // и подсветка с эквалайзером продолжают «играть» на паузе.
-                let mut st = self.state();
-                st.playing = op == "resume";
-                st.paused = op == "pause";
-                st.active = true;
-                self.set_remote(st);
-            } else if switch_active && matches!(
-                op,
-                "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "resume_saved"
-            ) {
-                if !require_start_ack || confirmed {
-                    let val = out.get("value").unwrap_or(&out);
-                    let track = val.get("track").unwrap_or(val);
-                    let synthesized = Remote {
-                        playing: true,
-                        active: true,
-                        paused: false,
-                        cur: track.clone(),
-                        status: format!("Играет «{}»", title(track)),
-                        ..Default::default()
-                    };
-                    *self.active_provider.lock().unwrap() = Some(target.id.clone());
-                    self.set_remote(synthesized);
-                } else {
-                    let mut active = self.active_provider.lock().unwrap();
-                    if active.as_deref() == Some(target.id.as_str()) {
-                        *active = None;
-                        drop(active);
-                        self.set_remote(Remote::default());
-                    }
+                if op == "seek" && fresh {
+                    updates.seek += 1;
+                    self.panel_changed();
                 }
-            } else if require_start_ack && !confirmed {
-                let mut active = self.active_provider.lock().unwrap();
-                if active.as_deref() == Some(target.id.as_str()) {
-                    *active = None;
-                    drop(active);
-                    self.set_remote(Remote::default());
+                if writing && (!fresh || out["state"].is_null()) {
+                    self.refresh_tx.send_replace(target.id.clone());
                 }
             }
         }
@@ -1727,13 +1742,60 @@ impl Music {
         Ok(val)
     }
 
+    // Вызывается под updates после проверки порядка ответов. Старые плагины
+    // могут подтвердить команду без state — сохраняем их прежнюю семантику.
+    fn apply_reply(&self, id: &str, op: &str, start: bool, state: Option<Remote>, out: &Value, acknowledged: bool) {
+        if let Some(st) = state {
+            let mut active = self.active_provider.lock().unwrap();
+            if self.idle_report(active.as_deref(), id, &st) { return; }
+            if st.active || st.playing || st.loading {
+                *active = Some(id.to_owned());
+            } else if active.as_deref() == Some(id) {
+                *active = None;
+            }
+            drop(active);
+            self.set_remote(st);
+            return;
+        }
+        if out["error"].as_str().is_some_and(|s| !s.is_empty()) { return; }
+        let current = self.active_provider_id();
+        if (op == "stop" && current.as_deref().is_none_or(|active| active == id))
+            || (!acknowledged && current.as_deref() == Some(id))
+        {
+            *self.active_provider.lock().unwrap() = None;
+            self.set_remote(Remote::default());
+        } else if matches!(op, "pause" | "resume") && current.as_deref() == Some(id) {
+            let mut st = self.state();
+            if st.playing && op == "pause" {
+                st.pos = self.playing_progress().map_or(st.pos, |p| p.pos);
+            }
+            st.playing = op == "resume";
+            st.paused = op == "pause";
+            st.loading = false;
+            st.active = true;
+            self.set_remote(st);
+        } else if start && acknowledged && matches!(op,
+            "play" | "play_id" | "play_liked" | "play_playlist" | "play_album" | "resume_saved" | "queue_play"
+        ) {
+            let val = out.get("value").unwrap_or(out);
+            let track = val.get("track").unwrap_or(val);
+            *self.active_provider.lock().unwrap() = Some(id.to_owned());
+            self.set_remote(Remote {
+                playing: true, active: true, cur: track.clone(),
+                status: format!("Играет «{}»", title(track)),
+                ..Default::default()
+            });
+        }
+    }
+
     /// Плагин выполнил быструю команду сам (или его включили с телефона и он сообщил в ответе).
     /// Если он играет — поступаем как после своего play: прежний источник останавливаем, Алису
     /// ставим на паузу и следим за плагином, чтобы работали карточка, «пауза» и приглушение.
     pub async fn adopt_from_command(&self, host: &Host, provider_id: &str, state: Option<Value>) {
         let Some(target) = host.music_provider(provider_id) else { return };
         self.bump_transport_seq();
-        self.init_history(&host.data_dir, &[]);
+        self.init_history(&host.data_dir, std::slice::from_ref(&target));
+        let ticket = self.updates.lock().unwrap().begin_command();
         let st = match state {
             Some(v) => serde_json::from_value::<Remote>(v).ok(),
             None => {
@@ -1765,40 +1827,84 @@ impl Music {
             )
             .await;
         }
-        *self.active_provider.lock().unwrap() = Some(provider_id.to_owned());
         if st.playing && self.alice.lock().unwrap().playing() {
             let _ = self.alice_control("pause", &Value::Null).await;
         }
-        if st.playing || st.active {
-            self.record_recent(&target.id, Some(&target.name), &st.cur);
+        let track = st.cur.clone();
+        {
+            let mut updates = self.updates.lock().unwrap();
+            if updates.command != ticket { return; }
+            updates.revision += 1;
+            *self.active_provider.lock().unwrap() = Some(provider_id.to_owned());
+            self.set_remote(st);
         }
+        self.record_recent(&target.id, Some(&target.name), &track);
         log::info!("музыка: источник «{provider_id}» включил музыку сам — слежу за ним");
-        self.set_remote(st);
     }
 
-    async fn sync_non_push_state(&self, host: &Host, target: &MusicProvider) -> Result<(), String> {
-        self.init_history(&host.data_dir, std::slice::from_ref(target));
-        let out = target
-            .runtime
-            .request(
-                "music",
-                json!({"op": "state", "args": Value::Null}),
-                Duration::from_secs(3),
-            )
-            .await?;
-        let was_playing = self.state().playing;
-        let state_val = out.get("state").filter(|v| !v.is_null()).unwrap_or(&out);
-        if let Ok(st) = serde_json::from_value::<Remote>(state_val.clone()) {
-            self.event_from(&target.id, "music.state", json!(st));
-            if !was_playing && st.playing && self.alice.lock().unwrap().playing() {
-                let _ = self.alice_control("pause", &Value::Null).await;
-            }
-            if !st.active && !st.playing && self.active_provider_id().as_deref() == Some(target.id.as_str()) {
-                *self.active_provider.lock().unwrap() = None;
+    async fn sync_provider_state(&self, target: &MusicProvider) -> Result<(), String> {
+        let revision = {
+            let updates = self.updates.lock().unwrap();
+            if self.active_provider_id().is_some_and(|id| id != target.id) { return Ok(()); }
+            updates.revision
+        };
+        let mut out = target.runtime.request(
+            "music", json!({"op":"state","args":null}), Duration::from_secs(3),
+        ).await?;
+        if let Some(err) = out["error"].as_str().filter(|s| !s.is_empty()) {
+            return Err(err.to_owned());
+        }
+        let state = if out["state"].is_object() { out["state"].take() } else { out };
+        if !state["playing"].is_boolean() && !state["active"].is_boolean() {
+            return Ok(());
+        }
+        let was_playing = self.plugin_playing();
+        self.apply_event(&target.id, "music.state", state, Some(revision));
+        if !was_playing && self.plugin_playing() && self.alice_playing() {
+            let _ = self.alice_control("pause", &Value::Null).await;
+        }
+        Ok(())
+    }
+
+    // Один читатель на ядро. Смена потока будит его вне очереди, даже если
+    // playing остался true. Медленный RPC не задерживает приглушение музыки.
+    async fn state_loop(&self, host: &Host) {
+        let mut refresh = self.refresh_tx.subscribe();
+        let mut active = self.active_tx.subscribe();
+        let mut playing = self.playing_tx.subscribe();
+        let mut unsupported = HashSet::new();
+        let mut pending = None;
+        loop {
+            let is_active = *active.borrow_and_update();
+            let running = *playing.borrow_and_update() || is_active;
+            let hint = if pending.is_some() {
+                pending.take()
+            } else {
+                tokio::select! {
+                    _ = refresh.changed() => Some(refresh.borrow_and_update().clone()),
+                    _ = active.changed() => None,
+                    _ = playing.changed() => None,
+                    _ = tokio::time::sleep(Duration::from_secs(1)), if running => None,
+                }
+            };
+            let Some(id) = hint.clone().or_else(|| self.active_provider_id()) else { continue };
+            if unsupported.contains(&id) { continue; }
+            let Some(provider) = host.music_provider(&id) else { continue };
+            if provider.pushes_state && hint.is_none() { continue; }
+            self.remember_provider(&id, &provider.name);
+            tokio::select! {
+                // Не ждём таймаута старого опроса. Срочные запросы уже не прерываем:
+                // сколько бы пакетов ни пришло, в ожидании останется один сигнал.
+                _ = refresh.changed(), if hint.is_none() => {
+                    pending = Some(refresh.borrow_and_update().clone());
+                }
+                result = self.sync_provider_state(&provider) => {
+                    if result.is_err_and(|e| is_unsupported_op(&e)) {
+                        unsupported.insert(id);
+                    }
+                }
             }
         }
-        let _ = host;
-        Ok(())
     }
 
     pub async fn snapshot(&self, host: &Host) -> Value {
@@ -3473,13 +3579,13 @@ pub fn volume_loop(
     music_volume: impl Fn() -> i64 + Send + 'static,
     gain_scale: impl Fn() -> f64 + Send + 'static,
 ) {
+    let (reader, providers) = (music.clone(), host.clone());
+    tokio::spawn(async move { reader.state_loop(&providers).await });
     tokio::spawn(async move {
         let mut playing_rx = music.playing_tx.subscribe();
         let mut active_rx = music.active_tx.subscribe();
         let mut last_vol: Option<(String, f64)> = None;
         let mut duck_unsupported: HashSet<String> = HashSet::new();
-        let mut state_unsupported: HashSet<String> = HashSet::new();
-        let mut last_state_poll = Instant::now() - Duration::from_secs(10);
         loop {
             while !*playing_rx.borrow_and_update() && !*active_rx.borrow_and_update() {
                 if last_vol.take().is_some() { crate::tone::set_plugin_gain(None); }
@@ -3530,18 +3636,6 @@ pub fn volume_loop(
                 }
             } else if last_vol.take().is_some() {
                 crate::tone::set_plugin_gain(None);
-            }
-            if let Some(ref p) = provider
-                && !p.pushes_state
-                && !state_unsupported.contains(&p.id)
-                && last_state_poll.elapsed() >= Duration::from_secs(1)
-            {
-                last_state_poll = Instant::now();
-                if let Err(err) = music.sync_non_push_state(&host, p).await
-                    && is_unsupported_op(&err)
-                {
-                    state_unsupported.insert(p.id.clone());
-                }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

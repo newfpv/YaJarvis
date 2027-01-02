@@ -1,16 +1,19 @@
 // Плеер: карточка на главной и отдельная страница.
 import { Motion, act, api, copyText, jelly, toast } from "#helpers/core.js";
-import { S } from "./panelState.js";
+import { S, acceptVolumeReply, setLiveVolume, volumeRevision } from "./panelState.js";
 
 let M = null;
 let mAt = 0;
 const musicListeners = new Set();
 let likedIds = new Set();
 const likeListeners = new Set();
-let musicReadPending = false;
-let musicWrites = 0;
+let musicRead;
+let musicWrite;
+let session;
+let live; // undefined — HTTP, null — по SSE нет активного источника
+let needsDetails = false;
+let nextDetails = 0;
 let musicRevision = 0;
-let bufferingTimer = 0;
 export const clockStr = (s) => { s = Math.max(0, Math.floor(s || 0)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 const mPlaying = () => !!M?.playing && !M.paused && !M.connecting && !M.loading;
 const hash = (n) => { const s = Math.sin(n * 127.1) * 43758.5453; return s - Math.floor(s); };
@@ -63,9 +66,12 @@ function mediaList(rows, source) {
   return Array.isArray(rows) ? rows.map(item=>mediaItem(item, source)).filter(item=>item.ID) : [];
 }
 
-function acceptMusic(state) {
-  state = { ...state, track:mediaItem(state.track,state.source),
+function normalizeMusic(state) {
+  return { ...state, track:mediaItem(state.track,state.source),
     next:mediaList(state.next,state.source), history:mediaList(state.history) };
+}
+
+function acceptMusic(state, resetClock = true) {
   // SoundCloud 0.0.36 reports playing as soon as the worker starts, even
   // while DNS/HLS is pending. Wait for its first decoded position before
   // advancing either clock. Keep Stop available during this time.
@@ -75,12 +81,7 @@ function acceptMusic(state) {
     state.source === "soundcloud" && !state.playing && !state.paused && !state.loading && state.error
       ? "SoundCloud не открыл поток. Проверьте подключение." : "";
   M = state;
-  mAt = Date.now();
-  clearTimeout(bufferingTimer);
-  bufferingTimer = 0;
-  if (state?.playing && state?.loading) {
-    bufferingTimer = setTimeout(() => { bufferingTimer = 0; void musicData(); }, 400);
-  }
+  if (resetClock) mAt = performance.now();
   if (state.source && state.source !== "youtube") { renderMusic(); return; }
   if (Array.isArray(state?.liked_ids)) {
     const next = new Set(state.liked_ids.filter(Boolean));
@@ -110,31 +111,139 @@ export function subscribeMusic(listener) {
   return () => musicListeners.delete(listener);
 }
 
+const idle = { source: "", source_name: "", track: null, playing: false, paused: false, loading: false, pos: 0, dur: 0 };
+
+// Для сверки ответа /api/music применяем те же ограничения, что и
+// music/panel.rs. Радиоплагин может использовать адрес потока как ID.
+function panelLabel(value) {
+  const text = String(value ?? "");
+  if (text.includes("://") || text.startsWith("data:") || text.startsWith("//")) return "";
+  return text.length > 256 ? Array.from(text).slice(0, 256).join("") : text;
+}
+
+function matchesSnapshot(details, snapshot) {
+  if (sameTrack(details, snapshot)) return true;
+  return details.source === snapshot.source && ["ID", "Title", "Author"].every(
+    key => panelLabel(details.track?.[key]) === (snapshot.track?.[key] || "")
+  );
+}
+
+function sameTrack(a, b) {
+  return (a?.source || "") === (b?.source || "") &&
+    (a?.track?.ID || "") === (b?.track?.ID || "") &&
+    (a?.track?.Title || "") === (b?.track?.Title || "") &&
+    (a?.track?.Author || "") === (b?.track?.Author || "");
+}
+
+function invalidateMusic() {
+  musicRead?.abort();
+  musicRead = undefined;
+  musicWrite = undefined;
+  musicRevision++;
+}
+
+export function useHttpPlayback() {
+  live = undefined;
+  setLiveVolume(null);
+  invalidateMusic();
+}
+
+export function startPlayerSession(signal) {
+  session = signal;
+  signal.addEventListener("abort", () => {
+    useHttpPlayback();
+    pendingVolume = sendingVolume = null;
+    M = null;
+    likedIds.clear();
+    renderMusic();
+  }, { once: true });
+}
+
+export function applyPanelEvent({ music: next, volume_pct }, type) {
+  setLiveVolume(volume_pct, type === "snapshot" || type === "volume_changed");
+  refreshVolume();
+  const previous = live;
+  live = next;
+  const state = next ?? idle;
+  const changed = !sameTrack(M, state);
+  const refresh = type === "snapshot" || changed || previous?.queue_rev !== next?.queue_rev ||
+    (previous?.loading && !next?.loading);
+  if (refresh) {
+    invalidateMusic();
+    needsDetails = true;
+  }
+  // Никаких ссылок, обложек или кнопок предыдущего трека. Общий каталог
+  // оставляем на месте, пока загружаются сведения о новом источнике.
+  const details = changed ? { sources: M?.sources, preferred: M?.preferred, history: M?.history, next: [] } : M;
+  const track = { ...(!changed && M?.track), ...state.track };
+  const reset = changed || type === "snapshot" || type === "position_changed" ||
+    state.pos !== previous?.pos || state.playing !== M?.playing ||
+    state.paused !== M?.paused || state.loading !== M?.loading;
+  if (refresh || reset || state.dur !== M?.dur || state.source_name !== M?.source_name) {
+    acceptMusic({ ...details, ...state, track, pos: reset ? state.pos : M.pos }, reset);
+  }
+  if (refresh) void musicData();
+}
+
+// В потоке нет картинок, прав на управление и очереди. Даже совпадающий
+// HTTP-ответ не вправе переставить часы или отменить паузу из события.
+function acceptReply(reply) {
+  const details = normalizeMusic(reply);
+  if (live === undefined) {
+    acceptMusic(details);
+    return;
+  }
+  if (live && !matchesSnapshot(details, live)) {
+    needsDetails = true;
+    return;
+  }
+  const state = live ?? idle;
+  const track = state.track ? { ...details.track, ...state.track } : {};
+  acceptMusic({ ...details, ...state, track, pos: M.pos, ...(!state.track && { cover: "", link: "" }) }, false);
+  // Ядро распознаёт эфир без явной метки только через три секунды.
+  // Один дополнительный запрос на обычном такте уточнит тип потока.
+  const checkLive = needsDetails && state.playing && !state.paused && !state.dur && !details.live && state.pos < 3;
+  nextDetails = performance.now() + (checkLive ? 4000 : 30000);
+  needsDetails = false;
+}
+
+// Обычный такт панели также подхватывает изменения каталога и настроек,
+// для которых нет событий. Ошибки и несовпадение трека повторяем на следующем такте.
+export function pollMusic() {
+  if (live === undefined || needsDetails || performance.now() >= nextDetails) void musicData();
+}
+
 export async function musicData() {
-  if (musicReadPending || musicWrites) return;
-  musicReadPending = true;
-  const revision = musicRevision;
+  if (musicRead || musicWrite || session?.aborted) return;
+  const read = musicRead = new AbortController();
+  const timeout = setTimeout(() => read.abort(), 8000);
+  read.signal.addEventListener("abort", () => clearTimeout(timeout), { once: true });
   try {
-    const state = await api("GET", "/api/music");
-    if (revision === musicRevision) acceptMusic(state);
+    const state = await api("GET", "/api/music", undefined, { signal: read.signal });
+    if (read === musicRead) acceptReply(state);
   } catch {
     // Следующий опрос повторит запрос.
   } finally {
-    musicReadPending = false;
+    clearTimeout(timeout);
+    if (read === musicRead) musicRead = undefined;
   }
 }
 
 // обложка: YouTube — крупная (если есть), иначе средняя; Яндекс Музыка — как пришла
 export function setArt(img, art, fallback) {
   if (img.dataset.src === art) return;
-  img.dataset.src = art; img.classList.remove("ok");
-  if (!art) { img.removeAttribute("src"); return; }
+  img.onload = img.onerror = null;
+  img.dataset.src = art;
+  img.classList.remove("ok");
+  img.removeAttribute("src");
+  if (!art) return;
   const canFallback = () => fallback && fallback !== art && img.getAttribute("src") === art;
   img.onload = () => {
+    if (img.dataset.src !== art) return;
     if (img.naturalWidth <= 120 && canFallback()) { img.src = fallback; return; }
     img.classList.add("ok");
   };
-  img.onerror = () => { if (canFallback()) img.src = fallback; };
+  img.onerror = () => { if (img.dataset.src === art && canFallback()) img.src = fallback; };
   img.src = art;
 }
 
@@ -142,7 +251,7 @@ export function setArt(img, art, fallback) {
 export function playbackClock() {
   if (!M) return null;
   const playing = mPlaying();
-  const pos = playing ? Math.min(M.dur || Infinity, M.pos + (Date.now() - mAt) / 1000) : M.pos ?? 0;
+  const pos = playing ? Math.min(M.dur || Infinity, (M.pos ?? 0) + (performance.now() - mAt) / 1000) : M.pos ?? 0;
   return { id: M.track?.ID || "", pos, playing };
 }
 
@@ -206,6 +315,8 @@ function rollTo(el, text, dir) {
 
 export function mountPlayback(seekEl, timeEl, eqEl, onMusic) {
   let seekHeld = null;
+  let previous = M;
+  let staleDrag = false;
   let lastSec = -1;
   let lastActive = false;
   let elapsed = 0;
@@ -220,12 +331,10 @@ export function mountPlayback(seekEl, timeEl, eqEl, onMusic) {
         const lvl = 0.18 + 0.82 * (0.6 * noise(t * 4.3 + i * 17.3) + 0.4 * noise(t * 9.1 + i * 31.7 + 100)) * env;
         bar.style.transform = `scaleY(${lvl.toFixed(3)})`;
       });
-      const position = seekHeld ?? (playing
-        ? Math.min(M.dur || Infinity, M.pos + (Date.now() - mAt) / 1000)
-        : M?.pos ?? 0);
-      if (M?.dur && !seek.dragging) {
-        seek.range(0, M.dur);
-        seek.set(position);
+      const position = seekHeld ?? playbackClock()?.pos ?? 0;
+      if (!seek.dragging) {
+        seek.range(0, M?.dur || 1);
+        seek.set(M?.dur ? position : 0);
       }
       const sec = Math.floor(position);
       const active = !!(M?.playing || M?.paused);
@@ -241,24 +350,49 @@ export function mountPlayback(seekEl, timeEl, eqEl, onMusic) {
   const seek = jelly(seekEl, { label: "Перемотка", min: 0, max: Math.max(1, M?.dur || 1), value: 0, format: clockStr, keyStep: 5,
     disabled: () => !M?.dur || !!M.live,
     onInput(v) {
+      if (staleDrag) return;
       seekHeld = v;
       Motion.add(anim);
     },
     onCancel() {
+      staleDrag = false;
       seekHeld = null;
       Motion.add(anim);
     },
     onChange(v) {
       seekHeld = null;
-      if (!M?.dur || M.live) return;
-      M.pos = v;
-      mAt = Date.now();
+      if (staleDrag || !M?.dur || M.live) {
+        staleDrag = false;
+        Motion.add(anim);
+        return;
+      }
+      const before = M;
+      const beforeAt = mAt;
+      const pending = M = { ...M, pos: v };
+      mAt = performance.now();
       Motion.add(anim);
-      void music({ action: "seek", sec: Math.round(v) });
+      void music({ action: "seek", sec: Math.round(v) }).then(ok => {
+        // При отказе продолжаем старые часы, только если нет более свежего события.
+        if (ok || M !== pending) return;
+        M = before;
+        mAt = beforeAt;
+        renderMusic();
+      });
     },
   });
   const unsubscribe = subscribeMusic((state) => {
+    const changed = !sameTrack(previous, state);
+    if (changed) {
+      staleDrag = seek.dragging;
+      clearTimeout(seekEl.kt);
+      seekHeld = null;
+      lastSec = -1;
+      timeEl.dataset.v = "";
+      timeEl.innerHTML = "";
+    }
+    previous = state;
     onMusic(state);
+    if (changed) anim.render();
     Motion.add(anim);
   });
   return () => {
@@ -271,12 +405,13 @@ export function mountPlayback(seekEl, timeEl, eqEl, onMusic) {
 // Громкость общая для обеих страниц. Частые нажатия объединяются в один запрос.
 const volumeListeners = new Set();
 let pendingVolume = null;
-let volumeSending = false;
+let sendingVolume = null;
 
 // Громкость колонки в процентах 0..100 (шаг 5).
 function volumeLevel() {
   const known = S.speaker.volume_pct ?? (S.speaker.volume >= 0 ? S.speaker.volume * 10 : null);
-  const level = pendingVolume?.percent ?? known;
+  const optimistic = sendingVolume?.revision === volumeRevision ? sendingVolume.percent : null;
+  const level = pendingVolume?.percent ?? optimistic ?? known;
   return typeof level === "number" && level >= 0 ? level : null;
 }
 
@@ -288,6 +423,10 @@ export function mountVolume(element, onLevel) {
       previewing = true;
       onLevel(level);
       setVolume(level);
+    },
+    onCancel() {
+      previewing = false;
+      refreshVolume();
     },
     onChange(level) {
       previewing = false;
@@ -315,28 +454,30 @@ export function refreshVolume() {
 
 export function setVolume(percent, button = false) {
   if (percent === volumeLevel()) return;
+  if (sendingVolume?.percent === percent) {
+    pendingVolume = null;
+    refreshVolume();
+    return;
+  }
   pendingVolume = { percent, button };
   refreshVolume();
-  if (!volumeSending) void sendVolume();
+  if (!sendingVolume) void sendVolume();
 }
 
 // Первый шаг отправляем сразу. Пока колонка отвечает, сохраняем только последнюю позицию.
 async function sendVolume() {
-  volumeSending = true;
-  try {
-    while (pendingVolume) {
-      const request = pendingVolume;
-      try {
-        const result = await api("POST", "/api/speaker/volume", request);
-        S.speaker.volume = result.volume;
-        S.speaker.volume_pct = result.percent ?? result.volume * 10;
-      } catch (error) {
-        if (pendingVolume === request) toast(error.message, true);
-      }
-      if (pendingVolume === request) pendingVolume = null;
+  while (pendingVolume && !session?.aborted) {
+    const request = pendingVolume;
+    pendingVolume = null;
+    const sending = sendingVolume = { ...request, revision: volumeRevision };
+    try {
+      const result = await api("POST", "/api/speaker/volume", request, { signal: session });
+      if (sending === sendingVolume) acceptVolumeReply(sending.revision, result);
+    } catch (error) {
+      if (sending === sendingVolume && !pendingVolume) toast(error.message, true);
     }
-  } finally {
-    volumeSending = false;
+    if (sending !== sendingVolume) return;
+    sendingVolume = null;
     refreshVolume();
   }
 }
@@ -346,16 +487,16 @@ export async function music(body, btn) {
 }
 
 export async function musicWithReply(body, btn) {
-  const revision = ++musicRevision;
-  musicWrites++;
+  invalidateMusic();
+  const revision = musicWrite = musicRevision;
   try {
     let state;
-    await act(btn, async () => { state = await api("POST", "/api/music", body); });
+    await act(btn, async () => { state = await api("POST", "/api/music", body, { signal: session }); });
     if (!state) return null;
-    if (revision === musicRevision) acceptMusic(state);
+    if (revision === musicRevision) acceptReply(state);
     return state;
   } finally {
-    musicWrites--;
+    if (musicWrite === revision) musicWrite = undefined;
   }
 }
 
@@ -383,6 +524,7 @@ export async function moveQueue({ source, index, to, expected, target }) {
 }
 
 export async function playMusicAction(body) {
+  if (live !== undefined) return music(body);
   const before = M;
   const source = typeof body?.source === "string" ? body.source.trim() : "";
   const resolvedName =
@@ -391,7 +533,10 @@ export async function playMusicAction(body) {
   const loading = {
     ...before,
     loading: true,
-    ...(source ? { source, source_name: resolvedName } : {}),
+    ...(source && source !== before?.source ? {
+      source, source_name: resolvedName, track: {}, cover: "", link: "",
+      pos: 0, dur: 0, paused: false, playing: false, next: [],
+    } : {}),
   };
   M = loading;
   renderMusic();
@@ -536,6 +681,7 @@ export async function setMusicLike(source, id, liked, track = null, btn = null) 
 }
 
 export async function setYoutubeLike(id, liked, track = null, btn = null) {
+  const revision = musicRevision;
   let result = null;
   await act(btn, async () => {
     const res = await api("POST", "/api/youtube/like", {
@@ -543,14 +689,14 @@ export async function setYoutubeLike(id, liked, track = null, btn = null) {
       liked: typeof liked === "boolean" ? liked : undefined,
       title: track?.Title || "",
       author: track?.Author || "",
-    });
+    }, { signal: session });
     const targetId = res?.id || id;
     const nextLiked = typeof res?.liked === "boolean" ? res.liked : Boolean(liked);
     if (targetId) {
       if (nextLiked) likedIds.add(targetId);
       else likedIds.delete(targetId);
     }
-    if (res?.music) acceptMusic(res.music);
+    if (res?.music && revision === musicRevision) acceptReply(res.music);
     notifyLikes({ id: targetId, liked: nextLiked, track: res?.track || track });
     toast(nextLiked ? "Лайк поставлен" : "Лайк убран");
     result = res;

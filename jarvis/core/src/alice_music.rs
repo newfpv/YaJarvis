@@ -231,6 +231,12 @@ impl AliceMusic {
         }
     }
 
+    pub(crate) fn panel_track(&self) -> (&str, &str, String, f64, f64) {
+        let title = if self.track.title.is_empty() { "Яндекс Музыка" } else { &self.track.title };
+        let author = self.track.artists.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
+        (&self.id, title, author, self.position(), self.duration())
+    }
+
     pub fn snapshot(&self) -> Value {
         let cover = self.cover();
         let title = if self.track.title.is_empty() {

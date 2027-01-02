@@ -17,7 +17,46 @@ export function refreshRoute() {
   routeRequests.update((revision) => revision + 1);
 }
 
+// GET /state и /journal могут завершиться уже после события или команды.
+let streamVolume = null;
+let volumeRead = 0;
+let appliedRead = 0;
+export let volumeRevision = 0;
+
+export function setLiveVolume(percent, explicit = false) {
+  // У трека и позиции в снимке может повторяться старый уровень.
+  // Такие события не отменяют ни свежий замер, ни ответ на движение ползунка.
+  if (!explicit && percent === streamVolume) return;
+  streamVolume = percent;
+  if (percent != null) {
+    S.speaker.volume_pct = percent;
+    S.speaker.volume = Math.round(percent / 10);
+  }
+  volumeRevision++;
+}
+
+export function acceptVolumeReply(revision, result) {
+  if (revision !== volumeRevision) return;
+  S.speaker.volume = result.volume;
+  S.speaker.volume_pct = result.percent ?? result.volume * 10;
+  volumeRevision++;
+}
+
+// /state и /journal читаются параллельно. Более ранний запрос может
+// завершиться последним даже без SSE. Не отменяем при этом оптимистичный POST.
+function volumeReader() {
+  const revision = volumeRevision;
+  const order = ++volumeRead;
+  return percent => {
+    if (revision !== volumeRevision || order < appliedRead ||
+        !Number.isFinite(percent) || percent < 0 || percent > 100) return false;
+    appliedRead = order;
+    return true;
+  };
+}
+
 export async function reload(signal) {
+  const accept = volumeReader();
   const state = await api("GET", "/api/state", undefined, { signal });
   state.live_voices ||= [];
   state.prompts ||= [];
@@ -30,6 +69,12 @@ export async function reload(signal) {
   state.grok_voice_groups ||= [];
   state.chatgpt ||= {};
   state.sys ||= {};
+  if (accept(state.speaker.volume_pct)) {
+    state.speaker.volume = Math.round(state.speaker.volume_pct / 10);
+  } else if (S) {
+    state.speaker.volume = S.speaker.volume;
+    state.speaker.volume_pct = S.speaker.volume_pct;
+  }
   S = state;
   speaker.set(state);
 }
@@ -37,7 +82,7 @@ export async function reload(signal) {
 /** Ядро колонки обновилось, а вкладка открыта со старым. Перезагружает её App, когда нет несохранённых правок. */
 export let coreUpdated = false;
 
-let volumeRevision = 0;
+let playerVolumeRevision = 0;
 
 function updateVolumes({ music_volume, voice_volume_set, voice_volume_profile }) {
   if ((music_volume != null && music_volume !== S.settings.music_volume)
@@ -54,12 +99,13 @@ export async function savePlayerVolume(target, percent) {
   const profile = target === "voice" ? S.voice_volume_profile : undefined;
   const saved = await api("POST", "/api/speaker/volume", { target, percent, profile });
   if (target === "voice" && profile !== S.voice_volume_profile) return;
-  volumeRevision++;
+  playerVolumeRevision++;
   updateVolumes(target === "music" ? { music_volume: saved.percent } : { voice_volume_set: saved.percent });
 }
 
 export async function readJournal(signal) {
-  const revision = volumeRevision;
+  const accept = volumeReader();
+  const revision = playerVolumeRevision;
   const data = await api("GET", "/api/journal", undefined, { signal });
   coreUpdated = !!(data.version && S.version && data.version !== S.version);
   journal = data.items || [];
@@ -70,9 +116,11 @@ export async function readJournal(signal) {
   S.speaker.talking = data.talking;
   S.speaker.chat = !!data.chat;
   S.speaker.phase = data.phase || "";
-  if (data.volume >= 0) S.speaker.volume = data.volume;
-  if (data.volume_pct >= 0) S.speaker.volume_pct = data.volume_pct;
-  if (revision === volumeRevision) updateVolumes(data);
+  if (accept(data.volume_pct)) {
+    S.speaker.volume_pct = data.volume_pct;
+    S.speaker.volume = Math.round(data.volume_pct / 10);
+  }
+  if (revision === playerVolumeRevision) updateVolumes(data);
   if ((data.last_profile || null) !== (S.last_profile || null)) {
     S.last_profile = data.last_profile || null;
     speaker.set({ ...S });

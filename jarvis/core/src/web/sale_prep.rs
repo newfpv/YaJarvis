@@ -656,7 +656,7 @@ fn _type_anchors() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::sync::Arc;
     use crate::{
@@ -675,7 +675,7 @@ mod tests {
     };
     use axum::http::StatusCode;
 
-    struct TempDir(PathBuf);
+    pub(in crate::web) struct TempDir(PathBuf);
 
     impl TempDir {
         fn new(prefix: &str) -> Self {
@@ -936,7 +936,7 @@ mod tests {
         assert_eq!(fs::read_dir(&bt).unwrap().count(), 0);
     }
 
-    fn test_app(password_hash: String) -> (App, TempDir) {
+    pub(in crate::web) fn test_app(password_hash: String) -> (App, TempDir) {
         let temp = TempDir::new("jarvis-sale-handler");
         let dir = temp.path().to_path_buf();
         let store = Store::open(dir.join("settings.json")).unwrap();

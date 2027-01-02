@@ -1028,7 +1028,7 @@ pub fn install(
         let play_host = host.clone();
         let play_rt = runtime.clone();
         let play_stop = stopped.clone();
-        let play_plugin_id = m.id.clone();
+        let play_manifest = m.clone();
         table.set(
             "play",
             lua.create_function(move |lua, (url, options): (String, Option<Table>)| {
@@ -1042,17 +1042,24 @@ pub fn install(
                 let start_sec = opts["start_sec"].as_f64().unwrap_or(0.0);
                 let duration = opts["duration"].as_f64().unwrap_or(0.0);
                 let host_arc = play_host.upgrade().ok_or_else(|| fail("хост завершился"))?;
-                let route = (host_arc.hooks.network)(&play_plugin_id);
+                let route = (host_arc.hooks.network)(&play_manifest.id);
                 let _enter = play_rt.enter();
                 let generation = p_play.play(&url, start_sec, duration, route).map_err(fail)?;
+                // Сигнал без URL. Запрос state пойдёт через почтовый ящик после возврата из Lua.
+                (host_arc.hooks.event)(&play_manifest, "music.play", Value::Null);
                 lua.to_value(&json!({"ok": true, "generation": generation}))
             })?,
         )?;
         let p_stop = player.clone();
+        let stop_host = host.clone();
+        let stop_manifest = m.clone();
         table.set(
             "stop",
             lua.create_function(move |_, ()| {
                 p_stop.stop();
+                if let Some(host) = stop_host.upgrade() {
+                    (host.hooks.event)(&stop_manifest, "music.stream_changed", Value::Null);
+                }
                 Ok(true)
             })?,
         )?;

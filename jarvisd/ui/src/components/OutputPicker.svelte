@@ -50,7 +50,6 @@
 <script>
   import { onMount } from "svelte";
   import { toast } from "#helpers/core.js";
-  import { subscribeMusic } from "#state/player.js";
 
   let { compact = false } = $props();
   let data = $state.raw(shared);
@@ -183,12 +182,14 @@
 
   onMount(() => {
     const unsub = subscribeOutputs((next) => { data = next; });
-    const unsubMusic = subscribeMusic(() => { void refreshOutputs(false); });
+    const timer = setInterval(() => {
+      if (!document.hidden) void refreshOutputs(false);
+    }, 4000);
     void refreshOutputs(true);
     return () => {
       cancelDrag();
       unsub();
-      unsubMusic();
+      clearInterval(timer);
     };
   });
 

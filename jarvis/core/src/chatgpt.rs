@@ -17,7 +17,7 @@ use std::{
     sync::{
         Arc, Condvar, LazyLock, Mutex, Weak,
         atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
-        mpsc::{Receiver, SyncSender, sync_channel},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -170,12 +170,11 @@ pub struct ChatGptSession {
     pending: Mutex<Vec<i16>>,
     overflow_samples: AtomicUsize,
     output_overflow: AtomicUsize,
-    out_tx: Mutex<Option<SyncSender<Vec<i16>>>>,
+    output: Mutex<ReplyAudio>,
     out_rx: Mutex<Option<Receiver<Vec<i16>>>>,
     provider: Mutex<Option<Runtime>>,
     started: Mutex<Option<Receiver<Result<(), String>>>>,
     cancelled: AtomicBool,
-    interrupted: AtomicBool,
     wake: tokio::sync::Notify,
     done: (Mutex<bool>, Condvar),
     created:Instant,
@@ -264,12 +263,11 @@ impl ChatGptSession {
             pending: Mutex::default(),
             overflow_samples: AtomicUsize::default(),
             output_overflow: AtomicUsize::default(),
-            out_tx: Mutex::new(Some(tx)),
+            output: Mutex::new(ReplyAudio { tx: Some(tx), ..Default::default() }),
             out_rx: Mutex::new(Some(rx)),
             provider: Mutex::default(),
             started: Mutex::new(Some(srx)),
             cancelled: AtomicBool::new(false),
-            interrupted: AtomicBool::new(false),
             wake: tokio::sync::Notify::new(),
             done: (Mutex::new(false), Condvar::new()),
             created:Instant::now(),first_audio:AtomicBool::new(false),turn:Mutex::default(),last_input:Mutex::default(),
@@ -406,7 +404,7 @@ impl ChatGptSession {
             }
         }
         if let Some(access) = &self.prompt_access { access.close(); }
-        self.out_tx.lock().unwrap().take(); // канал голоса закрывается — движок поймёт, что разговор оборвался
+        self.output.lock().unwrap().tx.take(); // канал голоса закрывается — движок поймёт, что разговор оборвался
         SESSIONS.lock().unwrap().remove(&self.id);
         let _ = n.request("voice.close", json!({"id": self.id}), Duration::from_secs(1)).await;
         let dropped = self.overflow_samples.load(Ordering::Relaxed);
@@ -447,7 +445,7 @@ impl ChatGptSession {
     }
 
     fn finish(&self) {
-        self.out_tx.lock().unwrap().take();
+        self.output.lock().unwrap().tx.take();
         *self.done.0.lock().unwrap() = true;
         self.done.1.notify_all();
     }
@@ -485,9 +483,52 @@ impl ChatGptSession {
     }
 }
 
+// Доставка PCM и speech_started упорядочена в модуле RTC. Считаем только
+// успешно переданные кадры, включая кадр между recv и cut_output.
+#[derive(Default)]
+struct ReplyAudio {
+    tx: Option<SyncSender<Vec<i16>>>,
+    queued: usize,
+    cut: Option<usize>,
+}
+
+impl ReplyAudio {
+    fn send(&mut self, pcm: Vec<i16>) -> Result<(), TrySendError<Vec<i16>>> {
+        if let Some(tx) = &self.tx {
+            tx.try_send(pcm)?;
+            self.queued += 1;
+        }
+        Ok(())
+    }
+
+    fn interrupt(&mut self) {
+        // Даже при пустом канале у динамика ещё может оставаться звук.
+        self.cut = Some(self.queued);
+    }
+
+    fn consume(&mut self, out: &Receiver<Vec<i16>>, frame: &mut Result<Vec<i16>, RecvTimeoutError>) -> bool {
+        if frame.is_ok() {
+            self.queued -= 1;
+        }
+        let Some(mut pending) = self.cut.take() else { return false };
+        if pending > 0 && frame.is_ok() {
+            *frame = Err(RecvTimeoutError::Timeout);
+            pending -= 1;
+        }
+        while pending > 0 && out.try_recv().is_ok() {
+            pending -= 1;
+            self.queued -= 1;
+        }
+        true
+    }
+}
+
 impl Session for ChatGptSession {
-    fn interrupted(&self) -> bool {
-        self.interrupted.swap(false, Ordering::AcqRel)
+    fn cut_pending(&self) -> bool {
+        self.output.lock().unwrap().cut.is_some()
+    }
+    fn cut_output(&self, out: &Receiver<Vec<i16>>, frame: &mut Result<Vec<i16>, RecvTimeoutError>) -> bool {
+        self.output.lock().unwrap().consume(out, frame)
     }
     fn feed(&self, pcm: &[i16]) {
         self.queue(pcm, MIC_GAIN_MAX);
@@ -567,7 +608,7 @@ pub fn module_voice_event(p: Value) {
             *s.turn.lock().unwrap() = TurnTiming::default();
             s.dialog.confirmed_speech(Instant::now());
             if s.first_audio.load(Ordering::Acquire) {
-                s.interrupted.store(true, Ordering::Release);
+                s.output.lock().unwrap().interrupt();
             }
         }
         "user" => {
@@ -650,8 +691,7 @@ pub fn module_voice_event(p: Value) {
                 return;
             }
             let pcm = data.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-            if let Some(tx) = s.out_tx.lock().unwrap().as_ref()
-                && let Err(std::sync::mpsc::TrySendError::Full(_)) = tx.try_send(pcm)
+            if let Err(TrySendError::Full(_)) = s.output.lock().unwrap().send(pcm)
                 && s.output_overflow.fetch_add(1, Ordering::Relaxed) == 0
             {
                 log::warn!("ChatGPT: переполнена очередь от голосового модуля к плееру");
@@ -1238,6 +1278,61 @@ mod tests {
         SESSIONS.lock().unwrap().remove(&s.id);
         s.cancel();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn full_channel_and_player_start_do_not_discard_fresh_audio() {
+        use super::*;
+        let (tx, out) = sync_channel(1);
+        let mut audio = ReplyAudio { tx: Some(tx), ..Default::default() };
+        audio.send(vec![1]).unwrap();
+        assert!(matches!(audio.send(vec![2]), Err(TrySendError::Full(_))));
+        audio.interrupt();
+        let mut frame = Ok(out.try_recv().unwrap());
+        audio.send(vec![3]).unwrap();
+        assert!(audio.consume(&out, &mut frame));
+        assert!(frame.is_err());
+        let mut frame = Ok(out.try_recv().unwrap());
+        assert!(!audio.consume(&out, &mut frame));
+        assert_eq!(frame.unwrap(), [3]);
+        audio.interrupt();
+        audio.interrupt();
+        audio.send(vec![4]).unwrap();
+        let mut fresh = Ok(out.try_recv().unwrap());
+        assert!(audio.consume(&out, &mut fresh));
+        assert_eq!(fresh.unwrap(), [4]);
+        assert_eq!(audio.queued, 0);
+    }
+
+    #[tokio::test]
+    async fn speech_started_keeps_the_next_answer_when_the_player_is_late() {
+        use super::*;
+        let host = Host::new(std::env::temp_dir().join(new_id()), crate::plugins::Hooks::default());
+        let s = ChatGptSession::open(&tokio::runtime::Handle::current(), Open {
+            plugin_started: false, dot_id: String::new(), speaker: None, host: host.clone(),
+            voice: "cove".into(), thread: Value::Null, instructions: String::new(),
+            brain: None, timers: None, journal: Arc::new(Journal::default()), memory: None, proxy: None,
+        });
+        *s.provider.lock().unwrap() = Some(host.provider("chatgpt").unwrap());
+        SESSIONS.lock().unwrap().insert(s.id.clone(), Arc::downgrade(&s));
+        let out = s.take_audio().unwrap();
+        let event = |kind: &str, value: Value| module_voice_event(json!({"id":s.id,"kind":kind,"value":value}));
+        let audio = |v: i16| event("audio", B64.encode(v.to_le_bytes()).into());
+        event("speech_started", Value::Null);
+        event("heard", Value::Null);
+        audio(1000);
+        audio(1100);
+        let mut frame = Ok(out.try_recv().unwrap());
+        event("speech_started", Value::Null);
+        audio(2000);
+        // Reproduce the engine loop with an old frame already in hand.
+        let cut = s.cut_output(&out, &mut frame);
+        if s.interrupted() { while out.try_recv().is_ok() {} }
+        assert_eq!(out.try_recv().ok(), Some(vec![2000]));
+        assert!(cut && frame.is_err());
+        assert!(out.try_recv().is_err());
+        SESSIONS.lock().unwrap().remove(&s.id);
+        s.cancel();
     }
 
     #[cfg(feature = "lua")]

@@ -6335,8 +6335,10 @@ impl Engine {
             let player_lag = self.player.lag();
             x.set_player_lag(player_lag);
             let backpressure = x.backpressure_audio() && player_lag >= PLAY_BACKPRESSURE_LIMIT;
-            let mut received = match name.ready() {
-                Some(pcm) => Ok(pcm),
+            // Придержанный кадр уже учли при первом чтении из канала.
+            let held = name.ready();
+            let mut received = match &held {
+                Some(_) => Err(RecvTimeoutError::Timeout),
                 None if closed => {
                     std::thread::sleep(Duration::from_millis(20));
                     Err(RecvTimeoutError::Disconnected)
@@ -6354,6 +6356,7 @@ impl Engine {
             }
             // Отменённое убираем из очереди раньше, чем его заберёт шёпот: счёт кусков идёт по очереди.
             let cut = x.cut_output(&out, &mut received);
+            if !cut && let Some(pcm) = held { received = Ok(pcm); }
             let cut_whisper = cut && whisper.take().is_some();
             let received = match (whisper.as_mut(), received) {
                 (Some(reply), Ok(pcm)) => {
@@ -6396,7 +6399,7 @@ impl Engine {
                 self.leds.set(Mode::Listening);
                 events.listening("interrupt", None, None);
             };
-            if cut && (speaking || cut_whisper || name.waiting() || self.player.playing() || !self.player.lag().is_zero()) {
+            if cut && (speaking || cut_whisper || name.waiting() || !name.held.is_empty() || self.player.playing() || !self.player.lag().is_zero()) {
                 name.held.clear();
                 name.answer = None;
                 interrupt(&mut speaking, &mut events);
@@ -6491,6 +6494,7 @@ impl Engine {
                         // Перебивание закрывает плеер. Для помеченного ответа открываем его с первого куска,
                         // даже тихого: пороги речи и эха при этом прежние.
                         let start = resume_output(&self.player, &*x, is_loud, speaking);
+                        if x.cut_pending() { continue; }
                         // Only the subscription RTC clock emits silence while idle.
                         // Other providers can deliver a whole sentence in a burst.
                         let written = if let Err(e) = start {

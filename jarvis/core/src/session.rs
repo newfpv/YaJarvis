@@ -60,6 +60,8 @@ pub trait Session: Send + Sync {
     fn cut_output(&self, _out: &Receiver<Vec<i16>>, _frame: &mut Result<Vec<i16>, std::sync::mpsc::RecvTimeoutError>) -> bool {
         false
     }
+    /// Перебивание могло прийти во время открытия звукового устройства.
+    fn cut_pending(&self) -> bool { false }
     /// Модель сама услышала, что её перебили (сбрасывается при чтении).
     fn interrupted(&self) -> bool {
         false

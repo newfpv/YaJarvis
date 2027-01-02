@@ -68,6 +68,7 @@
 
   let { clockFields, clockOn, brightness } = $props();
   let available = $derived(($speaker?.speaker || S.speaker).leds);
+  let midi = $derived(($speaker?.speaker || S.speaker).model_id === "midi");
   let station2 = $derived(($speaker?.speaker || S.speaker).model_id === "station2");
   let brightnessLabel = $derived(station2 ? "Яркость панели" : "Яркость кольца");
   let musicLabel = $derived(station2 ? "Подсветка панели при воспроизведении" : "Кольцо в такт музыке");
@@ -301,6 +302,9 @@
       <label for="led-lamp">Ночник</label>
       <SettingSelect id="led-lamp" label="Ночник и лампы" value={lamp || ""} options={[["", "Выключен"], ...ownLamps]}
         disabled={!!saving} onchange={(id) => setLamp(id || null)} />
+      {#if midi}
+        <small>Пока включён ночник, лава-лампа или свеча, кольцо сохраняет свет и во время разговора. Чтобы видеть на кольце цвет ассистента, выключите лампу и включите «Подсветку во время разговора».</small>
+      {/if}
     </div>
   {/if}
   {#if ownLamps.length}
@@ -480,7 +484,7 @@
             </div>
           {/if}
         {/if}
-        {#if !supportsMusic}{@render lampField()}{/if}
+        {#if midi || !supportsMusic}{@render lampField()}{/if}
       </div>
     </section>
 
@@ -562,7 +566,7 @@
                 onchange={(id) => change("music_display", { music_display: id }, () => musicDisplay = id)} />
             </div>
           {/if}
-          {@render lampField()}
+          {#if !midi}{@render lampField()}{/if}
         </div>
       </section>
     {/if}

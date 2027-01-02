@@ -46,7 +46,7 @@ class Fixture:
                              timezone="Europe/Minsk", native_timers=True, wake_training=True, night={})
         state = dict(
             version="demo", profiles=[profile, dict(profile,id="second",name="Атлас")], active="demo", settings=self.settings,
-            speaker=dict(model="Яндекс Станция Миди", volume=5, volume_pct=55, mic=True,
+            speaker=dict(model="Яндекс Станция Миди", model_id="midi", volume=5, volume_pct=55, mic=True,
                          leds=True, display_animation=True, wake_model=True, music_lighting=True, led_patterns={}),
             standalone=dict(rnnt_available=True),
             plugins=dict(enabled=["yandex-music", "youtube", "gemini"]),
@@ -1897,6 +1897,11 @@ def check(browser, width):
             degree.click()
             expect(degree).to_have_attribute("aria-pressed", "false")
             editor.get_by_role("button", name="Свернуть", exact=True).click()
+            ring = page.locator("section.sec").filter(has=page.get_by_role("heading", name="Кольцо", exact=True))
+            expect(page.locator("#led-lamp")).to_have_count(1)
+            expect(ring.locator("#led-lamp")).to_be_visible()
+            expect(ring.locator("#led-lamp-plan")).to_be_visible()
+            expect(ring.get_by_text("Чтобы видеть на кольце цвет ассистента", exact=False)).to_be_visible()
             # Voice or the other client changes the lamp while the lighting page is open.
             fixture.routes["/api/leds/lamp"].update(lamp="night", ambient=dict(lux=151, percent=100))
             page.locator('[data-section=light] select option:checked:text-is("Ночник")').wait_for(state="attached")

@@ -3804,6 +3804,24 @@ pub struct MusicTurnTracker {
     played_title: Option<String>,
     other_tools: bool,
     keep_talking: bool,
+    media_action: bool,
+}
+
+// Учитываем только точные ответы успешных операций ядра. Ошибки, вопросы
+// о плеере и незнакомые ответы плагинов сохраняют обычное окно продолжения.
+fn confirmed_media_action(name: &str, args: &str, result: &str) -> bool {
+    if !matches!(name, "music_control" | "set_speaker_volume") {
+        return false;
+    }
+    let Ok(fields) = serde_json::from_str::<Value>(args) else { return false };
+    if name == "set_speaker_volume" {
+        return fields["level"].as_i64().is_some_and(|level|
+            (0..=10).contains(&level) && result == format!("Громкость колонки {level} из 10."));
+    }
+    fields["command"].as_str().and_then(command).is_some_and(|(op, _, reply)| {
+        matches!(op, "next" | "prev" | "pause" | "resume" | "stop" | "toggle")
+            && !reply.is_empty() && result == reply
+    })
 }
 
 impl MusicTurnTracker {
@@ -3812,6 +3830,12 @@ impl MusicTurnTracker {
     }
 
     pub fn observe_tool(&mut self, name: &str, args: &str, result: &str) {
+        if confirmed_media_action(name, args, result) {
+            self.media_action = true;
+            self.keep_talking |= serde_json::from_str::<Value>(args)
+                .is_ok_and(|v| v["keep_talking"] == true);
+            return;
+        }
         if name == "play_music" || name == "music_control" {
             if let Ok(v) = serde_json::from_str::<Value>(args)
                 && v.get("keep_talking").and_then(Value::as_bool) == Some(true)
@@ -3831,12 +3855,38 @@ impl MusicTurnTracker {
     }
 
     pub fn should_close(&self, answer: &str) -> bool {
+        if self.media_action && self.played_title.is_none() {
+            return !self.other_tools && !self.keep_talking
+                && !answer.contains('?') && answer.chars().count() <= 100;
+        }
         should_auto_close_after_music(
             self.played_title.as_deref(),
             self.other_tools,
             self.keep_talking,
             answer,
         )
+    }
+}
+
+#[test]
+fn confirmed_media_action_respects_followup_and_mixed_turns() {
+    let next = r#"{"command":"дальше"}"#;
+    let ok = "Переключаю трек.";
+    for (name, args, result, close) in [
+        ("music_control", next, ok, true),
+        ("music_control", next, "Не получилось.", false),
+        ("music_control", r#"{"command":"дальше","keep_talking":true}"#, ok, false),
+        ("music_control", r#"{"command":"что играет"}"#, ok, false),
+        ("music_control", "{}", ok, false),
+        ("set_speaker_volume", r#"{"level":3}"#, "Громкость колонки 3 из 10.", true),
+        ("set_speaker_volume", r#"{"level":3}"#, "Не удалось изменить громкость.", false),
+    ] {
+        let mut tr = MusicTurnTracker::default();
+        tr.observe_tool(name, args, result);
+        assert_eq!(tr.should_close("Готово."), close, "{args} {result}");
+        assert!(!tr.should_close("Продолжим?"));
+        tr.note_other();
+        assert!(!tr.should_close("Готово."));
     }
 }
 

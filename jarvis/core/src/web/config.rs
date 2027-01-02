@@ -324,6 +324,18 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
     if touches_dns(v) && out["dns_mode"] == "custom" && out["dns_servers"].as_str().unwrap_or_default().is_empty() {
         return Err(invalid("Укажите хотя бы один DNS-сервер"));
     }
+    if let Some(eq) = input.get("room_eq") {
+        let bands = eq.as_array().ok_or_else(|| invalid("Ожидается массив поправок"))?;
+        match bands.len() {
+            5 => out["room_eq_high"] = Value::Null,
+            7 if model == "station3" => {
+                let values: crate::acoustics::RoomEq = serde_json::from_value(eq.clone())?;
+                out["room_eq"] = json!(&values[..5]);
+                out["room_eq_high"] = json!(&values[5..]);
+            }
+            _ => return Err(invalid("Число полос не соответствует модели колонки")),
+        }
+    }
     let mut next: Settings = serde_json::from_value(out)?;
     timezone(&next.timezone)?;
     if !["", "ru", "en", "uk", "kk"].contains(&next.language.as_str()) {
@@ -354,6 +366,7 @@ fn patch_settings_for(s: &mut Settings, v: &Value, model: &str) -> Result<(), st
     next.music_volume = next.music_volume.clamp(10, 100);
     next.alice_duck_db = next.alice_duck_db.clamp(ALICE_DUCK_DB.0, ALICE_DUCK_DB.1);
     next.room_eq = next.room_eq.map(|v|v.clamp(-6,0));
+    next.room_eq_high = next.room_eq_high.map(|eq| eq.map(|v| v.clamp(-6,0)));
     next.music_eq = next.music_eq.map(|d| d.clamp(-12, 12));
     next.train_limit_mb = next.train_limit_mb.clamp(1, MAX_TRAIN_LIMIT_MB);
     if next.memory.provider.starts_with("plugin:") &&
@@ -482,7 +495,7 @@ pub async fn settings(State(app): State<App>, Json(v): Json<Value>) -> Response 
     crate::jlog::set_timezone(&s.timezone);
     app.engine.leds.configure(&s.led_for());
     crate::mp3_stream::set_eq(s.music_eq);
-    crate::mp3_stream::set_room(s.room_eq);
+    crate::mp3_stream::set_room(s.room_bands());
     crate::bluetooth::sync_settings(&s);
     if v.get("standalone_no_alice").is_some() {
         app.engine.listener.request_reload();
@@ -957,6 +970,26 @@ mod tests {
             assert!(patch_settings(&mut s, &json!({"lamp_schedule": bad.clone()})).is_err(), "{bad}");
         }
         assert_eq!(s.lamp_schedule.to, "07:00");
+    }
+
+    #[test]
+    fn room_eq_extra_bands_are_station3_only() {
+        let patch = json!({"room_eq":[0,0,0,0,0,-12,1]});
+        for model in ["station2", "midi", "mini3", "unknown"] {
+            let mut s = Settings::default();
+            assert!(patch_settings_for(&mut s, &patch, model).is_err());
+            patch_settings_for(&mut s, &json!({"room_eq":[0,-1,0,0,0]}), model).unwrap();
+            assert_eq!(s.room_bands(), [0,-1,0,0,0,0,0]);
+        }
+        let mut s = Settings::default();
+        patch_settings_for(&mut s, &patch, "station3").unwrap();
+        assert_eq!(s.room_bands(), [0,0,0,0,0,-6,0]);
+        let saved = json!(s);
+        assert_eq!(saved["room_eq"], json!([0,0,0,0,0]));
+        let loaded: Settings = serde_json::from_value(saved).unwrap();
+        assert_eq!(loaded.room_bands(), s.room_bands());
+        patch_settings_for(&mut s, &json!({"room_eq":[0,0,0,0,0]}), "station3").unwrap();
+        assert_eq!(s.room_eq_high, None);
     }
 
     #[test]

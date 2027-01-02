@@ -19,6 +19,8 @@ use std::{
 // Cucumber output levels in dB relative to step 10. Level zero is always mute.
 const MIDI_DB: [f64;11] = [31.8,33.9,36.2,39.9,44.4,49.4,54.1,59.2,64.0,68.9,73.6];
 const MINI1_MASTER_PCT: [i64; 11] = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+// Station 3: lift the quiet end, leave 50–100% and mute unchanged.
+const ORION_MASTER_PCT: [i64; 11] = [0, 23, 36, 43, 49, 55, 65, 75, 85, 93, 100];
 fn volume_table() -> &'static [i64;11] {
     static TABLE: std::sync::OnceLock<[i64;11]> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
@@ -26,6 +28,8 @@ fn volume_table() -> &'static [i64;11] {
             std::array::from_fn(|i| if i==0 {0} else {softvol_pct(MIDI_DB[i]-MIDI_DB[10])})
         } else if crate::mini1::supported() {
             MINI1_MASTER_PCT
+        } else if crate::hardware::station_model().id == "station3" {
+            ORION_MASTER_PCT
         } else { DIRECT_MASTER_PCT }
     })
 }
@@ -403,7 +407,7 @@ pub fn speaker_percent() -> Option<i64> {
         FINE.lock().unwrap().filter(|&(_, pct)| Some(pct) == pct_now).map(|(level, _)| level)
     };
     let level = fine.or_else(|| speaker_volume().map(|l| l as f64))?;
-    Some(((level * 2.0).round() * 5.0) as i64)
+    Some(if crate::hardware::station_model().id == "station3" { (level * 10.).round() as i64 } else { ((level * 2.).round() * 5.) as i64 })
 }
 
 /// Громкость колонки в процентах из панели. Без Алисы — точно (шаг 5 %), с Алисой и в будильнике —
@@ -419,6 +423,10 @@ pub(crate) fn set_volume_percent_quiet(pct: i64) -> Result<i64, String> {
     let applied = apply_volume_percent(pct)?;
     service_volume_changed(applied);
     Ok(applied)
+}
+
+fn sync_percent(pct: i64, orion: bool) -> i64 {
+    if orion { pct.clamp(0, 100) } else { normalize_volume_percent(pct) }
 }
 
 fn normalize_volume_percent(pct: i64) -> i64 {
@@ -443,7 +451,7 @@ fn sync_raise_blocked(
 /// Установить громкость без обратного оповещения других колонок (используется синхронизацией).
 /// В активном ночном режиме по громкости повышение игнорируется, понижение применяется.
 pub fn set_volume_percent_from_sync(pct: i64) -> Result<i64, String> {
-    let target = normalize_volume_percent(pct);
+    let target = sync_percent(pct, crate::hardware::station_model().id == "station3");
     let active = NIGHT_ACTIVE.get().is_some_and(|night| night());
     let dismissed = NIGHT_VOLUME.lock().unwrap().dismissed;
     if let Some(current) = sync_raise_blocked(active, dismissed, speaker_percent, target) {
@@ -3109,6 +3117,14 @@ pcm.dmix_spk {
     }
 
     #[test]
+    fn orion_curve_preserves_mute_and_upper_range() {
+        assert_eq!(ORION_MASTER_PCT[0], 0);
+        assert_eq!(ORION_MASTER_PCT[2], 36);
+        assert!(ORION_MASTER_PCT.windows(2).all(|p| p[0] < p[1]));
+        assert_eq!(ORION_MASTER_PCT[5..], DIRECT_MASTER_PCT[5..]);
+    }
+
+    #[test]
     fn direct_volume_table_and_voice_parser() {
         assert_eq!(direct_master_pct(0), 0);
         assert_eq!(direct_master_pct(10), 100);
@@ -3828,4 +3844,12 @@ mod voice_step_tests {
             "announce_volume_live_master_roundtrip ok: pre={pre_pct}% -> during={during_pct}% (level {target}, {begin_ms}ms) -> after={after_pct}% ({restore_ms}ms)"
         );
     }
+}
+
+#[test]
+fn orion_sync_tracks_ring_without_five_percent_steps() {
+    assert_eq!(sync_percent(43, true), 43);
+    assert_eq!(sync_percent(43, false), 45);
+    assert_eq!(sync_percent(-1, true), 0);
+    assert_eq!(sync_percent(101, true), 100);
 }

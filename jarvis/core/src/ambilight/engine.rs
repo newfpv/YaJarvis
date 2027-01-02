@@ -2,9 +2,33 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub type Frame = [[u8; 3]; 12];
+#[cfg(test)]
 pub fn render(s: &Settings, t: f64) -> Frame {
+    render_music(s, t, None)
+}
+
+pub fn render_music(s: &Settings, t: f64, sound: Option<&crate::music_meter::Sound>) -> Frame {
     if !s.enabled || s.scene == "off" || !t.is_finite() || t < 0. {
         return [[0; 3]; 12];
+    }
+    if matches!(s.scene.as_str(), "spectrum" | "music" | "aurora" | "sunset" | "warm") {
+        let tone = sound.map_or(0., |v| v.tone);
+        return std::array::from_fn(|i| {
+            let x = i as f64 / 12.;
+            let energy = sound.map_or(0., |v| (v.loud + 0.5 * v.bands[i]).clamp(0., 1.));
+            let (hue, level) = match s.scene.as_str() {
+                "music" => {
+                    let pulse = sound.map_or(0., |v| (0.42*v.loud + 0.36*v.bands[i] + 0.22*v.kick).clamp(0., 1.));
+                    (t*s.speed*0.06 + x*0.19 + tone*0.08, 0.63 + 0.37*pulse)
+                }
+                "aurora" => (0.42 + x*0.34 + tone*0.1, 0.8 + energy*0.2),
+                "sunset" => (0.82 + x*0.29 + tone*0.05, 0.8 + energy*0.2),
+                "warm" => (0., 1.),
+                _ => (x + tone*0.7, 0.68 + energy*0.32),
+            };
+            let rgb = if s.scene == "warm" { [1., 0.62, 0.28] } else { crate::led_midi::spectrum(hue) };
+            rgb.map(|v| (v.powf(s.gamma)*level*s.brightness*255.).round() as u8)
+        });
     }
     let p: Vec<_> = s.zones.iter().filter_map(|c| rgb(c).ok()).collect();
     if p.len() != 12 {
@@ -57,7 +81,7 @@ pub fn encode_fb0(f: &Frame) -> [u8; 72] {
     b
 }
 pub const SCENES: &[&str] = &[
-    "static", "palette", "candle", "breathe", "flow", "off", "night",
+    "static", "palette", "candle", "breathe", "flow", "off", "night", "music", "spectrum", "aurora", "sunset", "warm",
 ];
 const DEFAULT_PALETTE: [[u8; 3]; 3] = [[0xff, 0x70, 0x30], [0x60, 0x20, 0xc0], [0x00, 0x60, 0x80]];
 pub fn default_zones() -> Vec<String> {
@@ -222,4 +246,19 @@ mod static_tests {
         patch["zones"] = json!(["#aabbcc"]);
         assert!(Settings::parse(&patch).is_err());
     }
+}
+
+#[test]
+fn spectrum_and_music_follow_the_existing_meter() {
+    let mut s = Settings { enabled: true, scene: "music".into(), ..Default::default() };
+    let beat = crate::music_meter::Sound { loud: 1., kick: 1., ..Default::default() };
+    assert_ne!(render(&s, 1.), render_music(&s, 1., Some(&beat)));
+    let slow = render(&s, 1.);
+    s.speed *= 2.;
+    assert_ne!(slow, render(&s, 1.));
+    s.scene = "spectrum".into();
+    assert_ne!(slow, render(&s, 1.));
+    assert_ne!(render(&s, 1.), render_music(&s, 1., Some(&beat)));
+    s.enabled = false;
+    assert_eq!(render_music(&s, 1., Some(&beat)), [[0;3];12]);
 }

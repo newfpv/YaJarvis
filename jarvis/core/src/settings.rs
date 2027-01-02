@@ -1173,6 +1173,9 @@ pub struct Settings {
     pub music_eq: [i64; 3],
     #[serde(default)]
     pub room_eq: [i64; 5],
+    // Keep room_eq readable by earlier releases on rollback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_eq_high: Option<[i64; 2]>,
     pub follow_up_s: f64,
     /// Режим общения: сколько минут тишины его заканчивают, 1–30.
     pub chat_quiet_min: i64,
@@ -1420,6 +1423,7 @@ impl Default for Settings {
             smart_speaker_volume: false,
             music_eq: [0; 3],
             room_eq: [0; 5],
+            room_eq_high: None,
             follow_up_s: 6.0,
             chat_quiet_min: 5,
             mcp_servers: vec![],
@@ -1517,6 +1521,12 @@ pub fn has_all(v: &Value, keys: &[&str]) -> bool {
 }
 
 impl Settings {
+    pub fn room_bands(&self) -> crate::acoustics::RoomEq {
+        let [a,b,c,d,e] = self.room_eq;
+        let [f,g] = self.room_eq_high.unwrap_or_default();
+        [a,b,c,d,e,f,g]
+    }
+
     /// Один и тот же идентификатор карточки может означать разные приборы в двух домах.
     pub fn set_home_assistant(&mut self, config: Value) {
         if self.home_assistant.get("url") != config.get("url") {

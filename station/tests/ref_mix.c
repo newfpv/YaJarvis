@@ -93,6 +93,8 @@ int main(void) {
     }
     close(music);
     close(cue);
+    close(fd);
+    free(r);
     unlink(sock_path);
     puts("ref_mix: OK");
     return 0;

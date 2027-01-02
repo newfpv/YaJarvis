@@ -55,12 +55,25 @@
     </div>
     <label>{current.enabled ? "Вкл" : "Выкл"}
       <input type="checkbox" role="switch" aria-label="Включить подсветку" checked={current.enabled}
-        onchange={e => edit(e.currentTarget.checked ? { enabled: true, scene: "static" } : { enabled: false })}>
+        onchange={e => edit(e.currentTarget.checked ? { enabled: true, scene: current.scene === "off" ? "static" : current.scene } : { enabled: false })}>
     </label>
   </div>
   {#if error}
     <div class="row" role="alert">Не сохранено: {error}<button disabled={saving} onclick={queue.retry}>Повторить</button></div>
   {/if}
+  <section>
+    <label>Сцена
+      <select value={current.scene} onchange={e => edit({ scene: e.currentTarget.value })}>
+        {#each [["static","Цвета зон"],["spectrum","Спектр"],["music","Переливы под музыку"],["aurora","Сияние"],["sunset","Закат"],["warm","Тёплый"],["flow","Смена цветов зон"],["night","Ночник"],["breathe","Дыхание"],["candle","Свеча"],["palette","Палитра"]] as scene}
+          <option value={scene[0]}>{scene[1]}</option>
+        {/each}
+      </select>
+    </label>
+    {#if ["music","flow","breathe","candle"].includes(current.scene)}
+      <label>Скорость <input type="range" min="5" max="400" step="5" value={Math.round(current.speed * 100)}
+        oninput={e => edit({ speed: e.currentTarget.valueAsNumber / 100 })}>{Math.round(current.speed * 100)}%</label>
+    {/if}
+  </section>
   {#if current.enabled && current.scene !== "static"}
     <button onclick={() => edit({ scene: "static" })}>Включить цвета зон</button>
   {/if}

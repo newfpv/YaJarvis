@@ -181,6 +181,13 @@ impl Output {
         self.fenced() && super::is_ambilight(&c.path)
     }
 
+    pub fn reactive(&self) -> bool {
+        !self.blocked && self.settings.as_ref().is_some_and(|s|
+            matches!(s.scene.as_str(), "music" | "spectrum" | "aurora" | "sunset"))
+    }
+
+    pub fn enabled(&self) -> bool { !self.blocked }
+
     pub fn toggle(&mut self) -> bool {
         self.next = None;
         self.dirty = true;
@@ -254,7 +261,7 @@ impl Output {
         None
     }
 
-    fn frame(&mut self, now: Instant) -> Option<Result<(), String>> {
+    fn frame(&mut self, now: Instant, sound: Option<&crate::music_meter::Sound>) -> Option<Result<(), String>> {
         let s = self.settings.as_ref()?;
         if !self.dirty && self.next.is_none_or(|at| now < at) {
             return None;
@@ -266,9 +273,9 @@ impl Output {
         let pixels = if self.blocked {
             [[0; 3]; 12]
         } else {
-            engine::render(s, t)
+            engine::render_music(s, t, sound)
         };
-        let animated = !self.blocked && matches!(s.scene.as_str(), "candle" | "breathe" | "flow");
+        let animated = self.reactive() || (!self.blocked && matches!(s.scene.as_str(), "candle" | "breathe" | "flow"));
         let interval = Duration::from_secs_f64(1. / f64::from(s.fps.clamp(20, 30)));
         let result = self.show(&pixels);
         self.next = if result.is_err() {
@@ -306,8 +313,8 @@ impl Output {
         owned && !self.fenced()
     }
 
-    pub fn tick(&mut self, now: Instant) {
-        if let Some(result) = self.frame(now) {
+    pub fn tick(&mut self, now: Instant, sound: Option<&crate::music_meter::Sound>) {
+        if let Some(result) = self.frame(now, sound) {
             self.result = Some(result);
             self.report_at = None;
         }
@@ -541,17 +548,17 @@ mod tests {
             ..Default::default()
         });
         output.configure(Some(s.clone()), now);
-        output.tick(now);
+        output.tick(now, None);
         assert_eq!(output.wait(now, Duration::from_secs(1)), HEARTBEAT);
         assert!(output.next.is_none());
         fs::write(&fb, [11; 72]).unwrap();
-        output.tick(now + HEARTBEAT);
+        output.tick(now + HEARTBEAT, None);
         assert_eq!(output.report_at, Some(now + HEARTBEAT * 2));
         assert_eq!(fs::read(&fb).unwrap(), [11; 72]);
         // A new settings snapshot with the same pixels must not write fb0.
         let later = now + Duration::from_secs(1);
         output.configure(Some(Arc::new((*s).clone())), later);
-        output.frame(later).unwrap().unwrap();
+        output.frame(later, None).unwrap().unwrap();
         assert_eq!(fs::read(&fb).unwrap(), [11; 72]);
         output.release().unwrap();
         fs::remove_dir_all(root).unwrap();
@@ -570,10 +577,10 @@ mod tests {
         });
         fs::remove_file(&fb).unwrap();
         output.configure(Some(s), now);
-        assert!(output.frame(now).unwrap().is_err());
+        assert!(output.frame(now, None).unwrap().is_err());
         fs::write(&fb, [7; 72]).unwrap();
-        assert!(output.frame(now + RETRY / 2).is_none());
-        output.frame(now + RETRY).unwrap().unwrap();
+        assert!(output.frame(now + RETRY / 2, None).is_none());
+        output.frame(now + RETRY, None).unwrap().unwrap();
         assert!(output.fenced());
         fs::remove_file(&fb).unwrap();
         assert!(output.configure(None, now + RETRY).unwrap().is_err());
@@ -598,7 +605,7 @@ mod tests {
             ..Default::default()
         });
         assert!(output.configure(Some(s.clone()), now).is_none());
-        output.frame(now).unwrap().unwrap();
+        output.frame(now, None).unwrap().unwrap();
         assert!(output.fenced());
         assert_eq!(
             output.wait(now, Duration::from_secs(1)),
@@ -606,7 +613,7 @@ mod tests {
         );
         fs::write(&fb, [11; 72]).unwrap();
         assert!(output.configure(Some(s), now).is_none());
-        assert!(output.frame(now + Duration::from_millis(10)).is_none());
+        assert!(output.frame(now + Duration::from_millis(10), None).is_none());
         assert_eq!(fs::read(&fb).unwrap(), [11; 72]);
         output
             .configure(None, now + Duration::from_millis(11))

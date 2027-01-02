@@ -780,6 +780,7 @@ typedef struct {
     int volume;
     int asr_mode;
     int muted;
+    int orion;
     int fallback_raw;
     int ref_active;
     uint64_t ref_packets;
@@ -899,6 +900,8 @@ static void build_status_json(const vqe_state_t *st, char *buf, size_t sz, int l
     }
 }
 
+static void reset_mic_stats(void);
+
 static void poll_ctl(int ctl_fd, vqe_state_t *st) {
     if (ctl_fd < 0) return;
     char cmd[256];
@@ -942,6 +945,7 @@ static void poll_ctl(int ctl_fd, vqe_state_t *st) {
             st->muted = strncmp(cmd, "MUTE ", 5) == 0
                             ? (atoi(cmd + 5) != 0)
                             : (strstr(cmd, "true") != NULL || strstr(cmd, ":1") != NULL);
+            if (st->orion && st->muted) reset_mic_stats();
             snprintf(reply, sizeof(reply), "{\"ok\":true}\n");
         } else if (strcmp(cmd, "STATUS") == 0 || strstr(cmd, "\"status\"") != NULL) {
             build_status_json(st, reply, sizeof(reply), 0);
@@ -1343,7 +1347,9 @@ static void *init_vqe_auto(const char *explicit_preset, const char *models_dir,
 /* Уровни микрофонов и динамика блоками по 0,5 с (как у штатных smart_volume и brokenMicDetector):
  * последние 20 с пишутся в STAT_PATH строками «mic0 .. micN spk» в dBFS, старые сверху.
  * Джарвис по ним меряет шум в комнате и замечает умерший микрофон. */
+#ifndef STAT_PATH
 #define STAT_PATH "/tmp/jarvisd/mics.txt"
+#endif
 #define STAT_BLOCKS 40
 #define STAT_MAX_MICS 8
 typedef struct {
@@ -1353,6 +1359,12 @@ typedef struct {
     int len, pos;
 } mic_stat_t;
 static mic_stat_t g_mic_stat;
+
+static void reset_mic_stats(void) {
+    memset(&g_mic_stat, 0, sizeof(g_mic_stat));
+    unlink(STAT_PATH);
+    unlink(STAT_PATH ".tmp");
+}
 
 static void mic_stat_write(const mic_stat_t *ms, uint32_t mics, unsigned int rate) {
     char tmp[64];
@@ -1369,8 +1381,10 @@ static void mic_stat_write(const mic_stat_t *ms, uint32_t mics, unsigned int rat
     rename(tmp, STAT_PATH);
 }
 
-static void mic_stat_feed(mic_stat_t *ms, const float *mic, uint32_t mics, const float *spk, uint32_t spks,
+static void mic_stat_feed(int muted, const float *mic, uint32_t mics, const float *spk, uint32_t spks,
                           uint32_t frames, unsigned int rate) {
+    if (muted) return;
+    mic_stat_t *ms = &g_mic_stat;
     uint32_t used = mics > STAT_MAX_MICS ? STAT_MAX_MICS : mics;
     for (uint32_t i = 0; i < frames; i++) {
         for (uint32_t c = 0; c < used; c++) {
@@ -2200,7 +2214,10 @@ int main(int argc, char **argv) {
     const char *reason = fallback_raw
         ? (raw_only ? "raw_only" : "fallback_raw")
         : (vqe && spks > 0 && total_ch <= mics ? "no_reference" : "ok");
+    char board[1024];
+    read_device_tree(board, sizeof(board));
     vqe_state_t st = {
+        .orion = str_contains_ci(board, "orion"),
         .vqe = vqe,
         .preset = chosen_preset,
         .device = used_dev,
@@ -2369,7 +2386,7 @@ int main(int argc, char **argv) {
                 }
             }
 
-            mic_stat_feed(&g_mic_stat, mic_buf, mics, spk_buf, spks, chunk, in_rate);
+            mic_stat_feed(st.orion && st.muted, mic_buf, mics, spk_buf, spks, chunk, in_rate);
             hide_speaker_from_dead_mics(spk_buf, (size_t)spks * chunk, st.silent_ms);
 
             if (hw_spk_active || st.ref_active || ref_samples || st.asr_mode)
@@ -2491,7 +2508,7 @@ int main(int argc, char **argv) {
                 }
             }
 
-            mic_stat_feed(&g_mic_stat, mic_buf, mic_stat_ch, NULL, 0, got_frames, in_rate);
+            mic_stat_feed(st.orion && st.muted, mic_buf, mic_stat_ch, NULL, 0, got_frames, in_rate);
 
             size_t out_n = 0;
             if (alsa_fmt == ALSA_FORMAT_S32_LE) {

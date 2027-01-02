@@ -31,6 +31,7 @@ function readValues(values) {
   return {
     enabled: Boolean(v.enabled),
     scene: typeof v.scene === "string" ? v.scene : "static",
+    speed: clampNumber(v.speed, 0.05, 4, 1),
     brightness,
     zones: parseZones(v.zones),
   };

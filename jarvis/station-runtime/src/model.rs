@@ -44,6 +44,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn orion_respects_hardware_priority() {
+        assert_eq!(detect("yandex,orion", "", "", "").id, "station3");
+        assert_eq!(detect("", "Orion_PVT", "", "").id, "station3");
+        assert_eq!(detect("yandex,station-midi", "orion", "", "").id, "station2");
+        assert_eq!(detect("amlogic,cucumber", "", "orion", "").id, "midi");
+        assert_eq!(detect("", "", "yandexmidi", "Orion").id, "station2");
+    }
+
+    #[test]
     fn detects_models() {
         assert_eq!(detect("yandex,station-micro", "", "", "").id, "lite");
         assert_eq!(detect("", "", "yandexmidi", "").id, "station2");

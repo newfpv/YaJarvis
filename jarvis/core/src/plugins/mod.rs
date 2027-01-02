@@ -751,7 +751,9 @@ impl Manifest {
             {
                 return Err("В main укажите имя исполняемого файла в корне ZIP, например plugin".into());
             }
-            if !cfg!(target_os = "linux") {
+            // Rust-плагины — отдельные бинарники, их спавнит ядро на unix-хостах; Станция
+            // Макс (target_os = "android") — тоже unix-хост, гейт не должен её резать.
+            if !cfg!(any(target_os = "linux", target_os = "android")) {
                 return Err("Эта сборка ядра не поддерживает Rust-плагины".into());
             }
         }
@@ -2916,7 +2918,7 @@ mod tests {
             assert!(m.validate().unwrap_err().contains("main"), "{invalid}");
         }
         m.main = "plugin".into();
-        assert_eq!(m.validate().is_ok(), cfg!(target_os = "linux"));
+        assert_eq!(m.validate().is_ok(), cfg!(any(target_os = "linux", target_os = "android")));
     }
 
     #[tokio::test]

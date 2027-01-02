@@ -1039,6 +1039,11 @@ pub struct Settings {
     #[serde(deserialize_with = "nd")]
     pub home_use: BTreeMap<String, bool>,
     pub standalone_no_alice: bool,
+    /// Офлайн-голосовые команды (таймер/пауза/громкость) без Алисы — приложение принимает
+    /// их через control.sock. На android по умолчанию включены (как в ветке Android-сборки).
+    #[cfg(target_os = "android")]
+    #[serde(default = "default_true")]
+    pub android_commands: bool,
     /// Встроенный Zigbee в jarvisd (не внешний probe/Z2M). Применяется после перезапуска.
     #[serde(default = "default_true")]
     pub zigbee_enabled: bool,
@@ -1253,6 +1258,8 @@ impl Default for Settings {
             home_via: "alice".into(),
             home_use: BTreeMap::new(),
             standalone_no_alice: false,
+            #[cfg(target_os = "android")]
+            android_commands: true,
             zigbee_enabled: true,
             standalone_wake: String::new(),
             wake_words_migrated: true,

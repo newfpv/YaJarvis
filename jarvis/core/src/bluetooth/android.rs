@@ -148,7 +148,7 @@ fn parse_status_handle(reply: &[u8]) -> Option<Option<u32>> {
     r.handle()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod live {
     use super::*;
     use std::{
@@ -615,7 +615,7 @@ mod live {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use live::{
     close_discoverable, current_alias, disable, disconnect_device, enable_pairing, forget_device,
     set_alias,

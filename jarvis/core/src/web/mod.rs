@@ -11,6 +11,11 @@
 pub(crate) mod auth;
 pub(crate) mod backup;
 pub(crate) mod sale_prep;
+// Android-приложение: control.sock (poll/кнопки/WebView-cookie) + LAN-панель.
+// Файл жил в ветке «Сборка YaJarvis для Android ARM64», в android-test потерялся —
+// без него jarvisd не биндит control.sock и StationService роняет ядро.
+#[cfg(target_os = "android")]
+mod android;
 mod chatgpt;
 mod config;
 mod console;
@@ -1016,7 +1021,16 @@ pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> 
     } else {
         log::info!("веб-настройки: http(s)://<ip колонки>:{port} и http(s)://{domain}");
     }
-    tls::serve_dual(listener, router(app.clone()), app.tls.clone()).await
+    // Android-приложение общается с ядром через control.sock (poll, кнопки, WebView-cookie),
+    // а LAN-адрес для MainActivity отдаёт отдельный слушатель на wlan/eth. На не-Android
+    // оба spawn'а вырезаны. Без этого jarvisd не биндит control.sock и StationService
+    // роняет ядро по «Connection refused».
+    #[cfg(target_os = "android")]
+    tokio::spawn(android::control(app.clone()));
+    let routes = router(app.clone());
+    #[cfg(target_os = "android")]
+    tokio::spawn(android::serve_lan(routes.clone()));
+    tls::serve_dual(listener, routes, app.tls.clone()).await
 }
 
 pub fn empty(code: StatusCode) -> Response {

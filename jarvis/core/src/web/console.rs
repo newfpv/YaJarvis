@@ -33,6 +33,19 @@ const DEFAULT_ROWS: u16 = 28;
 const DETACH_GRACE: Duration = Duration::from_secs(15);
 const PING_EVERY: Duration = Duration::from_secs(15);
 
+// libc 0.2.191 не экспортирует PTY-ioctl'ы TIOCSPTLCK/TIOCGPTN для android
+// (TIOCSWINSZ там объявлен отдельно, а этих двух — только в linux-вариантах).
+// Числа из asm-generic/ioctls.h. На android `Ioctl = c_int`, поэтому храним
+// c_int и приводим на месте вызова через `as _` под фактический тип ioctl.
+#[cfg(target_os = "android")]
+const TIOCSPTLCK: libc::c_int = 0x4004_5431;
+#[cfg(target_os = "android")]
+const TIOCGPTN: libc::c_int = 0x8004_5430u32 as libc::c_int;
+#[cfg(not(target_os = "android"))]
+const TIOCSPTLCK: libc::c_int = libc::TIOCSPTLCK as libc::c_int;
+#[cfg(not(target_os = "android"))]
+const TIOCGPTN: libc::c_int = libc::TIOCGPTN as libc::c_int;
+
 #[derive(Clone, Debug)]
 enum ConsoleEvent {
     Data(Vec<u8>),
@@ -439,14 +452,14 @@ fn spawn_pty_session(
     let master = PtyFd::new(master_raw);
 
     let mut unlock: libc::c_int = 0;
-    if unsafe { libc::ioctl(master_raw, libc::TIOCSPTLCK, &mut unlock) } != 0 {
+    if unsafe { libc::ioctl(master_raw, TIOCSPTLCK as _, &mut unlock) } != 0 {
         return Err(format!(
             "TIOCSPTLCK: {}",
             std::io::Error::last_os_error()
         ));
     }
     let mut ptn: libc::c_uint = 0;
-    if unsafe { libc::ioctl(master_raw, libc::TIOCGPTN, &mut ptn) } != 0 {
+    if unsafe { libc::ioctl(master_raw, TIOCGPTN as _, &mut ptn) } != 0 {
         return Err(format!(
             "TIOCGPTN: {}",
             std::io::Error::last_os_error()

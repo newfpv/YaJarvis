@@ -14,7 +14,7 @@ pub const NEAR_SOCKET: &str = "/tmp/jarvisd/near_mic.sock";
 
 const QUIET_MS: u32 = 2500;
 const REFRESH_EVERY: Duration = Duration::from_millis(900);
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const CTL_NAME: &[u8] = b"jarvis-mic-tee";
 
 #[derive(Default)]
@@ -51,7 +51,7 @@ static LEASE: Mutex<Lease> = Mutex::new(Lease {
     last_sent: None,
 });
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn send_ctl(cmd: &str) {
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixDatagram;
@@ -90,7 +90,7 @@ fn send_ctl(cmd: &str) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 fn send_ctl(_cmd: &str) {}
 
 /// Обновляет аренду тишины для Алисы. На не-Макс колонках ничего не делает.

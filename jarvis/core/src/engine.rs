@@ -2522,6 +2522,7 @@ impl Engine {
                 let mut withheld = voice_input::Withheld::default();
                 // Как у Алисы: слово ищем и в шумоочищенном канале BNR (телевизор, вытяжка — ему не помеха).
                 let bnr_wake = !e.data.join("no-bnr-wake").exists();
+                crate::wake::watch_backup_load();
                 let mut det_bnr: Option<crate::wake::Detector> = None;
                 let mut wake_trace = crate::wake::WakeTrace::default();
                 let mut whispered_name = crate::whisper::Name::default();
@@ -2818,6 +2819,9 @@ impl Engine {
                             // детектора до того, как слово сможет перебить ответ.
                             min_prob: if live.is_some() && e.player.playing() && e.st.lock().unwrap().playback_started_at.is_some() { WAKE_INTERRUPT_MIN_PROB } else { 0.0 },
                         });
+                    for det in std::iter::once(&mut det).chain(&mut det_bnr) {
+                        det.pause_backup(busy || live.is_some());
+                    }
                     let hit = if ready && enabled && !mic_muted { det.feed_in(&raw, tuning) } else { None };
                     if !reported_input && ready && enabled && !mic_muted
                         && raw.windows(2).any(|p| p[0] != p[1])
@@ -2867,7 +2871,7 @@ impl Engine {
                         let quiet = !raw_alsa && e.ear.lock().unwrap().quiet_room();
                         let prob = match multi.as_deref().filter(|_| own_multi && quiet) {
                             Some(m) => {
-                                let (det, lift) = far.get_or_insert_with(|| (crate::wake::load_detector(&e.data, &e.store, training_enabled), Default::default()));
+                                let (det, lift) = far.get_or_insert_with(|| (crate::wake::load_detector(&e.data, &e.store, training_enabled).without_backup(), Default::default()));
                                 if std::mem::take(&mut far_paused) {
                                     det.reset();
                                 }

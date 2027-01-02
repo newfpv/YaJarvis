@@ -254,8 +254,15 @@ impl OwwHead {
     }
 
     fn eval_with_minimum(&mut self, ring: &[Vec<f32>], sensitivity: i64, min_prob: f32) -> bool {
+        let Some(p) = self.score(ring) else { return false };
+        let s = sensitivity.clamp(1, 10) as usize;
+        self.detect(p, self.thresholds[s - 1].max(min_prob))
+    }
+
+    /// Вероятность слова на последних отпечатках. None — их пока мало.
+    fn score(&mut self, ring: &[Vec<f32>]) -> Option<f32> {
         if ring.len() < self.seq {
-            return false;
+            return None;
         }
         let window = &ring[ring.len() - self.seq..];
         let inp = self.emb * self.seq;
@@ -272,9 +279,7 @@ impl OwwHead {
             let a = (self.b2[j] + dot(&self.h1, &self.w2[j * self.h..(j + 1) * self.h])).max(0.0);
             acc += a * self.w3[j];
         }
-        let p = (1.0 / (1.0 + (-(acc as f64)).exp())) as f32;
-        let s = sensitivity.clamp(1, 10) as usize;
-        self.detect(p, self.thresholds[s - 1].max(min_prob))
+        Some((1.0 / (1.0 + (-(acc as f64)).exp())) as f32)
     }
 
     fn detect(&mut self, p: f32, threshold: f32) -> bool {
@@ -622,6 +627,9 @@ impl crate::Wake for Oww {
 pub struct MultiOww {
     features: OwwFeatures,
     heads: Vec<OwwHead>,
+    /// Только считает уверенность: сама не срабатывает и другим фразам не мешает.
+    backup: Option<OwwHead>,
+    backup_peak: f32,
     sensitivity: Box<dyn Fn() -> i64 + Send>,
     last_prob: f32,
     last_wake_prob: f32,
@@ -633,7 +641,17 @@ impl MultiOww {
         heads: &[&[u8]],
         sensitivity: Box<dyn Fn() -> i64 + Send>,
     ) -> Result<MultiOww, String> {
-        if heads.is_empty() {
+        Self::load_with_backup(feat, heads, None, sensitivity)
+    }
+
+    /// То же, но с подстраховочной моделью на тех же признаках: её уверенность отдаёт `backup_peak`.
+    pub fn load_with_backup(
+        feat: &[u8],
+        heads: &[&[u8]],
+        backup: Option<&[u8]>,
+        sensitivity: Box<dyn Fn() -> i64 + Send>,
+    ) -> Result<MultiOww, String> {
+        if heads.is_empty() && backup.is_none() {
             return Err("Нужна хотя бы одна модель фразы openWakeWord".into());
         }
         let mut parsed = Vec::with_capacity(heads.len());
@@ -643,10 +661,14 @@ impl MultiOww {
             max_seq = max_seq.max(head.seq());
             parsed.push(head);
         }
+        let backup = backup.map(OwwHead::parse).transpose()?;
+        max_seq = max_seq.max(backup.as_ref().map_or(1, OwwHead::seq));
         let features = OwwFeatures::load(feat, max_seq)?;
         Ok(MultiOww {
             features,
             heads: parsed,
+            backup,
+            backup_peak: 0.0,
             sensitivity,
             last_prob: 0.0,
             last_wake_prob: 0.0,
@@ -668,10 +690,16 @@ impl MultiOww {
         for head in heads.iter_mut() {
             head.near_wake = None;
         }
+        self.backup_peak = 0.0;
+        let backup = &mut self.backup;
+        let backup_peak = &mut self.backup_peak;
         let sens_fn = &self.sensitivity;
         let last_prob = &mut self.last_prob;
         let last_wake_prob = &mut self.last_wake_prob;
         self.features.stream(pcm, |feats, _| {
+            if let Some(p) = backup.as_mut().and_then(|head| head.score(&feats.ring)) {
+                *backup_peak = backup_peak.max(p);
+            }
             let sens = sens_fn();
             let mut max_p = 0.0f32;
             let mut step_best: Option<(usize, f32)> = None;
@@ -726,6 +754,31 @@ impl MultiOww {
 
     pub fn head_near_wake(&self, idx: usize) -> Option<crate::NearWake> {
         self.heads.get(idx)?.near_wake
+    }
+
+    /// Наибольшая уверенность подстраховочной модели в последнем куске звука.
+    pub fn backup_peak(&self) -> f32 {
+        self.backup_peak
+    }
+
+    pub fn backup_thresholds(&self) -> Option<[f32; 10]> {
+        self.backup.as_ref().map(OwwHead::thresholds)
+    }
+
+    pub fn drop_backup(&mut self) {
+        self.backup = None;
+        self.backup_peak = 0.0;
+    }
+
+    /// Начать слушать заново: звук до паузы с новым не склеиваем.
+    pub fn restart(&mut self) {
+        self.features.reset_stream();
+        self.backup_peak = 0.0;
+    }
+
+    /// Чувствительность из настроек.
+    pub fn sensitivity(&self) -> i64 {
+        (self.sensitivity)()
     }
 
     /// Пороги одной фразы для чувствительности 1–10.
@@ -858,6 +911,27 @@ mod tests {
         assert!(multi.heads[0].detect(0.7, 0.2));
         multi.heads[1].suppress(21);
         assert!(!multi.heads[1].detect(0.9, 0.5));
+    }
+
+    #[test]
+    fn backup_head_only_reports_its_confidence() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let feat = std::fs::read(root.join("models/oww.bin")).unwrap();
+        let head = std::fs::read(root.join("models/wake_oww.bin")).unwrap();
+        let mut multi = MultiOww::load_with_backup(&feat, &[], Some(&head), Box::new(|| 10)).unwrap();
+        let backup = multi.backup.as_mut().unwrap();
+        backup.w3.fill(0.0);
+        backup.b3 = 4.0; // уверенность 0,98 на каждом кадре
+        for _ in 0..50 {
+            assert!(multi.feed(&[0; STEP]).is_none());
+        }
+        assert!(multi.backup_peak() > 0.95);
+        assert_eq!(multi.last_prob(), 0.0);
+        multi.feed(&[0; 16]);
+        assert_eq!(multi.backup_peak(), 0.0, "в этом куске новых отпечатков не было");
+        multi.restart();
+        multi.feed(&[0; STEP]);
+        assert_eq!(multi.backup_peak(), 0.0, "после паузы окно набирается заново");
     }
 
     #[test]

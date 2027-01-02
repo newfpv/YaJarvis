@@ -14,6 +14,8 @@ use std::{
 pub const DEFAULT_PHRASE: &str = "Джарвис";
 // Panel updates replace only jarvisd. Never depend on the age of the station bundle.
 pub const BUILTIN_JARVIS: &[u8] = include_bytes!("../../../models/wake.bin");
+/// Подстраховка для «Джарвис». Файл рядом с ядром на давно установленных колонках бывает старым.
+pub const BACKUP_JARVIS: &[u8] = include_bytes!("../../../models/wake_oww.bin");
 pub const TUNED_MODEL: &str = "plugins/training/data/wake.bin.tuned";
 pub const TUNED_PREV: &str = "plugins/training/data/wake.bin.tuned.prev";
 pub const MAX_MODEL: usize = 4 << 20;

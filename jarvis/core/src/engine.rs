@@ -7630,10 +7630,13 @@ impl Engine {
             return HandleResult::Pass;
         }
         if !(self.alarm_blocks_voice() && self.is_alarm_streaming())
-            && let Some(answer) = rt.block_on(self.music.control(&self.host, &cmd))
+            && let Some(answer) = rt.block_on(self.music.voice_control(&self.host, &cmd))
         {
             quiet();
             note("музыка", &answer);
+            if answer.is_empty() {
+                return HandleResult::Done;
+            }
             return HandleResult::DoneSay(answer);
         }
         let speaker = rt.block_on(speaker_slot.wait(Duration::from_millis(600)));

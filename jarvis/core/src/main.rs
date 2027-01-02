@@ -997,9 +997,19 @@ async fn run(f: Flags, store: settings::Store) {
     }
     tools.music_ctl = Some({
         let (music, host) = (music.clone(), host.clone());
+        #[cfg(target_os = "android")]
+        let player = player.clone();
         Arc::new(move |text| {
             let (music, host) = (music.clone(), host.clone());
-            Box::pin(async move { music.control(&host, &text).await.unwrap_or_else(|| "Команда НЕ выполнена: музыка не играет или команда не распознана. Не говори, что выключил. Для паузы передай «пауза», для возобновления «продолжи», для следующего трека «дальше».".into()) })
+            #[cfg(target_os = "android")]
+            let player = player.clone();
+            Box::pin(async move {
+                #[cfg(target_os = "android")]
+                if let Some(q) = crate::music::explicit_youtube_request(&text) {
+                    let _ = tokio::task::spawn_blocking(move || player.make_way_for_music()).await;
+                    return music.play_with_source(&host, &q, Some("youtube"), false).await;
+                }
+                music.control(&host, &text).await.unwrap_or_else(|| "Команда НЕ выполнена: музыка не играет или команда не распознана. Не говори, что выключил. Для паузы передай «пауза», для возобновления «продолжи», для следующего трека «дальше».".into()) })
         })
     });
     tools.music_fast = Some({

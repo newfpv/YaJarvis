@@ -5093,3 +5093,44 @@ mod tests {
         assert_eq!(m.playing_display().and_then(|d| d.mode), Some(PluginDisplayMode::TotalRemaining));
     }
 }
+
+pub fn explicit_youtube_request(text: &str) -> Option<String> {
+    let n=fastcmd::norm_text(text);
+    let s=n.trim().trim_start_matches("пожалуйста ");
+    let body=["включи ","поставь ","запусти ","воспроизведи "].iter().find_map(|p|s.strip_prefix(p))?;
+    let mut q=format!(" {body} ");
+    let mut hit=false;
+    for phrase in YOUTUBE_PHRASES {
+        let (next,found)=remove_whole_phrase(&q,phrase);
+        q=next;hit|=found;
+    }
+    let q=q.trim();
+    // Стоп-слова — команды управления (громкость, пауза, очередь). Проверяем по словам, а не по
+    // началу строки: «включи обратно звук на ютубе» — команда громкости, а не запрос к ютубу.
+    let stop = ["пауз","следующ","предыдущ","повтор","перемот","громк","субтитр","звук","случайн","автовоспроизвед"];
+    if !hit || command(q).is_some() || q.split_whitespace().any(|w| stop.iter().any(|p| w.starts_with(p))) { return None; }
+    Some(if q.is_empty() {"музыку"} else {q}.to_string())
+}
+
+#[cfg(test)]
+mod explicit_youtube_tests {
+    use super::explicit_youtube_request;
+
+    #[test]
+    fn control_word_inside_query_is_not_youtube_request() {
+        // «включи обратно звук на ютубе» — команда громкости; слово «звук» не в начале,
+        // поэтому старый starts_with-фильтр его пропускал.
+        assert_eq!(explicit_youtube_request("включи обратно звук на ютубе"), None);
+    }
+
+    #[test]
+    fn plain_youtube_request_returns_query() {
+        // norm_text заменяет дефис пробелом, поэтому запрос нормализуется в «что нибудь».
+        assert_eq!(explicit_youtube_request("включи что-нибудь на ютубе").as_deref(), Some("что нибудь"));
+    }
+
+    #[test]
+    fn request_without_youtube_phrase_is_none() {
+        assert_eq!(explicit_youtube_request("включи что-нибудь"), None);
+    }
+}

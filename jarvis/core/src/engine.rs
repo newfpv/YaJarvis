@@ -2915,7 +2915,7 @@ impl Engine {
                             misses = Default::default();
                             // Не выдаём догадку за подтверждённое слово для звонка, таймера или обучения.
                             let _ = e.start_voice_turn(CLOUD_NAME, call.phrase, best[0].max(best[1]),
-                                None, call.profile_id, None, None);
+                                None, call.profile_id, None, None, None);
                             batch.reset();
                             continue;
                         }
@@ -4096,7 +4096,7 @@ impl Engine {
         if !PluginOpening::supported(&p) { return Err("unsupported_profile"); }
         if !opening.supports_options(&p) { return Err("unsupported_profile"); }
         if !profile_missing(&self.host, &s, &p).is_empty() { return Err("unavailable"); }
-        self.start_voice_turn("plugin", self.listener.phrase(), 1.0, None, Some(p.id), None, Some(opening))
+        self.start_voice_turn("plugin", self.listener.phrase(), 1.0, None, Some(p.id), None, Some(opening), None)
     }
 
     /// Отзыв согласия прекращает только разговор, который начал этот плагин.
@@ -4322,7 +4322,7 @@ impl Engine {
             };
             if rms <= 0.0 { -80.0 } else { (20.0 * (rms / 32768.0).log10()) as f32 }
         });
-        if self.start_voice_turn(source, wake_phrase, prob, wake_id, target_profile_id, target, None).is_ok() {
+        if self.start_voice_turn(source, wake_phrase, prob, wake_id, target_profile_id, target, None, None).is_ok() {
             if let Some(level) = arb_level {
                 let wake_epoch = self.speech_epoch.load(Ordering::SeqCst);
                 crate::multiroom::house::on_wake(prob, level, wake_epoch);
@@ -4340,6 +4340,7 @@ impl Engine {
         target_profile_id: Option<String>,
         target: Option<crate::plugins::wake_access::Target>,
         opening: Option<PluginOpening>,
+        transcript: Option<String>,
     ) -> Result<(), &'static str> {
         // Разговор плагина идёт с тем ассистентом, которого он открыл: голос его не меняет.
         let pinned_id = target_profile_id.as_deref().filter(|_| source.starts_with("plugin:"));
@@ -4577,6 +4578,7 @@ impl Engine {
                         Some(profile.to_owned()),
                         allow_voice_switch,
                         opening.as_ref().map(|o| (o, epoch)),
+                        transcript.as_deref(),
                     );
                     match ask(&resolved_profile_id, false, preroll.clone(), wake_id) {
                         None => None,
@@ -4732,7 +4734,7 @@ impl Engine {
                 self.st.lock().unwrap().dialog_profile_id.clone().unwrap_or_else(|| profile.to_owned())
             };
             failure = self.converse(CHAT_AGAIN.into(), false, false, true, vec![], vec![], vec![], Instant::now(), 1.0, None,
-                phrase.to_owned(), Some(profile), false, None);
+                phrase.to_owned(), Some(profile), false, None, None);
         }
         if self.chat.finish() {
             log::info!("режим общения: закончен");
@@ -5943,6 +5945,7 @@ impl Engine {
         target_profile_id: Option<String>,
         allow_voice_switch: bool,
         opening: Option<(&PluginOpening, u64)>,
+        transcript: Option<&str>,
     ) -> Option<crate::voice_error::VoiceFailure> {
         let prompt_session = opening.is_some_and(|(o, _)| o.prompt.is_some());
         let s = self.store.get();
@@ -6358,6 +6361,11 @@ impl Engine {
                 let first_whisper = self.ear.lock().unwrap().first(preroll.len());
                 let mut st = self.st.lock().unwrap();
                 st.first_whisper = first_whisper;
+                if transcript.is_some() {
+                    // Первая фраза уже распознана. Не отправляем её хвост на повторное STT.
+                    st.hold.clear();
+                    st.hold_clean.clear();
+                }
                 handoff_initial_audio(
                     &mut st,
                     if p.is_classic() { "classic" } else { &p.engine },
@@ -6449,6 +6457,16 @@ impl Engine {
         }
         let x = sess.clone().unwrap();
         x.dialog().flow.hit(crate::flow::Event::Ready);
+        if let Some(text) = transcript {
+            let valid = source.strip_prefix("plugin:").is_some_and(|id|
+                self.voice_input_profile(id).as_deref() == Some(p.id.as_str())
+                && p.is_classic() && p.effective_stt_engine() == id);
+            if !valid || self.st.lock().unwrap().aborted || !x.submit_transcript(text) {
+                events.ended("error");
+                close(&sess);
+                return None;
+            }
+        }
         let provider_managed = x.dialog().provider_managed;
         let stop_only = prompt_session || provider_managed;
         let _active = (!p.single_reply).then(|| x.dialog().deferred.activate());
@@ -12180,7 +12198,7 @@ return {
             s.active = "main".into();
             Ok(())
         }).unwrap();
-        let start = |id: &str| e.start_voice_turn("plugin:talker", "test".into(), 1.0, None, Some(id.into()), None, None);
+        let start = |id: &str| e.start_voice_turn("plugin:talker", "test".into(), 1.0, None, Some(id.into()), None, None, None);
         assert_eq!(start("deleted"), Err("Профиль ассистента не найден"));
         assert_eq!(start("second"), Err("Профиль ассистента недоступен"));
         assert!(!e.talking());

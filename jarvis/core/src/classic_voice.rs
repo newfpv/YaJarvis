@@ -60,7 +60,7 @@ fn classic_history_keeps_the_latest_messages_per_profile() {
     }
 }
 
-enum Speech { Say(String), Result(crate::deferred::Delivery) }
+enum Speech { Transcript(String), Say(String), Result(crate::deferred::Delivery) }
 pub(super) struct Context {
     host:Arc<Host>,tools:Arc<Tools>,settings:Settings,profile:Profile,instructions:String,phrase:String,
     prompt_access:Option<crate::plugins::dialog_access::PromptAccess>,
@@ -377,6 +377,15 @@ impl Classic {
                     }
                 },
                 Some(message)=messages.recv()=>match message {
+                    Speech::Transcript(text) => {
+                        if phrases != 0 || actor.dialog.stop_requested() || actor.closed.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        phrases = 1;
+                        if actor.streaming_stt { pending_phrase = Some(phrases); }
+                        actor.dialog.working(1);
+                        hearing.spawn(async move { (1, Recognition::Other(Ok(text))) });
+                    }
                     Speech::Result(mut delivery) => {
                         if vad.speaking || !hearing.is_empty() || !tasks.is_empty() || actor.dialog.muted() || actor.prompt_access.is_some()
                             || actor.dialog.stop_requested() || actor.dialog.close_requested() || actor.dialog.close_after_reply_requested() {
@@ -1893,6 +1902,9 @@ impl Session for Classic {
     fn take_audio(&self)->Option<Receiver<Vec<i16>>>{self.audio.lock().unwrap().take()}
     fn rate(&self)->usize{24000}
     fn ready(&self,_:Duration)->Result<(),String>{Ok(())}
+    fn submit_transcript(&self, text: &str) -> bool {
+        self.prompt_access.is_none() && self.say.try_send(Speech::Transcript(text.to_owned())).is_ok()
+    }
     fn say(&self,text:&str)->Result<(),String>{
         if self.prompt_access.is_some() {
             return Err("Команды недоступны в разговоре плагина с инструкциями".into());
@@ -2263,6 +2275,48 @@ pub(crate) fn wav(pcm:&[i16])->Vec<u8>{
         let pcm2=rx.recv_timeout(Duration::from_secs(2)).unwrap();assert_eq!(pcm2.len(),3);
         let items=journal.items(10);assert!(items.iter().any(|t|t.answer=="ответ 2"));
         sess.close();host.stop_all().await;std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(feature="lua")]
+    #[tokio::test(flavor="multi_thread")]
+    async fn voice_input_enters_classic_as_user_without_repeating_stt() {
+        let dir = std::env::temp_dir().join(crate::settings::rand_hex(8));
+        let plugin = dir.join("plugins/voice-test");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("plugin.json"), json!({
+            "id":"voice-test","name":"test","version":"1","kind":"lua","category":"assistant",
+            "main":"main.lua","provides":["stt","llm","tts"]
+        }).to_string()).unwrap();
+        std::fs::write(plugin.join("main.lua"), r#"return {
+            transcribe=function() error("unexpected STT") end,
+            chat=function(req)
+                local last=req.messages[#req.messages]
+                assert(last.role=="user" and last.content=="проверка голоса")
+                return "ответ голосом"
+            end,
+            speak=function(req) return {audio="AQABAA==",rate=16000} end
+        }"#).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        host.load().await;
+        let store = crate::settings::Store::open(dir.join("settings.json")).unwrap();
+        let tools = Arc::new(Tools::new(host.clone(), store));
+        let journal = Arc::new(Journal::default());
+        let profile = Profile { mode:"classic".into(), engine:"classic".into(),
+            stt_engine:"voice-test".into(), llm_engine:"voice-test".into(), llm_model:"m".into(),
+            tts_engine:"voice-test".into(), tts_voice:"v".into(), ..Default::default() };
+        let sess = Classic::open(&tokio::runtime::Handle::current(), host.clone(), tools, journal.clone(),
+            Settings::default(), profile, "inst".into(), "Джарвис".into());
+        let rx = sess.take_audio().unwrap();
+        assert!(sess.submit_transcript("проверка голоса"));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(4)).unwrap().len(), 3);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !journal.items(10).iter().any(|t| t.answer == "ответ голосом") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        sess.close();
+        host.stop_all().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Плагин озвучки отвечает звуком, по которому видно номер запроса; третий запрос не удаётся.

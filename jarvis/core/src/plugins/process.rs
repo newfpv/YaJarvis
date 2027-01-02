@@ -241,6 +241,9 @@ async fn launch_rpc(
     let session = sources.as_ref().map(|s| s.session.clone());
     let mdns = host.upgrade().and_then(|h| h.hooks.mdns.as_ref()?.registration(manifest));
     let registration = mdns.as_ref().map(Arc::downgrade);
+    let voice_input = super::voice_input::declared(manifest)
+        .then(|| Arc::new(super::voice_input::Port::default()));
+    let input_port = voice_input.clone();
     let tap_session = Arc::new(tokio::sync::Mutex::new(None));
     let port = manifest.permissions.iter().any(|p| p == "dialog.complete")
         .then(|| Arc::new(crate::deferred::Port::default()));
@@ -264,11 +267,16 @@ async fn launch_rpc(
                     owner.call(&method, &params)
                 });
             }
+            let input_port = input_port.clone();
             let session = session.clone();
             let callback = callback.clone();
             let (host, m, output_stream, ring, tap_session) = (host.clone(), m.clone(), output_stream.clone(), ring_client.clone(), tap_session.clone());
             Box::pin(async move {
                 let host = host.upgrade().ok_or("Ядро завершилось")?;
+                if method.starts_with("voice_input.") {
+                    let port = input_port.ok_or("permission_denied")?;
+                    return port.call(&host, &m, &method, params);
+                }
                 if method.starts_with("system.source.") {
                     let session = session.ok_or("Нет права system.source")?;
                     return host.source_rpc(&m, &session, &method, params).await;
@@ -289,6 +297,7 @@ async fn launch_rpc(
             && manifest.permissions.iter().any(|p| p == "dialog.rephrase");
         fields.insert("dialog_use_persona".into(), json!(allowed));
         fields.insert("dialog_capture_allowed".into(), json!(capture_allowed));
+        if voice_input.is_some() { fields.insert("voice_input".into(), json!(1)); }
     }
     let init = peer
         .call(
@@ -970,6 +979,18 @@ fn main() -> io::Result<()> {
             assert!(req.contains("\"origin\":\"dial\"") && req.contains("\"percent\":35"));
             changes += 1;
             write(&mut out, &format!(r#"{{"id":{id},"result":true}}"#))?;
+        } else if req.contains("\"method\":\"probe.voice\"") {
+            write(&mut out, r#"{"id":920,"method":"voice_input.open","params":{}}"#)?;
+            let opened = read(&mut input)?;
+            let ok = if let Some((_, rest)) = opened.split_once("\"ticket\":\"") {
+                let ticket = rest.split('"').next().unwrap();
+                let submit = format!(r#"{{"id":921,"method":"voice_input.submit","params":{{"ticket":"{ticket}","text":"test voice"}}}}"#);
+                write(&mut out, &submit)?;
+                let accepted = read(&mut input)?.contains("\"result\":true");
+                write(&mut out, &submit)?;
+                accepted && read(&mut input)?.contains("invalid_ticket")
+            } else { false };
+            write(&mut out, &format!(r#"{{"id":{id},"result":{ok}}}"#))?;
         } else if req.contains("\"method\":\"probe.changes\"") {
             write(&mut out, &format!(r#"{{"id":{id},"result":{changes}}}"#))?;
         } else if req.contains("\"method\":\"probe.mdns\"") {
@@ -1081,7 +1102,11 @@ fn main() -> io::Result<()> {
                 .unwrap()
                 .success()
         );
-        let host = super::super::Host::new(dir.clone(), super::super::Hooks::default());
+        let host = super::super::Host::new(dir.clone(), super::super::Hooks {
+            voice_profile: Box::new(|_| Some("active".into())),
+            voice_submit: Box::new(|id, profile, text| Ok(id == "fixture2" && profile == "active" && text == "test voice")),
+            ..Default::default()
+        });
         let manifest = Manifest {
             id: "fixture2".into(),
             api: 2,
@@ -1094,6 +1119,14 @@ fn main() -> io::Result<()> {
             .unwrap();
         assert!(process.running());
         assert_eq!(process.request("probe.source", Value::Null, Duration::from_secs(3)).await.unwrap(), false);
+        assert_eq!(process.request("probe.voice", Value::Null, Duration::from_secs(3)).await.unwrap(), false);
+        let mut voice = manifest.clone();
+        voice.kind = "rust".into();
+        voice.provides = vec!["voice_input".into(), "stt".into()];
+        voice.permissions = vec!["dialog".into(), "dialog.listen".into(), "voice_input".into()];
+        let input = Process::start(&voice, &dir, Arc::downgrade(&host), json!({}), Map::new()).await.unwrap();
+        assert_eq!(input.request("probe.voice", Value::Null, Duration::from_secs(3)).await.unwrap(), true);
+        input.stop().await;
         assert_eq!(process.tools()[0]["name"], "ask_core");
         let reply = process
             .request("tool", json!({"name": "ask_core", "arguments": {}, "caller": "x"}), Duration::from_secs(5))

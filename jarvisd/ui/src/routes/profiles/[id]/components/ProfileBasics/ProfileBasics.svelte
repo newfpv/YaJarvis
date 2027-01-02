@@ -79,14 +79,15 @@
         label: "Алиса",
         tag: "",
         available: Boolean(standalone?.alice_wake_available),
-        needStandalone: !standalone?.vqe_socket,
+        needStandalone: !standalone?.alice_word_free,
       },
       {
         value: "yandex",
         label: "Яндекс",
         tag: "",
         available: Boolean(standalone?.yandex_wake_available),
-        needStandalone: !standalone?.vqe_socket,
+        needStandalone: false,
+        besideAlice: !standalone?.alice_word_free,
       },
       ...customList.map((wp) => ({
         value: "profile:" + wp.id,
@@ -190,7 +191,9 @@
               {:else if !opt.available}
                 <span class={styles.wakeNote}>Модель не найдена на этой прошивке</span>
               {:else if opt.needStandalone}
-                <span class={styles.wakeNote}>Нужен «Режим без Алисы» в разделе «Алиса и Джарвис»</span>
+                <span class={styles.wakeNote}>Сейчас на это слово отвечает сама Алиса. Чтобы его получил Джарвис, сначала выберите «Отвечает только „Джарвис“» в разделе «Алиса и Джарвис»</span>
+              {:else if opt.besideAlice}
+                <span class={styles.wakeNote}>Сама Алиса должна откликаться на «Алиса»: приложение «Дом с Алисой», «Ассистент», «Откликаться на имя»</span>
               {:else if opt.value.startsWith("profile:") && !wakeTraining}
                 <span class={styles.wakeNote}>Включите плагин «Обучение слова», чтобы фраза работала</span>
               {/if}
@@ -204,7 +207,7 @@
         {/each}
       </div>
       {#if wakeOptions.some((opt) => opt.checked && opt.needStandalone)}
-        <small class="muted">Включите «Режим без Алисы» в разделе «Алиса и Джарвис» и перезагрузите станцию, чтобы слово запускало выбранного ассистента.</small>
+        <small class="muted">Чтобы слово запускало выбранного ассистента, выберите «Отвечает только „Джарвис“» в разделе «Алиса и Джарвис» или включите там «Режим без Алисы» и перезагрузите станцию, если она попросит.</small>
       {:else if wakeTraining}
         <small class="muted">Свои слова можно записать и обучить в разделе <a href="/plugins/training">Обучение слова</a>.</small>
       {:else}

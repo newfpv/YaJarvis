@@ -1250,6 +1250,9 @@ pub struct Settings {
     /// Рядом с Алисой искать имя в тех же трёх каналах, что и она.
     #[serde(default)]
     pub alice_wake_channels: bool,
+    /// Алиса не получает звук микрофонов, но её службы и хаб умного дома работают.
+    #[serde(default)]
+    pub alice_deaf: bool,
     pub smart_volume: bool,
     /// Умная громкость колонки как у Алисы: при активации подстроить громкость под шум в комнате.
     #[serde(default)]
@@ -1504,6 +1507,7 @@ impl Default for Settings {
             mic_boost_db: MIC_BOOST_DB.0,
             echo_raw_mic: false,
             alice_wake_channels: false,
+            alice_deaf: false,
             mic_gain_db: 0,
             smart_volume: true,
             smart_speaker_volume: false,
@@ -1729,6 +1733,52 @@ impl Settings {
             .iter()
             .find(|p| p.wake_words.iter().any(|w| w == key))
             .cloned()
+    }
+
+    /// Кто на что отзывается, одним словом для панели. Свой набор слов — `custom`.
+    pub fn names_mode(&self) -> &'static str {
+        let has = |word| self.has_profile_wake(word);
+        let named = has("jarvis") || self.has_own_wake_word();
+        match (self.alice_deaf, has("yandex"), has("alice")) {
+            _ if !named => "custom",
+            (false, true, _) => "together",
+            (false, false, _) => "separate",
+            (true, false, false) => "jarvis",
+            (true, ..) => "custom",
+        }
+    }
+
+    fn has_own_wake_word(&self) -> bool {
+        self.profiles.iter().any(|p| p.wake_words.iter().any(|w| w.starts_with("profile:")))
+    }
+
+    /// Раздать имена: `separate` — «Алиса» у Алисы, «Джарвис» у Джарвиса; `together` — у Джарвиса ещё
+    /// и «Яндекс»; `jarvis` — только «Джарвис», а Алиса не слышит.
+    pub fn set_names_mode(&mut self, mode: &str) -> bool {
+        if !["separate", "together", "jarvis"].contains(&mode) {
+            return false;
+        }
+        self.alice_deaf = mode == "jarvis";
+        let active = self.active_profile_ref().map(|p| p.id.clone()).unwrap_or_default();
+        if !self.has_profile_wake("jarvis") && !self.has_own_wake_word() {
+            self.give_wake_word(&active, "jarvis");
+        }
+        let owner = self.profile_for_wake("jarvis").map_or(active, |p| p.id);
+        for p in &mut self.profiles {
+            p.wake_words.retain(|w| w != "alice" && (mode == "together" || w != "yandex"));
+        }
+        if mode == "together" {
+            self.give_wake_word(&owner, "yandex");
+        }
+        true
+    }
+
+    fn give_wake_word(&mut self, id: &str, word: &str) {
+        if !self.has_profile_wake(word)
+            && let Some(p) = self.profiles.iter_mut().find(|p| p.id == id)
+        {
+            p.wake_words.push(word.into());
+        }
     }
 
     pub fn has_profile_wake(&self, wake_key: &str) -> bool {
@@ -1963,6 +2013,7 @@ struct Hot {
     whisper_reply: AtomicBool,
     echo_raw_mic: AtomicBool,
     alice_wake_channels: AtomicBool,
+    alice_deaf: AtomicBool,
     mic_boost_db: AtomicI64,
     mic_gain_db: AtomicI64,
     wake_sensitivity: AtomicI64,
@@ -1994,6 +2045,7 @@ impl Hot {
             whisper_reply: AtomicBool::new(s.whisper_reply),
             echo_raw_mic: AtomicBool::new(s.echo_raw_mic),
             alice_wake_channels: AtomicBool::new(s.alice_wake_channels),
+            alice_deaf: AtomicBool::new(s.alice_deaf),
             mic_boost_db: AtomicI64::new(s.mic_boost_db),
             mic_gain_db: AtomicI64::new(s.mic_gain_db),
             wake_sensitivity: AtomicI64::new(s.wake_sensitivity),
@@ -2017,6 +2069,7 @@ impl Hot {
         self.whisper_reply.store(s.whisper_reply, Ordering::Relaxed);
         self.echo_raw_mic.store(s.echo_raw_mic, Ordering::Relaxed);
         self.alice_wake_channels.store(s.alice_wake_channels, Ordering::Relaxed);
+        self.alice_deaf.store(s.alice_deaf, Ordering::Relaxed);
         self.mic_boost_db.store(s.mic_boost_db, Ordering::Relaxed);
         self.mic_gain_db.store(s.mic_gain_db, Ordering::Relaxed);
         self.wake_sensitivity.store(s.wake_sensitivity, Ordering::Relaxed);
@@ -2087,6 +2140,7 @@ impl Store {
     pub fn whisper_reply(&self) -> bool { self.hot.whisper_reply.load(Ordering::Relaxed) }
     pub fn echo_raw_mic(&self) -> bool { self.hot.echo_raw_mic.load(Ordering::Relaxed) }
     pub fn alice_wake_channels(&self) -> bool { self.hot.alice_wake_channels.load(Ordering::Relaxed) }
+    pub fn alice_deaf(&self) -> bool { self.hot.alice_deaf.load(Ordering::Relaxed) }
     pub fn mic_boost_db(&self) -> i64 { self.hot.mic_boost_db.load(Ordering::Relaxed) }
     pub fn mic_gain_db(&self) -> i64 { self.hot.mic_gain_db.load(Ordering::Relaxed) }
     /// Стандартная тема панели — ответ голосом. Свои темы остаются в списке.

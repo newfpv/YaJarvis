@@ -51,6 +51,9 @@ impl Drop for Lifetime {
 }
 
 impl Session {
+    // Every Lua VM and RPC connection gets its own identity, even without LED access.
+    pub(super) fn runtime_id(&self) -> u64 { self.owner }
+
     pub fn close(&self) {
         if !self.permitted {
             return;

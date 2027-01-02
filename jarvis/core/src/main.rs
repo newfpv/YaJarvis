@@ -511,7 +511,8 @@ fn info(store: &settings::Store) -> Value {
                "model": hardware::station_model().id, "assistant": p.name, "voice_command_profile": true,
                "dialog_prompt": true, "dialog_prompt_options": true, "dialog_listen_profile": true,
                "dialog_rephrase": true, "dialog_rephrase_profile": true,
-               "dialog_cancel_announcement": true, "profiles_list": true, "journal_append": true, "notify": true})
+               "dialog_cancel_announcement": true, "dialog_capture": true,
+               "profiles_list": true, "journal_append": true, "notify": true})
     })
 }
 

@@ -15,6 +15,7 @@ pub struct Official {
     has_settings: bool,
     api: i64,
     runtime: tokio::runtime::Handle,
+    pub(super) runtime_id: u64,
     system_events: Arc<tokio::sync::Semaphore>,
 }
 
@@ -62,6 +63,9 @@ impl Official {
         let exit_manifest = manifest.clone();
         let output_stream = Arc::new(tokio::sync::Mutex::new(None));
         let api = manifest.api;
+        let ring = super::ring::Lifetime::new(api == 2 && manifest.permissions.iter().any(|p| p == super::ring::PERMISSION));
+        let client = ring.0.clone();
+        let runtime_id = client.runtime_id();
         let sources = super::sources::Lifetime::new(&manifest, host.clone());
         let session = sources.as_ref().map(|s| s.session.clone());
         let mdns = host.upgrade().and_then(|h| h.hooks.mdns.as_ref()?.registration(&manifest));
@@ -74,6 +78,7 @@ impl Official {
                 let manifest = manifest.clone();
                 let output_stream = output_stream.clone();
                 let session = session.clone();
+                let ring = client.clone();
                 let registration = registration.clone();
                 Box::pin(async move {
                     let host = host.upgrade().ok_or("Ядро завершилось")?;
@@ -106,7 +111,7 @@ impl Official {
                         {
                             manifest.provides.push("music".into());
                         }
-                        return host.plugin_rpc_with_pcm(&manifest, Some(&output_stream), &method, params).await;
+                        return host.plugin_rpc_with_runtime(&manifest, Some(&output_stream), Some(&ring), None, &method, params).await;
                     }
                     if (manifest.id == "youtube" || manifest.provides("music")) && method == "music.pcm" {
                         let mut stream = output_stream.lock().await;
@@ -139,10 +144,12 @@ impl Official {
             group.kill();
             link.close();
             // The registry can outlive a crashed process.
+            drop(ring);
             drop(sources);
             drop(mdns);
             done.send_replace(true);
             if let Some(host) = exit_host.upgrade() {
+                host.clear_runtime_capture(runtime_id);
                 host.refresh_wake_training();
                 if exit_manifest.provides("vpn") {
                     host.vpn_changed.notify_one();
@@ -166,6 +173,7 @@ impl Official {
                 has_settings,
                 api,
                 runtime: tokio::runtime::Handle::current(),
+                runtime_id,
                 system_events: Arc::new(tokio::sync::Semaphore::new(4)),
             })),
             _ => {

@@ -624,6 +624,12 @@ impl Host {
             {
                 st.dialog_tools_allowed = false;
             }
+            if !had || source == "file" || !st.source.eq_ignore_ascii_case(source)
+                || !previous.as_ref().is_some_and(|(prior, _)| prior.permissions.iter().any(|p| p == "dialog.capture"))
+                || !m.permissions.iter().any(|p| p == "dialog.capture")
+            {
+                st.dialog_capture_allowed = false;
+            }
             let prior_source = std::mem::replace(&mut st.source, source.into());
             st.official = official;
             st.installed_at = super::now_rfc3339();

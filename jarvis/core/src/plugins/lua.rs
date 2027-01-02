@@ -42,7 +42,7 @@ pub struct Script {
     events: bool,
     status: Arc<Mutex<String>>,
     stopped: Arc<AtomicBool>,
-    ring: Arc<super::ring::Session>,
+    pub(super) ring: Arc<super::ring::Session>,
     audio: Option<Arc<crate::mp3_stream::Mp3StreamPlayer>>,
     /// Закрывается, когда поток плагина завершился: после stop() таймеры уже ничего не пишут.
     exited: Mutex<Option<oneshot::Receiver<()>>>,
@@ -294,7 +294,10 @@ impl Vm {
         }
         let commands = exports.get::<Option<Function>>("command")?.is_some();
         let voice_command = exports.get::<Option<Function>>("voice_command")?.is_some();
-        if voice_command != (!m.wake_phrase.is_empty() || !m.command_prefixes.is_empty()) {
+        let wants_voice_route = !m.wake_phrase.is_empty()
+            || !m.command_prefixes.is_empty()
+            || m.permissions.iter().any(|p| p == "dialog.capture");
+        if voice_command != wants_voice_route {
             return Err(mlua::Error::external("Для голосового маршрута нужна функция voice_command"));
         }
         if (commands || voice_command) && !m.permissions.iter().any(|p| p == "commands") {

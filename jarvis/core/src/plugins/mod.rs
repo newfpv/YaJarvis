@@ -907,6 +907,8 @@ pub struct PluginState {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dialog_tools_allowed: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dialog_capture_allowed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dialog_prompt_allowed: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub dialog_start_allowed: bool,
@@ -935,7 +937,7 @@ pub struct PluginState {
 
 impl Default for PluginState {
     fn default() -> Self {
-        PluginState { dialog_memory_allowed: false, dialog_tools_allowed: false, dialog_prompt_allowed: false, dialog_start_allowed: false, approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), auto_update: false, access_note: String::new(), verified: String::new(), settings: Map::new() }
+        PluginState { dialog_memory_allowed: false, dialog_tools_allowed: false, dialog_capture_allowed: false, dialog_prompt_allowed: false, dialog_start_allowed: false, approved_prefixes: Vec::new(), wake_access: None, removed: false, enabled: true, source: "file".into(), official: false, installed_at: now_rfc3339(), auto_update: false, access_note: String::new(), verified: String::new(), settings: Map::new() }
     }
 }
 
@@ -1391,6 +1393,7 @@ pub struct Plugin {
 
 #[derive(Default)]
 pub struct Inner {
+    capture: Option<Arc<dialog_access::CaptureLease>>,
     pub plugins: BTreeMap<String, Plugin>,
     pub state: BTreeMap<String, PluginState>,
 }
@@ -1960,6 +1963,9 @@ impl Host {
                 None => (None, None),
             };
             self.sync_wake_training(&g);
+            if g.capture.as_ref().is_some_and(|c| c.plugin == id) {
+                g.capture = None;
+            }
             (rt, music_manifest, vpn)
         };
         if let Some(rt) = rt {
@@ -3048,6 +3054,7 @@ impl Host {
                 o.insert("dialog_prompt_allowed".into(), st.dialog_prompt_allowed.into());
                 o.insert("dialog_memory_allowed".into(), st.dialog_memory_allowed.into());
                 o.insert("dialog_tools_allowed".into(), st.dialog_tools_allowed.into());
+                o.insert("dialog_capture_allowed".into(), st.dialog_capture_allowed.into());
                 o.insert("running".into(), rt.as_ref().is_some_and(Runtime::running).into());
                 o.insert("auto_update".into(), st.auto_update.into());
                 if !st.access_note.is_empty() {

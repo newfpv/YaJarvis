@@ -437,6 +437,18 @@ impl Host {
                 };
                 self.append_journal(m, text, label).map(|id| json!({"ok": true, "id": id}))
             }
+            "dialog.capture" if has("dialog.capture") && has("commands") => {
+                let id = params["id"].as_str().ok_or("Нужен строковый id захвата")?;
+                let timeout_s = params["timeout_s"].as_u64().ok_or("Нужен целый timeout_s")?;
+                self.dialog_capture(&m.id, ring.map_or(0, |r| r.runtime_id()), id, timeout_s).map(Value::Bool)
+            }
+            "dialog.release" if has("dialog.capture") && has("commands") => {
+                let id = match params.get("id") {
+                    None | Some(Value::Null) => None,
+                    Some(v) => Some(v.as_str().ok_or("id должен быть строкой")?),
+                };
+                Ok(Value::Bool(self.dialog_release(&m.id, ring.map_or(0, |r| r.runtime_id()), id)))
+            }
             "network" if has("network") => Ok((self.hooks.network)(&m.id)),
             "realtime.event" if m.provides("realtime") => {
                 crate::plugin_voice::on_event(&m.id, params);
@@ -768,6 +780,24 @@ mod tests {
         args["use_persona"] = json!(false);
         args["profile"] = json!("");
         assert!(host.plugin_rpc(&m, method, args).await.is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn capture_rpc_requires_permissions_and_valid_arguments() {
+        let dir = std::env::temp_dir().join(format!("jarvis-capture-rpc-{}", crate::settings::rand_hex(8)));
+        let host = Host::new(dir.clone(), super::super::Hooks::default());
+        let mut m = Manifest { id: "game".into(), permissions: vec!["commands".into()], ..Default::default() };
+        assert!(host.plugin_rpc(&m, "dialog.capture", json!({"id":"c1","timeout_s":30})).await.is_err());
+        m.permissions.push("dialog.capture".into());
+        assert!(host.plugin_rpc(&m, "dialog.capture", json!({"id":"","timeout_s":30})).await.is_err());
+        assert!(host.plugin_rpc(&m, "dialog.capture", json!({"id":"c1","timeout_s":0})).await.is_err());
+        assert!(host.plugin_rpc(&m, "dialog.capture", json!({"id":"c1","timeout_s":301})).await.is_err());
+        // Без согласия владельца возвращается false, без ошибки протокола.
+        assert_eq!(host.plugin_rpc(&m, "dialog.capture", json!({"id":"c1","timeout_s":30})).await, Ok(json!(false)));
+        assert_eq!(host.plugin_rpc(&m, "dialog.release", json!({"id":"c1"})).await, Ok(json!(true)));
+        assert_eq!(host.plugin_rpc(&m, "dialog.release", Value::Null).await, Ok(json!(true)));
+        assert!(host.plugin_rpc(&m, "dialog.release", json!({"id":123})).await.is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

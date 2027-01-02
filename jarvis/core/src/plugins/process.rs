@@ -247,6 +247,7 @@ async fn launch_rpc(
     let callback = port.as_ref().map(Arc::downgrade);
     let streams = manifest.provides("llm_stream").then(|| Arc::new(super::llm_stream::Streams::default()));
     let deltas = streams.clone();
+    let capture_allowed = host.upgrade().is_some_and(|h| h.dialog_capture_allowed(&manifest.id));
     let peer = Peer::open(
         output,
         input,
@@ -287,6 +288,7 @@ async fn launch_rpc(
         let allowed = manifest.permissions.iter().any(|p| p == "dialog.persona")
             && manifest.permissions.iter().any(|p| p == "dialog.rephrase");
         fields.insert("dialog_use_persona".into(), json!(allowed));
+        fields.insert("dialog_capture_allowed".into(), json!(capture_allowed));
     }
     let init = peer
         .call(
@@ -524,6 +526,9 @@ impl Process {
                 resources.sources.take();
                 resources.mdns.take();
                 *supervised.lock().unwrap() = None;
+                if let Some(owner) = host.upgrade() {
+                    owner.clear_runtime_capture(resources.ring.0.runtime_id());
+                }
                 if stop_requested {
                     let _ = peer.call("shutdown", Value::Null, Duration::from_millis(600)).await;
                     peer.close();
@@ -997,6 +1002,20 @@ fn main() -> io::Result<()> {
             write(&mut out, r#"{"id":908,"method":"audio.tap.route","params":{"voice":{"local":false,"tap":true}}}"#)?;
             let reply = read(&mut input)?;
             write(&mut out, &format!(r#"{{"id":{id},"result":{reply}}}"#))?;
+        } else if req.contains("\"method\":\"probe.capture\"") {
+            write(&mut out, r#"{"id":914,"method":"dialog.capture","params":{"id":"round","timeout_s":60}}"#)?;
+            let ok = read(&mut input)?.contains("\"result\":true");
+            write(&mut out, &format!(r#"{{"id":{id},"result":{ok}}}"#))?;
+        } else if req.contains("\"method\":\"voice.command\"") {
+            assert!(req.contains("\"capture_id\":\"round\""));
+            if req.contains("delay") {
+                std::fs::write("in-flight", "")?;
+                for _ in 0..500 {
+                    if std::path::Path::new("continue").exists() { break; }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+            write(&mut out, &format!(r#"{{"id":{id},"result":{{"status":"handled","answer":"ok"}}}}"#))?;
         } else if req.contains("\"method\":\"probe.exit\"") {
             return Ok(());
         } else if req.contains("\"method\":\"audio.outputs\"") {
@@ -1125,6 +1144,7 @@ fn main() -> io::Result<()> {
 
         #[cfg(unix)]
         audio_bridge_lifetime(&dir, manifest.clone()).await;
+        capture_lifetime(&dir, manifest.clone()).await;
         mdns_lifetime(&dir, manifest.clone()).await;
         source_lifetime(&dir, manifest.clone()).await;
         volume_event_delivery(&dir, manifest.clone()).await;
@@ -1170,6 +1190,63 @@ fn main() -> io::Result<()> {
         assert_eq!(tap::voice_route(AudioRole::Voice), tap::ChannelRoute::default());
         process.stop().await;
         assert!(host.audio_outputs_peer().is_none());
+    }
+
+    async fn capture_lifetime(dir: &Path, mut manifest: Manifest) {
+        use super::super::{Hooks, Host, Plugin, PluginState, Runtime};
+        let host = Host::new(dir.into(), Hooks::default());
+        let wait = Duration::from_secs(8);
+        manifest.kind = "rust".into();
+        manifest.permissions = vec!["commands".into(), "dialog.capture".into()];
+        let id = &manifest.id;
+        let process = Process::start(&manifest, dir, Arc::downgrade(&host), Value::Null, Map::new()).await.unwrap();
+        {
+            let mut g = host.inner.lock().unwrap();
+            g.state.insert(id.clone(), PluginState::default());
+            g.plugins.insert(id.clone(), Plugin {
+                manifest: manifest.clone(), dir: dir.into(), rt: Some(Runtime::Process(process.clone())), err: String::new(),
+            });
+        }
+        let take = || process.request("probe.capture", Value::Null, wait);
+        assert_eq!(take().await.unwrap(), false);
+        host.set_dialog_capture_allowed(id, true).unwrap();
+        assert_eq!(take().await.unwrap(), true);
+        let old = process.peer().unwrap().1.runtime_id();
+        assert_eq!(host.voice_captured_command("ход", "profile").await, Some((id.clone(), "ok".into())));
+        assert!(process.request("probe.exit", Value::Null, wait).await.is_err());
+        // No intervening voice command while the supervisor replaces the process.
+        tokio::time::timeout(wait, async {
+            while !process.peer().is_some_and(|(p, s)| s.runtime_id() != old && p.running()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert!(host.inner.lock().unwrap().capture.is_none());
+        assert!(host.voice_captured_command("ход", "profile").await.is_none());
+        assert!(!host.dialog_capture(id, old, "round", 60).unwrap());
+        assert_eq!(take().await.unwrap(), true);
+        host.dialog_release(id, old, None);
+        assert!(host.voice_captured_command("ход", "profile").await.is_some());
+
+        let pending = {
+            let h = host.clone();
+            tokio::spawn(async move { h.voice_captured_command("delay", "profile").await })
+        };
+        let data = dir.join("data");
+        tokio::time::timeout(wait, async {
+            while !data.join("in-flight").exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        // Reacquiring even the very same id cannot authorize the stale reply.
+        host.set_dialog_capture_allowed(id, false).unwrap();
+        host.set_dialog_capture_allowed(id, true).unwrap();
+        let now = process.peer().unwrap().1.runtime_id();
+        assert!(host.dialog_capture(id, now, "round", 60).unwrap());
+        std::fs::write(data.join("continue"), "").unwrap();
+        assert!(pending.await.unwrap().is_none());
+        assert!(host.voice_captured_command("ход", "profile").await.is_some());
+        host.stop(id).await;
+        assert!(host.inner.lock().unwrap().capture.is_none());
     }
 
     async fn mdns_lifetime(dir: &Path, mut manifest: Manifest) {

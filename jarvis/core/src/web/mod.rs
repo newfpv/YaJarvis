@@ -320,6 +320,7 @@ pub fn router(app: App) -> Router {
         .route("/api/plugins/{id}/dialog-prompt-access", post(plugins::dialog_prompt_access))
         .route("/api/plugins/{id}/dialog-memory-access", post(plugins::dialog_memory_access))
         .route("/api/plugins/{id}/dialog-tools-access", post(plugins::dialog_tools_access))
+        .route("/api/plugins/{id}/dialog-capture-access", post(plugins::dialog_capture_access))
         .route("/api/plugins/{id}/enable", post(plugins::enable))
         .route("/api/plugins/{id}/actions/{action}", post(plugins::card_action).layer(DefaultBodyLimit::max(8192)))
         .route("/api/plugins/{id}/settings", post(plugins::settings))

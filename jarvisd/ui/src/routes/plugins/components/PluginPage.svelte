@@ -39,6 +39,7 @@
   let has = $derived((right) => !!installed.permissions?.includes(right));
   let startsDialog = $derived((has("dialog.start") && (installed.kind === "lua" || rust2))
     || (rust2 && has("dialog") && has("dialog.listen")));
+  let capturesDialog = $derived((installed.kind === "lua" || rust2) && has("dialog.capture") && has("commands"));
   let verifiedLabel = $derived(
     installed.official ? ""
     : installed.verified === "sha256sums" ? "проверен SHA256SUMS"
@@ -189,6 +190,15 @@
           </div>
         {/if}
       {/if}
+    {/if}
+    {#if capturesDialog}
+      <div class="f">
+        <label for="plugin-dialog-capture">Временный приоритет голосовых команд</label>
+        <SettingSelect id="plugin-dialog-capture" label="Разрешить временный приоритет голосовых команд"
+          value={!!installed.dialog_capture_allowed} onchange={(next) => setDialogAccess("capture", next)}
+          disabled={changingDialogAccess || (!installed.enabled && !installed.dialog_capture_allowed)} />
+        <small>Во время своего сценария плагин сможет получать ваши фразы раньше основного ассистента. Системное «стоп» всегда главнее, а посторонние фразы вернутся ассистенту.</small>
+      </div>
     {/if}
     {#if plHasUpdate(installed, update)}
       {#key installed.id + installed.version}<PluginNotes id={installed.id} {source} />{/key}

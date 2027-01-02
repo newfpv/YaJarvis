@@ -6,10 +6,50 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::Receiver,
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError},
     },
     time::{Duration, Instant},
 };
+
+// Only count frames successfully sent, including one between recv and cut_output.
+// The producer serializes interruption and new audio under the same lock.
+#[derive(Default)]
+pub(crate) struct ReplyAudio {
+    pub(crate) tx: Option<SyncSender<Vec<i16>>>,
+    pub(crate) queued: usize,
+    pub(crate) cut: Option<usize>,
+}
+
+impl ReplyAudio {
+    pub(crate) fn send(&mut self, pcm: Vec<i16>) -> Result<(), TrySendError<Vec<i16>>> {
+        if let Some(tx) = &self.tx {
+            tx.try_send(pcm)?;
+            self.queued += 1;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn interrupt(&mut self) {
+        // Даже при пустом канале у динамика ещё может оставаться звук.
+        self.cut = Some(self.queued);
+    }
+
+    pub(crate) fn consume(&mut self, out: &Receiver<Vec<i16>>, frame: &mut Result<Vec<i16>, RecvTimeoutError>) -> bool {
+        if frame.is_ok() {
+            self.queued -= 1;
+        }
+        let Some(mut pending) = self.cut.take() else { return false };
+        if pending > 0 && frame.is_ok() {
+            *frame = Err(RecvTimeoutError::Timeout);
+            pending -= 1;
+        }
+        while pending > 0 && out.try_recv().is_ok() {
+            pending -= 1;
+            self.queued -= 1;
+        }
+        true
+    }
+}
 
 /// Открытый голосовой разговор с моделью. Микрофон — в feed, голос модели — из канала take_audio.
 pub trait Session: Send + Sync {

@@ -6,7 +6,7 @@ pub(crate) mod home;
 use crate::{
     journal::Journal,
     plugins::{BoxFut, Host, Runtime, dialog_access::PromptAccess},
-    session::{Dialog, Session, queue_mic, take_mic},
+    session::{Dialog, ReplyAudio, Session, queue_mic, take_mic},
     settings::{BACKEND_MODELS, Profile},
     tools::Tools,
 };
@@ -485,46 +485,6 @@ impl ChatGptSession {
         }
         let from = lines.len().saturating_sub(20);
         format!("Разговор до этого (для контекста):\n{}\n\n{TASK_MARK}{task}", lines[from..].join("\n"))
-    }
-}
-
-// Доставка PCM и speech_started упорядочена в модуле RTC. Считаем только
-// успешно переданные кадры, включая кадр между recv и cut_output.
-#[derive(Default)]
-struct ReplyAudio {
-    tx: Option<SyncSender<Vec<i16>>>,
-    queued: usize,
-    cut: Option<usize>,
-}
-
-impl ReplyAudio {
-    fn send(&mut self, pcm: Vec<i16>) -> Result<(), TrySendError<Vec<i16>>> {
-        if let Some(tx) = &self.tx {
-            tx.try_send(pcm)?;
-            self.queued += 1;
-        }
-        Ok(())
-    }
-
-    fn interrupt(&mut self) {
-        // Даже при пустом канале у динамика ещё может оставаться звук.
-        self.cut = Some(self.queued);
-    }
-
-    fn consume(&mut self, out: &Receiver<Vec<i16>>, frame: &mut Result<Vec<i16>, RecvTimeoutError>) -> bool {
-        if frame.is_ok() {
-            self.queued -= 1;
-        }
-        let Some(mut pending) = self.cut.take() else { return false };
-        if pending > 0 && frame.is_ok() {
-            *frame = Err(RecvTimeoutError::Timeout);
-            pending -= 1;
-        }
-        while pending > 0 && out.try_recv().is_ok() {
-            pending -= 1;
-            self.queued -= 1;
-        }
-        true
     }
 }
 

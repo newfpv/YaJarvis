@@ -2,7 +2,7 @@ use crate::{
     gemini_pool::{GeminiPool, effective_keys, now_unix, selected_live_models},
     journal::Journal,
     plugins::{Host, Runtime, dialog_access::PromptAccess},
-    session::{Dialog, Session, queue_mic, take_mic},
+    session::{Dialog, ReplyAudio, Session, queue_mic, take_mic},
     settings::{Profile, Settings, Store},
     tools::Tools,
     voice_error::{Stage, VoiceFailure, classify},
@@ -132,7 +132,7 @@ pub struct Voice {
     dialog: Arc<Dialog>,
     rt: tokio::runtime::Handle,
     pending: Mutex<Vec<i16>>,
-    output: Mutex<Option<SyncSender<Vec<i16>>>>,
+    output: Mutex<ReplyAudio>,
     audio: Mutex<Option<Receiver<Vec<i16>>>>,
     ready: Mutex<Option<Receiver<Result<(), String>>>>,
     commands: tokio::sync::mpsc::Sender<String>,
@@ -321,7 +321,7 @@ impl Voice {
             dialog: Arc::new(dialog),
             rt: rt.clone(),
             pending: Mutex::default(),
-            output: Mutex::new(Some(tx)),
+            output: Mutex::new(ReplyAudio { tx: Some(tx), ..Default::default() }),
             audio: Mutex::new(Some(rx)),
             ready: Mutex::new(Some(ready_rx)),
             commands,
@@ -355,7 +355,7 @@ impl Voice {
                     run.dialog.finish_turn(&error);
                 }
             }
-            run.output.lock().unwrap().take();
+            run.output.lock().unwrap().tx.take();
             if let Some(access) = &run.prompt_access { access.close(); }
             run.cancelled.store(true, Ordering::SeqCst);
         });
@@ -915,6 +915,7 @@ impl Voice {
         let mut up = jarvis_dsp::audio::Upsampler::new(3);
         let mut phase = 0;
         let mut speaking = false;
+        let mut replies = LiveReplies::default();
         let mut gemini_turn_id = 0i64;
         let mut gemini_turn_grounded = false;
         let mut gemini_turn_interrupted = false;
@@ -1165,11 +1166,11 @@ impl Voice {
                             _ => {}
                         }
                     }
-                    if kind == "input_audio_buffer.speech_started" {
+                    if self.speech_started(kind, &mut replies) {
                         diag.speech_started += 1;
-                        self.dialog.confirmed_speech(std::time::Instant::now());
+                        if self.id == "openai" { speaking = false; }
                     }
-                    if should_interrupt_on_event(kind, speaking, &event) {
+                    if self.id != "openai" && should_interrupt_on_event(kind, speaking, &event) {
                         if self.prompt_access.is_none() {
                             log::info!("{}: сервер оборвал ответ ({})", self.id, if kind.is_empty() { "interrupted" } else { kind });
                         }
@@ -1206,8 +1207,10 @@ impl Voice {
                     }
                     if ["session.output_audio.delta", "response.audio.delta", "response.output_audio.delta"].contains(&kind) {
                         diag.audio_chunks += 1;
-                        self.audio(event["delta"].as_str().unwrap_or("")).await?;
-                        speaking = true;
+                        if self.id != "openai" || replies.accept(response_id(&event)) {
+                            self.audio(event["delta"].as_str().unwrap_or("")).await?;
+                            speaking = true;
+                        }
                     }
                     if let Some(content) = event.get("serverContent") {
                         if let Some(text) = content.pointer("/inputTranscription/text").and_then(Value::as_str) {
@@ -1464,6 +1467,21 @@ impl Voice {
         }
     }
 
+    fn speech_started(&self, kind: &str, replies: &mut LiveReplies) -> bool {
+        if kind != "input_audio_buffer.speech_started"
+            && !(self.id == "openai" && kind == "session.input_audio.speech_started")
+        {
+            return false;
+        }
+        self.dialog.confirmed_speech(std::time::Instant::now());
+        // Audio and speech events come from the same socket task. response.done
+        // can precede playback by seconds. Do not drain frames from the next reply.
+        if self.id == "openai" && replies.interrupt() {
+            self.output.lock().unwrap().interrupt();
+        }
+        true
+    }
+
     fn finish_gemini_audio(&self) -> bool {
         std::mem::take(&mut *self.gemini_audio.lock().unwrap()) == GeminiAudio::Discarding
     }
@@ -1491,7 +1509,7 @@ impl Voice {
         if self.id != "openai" || live_audio_active(&bytes) {
             self.dialog.heard_voice();
         }
-        let output = self.output.lock().unwrap().clone();
+        let output = self.output.lock().unwrap().tx.clone();
         if let Some(output) = output {
             for bytes in bytes.chunks(2400) {
                 let mut pcm = bytes
@@ -1512,6 +1530,8 @@ impl Voice {
                         }
                         *state = GeminiAudio::Streaming;
                         output.try_send(pcm)
+                    } else if self.id == "openai" {
+                        self.output.lock().unwrap().send(pcm)
                     } else {
                         output.try_send(pcm)
                     };
@@ -1526,6 +1546,38 @@ impl Voice {
             }
         }
         Ok(())
+    }
+}
+
+// Only labelled audio can be rejected as a late retransmission. An unlabelled
+// delta may start a new reply immediately, with no silent gap or response.created.
+#[derive(Default)]
+struct LiveReplies {
+    active: bool,
+    current: Option<String>,
+    cancelled: std::collections::VecDeque<String>,
+}
+
+impl LiveReplies {
+    fn accept(&mut self, id: Option<&str>) -> bool {
+        // Keep identifiers bounded even if a custom endpoint sends a large value.
+        let id = id.filter(|id| !id.is_empty() && id.len() <= 256);
+        if id.is_some_and(|id| self.cancelled.iter().any(|old| old == id)) {
+            return false;
+        }
+        self.active = true;
+        if id != self.current.as_deref() {
+            self.current = id.map(str::to_owned);
+        }
+        true
+    }
+
+    fn interrupt(&mut self) -> bool {
+        if let Some(id) = self.current.take() {
+            if self.cancelled.len() == 8 { self.cancelled.pop_front(); }
+            self.cancelled.push_back(id);
+        }
+        std::mem::take(&mut self.active)
     }
 }
 
@@ -2257,7 +2309,7 @@ mod tests {
             dialog: Arc::new(Dialog::new(Arc::new(Journal::default()), id, "test")),
             rt: tokio::runtime::Handle::current(),
             pending: Mutex::default(),
-            output: Mutex::new(Some(tx)),
+            output: Mutex::new(ReplyAudio { tx: Some(tx), ..Default::default() }),
             audio: Mutex::new(Some(rx)),
             ready: Mutex::default(),
             commands: tokio::sync::mpsc::channel(1).0,
@@ -2288,6 +2340,41 @@ mod tests {
         v.finish_gemini_turn(false);
         assert!(v.dialog.is_turn_complete());
         assert!(!v.dialog.awaiting_tool_reply());
+    }
+
+    #[tokio::test]
+    async fn live_interrupt_preserves_fresh_audio_and_rejects_late_ids() {
+        for kind in ["input_audio_buffer.speech_started", "session.input_audio.speech_started"] {
+            let voice = test_voice("openai");
+            let out = voice.take_audio().unwrap();
+            let mut replies = LiveReplies::default();
+            assert!(voice.speech_started(kind, &mut replies));
+            assert!(!voice.cut_pending());
+            assert!(replies.accept(Some("old")));
+            voice.audio(&B64.encode([1, 0])).await.unwrap();
+            voice.audio(&B64.encode([2, 0])).await.unwrap();
+            let mut frame = Ok(out.try_recv().unwrap());
+            assert!(voice.speech_started(kind, &mut replies));
+            assert!(voice.cut_pending());
+            assert!(replies.accept(Some("new")));
+            voice.audio(&B64.encode([3, 0])).await.unwrap();
+            assert!(!replies.accept(Some("old")));
+            assert!(voice.cut_output(&out, &mut frame));
+            assert!(frame.is_err());
+            assert!(!voice.interrupted());
+            let mut fresh = Ok(out.try_recv().unwrap());
+            assert!(!voice.cut_output(&out, &mut fresh));
+            assert_eq!(fresh.unwrap(), [3]);
+            assert!(voice.speech_started(kind, &mut replies));
+            assert!(replies.accept(None));
+            voice.audio(&B64.encode([4, 0])).await.unwrap();
+            let mut fresh = Ok(out.try_recv().unwrap());
+            assert!(voice.cut_output(&out, &mut fresh));
+            assert_eq!(fresh.unwrap(), [4]);
+        }
+        let other = test_voice("gemini");
+        assert!(!other.speech_started("session.input_audio.speech_started", &mut LiveReplies::default()));
+        assert!(!other.cut_pending());
     }
 
     #[tokio::test]
@@ -2561,6 +2648,14 @@ impl Voice {
 }
 
 impl Session for Voice {
+    fn cut_pending(&self) -> bool {
+        self.id == "openai" && self.output.lock().unwrap().cut.is_some()
+    }
+
+    fn cut_output(&self, out: &Receiver<Vec<i16>>, frame: &mut Result<Vec<i16>, std::sync::mpsc::RecvTimeoutError>) -> bool {
+        self.id == "openai" && self.output.lock().unwrap().consume(out, frame)
+    }
+
     fn out_boost(&self) -> f64 {
         if self.id == "elevenlabs" { 0.35 } else { 1.0 }
     }

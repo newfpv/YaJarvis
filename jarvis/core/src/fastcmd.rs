@@ -708,10 +708,17 @@ pub fn local_command(text: &str, phrase: &str) -> String {
     if cmd == "джарвис" { String::new() } else { cmd }
 }
 
-/// Перед готовой командой стоит слово, которое `local_command` выбросил: так встроенная модель пишет имя.
+/// При неуверенном срабатывании пропускаем только известные обрывки имени.
+/// Само по себе удаление обращения («мама, включи свет») не подтверждает имя.
 pub fn misheard_name(text: &str, phrase: &str) -> bool {
+    if norm_text(phrase) != norm_text(crate::wake_profiles::DEFAULT_PHRASE) {
+        return false;
+    }
     let cmd = strip_lead(&norm_text(&command_for_phrase(text, phrase)));
-    cmd != "джарвис" && local_command(text, phrase) != cmd
+    let ready = local_command(text, phrase);
+    let shard = |word: &str| matches!(word, "вис" | "вес" | "виз" | "бис" | "бес" | "без" | "алис" | "з");
+    !ready.is_empty() && cmd.strip_suffix(&ready).and_then(|s| s.strip_suffix(' '))
+        .is_some_and(|prefix| prefix.split_whitespace().all(shard))
 }
 
 pub fn command_after_lost_name(text: &str) -> Option<String> {
@@ -830,6 +837,17 @@ mod tests {
         assert_eq!(command_for_phrase("Стоп, Орион", "Орион"), "стоп");
         assert_eq!(command_for_phrase("Ориончики с Марса", "Орион"), "Ориончики с Марса");
         assert_eq!(command_for_phrase("Чарлис, выключи свет", "Джарвис"), "джарвис выключи свет");
+    }
+
+    #[test]
+    fn unrelated_address_is_not_a_wake_word_for_a_local_command() {
+        for phrase in ["Джарвис", "Пятница"] {
+            for text in ["мама, включи свет", "папа без включи свет", "сейчас выключи лампу", "папа стоп"] {
+                assert!(!heard_name(text, phrase) && !misheard_name(text, phrase), "{phrase}: {text}");
+            }
+        }
+        assert!(!misheard_name("вис включи свет", "Пятница"));
+        assert!(heard_name("пятниц включи свет", "Пятница"));
     }
 
     /// Записано на Миди: так встроенная модель пишет имя в слитной фразе «Джарвис, выключи лампу».

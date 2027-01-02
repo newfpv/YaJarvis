@@ -707,6 +707,7 @@ mod tests {
         assert!(st.rear.next.is_none());
         let leds = Leds {
             inner: Arc::new(Inner {
+                events: Default::default(),
                 st: std::sync::Mutex::new(st),
                 wake: std::sync::Condvar::new(),
                 source: Box::new(crate::settings::default_led),

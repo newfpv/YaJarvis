@@ -1,0 +1,41 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+b="${ANDROID_HOME:?Set ANDROID_HOME}/build-tools/35.0.0"
+apk=app/build/outputs/apk/catalog/app-catalog.apk
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/verify-apk.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+"$b/apksigner" verify --verbose "$apk"
+"$b/zipalign" -c 4 "$apk"
+"$b/aapt" dump badging "$apk" > "$tmp/badging"
+"$b/aapt" dump xmltree "$apk" AndroidManifest.xml > "$tmp/manifest"
+grep -F "package: name='local.yajarvis.kotlin' versionCode='1' versionName='0.1'" "$tmp/badging"
+grep -Fx "sdkVersion:'30'" "$tmp/badging"
+grep -Fx "targetSdkVersion:'35'" "$tmp/badging"
+grep -F "launchable-activity: name='local.yajarvis.kotlin.app.MainActivity'" "$tmp/badging"
+test "$(grep '^uses-permission' "$tmp/badging")" = "uses-permission: name='android.permission.RECORD_AUDIO'"
+if grep -E 'E: (receiver|service)|android:debuggable|E: uses-permission-sdk' "$tmp/manifest"; then exit 1; fi
+icon=$(sed -n "s/^application-icon-160:'\(.*\)'/\1/p" "$tmp/badging")
+"$b/aapt" dump xmltree "$apk" "$icon" > "$tmp/icon"
+grep 'E: vector' "$tmp/icon"
+python3 - "$apk" <<'PY'
+from pathlib import Path
+from zipfile import ZipFile
+from hashlib import sha256
+import sys
+apk = Path(sys.argv[1])
+graphics_path_1_0_1 = {
+    'arm64-v8a': '41e9a793c43a0f4fddb19e33f346bace464f30f888ba7b9eaf96294ea115bfb6',
+    'armeabi-v7a': '41399eba6fc2a60f6f14642375c1824f3cf25eb8fec7397d753730a3ceda3e2b',
+    'x86': 'eb0570b41fd3bff25d8204a967c03bd7550719e768b791f680cc40cbe35f29af',
+    'x86_64': '4e56c996f13670e70082658de7880c4020eabf4f25e43387f88ed78a713fc9f0',
+}
+with ZipFile(apk) as app:
+    expected = {f'lib/{abi}/libandroidx.graphics.path.so': digest for abi, digest in graphics_path_1_0_1.items()}
+    actual = {n: sha256(app.read(n)).hexdigest() for n in app.namelist() if n.endswith('.so')}
+    if actual != expected:
+        sys.exit('Unexpected native libraries')
+    if not any(b'Llocal/yajarvis/kotlin/app/MainActivity;' in app.read(n) for n in app.namelist() if n.endswith('.dex')):
+        sys.exit('Missing launcher class')
+print(sha256(apk.read_bytes()).hexdigest(), apk)
+PY
